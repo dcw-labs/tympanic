@@ -1,11 +1,19 @@
 """Offline tests for the parts that do not load native CLAP binaries."""
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from _clap_host import parse_rpp, timeline
-from render_rpp_clap import measure, projects
+from _clap_host import (ClapProcess, Plugin, TAPE, locate_plugin, parse_rpp,
+                        select_tracks, stereo, timeline)
+from render_rpp_clap import measure, projects, publish, spectral, stem_outputs
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 
 RPP = """<REAPER_PROJECT
@@ -59,12 +67,153 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(tracks[0].events[0][1], 0x93)
 
     def test_reject_incomplete_or_unsupported_sessions(self):
-        for bad in (RPP.replace("YWJj", ""), RPP.replace("7 120", "7 140"),
+        for bad in (RPP.replace("YWJj", ""), RPP.replace("7 120", "7 nan"),
                     RPP.replace("E 837", "E -1"), RPP.replace("93 40", "93 ff"),
                     RPP.replace("BYPASS 1", "BYPASS 0"), RPP.rstrip()[:-1]):
             self.path.write_text(bad)
             with self.assertRaises(ValueError):
                 parse_rpp(self.path)
+
+    def test_channel_messages_reach_clap_with_channel_and_block_offsets(self):
+        events = """e 0 e9 00 40
+        E 1 af 40 7f
+        E 0 d4 34
+        E 0 d3 35 00
+        e 1 c2 45
+        E 835"""
+        self.path.write_text(RPP.replace("E 837", events))
+        tempos, tracks, _ = parse_rpp(self.path)
+        expected = [(123, 0xe9, 0, 64), (124, 0xaf, 64, 127),
+                    (124, 0xd4, 52, 0), (124, 0xd3, 53, 0), (125, 0xc2, 69, 0)]
+        self.assertEqual(tracks[0].events[1:6], expected)
+        timeline(tempos, tracks, 48000, 0, 0)
+        plugin = Plugin.__new__(Plugin)
+        plugin.events, plugin.pool, plugin.cursor = tracks[0].events, [], 0
+        plugin.proc, plugin.output = ClapProcess(), stereo(64)
+        plugin.ptr = SimpleNamespace(contents=SimpleNamespace(process=lambda *_: 1))
+        plugin.process(3072, 64)
+        self.assertEqual([(e.header.time, *e.data) for e in plugin.pool[1:]],
+                         [(tick * 25 - 3072, *data) for tick, *data in expected])
+
+    def test_reject_malformed_channel_messages(self):
+        for message in ("f1 00", "c0 01 02", "d0 80", "e0 7f", "e0 0 040",
+                        "a0 gg 00", "90 12 80", "00 00 00", "c0"):
+            with self.subTest(message=message), self.assertRaises(ValueError):
+                self.path.write_text(RPP.replace("93 40 54", message))
+                parse_rpp(self.path)
+
+    def test_tempo_steps_are_sorted_and_integrated_without_rounding_ticks(self):
+        # At .1251 s the change lands at tick 240.192. The next 240 ticks
+        # run at 60 BPM, then the remaining 479.808 at 240 BPM.
+        self.path.write_text(RPP.replace("PT 7 120 1", "PT .3751 240 1\n    PT .1251 60 1")
+                             .replace("E 837", "E 357 e0 00 40\n        E 480"))
+        tempos, tracks, _ = parse_rpp(self.path)
+        self.assertEqual(timeline(tempos, tracks, 48000, 0, 0), 24002)
+        # Tick 480 is just before the second step, at .3749 seconds.
+        self.assertEqual([e[0] for e in tracks[0].events[:3]], [3075, 17995, 24002])
+
+    def test_no_envelope_and_invalid_tempo_points(self):
+        self.path.write_text(RPP[:RPP.index("  <TEMPOENVEX")] + RPP[RPP.index("  <MASTERFXLIST"):])
+        tempos, tracks, _ = parse_rpp(self.path)
+        self.assertEqual(timeline(tempos, tracks, 48000, 0, 0), 24000)
+        for pt in ("0 inf", "0 nan", "1 0", "1 -5", "nan 100", "-1 100"):
+            with self.subTest(pt=pt), self.assertRaises(ValueError):
+                self.path.write_text(RPP.replace("PT 7 120", "PT " + pt))
+                parse_rpp(self.path)
+
+    def routing(self, flags="0 0", bus="0 0"):
+        second = RPP[RPP.index("  <TRACK"):RPP.rindex(">")].replace(
+            'NAME "Take"', f'NAME "Tin Whistle"\n    MUTESOLO {flags} 0')
+        self.path.write_text(RPP[:RPP.rindex(">")] + second + f"""  <TRACK
+    NAME "Room"
+    MUTESOLO {bus} 0
+    AUXRECV 0 0 0.2 0
+    AUXRECV 1 0 0.3 0
+    <FXCHAIN
+      BYPASS 0 0 0
+      <CLAP "Room" michaelwillis.dragonfly.room ""
+        <STATE
+          YWJj
+        >
+      >
+    >
+  >
+>
+""")
+        return parse_rpp(self.path)[1]
+
+    def test_project_solo_and_mute_remap_return_sources(self):
+        tracks = select_tracks(self.routing("0 2"))
+        self.assertEqual([t.name for t in tracks], ["Tin Whistle", "Room"])
+        self.assertEqual(tracks[1].receives, [(0, 0.3)])
+        tracks = select_tracks(self.routing("1 0"))
+        self.assertEqual(tracks[1].receives, [(0, 0.2)])
+        self.assertEqual(len(select_tracks(self.routing(bus="1 0"))), 2)
+        with self.assertRaisesRegex(ValueError, "No active"):
+            select_tracks(self.routing("1 1"))
+
+    def test_solo_filters_only_active_instruments_and_dry_omits_returns(self):
+        tracks = self.routing()
+        self.assertEqual(select_tracks(tracks, "WHIST")[1].receives, [(0, 0.3)])
+        self.assertEqual(select_tracks(tracks, "tin", dry=True), [tracks[1]])
+        self.assertEqual(len(select_tracks(tracks, "t")), 3)
+        for pattern in ("room", "missing"):
+            with self.assertRaisesRegex(ValueError, "--solo"):
+                select_tracks(tracks, pattern)
+        with self.assertRaisesRegex(ValueError, "--solo"):
+            select_tracks(self.routing("0 1"), "take")
+
+    def test_stem_collision_and_atomic_publication(self):
+        self.routing()
+        out = self.path.with_suffix(".wav")
+        opts = SimpleNamespace(solo="whistle", dry=False, force=False)
+        stem, = stem_outputs(self.path, out, opts)
+        self.assertEqual(stem, out.parent / "My sketch_stems/02_Tin_Whistle.wav")
+        stem.parent.mkdir()
+        stem.write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "--force"):
+            stem_outputs(self.path, out, opts)
+        staged = out.parent / "new.wav"
+        staged.write_bytes(b"new")
+        with self.assertRaises(FileExistsError):
+            publish(staged, stem, False)
+        self.assertEqual(stem.read_bytes(), b"keep")
+        publish(staged, stem, True)
+        self.assertEqual(stem.read_bytes(), b"new")
+
+    def test_tape_can_use_default_state_and_alternate_plugin_locations(self):
+        self.path.write_text(RPP.replace("BYPASS 1", "BYPASS 0").replace("unknown", TAPE))
+        self.assertEqual(parse_rpp(self.path)[2], [(TAPE, b"")])
+        root = self.path.parent
+        native = root / "native/vendor/CHOWTapeModel.clap"
+        extension = root / "plugins/ChowTapeModel/clap/CHOWTapeModel.clap"
+        with (patch.dict(os.environ, CLAP_PATH=f"{root}/empty:{root}/native"),
+              patch("_clap_host.FLATPAK_PLUGINS", root / "plugins"),
+              patch.dict("_clap_host.PLUGIN_MAP", {TAPE: str(root / "missing/CHOWTapeModel.clap")})):
+            native.parent.mkdir(parents=True)
+            native.touch()
+            self.assertEqual(locate_plugin(TAPE), native)
+            extension.parent.mkdir(parents=True)
+            extension.touch()
+            self.assertEqual(locate_plugin(TAPE), extension)
+
+    @unittest.skipIf(np is None, "NumPy unavailable")
+    def test_stereo_spectral_energy_crest_and_phase(self):
+        t = np.arange(48000) / 48000
+        for name, hz in (("sub", 40), ("bass", 150), ("low_mid", 500),
+                         ("mid", 1500), ("pres", 4000), ("air", 10000)):
+            with self.subTest(band=name):
+                tone = np.sin(2 * np.pi * hz * t)
+                stats = spectral(np.column_stack((tone, -tone)), 48000)
+                self.assertAlmostEqual(stats["bands_db"][name], 0, delta=0.05)
+                self.assertAlmostEqual(stats["crest_db"], 3.01, delta=0.02)
+                self.assertAlmostEqual(stats["correlation"], -1)
+        pair = np.column_stack((tone, np.sin(2 * np.pi * 500 * t)))
+        stats = spectral(pair, 48000)
+        self.assertAlmostEqual(stats["correlation"], 0)
+        for band in ("low_mid", "air"):
+            self.assertAlmostEqual(stats["bands_db"][band], -3.01, delta=0.02)
+        self.assertEqual(spectral(np.zeros((420, 2)), 48000)["correlation"], 0)
 
     def test_pedal_extends_tail_and_limit_caps_it(self):
         self.path.write_text(RPP.replace("E 837", "E 0 b3 40 7f\n        E 837")

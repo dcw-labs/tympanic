@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render Tympanic MIDI-only RPP files with the real CLAPs in REAPER's Flatpak."""
+"""Render Tympanic MIDI-only RPP files with REAPER Flatpak or native CLAPs."""
 
 import argparse
 import json
@@ -26,8 +26,7 @@ def projects(src, dest, force):
     if len(set(outputs)) != len(files):
         raise ValueError("Two projects have the same output name")
     for out in outputs:
-        if os.path.lexists(out) and not force:
-            raise ValueError(f"{out} already exists. Use --force to replace it.")
+        check_output(out, force)
     return list(zip(files, outputs))
 
 
@@ -42,36 +41,141 @@ def measure(wav):
     return float(stats["input_i"]), float(stats["input_tp"])
 
 
-def render(src, out, work, opts):
+BANDS = ("sub", "bass", "low_mid", "mid", "pres", "air")
+
+
+def spectral(samples, rate):
+    """Stereo power, never a mono fold-down. Bound memory for long renders."""
+    import numpy as np
+
+    size = 8192
+    # Overlapping square-root Hann windows give every sample equal power
+    # weight, including transients near frame boundaries.
+    window = np.sqrt(np.hanning(size + 1)[:-1, None])
+    power = np.zeros(size // 2 + 1)
+    sums = np.zeros(3)
+    peak = 0.0
+    # Zero-pad both ends so the first and last samples get a full window.
+    frame = np.zeros((size, 2))
+    half = size // 2
+    for start in range(0, len(samples) + half, half):
+        frame[:half] = frame[half:]
+        frame[half:] = 0
+        chunk = samples[start:start + half]
+        if len(chunk):
+            chunk = np.asarray(chunk, dtype=np.float64)
+            frame[half:half + len(chunk)] = chunk
+            left, right = chunk.T
+            sums += (left @ left, right @ right, left @ right)
+            peak = max(peak, float(np.abs(chunk).max()))
+        fft = np.fft.rfft(frame * window, axis=0)
+        power += (np.abs(fft) ** 2).sum(axis=1)
+    power[1:-1] *= 2  # negative frequencies, except DC and Nyquist
+    total = float(power.sum())
+    edges = np.searchsorted(np.fft.rfftfreq(size, 1 / rate), [0, 80, 250, 800, 2500, 6000, 16000])
+    bands = {}
+    for name, lo, hi in zip(BANDS, edges, edges[1:]):
+        ratio = float(power[lo:hi].sum()) / total if total else 0
+        bands[name] = 10 * math.log10(max(ratio, 1e-24))
+    ll, rr, lr = sums
+    rms = math.sqrt((ll + rr) / (2 * len(samples)))
+    corr = lr / math.sqrt(ll * rr) if ll and rr else 0
+    return {"bands_db": bands, "crest_db": 20 * math.log10(peak / rms) if rms else 0,
+            "correlation": float(max(-1, min(1, corr)))}
+
+
+def spectral_line(stats):
+    bands = "  ".join(f"{k} {v:.1f}" for k, v in stats["bands_db"].items())
+    return (f"  dB rel. RMS   {bands}   |  crest {stats['crest_db']:.1f} dB  "
+            f"corr {stats['correlation']:+.3f}")
+
+
+def stem_outputs(project, out, opts):
+    from _clap_host import parse_rpp, select_tracks
+
+    directory = out.with_name(out.stem + "_stems")
+    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+        raise ValueError(f"Expected a real stem directory at {directory}")
+    _, tracks, _ = parse_rpp(project)
+    active = select_tracks(tracks, opts.solo, opts.dry)
+    outputs = [directory / (tr.stem_name + ".wav") for tr in active if not tr.receives]
+    for path in outputs:
+        check_output(path, opts.force)
+    return outputs
+
+
+def check_output(path, force):
+    if os.path.lexists(path) and not force:
+        raise ValueError(f"{path} already exists. Use --force to replace it.")
+    if path.is_dir():
+        raise ValueError(f"Expected an output file at {path}")
+
+
+def publish(staged, out, force):
+    if force:
+        os.replace(staged, out)
+    else:
+        os.link(staged, out)
+
+
+def render(src, out, work, opts, reports):
     print(f"\nRendering {src}", flush=True)
     project = work / "project.RPP"
     raw = work / "master.raw"
     shutil.copyfile(src, project)
-    raw.unlink(missing_ok=True)
-    # Only this private directory needs to be shared with the Flatpak. No DAW
-    # session is started, and user paths outside the sandbox are fine.
-    subprocess.run([
-        "flatpak", "run", "--command=python3", f"--filesystem={work}",
-        opts.app_id, "-I", str(work / "_clap_host.py"), str(project), str(raw),
-        str(opts.sample_rate), str(opts.block_size), str(opts.tail), str(opts.max_secs)
-    ], check=True)
+    stems = stem_outputs(project, out, opts) if opts.stems else []
+    # Only this private directory needs to be shared with the Flatpak.
+    cmd = ([sys.executable] if opts.native else
+           ["flatpak", "run", "--command=python3", f"--filesystem={work}", opts.app_id])
+    cmd.extend(["-I", str(work / "_clap_host.py"), str(project), str(raw),
+                str(opts.sample_rate), str(opts.block_size), str(opts.tail), str(opts.max_secs)])
+    if opts.solo is not None:
+        cmd.append(f"--solo={opts.solo}")
+    if opts.dry:
+        cmd.append("--dry")
+    if opts.stems:
+        cmd.append("--stems")
+    subprocess.run(cmd, check=True)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".tympanic-") as stage:
-        wav = Path(stage).resolve() / "preview.wav"
-        subprocess.run([
-            "ffmpeg", "-nostdin", "-v", "error", "-f", "f32le", "-ar", str(opts.sample_rate),
-            "-ac", "2", "-i", str(raw), "-c:a", "pcm_f32le", str(wav)
-        ], check=True)
-        loudness, peak = measure(wav)
-        if not math.isfinite(peak):
-            raise ValueError(f"{src}: silent or invalid master")
-        if opts.force:
-            os.replace(wav, out)
-        else:
-            os.link(wav, out)
-    passed = abs(loudness - opts.target_lufs) <= opts.tolerance and peak <= opts.max_peak
-    print(f"{out}   {loudness:.2f} LUFS-I   {peak:.2f} dBTP   "
-          f"{'in range' if passed else 'outside target'}", flush=True)
+        staged = []
+        for i, dest in enumerate([out, *stems]):
+            pcm = raw if i == 0 else work / (dest.stem + ".raw")
+            wav = Path(stage).resolve() / f"{i}.wav"
+            subprocess.run([
+                "ffmpeg", "-nostdin", "-v", "error", "-f", "f32le", "-ar", str(opts.sample_rate),
+                "-ac", "2", "-i", str(pcm), "-c:a", "pcm_f32le", str(wav)
+            ], check=True)
+            report = {"path": str(dest)}
+            if i == 0:
+                loudness, peak = measure(wav)
+                if not math.isfinite(peak):
+                    raise ValueError(f"{src}: silent or invalid master")
+                passed = abs(loudness - opts.target_lufs) <= opts.tolerance and peak <= opts.max_peak
+                report.update(lufs_i=loudness if math.isfinite(loudness) else None,
+                              true_peak_dbtp=peak, passed=passed)
+            if opts.analyze:
+                import numpy as np
+                # Same stereo float samples as the WAV, before FFmpeg adds the header.
+                samples = np.memmap(pcm, dtype="<f4", mode="r").reshape(-1, 2)
+                report.update(spectral(samples, opts.sample_rate))
+                del samples
+            pcm.unlink()
+            staged.append((wav, dest, report))
+
+        # Finish every conversion before publishing any file. Publish the master last.
+        if stems:
+            stems[0].parent.mkdir(exist_ok=True)
+        for wav, dest, _ in reversed(staged):
+            publish(wav, dest, opts.force)
+        print(f"{out}   {loudness:.2f} LUFS-I   {peak:.2f} dBTP   "
+              f"{'in range' if passed else 'outside target'}", flush=True)
+        for _, dest, report in staged:
+            reports.append(report)
+            if dest != out:
+                print(f"  Stem {dest}")
+            if opts.spectral and opts.analyze:
+                print(spectral_line(report))
     return passed
 
 
@@ -84,6 +188,12 @@ def main():
     parser.add_argument("--sample-rate", type=int, default=48000, choices=[44100, 48000, 88200, 96000])
     parser.add_argument("--block-size", type=int, default=256, choices=[64, 128, 256, 512, 1024])
     parser.add_argument("--app-id", default="fm.reaper.Reaper", help="REAPER Flatpak application ID")
+    parser.add_argument("--native", action="store_true", help="use host Python and native CLAPs (CLAP_PATH)")
+    parser.add_argument("--solo", metavar="SUBSTRING", help="filter active instruments by name, ignoring case")
+    parser.add_argument("--dry", action="store_true", help="disable return sends, retaining master effects")
+    parser.add_argument("--stems", action="store_true", help="also save pre-master tracks with their own returns")
+    parser.add_argument("--spectral", action="store_true", help="print six-band balance, crest and stereo correlation")
+    parser.add_argument("--json", type=Path, metavar="PATH", help="save measurements for all outputs to a JSON file")
     parser.add_argument("--force", action="store_true", help="replace existing previews")
     parser.add_argument("--check", action="store_true", help="exit 1 for any measurement outside the targets")
     parser.add_argument("--target-lufs", type=float, default=-14, help="integrated target (default -14)")
@@ -96,8 +206,21 @@ def main():
         parser.error("use finite values and non-negative lengths and tolerance")
     try:
         jobs = projects(args.source, args.out_dir, args.force)
+        if args.json:
+            check_output(args.json, args.force)
+            if args.json.suffix.lower() in (".wav", ".rpp"):
+                raise ValueError("Use a separate JSON path outside the RPP and WAV files")
+        args.analyze = bool(args.spectral or args.json)
+        if args.analyze:
+            try:
+                import numpy
+            except ImportError:
+                print("NumPy unavailable, skipping spectral analysis.", file=sys.stderr)
+                args.analyze = False
+        # The native host resolves the active plugins and diagnoses any missing files.
+        args.native = args.native or not shutil.which("flatpak")
         cc = os.environ.get("CC", "cc")
-        for tool in (cc, "flatpak", "ffmpeg"):
+        for tool in (cc, "ffmpeg"):
             if not shutil.which(tool):
                 raise ValueError(f"Missing required command: {tool}")
         here = Path(__file__).resolve().parent
@@ -107,10 +230,17 @@ def main():
             subprocess.run([cc, "-O3", "-fPIC", "-shared", str(here / "_mix.c"),
                             "-o", str(work / "_mix.so"), "-lm"], check=True)
             passed = True
+            reports = []
             for src, out in jobs:
-                passed &= render(src, out, work, args)
+                passed &= render(src, out, work, args, reports)
+            if args.json:
+                args.json.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=args.json.parent) as stage:
+                    report = Path(stage) / "metrics.json"
+                    report.write_text(json.dumps(reports, indent=2, allow_nan=False) + "\n")
+                    publish(report, args.json, args.force)
             return int(args.check and not passed)
-    except (OSError, ValueError, subprocess.CalledProcessError, KeyError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError, KeyError, IndexError) as exc:
         print(f"Preview failed: {exc}", file=sys.stderr)
         if getattr(exc, "stderr", None):
             print(exc.stderr, file=sys.stderr)

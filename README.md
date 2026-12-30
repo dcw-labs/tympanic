@@ -8,9 +8,11 @@ Tympanic is a human-directed, code-as-DAW music creation toolkit built in [Blood
 
 ## Features
 
-- **Standard MIDI** reads Type 0 and 1 files and writes Type 1 with notes, controller events, key signatures and time signatures.
-- **Sketch arranger** builds an editable 16-instrument PS1 session from a short melody or chord performance.
-- **Offline CLAP preview** renders a session or folder through the installed plugins and checks integrated loudness and true peak.
+- **Standard MIDI** reads Type 0 and 1 files and writes Type 1 with notes, controller events, pitch bends, aftertouch, key signatures and time signatures.
+- **Math-of-Music corpus analyzer (`scripts/corpus_analyze.py`, `corpus.blood`):** Extracts aggregate modal, harmonic-transition, register-spacing, contour, and loop-turnaround math from VGM MIDI corpora (e.g. VGMIDI or VGMTrans SNES/PS1 rips — zero copied melodies) and compiles smoothed priors into Blood.
+- **Corpus-driven sketch arranger (`seed.blood`)** builds a steerable, editable 16-instrument PS1 session (`.RPP` + companion `.mid`) from a short `.mid` or `.RPP` performance across five game-music styles (`field`, `town`, `battle`, `boss`, `dungeon`).
+- **Two-way REAPER `.RPP` round-trip (`rpp-to-midi`, `arrange-midi edited.RPP`)** extracts edited inline MIDI, CCs, pitch bends, and aftertouch back out of REAPER projects.
+- **Offline CLAP preview & mix QA (`scripts/render_rpp_clap.py`)** renders a session, folder, solo track, or full pre-master stems through Flatpak or native CLAP plugins (including stepped tempo maps and `CHOWTapeModel`) and checks integrated loudness, true peak, and six-band spectral balance.
 - **REAPER 7 `.RPP` Generator (`reaper.blood`):** Emits clean MIDI-only REAPER projects (`<SOURCE MIDI>`, `VELLANE`, section `MARKER`s, `AUXRECV` send buses, mixed-meter `<TEMPOENVEX>` maps) with exact REAPER-canonical base64 CLAP `<STATE>` injection for:
   - **Surge XT** (`sub3` XML `.fxp` state extraction)
   - **Dexed** (`VC2!` + JUCE XML + custom base64 32-voice SysEx & 161-byte unpacked program state)
@@ -67,42 +69,51 @@ blood run -- midi-to-rpp song.mid song.RPP
 
 ---
 
-## Arrange a MIDI sketch
+## Arrange a MIDI or REAPER sketch
 
-Export one or two pitched MIDI tracks from REAPER as a single Type 0 or Type 1 file. Use one tempo and one meter, and keep controller data on the corresponding note track. For separate parts, put the melody first for piano and chords second for electric piano. Run `blood run -- forge-ps1` once to install the required presets.
+Export one or two pitched MIDI tracks from REAPER as a `.mid` file — or feed a REAPER `.RPP` sketch straight in. Use one tempo and one meter, and keep controller data on the corresponding note track. Run `blood run -- forge-ps1` once to install the required presets.
 
 ```bash
+# Auto-detect mode (all 9 modes), style, and Viterbi chord progression
 blood run -- arrange-midi sketch.mid out/sketch.RPP
-scripts/render_rpp_clap.py out/sketch.RPP --check
+
+# Steer the style, key/mode, or exact bar-by-bar chord chart (also accepts .RPP input!)
+blood run -- arrange-midi sketch.RPP out/boss_sketch.RPP \
+  --style boss --key "Bb Phrygian" --chords "Bbm | B/Bb | Ab | F7" --force
+
+# Extract edited MIDI back out of any REAPER .RPP session
+blood run -- rpp-to-midi out/sketch.RPP out/sketch_edited.mid
+
+# Audition and verify loudness + six-band spectral balance
+scripts/render_rpp_clap.py out/sketch.RPP --spectral --check
 ```
 
-Tympanic rounds the sketch up to a whole bar, counts trailing silence and pads anything shorter than four bars. More than eight bars returns an error. Four passes give you 16–32 bars with section markers, 16 instrument tracks, two wet reverb returns and an active master.
+Tympanic rounds the sketch up to a whole bar, counts trailing silence and pads anything shorter than four bars (up to eight bars). It writes both `<out.RPP>` and a companion `<out.mid>`, printing the detected key/mode, chosen style, and bar-by-bar chord chart.
 
-1. The opening keeps your notes, velocities, channels, controller events and original tick resolution.
-2. A whistle takes the upper line over guitars, bass and drums.
-3. Fiddle and harp take over while drums and guitars drop out.
-4. The original takes return with strings and the full rhythm section.
+- **Corpus-guided harmony:** Uses a 9-mode key detector and a Viterbi chord decoder backed by smoothed VGMIDI transition priors ([corpus.blood](corpus.blood), documented in [docs/MATH_OF_MUSIC.md](docs/MATH_OF_MUSIC.md)), with meter-aware bar subdivisions (`3/4` splits `2+1`, `5/4` splits `3+2`, `7/8` splits `4+3`).
+- **Four sections with real contrast:** Opens with your exact takes (preserving notes, CCs, pitch bends, and aftertouch, automatically detecting melody vs. chords), develops through a style-matched lead + diatonic answering countermelody, opens into a percussion-free breakdown with register-clean (`>= C4`) voice-led pads and harp, and returns with full orchestration.
+- **Five styles (`--style`):** `auto`, `field`, `town`, `battle`, `boss`, `dungeon` — choosing appropriate grooves (`Folk4`, `Waltz3`, `Lilt6`, `Odd5`, `Prog7`, `Rock4`, `DoubleKick4`, `HalfTime4`), instrument palettes, and hall decay. Use `--no-humanize` to keep strictly quantized backing parts and `--force` to replace existing outputs.
 
-The arranger estimates chords from note duration, bass and key signature, or estimates a key if none is present. Review the harmony in REAPER, especially for a single-note melody. A held sustain pedal is released at section boundaries. Pitch bend, aftertouch and program changes are omitted. Use `--force` to replace an existing output.
+## Render, solo, stems and spectral QA
 
-## Render and measure a preview
-
-The optional Linux preview tool needs Python 3.8+, a C compiler (`cc` or `$CC`), FFmpeg, Flatpak and REAPER (`fm.reaper.Reaper`). Install the matching `org.freedesktop.LinuxAudio.Plugins` extensions for Surge-XT, Dexed, DragonflyReverb and master_me.
+The optional Linux preview tool needs Python 3.8+, a C compiler (`cc` or `$CC`), FFmpeg, and either Flatpak REAPER (`fm.reaper.Reaper` with `org.freedesktop.LinuxAudio.Plugins` extensions) or native system CLAP plugins (`--native`). NumPy enables six-band spectral balance diagnostics.
 
 ```bash
-# Render all projects in a directory, with a custom output folder
-scripts/render_rpp_clap.py out/ps1_v2 out/listening --check
+# Render all projects in a directory with LUFS + spectral balance checks
+scripts/render_rpp_clap.py out/ps1_v2 out/listening --spectral --check
 
-# Audition just the first ten seconds
-scripts/render_rpp_clap.py out/sketch.RPP out/excerpts --max-secs 10
+# Solo a track (substring match) or export aligned stereo stems
+scripts/render_rpp_clap.py out/sketch.RPP out/debug --solo fiddle --max-secs 15 --force
+scripts/render_rpp_clap.py out/sketch.RPP out/stems --stems --force
+
+# Run with native system CLAPs (no Flatpak) and write JSON metrics
+scripts/render_rpp_clap.py out/sketch.RPP --native --spectral --json out/qa.json
 scripts/render_rpp_clap.py --help
 ```
 
-By default the tool writes a 48 kHz stereo float WAV under `previews/` beside the project, with three seconds of tail. It runs a small CLAP host inside the REAPER Flatpak and loads the project's embedded states. The DAW stays closed. The WAV contains the unscaled master. FFmpeg measures that audio without applying normalization.
+By default the tool writes a 48 kHz stereo float WAV under `previews/` beside the project, with three seconds of tail. It loads the project's embedded CLAP states (Surge XT, Dexed, Dragonfly Room/Hall, `master_me`, and active `CHOWTapeModel`), honors `MUTESOLO` flags, preserves channel pitch bend/aftertouch, and supports stepped tempo changes in `<TEMPOENVEX>`. The WAV contains the unscaled master; FFmpeg measures integrated loudness and true peak without normalization.
 
-`--check` exits 1 if any render misses −14 LUFS-I by more than 1 LU or exceeds −1 dBTP. The WAV is kept for listening. Use `--target-lufs`, `--tolerance` and `--max-peak` to change those limits. A render error exits 2. Existing files require `--force`.
-
-Use this with Tympanic's pre-wired sessions. The host supports one inline MIDI item at project start per instrument, post-fader sends to dedicated returns, and meter changes at constant BPM. Use REAPER for tempo automation, audio clips, extra processors or more complex routing.
+`--check` exits 1 if any render misses −14 LUFS-I by more than 1 LU or exceeds −1 dBTP. `--spectral` reports six musical bands (`sub`, `bass`, `low_mid`, `mid`, `pres`, `air` in dB relative to broadband RMS), crest factor, and stereo correlation. A render error exits 2. Existing files require `--force`.
 
 ## Writing a part in Blood
 
@@ -125,13 +136,15 @@ let end = tympanic.arrange.call_and_response(mut whistle, mut cello, 0,
 
 | File | Role |
 |---|---|
-| `midi.blood` | SMF Type 0/1 import, Type 1 export, note and controller timing, key and meter |
-| `theory.blood` | Explicit chords, triads, open voicings, modal scales and nearest-octave placement |
-| `arrange.blood` | MIDI parts, rests, call and response, guitar patterns, arpeggios, drum grooves and CC11/CC1 curves |
-| `seed.blood` | Sketch validation, chord estimation, motif variations and four-section arrangement |
-| `ps1_session.blood` | Preset palette, track construction, effects returns and mastering shared by PS1 projects |
-| `scripts/render_rpp_clap.py` | CLI for offline CLAP previews and FFmpeg loudness checks |
-| `reaper.blood` | REAPER 7 `.RPP` encoder, `<TEMPOENVEX>` mixed-meter maps, CLAP `<STATE>` & DPF builders |
+| `midi.blood` | SMF Type 0/1 import, Type 1 export, note/CC/pitch-bend/aftertouch timing, key and meter |
+| `theory.blood` | Explicit/extended chords, chord symbol parser, pad voicings, voice leading, and 9 modal scales |
+| `corpus.blood` | Empirical VGMIDI harmonic transition & modal priors (bar + half-bar, 4 mood quadrants + overall) |
+| `arrange.blood` | MIDI parts, meter-aware bar splits, deterministic humanization, countermelody, rests, grooves, and CC11/CC1 curves |
+| `seed.blood` | Sketch validation, 9-mode detection, Viterbi harmony decoding, 5 game-music styles, and four-section arrangement |
+| `ps1_session.blood` | Env-configurable preset palette, track builder, effects returns and mastering shared by PS1 projects |
+| `scripts/corpus_analyze.py` | Pure-Python/NumPy symbolic "Math of Music" analyzer for VGM MIDI corpora (see [docs/MATH_OF_MUSIC.md](docs/MATH_OF_MUSIC.md)) |
+| `scripts/render_rpp_clap.py` | CLI for Flatpak/native CLAP previews, `--solo`, `--stems`, stepped tempo maps, LUFS and spectral QA |
+| `reaper.blood` | REAPER 7 `.RPP` encoder & MIDI extractor (`decode_rpp_midi`), `<TEMPOENVEX>`, CLAP `<STATE>` & DPF builders |
 | `presets.blood` | Surge XT `.fxp` & Yamaha DX7 `.syx` binary forge + 48-patch SNES/Uematsu JRPG bank |
 | `ps1_presets.blood` | 48-patch PS1 Mitsuda × Uematsu bank (nylon/12-string guitars, whistle, fiddle, acoustic kit) |
 | `ff6_pack.blood` | 5 SNES-era 10-track pure-MIDI `.RPP` + `.mid` showcase pieces |

@@ -18,15 +18,17 @@
 
 | Module | Responsibility |
 |---|---|
-| `midi.blood` | SMF Type 0/1 reader and Type 1 writer. Keeps per-event channels, CCs, end silence and key metadata. Flags tempo and meter changes on import. |
-| `theory.blood` | Shared `Chord` with independent bass and root, voicings, seven diatonic modes, harmonic minor, Phrygian dominant and octave placement. |
-| `arrange.blood` | Editable MIDI `Part`, sequential notes and rests, call and response, guitar and arpeggio patterns, PS1 drum grooves and paired CC11/CC1 curves. |
-| `seed.blood` | `tympanic.seed.arrange` maps a short performance to a four-section project with 16 instruments and two returns. |
-| `ps1_session.blood` | PS1 preset palette, track builder, Room and Hall returns and master chain shared by the packs and arranger. |
-| `scripts/render_rpp_clap.py` | Python CLI and FFmpeg meter. Runs `_clap_host.py` and a temporary build of `_mix.c` inside the REAPER Flatpak. |
-| `reaper.blood` | REAPER 7 `.RPP` serializer (`<SOURCE MIDI>`, `VELLANE`, `MARKER`, `AUXRECV`, `<TEMPOENVEX>` mixed-meter maps) + verified base64 CLAP `<STATE>` builders for Surge XT, Dexed, Dragonfly Room/Hall (100% wet), and active `master_me` (`-14 LUFS / -1.0 dBTP`). |
-| `presets.blood` | Reusable Surge XT `.fxp` XML cloner (`reset_surge_osc` prevents leftover Classic defaults!) + 4,104-byte Yamaha DX7 `.syx` cartridge encoder + 48-patch SNES/Uematsu JRPG bank. |
-| `ps1_presets.blood` | 48-patch PS1 Mitsuda × Uematsu toolkit (nylon/12-string guitars, tin whistle, accordion, solo fiddle, cello, fretless bass, JV-1080 glass pad, acoustic Kick/Snare/Shaker/Timpani kit). |
+| `midi.blood` | SMF Type 0/1 reader and Type 1 writer. Keeps per-event channels, CCs, pitch bends, aftertouch, end silence and key metadata. Flags tempo and meter changes on import. |
+| `theory.blood` | Shared `Chord` (`maj/min/maj7/min7/dom7/sus2/sus4/m7b5/dim7/aug/6`), chord symbol parser/formatter, register-clean `pad_voicing` (`>= C4`), `voice_lead`, 9 modal scales and octave placement. |
+| `corpus.blood` | Empirical VGMIDI harmonic transition & modal priors (bar + half-bar smoothed log-priors across 3,850 overall + 4 Valence–Arousal mood quadrants; see `docs/MATH_OF_MUSIC.md`). |
+| `arrange.blood` | Editable MIDI `Part`, meter-aware `bar_split`, deterministic `humanize`, `counter_line`, sequential notes/rests, call-and-response, guitar/arpeggio patterns, 10 PS1 drum grooves (incl. `Waltz3`, `Odd5`) and paired CC11/CC1 curves. |
+| `seed.blood` | `tympanic.seed.arrange_with` / `arrange`: 9-mode key detection, Viterbi chord decoding with VGMIDI priors, 5 distinct styles (`field`/`town`/`battle`/`boss`/`dungeon`), `--key`/`--chords` overrides, companion `.mid` export, and register-clean four-section arrangement. |
+| `ps1_session.blood` | Env-configurable (`TYMPANIC_SURGE_PS1_DIR`, `TYMPANIC_DEXED_PS1_SYX`) PS1 preset palette, track builder, Room/Hall returns and master chain. |
+| `scripts/corpus_analyze.py` | Symbolic "Math of Music" MIDI corpus analyzer (pure Python + NumPy) extracting mode shares, transition matrices, bass gap / low-triad rate, melodic contour/rests, loop seams, and syncopation. |
+| `scripts/render_rpp_clap.py` | Python CLI + FFmpeg meter + NumPy 6-band spectral QA. Supports Flatpak and `--native` CLAPs, `--solo`, `--stems`, `--dry`, `--spectral`, `--json`, `MUTESOLO`, stepped `<TEMPOENVEX>`, `CHOWTapeModel`, and pitch bend/aftertouch. |
+| `reaper.blood` | REAPER 7 `.RPP` serializer (`<SOURCE MIDI>`, `VELLANE`, `MARKER`, `AUXRECV`, `<TEMPOENVEX>`, pitch bend/aftertouch), two-way `.RPP` MIDI extractor (`decode_rpp_midi` / `read_rpp_as_midi`), and verified base64 CLAP `<STATE>` builders. |
+| `presets.blood` | Reusable Surge XT `.fxp` XML cloner (`reset_surge_osc` + `SurgeEq3`/`SurgeChorus` FX slots) + 4,104-byte Yamaha DX7 `.syx` cartridge encoder + 48-patch SNES/Uematsu JRPG bank. |
+| `ps1_presets.blood` | 48-patch PS1 Mitsuda × Uematsu toolkit with per-patch Surge `a_lowcut` high-pass, 3-band EQ, silky strings/pad chorus, smoothed solo fiddle, and balanced snare/shaker presence. |
 | `ff6_pack.blood` | 5 SNES-era 10-track pure-MIDI `.RPP` + `.mid` sessions. |
 | `ps1_pack.blood` | 5 PS1-era 16-track pure-MIDI `.RPP` + `.mid` sessions (dual Dragonfly Room/Hall + active `master_me`). |
 | `ps1_v2.blood` | 3 anti-cliché modal & odd/mixed-meter PS1 showcase pieces (`6/8` Eb Lydian, `7/8->4/4->7/8` Bb Phrygian, E Mixolydian Airship). |
@@ -64,15 +66,14 @@ To avoid generic LLM "composer gravity well" templates across projects:
 ## 5. Arrange, listen and verify
 
 ```bash
-blood run -- arrange-midi sketch.mid out/sketch.RPP
-scripts/render_rpp_clap.py out/sketch.RPP --check
+blood run -- arrange-midi sketch.mid out/sketch.RPP [--style field|town|battle|boss|dungeon] [--key "D Dorian"] [--chords "Dm|G|Am|Dsus4"]
+blood run -- rpp-to-midi out/sketch.RPP out/sketch_edited.mid
+scripts/render_rpp_clap.py out/sketch.RPP --spectral --check
 python3 -B -m unittest discover -s scripts -v
 ```
 
-Use `forge-ps1` to install the bank before arranging. Export one or two pitched tracks with their CCs at one tempo and meter. Short takes are padded to four bars. The eight-bar limit includes end-of-track silence. The input and reprise preserve note timing, velocity, channel and controllers at native PPQN. The arranger releases an open sustain pedal at the end of each take. It omits pitch bends, aftertouch and program changes.
+Use `forge-ps1` to install the bank before arranging. Export one or two pitched tracks (`.mid` or `.RPP`) with their CCs, pitch bends, and aftertouch at one tempo and meter. Short takes are padded to four bars; the eight-bar limit includes end-of-track silence. The input and reprise preserve note timing, velocity, channel, controllers, pitch bends, and aftertouch at native PPQN, releasing any held sustain pedal and recentering pitch bend at section boundaries.
 
-Harmony is inferred from duration-weighted pitch classes, lowest sounding notes and the key. Both halves of a bar need overlapping notes to score separate chord changes. The two variations transpose the upper line by whole octaves. Only the backing patterns are rescaled from 480 PPQN. The arranger uses +3 dB input gain on `master_me`. The authored packs retain 0 dB.
+Harmony is decoded across all 9 modes using a Viterbi trellis over duration-weighted pitch classes, lowest sounding notes, and VGMIDI corpus transition priors (`corpus.blood`), splitting bars on meter-aware beat boundaries (`bar_split`). Pads and strings are voice-led above C4 (`>= MIDI 60`) to avoid low-mid mud. Companion `.mid` files are written beside the `.RPP`, and the detected key and bar-by-bar chord chart print to stdout.
 
-The preview CLI takes a file or directory and an optional output directory. It needs host Python 3, `cc`, FFmpeg and the REAPER Flatpak with the corresponding CLAP extensions. It supports Tympanic's inline MIDI instruments, post-fader sends, dedicated returns and active master effects at constant BPM, including mixed meter. Use `--force` to overwrite an existing preview or arrangement.
-
-The default output is a 48 kHz stereo float WAV under `previews/`. `--check` exits 1 outside −14 ±1 LUFS-I or above −1 dBTP, keeping the unnormalized render. An execution error exits 2. Use full renders for loudness decisions. Short `--max-secs` excerpts help diagnose patch and routing issues.
+The preview CLI accepts a file or directory, supports Flatpak or `--native` CLAP plugins (including `CHOWTapeModel`), `--solo`, `--stems`, `--dry`, `MUTESOLO`, channel pitch bend/aftertouch, and stepped tempo maps (`<TEMPOENVEX>`). `--spectral` prints six-band balance, crest factor, and stereo correlation; `--check` exits 1 outside −14 ±1 LUFS-I or above −1 dBTP, keeping the unnormalized render. An execution error exits 2.
