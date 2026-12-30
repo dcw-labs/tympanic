@@ -18,7 +18,12 @@
 
 | Module | Responsibility |
 |---|---|
-| `midi.blood` | SMF Type-1 reader/writer with CC1/CC11 curves, key signatures, and arbitrary time signatures (`4/4`, `6/8`, `7/8`, etc.). |
+| `midi.blood` | SMF Type 0/1 reader and Type 1 writer. Keeps per-event channels, CCs, end silence and key metadata. Flags tempo and meter changes on import. |
+| `theory.blood` | Shared `Chord` with independent bass and root, voicings, seven diatonic modes, harmonic minor, Phrygian dominant and octave placement. |
+| `arrange.blood` | Editable MIDI `Part`, sequential notes and rests, call and response, guitar and arpeggio patterns, PS1 drum grooves and paired CC11/CC1 curves. |
+| `seed.blood` | `tympanic.seed.arrange` maps a short performance to a four-section project with 16 instruments and two returns. |
+| `ps1_session.blood` | PS1 preset palette, track builder, Room and Hall returns and master chain shared by the packs and arranger. |
+| `scripts/render_rpp_clap.py` | Python CLI and FFmpeg meter. Runs `_clap_host.py` and a temporary build of `_mix.c` inside the REAPER Flatpak. |
 | `reaper.blood` | REAPER 7 `.RPP` serializer (`<SOURCE MIDI>`, `VELLANE`, `MARKER`, `AUXRECV`, `<TEMPOENVEX>` mixed-meter maps) + verified base64 CLAP `<STATE>` builders for Surge XT, Dexed, Dragonfly Room/Hall (100% wet), and active `master_me` (`-14 LUFS / -1.0 dBTP`). |
 | `presets.blood` | Reusable Surge XT `.fxp` XML cloner (`reset_surge_osc` prevents leftover Classic defaults!) + 4,104-byte Yamaha DX7 `.syx` cartridge encoder + 48-patch SNES/Uematsu JRPG bank. |
 | `ps1_presets.blood` | 48-patch PS1 Mitsuda × Uematsu toolkit (nylon/12-string guitars, tin whistle, accordion, solo fiddle, cello, fretless bass, JV-1080 glass pad, acoustic Kick/Snare/Shaker/Timpani kit). |
@@ -26,6 +31,8 @@
 | `ps1_pack.blood` | 5 PS1-era 16-track pure-MIDI `.RPP` + `.mid` sessions (dual Dragonfly Room/Hall + active `master_me`). |
 | `ps1_v2.blood` | 3 anti-cliché modal & odd/mixed-meter PS1 showcase pieces (`6/8` Eb Lydian, `7/8->4/4->7/8` Bb Phrygian, E Mixolydian Airship). |
 | `sfz_loader.blood`, `studio.blood`, `orchestra.blood` | Optional CC0 SFZ multisampler + studio DSP + VSCO-2 CE symphony renderer with LUFS mastering and Silent Critic QA. |
+
+Both PS1 packs pass absolute start ticks to the shared patterns at 480 PPQN. The packs own the chord charts, orchestration, meter changes and send levels. `arrange.expression_curve` places its final target at the specified tick. The five original projects reach it at the start of zero-based bar 28 and hold for four bars. V2 spans each project's total ticks, including the meter changes in Iron Pendulum.
 
 ---
 
@@ -38,6 +45,7 @@
    - Always clone Surge XT's factory `Init Saw.fxp` (`$SURGE_XT_INIT_SAW` or standard install paths) and replace the full `<a_oscN_type>..<a_oscN_param6>` block whenever changing oscillator types (`Sine=1`, `FM2=6`, `Modern=8`), or stale `Classic` defaults will cause whining pulse widths or FM feedback artifacts.
 3. **DPF CLAP States (`Dragonfly Room/Hall`, `master_me`):**
    - NUL-delimited ASCII key/value tables terminated by `\xFE\x00`. Always set `dry_level=0` on reverb send buses so Track 17/18 never double dry audio.
+   - `master_me` limits sample peaks. Iron Pendulum and Skyward Clipper use `brickwall_ceiling=-1.8` dBFS to leave room for peaks between samples. Keep the measured limit at −1 dBTP and the loudness target at −14 LUFS-I. Check the full render after mix changes.
 4. **Always Ear-Audit:**
    - Render new patches and `.RPP` sessions through the actual CLAP plugins (`Surge XT.clap`, `Dexed.clap`, `DragonflyRoomReverb.clap`, `DragonflyHallReverb.clap`, `master_me.clap`) and verify both ITU-R BS.1770 LUFS/True Peak and musical balance by ear before shipping.
 
@@ -53,8 +61,18 @@ To avoid generic LLM "composer gravity well" templates across projects:
 
 ---
 
-## 5. Next Development Ideas
+## 5. Arrange, listen and verify
 
-- **Human MIDI-seed workflow:** Import a 4–8 bar `.mid` motif recorded in REAPER and arrange a full 16-track `.RPP` around the composer's actual notes.
-- **Reusable `theory` / `arrange` library module:** Extract shared `Chord`, modal voice-leading, groove/drum-kit patterns, and phrasing helpers out of the individual song packs into clean `tympanic.theory` / `tympanic.arrange` modules.
-- **Standalone CLI CLAP preview renderer** or live REAPER hot-reload workflow.
+```bash
+blood run -- arrange-midi sketch.mid out/sketch.RPP
+scripts/render_rpp_clap.py out/sketch.RPP --check
+python3 -B -m unittest discover -s scripts -v
+```
+
+Use `forge-ps1` to install the bank before arranging. Export one or two pitched tracks with their CCs at one tempo and meter. Short takes are padded to four bars. The eight-bar limit includes end-of-track silence. The input and reprise preserve note timing, velocity, channel and controllers at native PPQN. The arranger releases an open sustain pedal at the end of each take. It omits pitch bends, aftertouch and program changes.
+
+Harmony is inferred from duration-weighted pitch classes, lowest sounding notes and the key. Both halves of a bar need overlapping notes to score separate chord changes. The two variations transpose the upper line by whole octaves. Only the backing patterns are rescaled from 480 PPQN. The arranger uses +3 dB input gain on `master_me`. The authored packs retain 0 dB.
+
+The preview CLI takes a file or directory and an optional output directory. It needs host Python 3, `cc`, FFmpeg and the REAPER Flatpak with the corresponding CLAP extensions. It supports Tympanic's inline MIDI instruments, post-fader sends, dedicated returns and active master effects at constant BPM, including mixed meter. Use `--force` to overwrite an existing preview or arrangement.
+
+The default output is a 48 kHz stereo float WAV under `previews/`. `--check` exits 1 outside −14 ±1 LUFS-I or above −1 dBTP, keeping the unnormalized render. An execution error exits 2. Use full renders for loudness decisions. Short `--max-secs` excerpts help diagnose patch and routing issues.
