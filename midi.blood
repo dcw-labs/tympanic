@@ -28,6 +28,7 @@ pub struct MidiTrack {
     pub channel: u8 = 0u8
     pub program: Option<u8> = .None
     pub notes: Vec<MidiNote>
+    pub ccs: Vec<MidiCc> = []
 }
 
 @derive(Eq, Show)
@@ -37,9 +38,14 @@ pub struct MidiFile {
     pub bpm: f64 = 120.0
     pub time_num: u8 = 4u8
     pub time_den_pow2: u8 = 2u8
+    // Authored scores default to C major. A sketch without a key stays unspecified.
+    pub has_key_signature: bool = true
     pub key_sharps: i8 = 0i8
     pub is_minor: bool = false
     pub tracks: Vec<MidiTrack>
+    // Import metadata. Keep the silence before an SMF end-of-track event.
+    pub end_tick: u32 = 0
+    pub timing_changes: bool = false
 }
 
 @derive(Copy)
@@ -123,17 +129,19 @@ priv fn encode_conductor_track(file: MidiFile) -> Vec<u8> {
     trk.push_byte(8u8)
 
     // Key Signature: FF 59 02 sf mi
-    push_vlq(mut trk, 0u32)
-    trk.push_byte(0xFFu8)
-    trk.push_byte(0x59u8)
-    trk.push_byte(0x02u8)
-    let sf_u8 = if file.key_sharps < 0i8 {
-        (256i32 + file.key_sharps.to_i32()).to_u8()
-    } else {
-        file.key_sharps.to_u8()
+    if file.has_key_signature {
+        push_vlq(mut trk, 0u32)
+        trk.push_byte(0xFFu8)
+        trk.push_byte(0x59u8)
+        trk.push_byte(0x02u8)
+        let sf_u8 = if file.key_sharps < 0i8 {
+            (256i32 + file.key_sharps.to_i32()).to_u8()
+        } else {
+            file.key_sharps.to_u8()
+        }
+        trk.push_byte(sf_u8)
+        trk.push_byte(if file.is_minor { 1u8 } else { 0u8 })
     }
-    trk.push_byte(sf_u8)
-    trk.push_byte(if file.is_minor { 1u8 } else { 0u8 })
 
     // Set Tempo: FF 51 03 tt tt tt (microseconds per quarter note)
     let safe_bpm = if file.bpm < 20.0 { 20.0 } else if file.bpm > 400.0 { 400.0 } else { file.bpm }
@@ -144,8 +152,8 @@ priv fn encode_conductor_track(file: MidiFile) -> Vec<u8> {
     trk.push_byte(0x03u8)
     trk.push_u24_be(us_per_q)
 
-    // End of Track
-    push_vlq(mut trk, 0u32)
+    // The conductor can carry a sketch's final rest past the last note-off.
+    push_vlq(mut trk, file.end_tick)
     trk.push_byte(0xFFu8)
     trk.push_byte(0x2Fu8)
     trk.push_byte(0x00u8)
@@ -230,11 +238,6 @@ priv fn encode_note_track_with_cc(track: MidiTrack, ccs: [MidiCc]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move trk)
 }
 
-priv fn encode_note_track(track: MidiTrack) -> Vec<u8> {
-    let empty: Vec<MidiCc> = []
-    encode_note_track_with_cc(track, empty.view_of())
-}
-
 /// Encodes a `MidiFile` with optional per-track CC automation (CC1 Modwheel, CC11 Expression)
 /// for expressive orchestral playback inside REAPER and modern VST3/CLAP orchestral libraries!
 pub fn encode_smf_with_cc(file: MidiFile, track_ccs: [Vec<MidiCc>]) -> Vec<u8> {
@@ -250,12 +253,11 @@ pub fn encode_smf_with_cc(file: MidiFile, track_ccs: [Vec<MidiCc>]) -> Vec<u8> {
     let cond = encode_conductor_track(file)
     push_chunk(mut out, "MTrk", cond.view_of())
 
-    let empty: Vec<MidiCc> = []
     for i in 0..file.tracks.len() {
         let trk_bytes = if i < track_ccs.len() {
             encode_note_track_with_cc(file.tracks[i], track_ccs[i].view_of())
         } else {
-            encode_note_track_with_cc(file.tracks[i], empty.view_of())
+            encode_note_track_with_cc(file.tracks[i], file.tracks[i].ccs.view_of())
         }
         push_chunk(mut out, "MTrk", trk_bytes.view_of())
     }
@@ -264,23 +266,7 @@ pub fn encode_smf_with_cc(file: MidiFile, track_ccs: [Vec<MidiCc>]) -> Vec<u8> {
 
 /// Encodes a `MidiFile` as a Standard MIDI File (SMF Format 1) compatible with Reaper and other DAWs.
 pub fn encode_smf(file: MidiFile) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    let hdr = std.bytes.Bytes.with_capacity(6)
-    let ntrks = (1 + file.tracks.len()).to_u16()
-    hdr.push_u16_be(1u16)
-    hdr.push_u16_be(ntrks)
-    hdr.push_u16_be(if file.ppqn == 0u16 { 480u16 } else { file.ppqn })
-    let hdr_vec = std.bytes.Bytes.into_vec(move hdr)
-    push_chunk(mut out, "MThd", hdr_vec.view_of())
-
-    let cond = encode_conductor_track(file)
-    push_chunk(mut out, "MTrk", cond.view_of())
-
-    for i in 0..file.tracks.len() {
-        let trk_bytes = encode_note_track(file.tracks[i])
-        push_chunk(mut out, "MTrk", trk_bytes.view_of())
-    }
-    std.bytes.Bytes.into_vec(move out)
+    encode_smf_with_cc(file, [])
 }
 
 priv fn read_u16_be(data: [u8], pos: u64) -> u16 fails { MidiError } {
@@ -330,6 +316,16 @@ priv fn cmp_midi_note(a: MidiNote, b: MidiNote) -> Ordering {
     .Equal
 }
 
+/// Merge simultaneous tracks into one chronological view for harmony analysis.
+pub fn MidiFile.notes_by_time(file: MidiFile) -> Vec<MidiNote> {
+    let notes: Vec<MidiNote> = []
+    for track in file.tracks {
+        for note in track.notes { notes.push(note) }
+    }
+    notes.sort_by { a, b => cmp_midi_note(a, b) }
+    notes
+}
+
 /// Decodes an SMF Format 0 or Format 1 `.mid` byte buffer into a `MidiFile`.
 pub fn decode_smf(data: [u8]) -> MidiFile fails { MidiError } {
     // 'M'=77, 'T'=84, 'h'=104, 'd'=100
@@ -356,6 +352,7 @@ pub fn decode_smf(data: [u8]) -> MidiFile fails { MidiError } {
         bpm: 120.0
         time_num: 4u8
         time_den_pow2: 2u8
+        has_key_signature: false
         key_sharps: 0i8
         is_minor: false
         tracks: []
@@ -387,12 +384,16 @@ pub fn decode_smf(data: [u8]) -> MidiFile fails { MidiError } {
         let has_channel = false
         let active: Vec<ActiveNote> = []
         let notes: Vec<MidiNote> = []
+        let ccs: Vec<MidiCc> = []
 
         while cur < chunk_end {
             let delta = read_vlq(data, mut cur, chunk_end)?
+            if delta >= std.u32.MAX - abs_tick {
+                fail MidiError { detail: "MIDI timeline too long" }
+            }
             abs_tick += delta
             if cur >= chunk_end {
-                break
+                fail MidiError { detail: "missing MIDI event after delta" }
             }
             let first = data[cur]
             let status: u8 = if (first & 0x80u8) != 0u8 {
@@ -429,12 +430,18 @@ pub fn decode_smf(data: [u8]) -> MidiFile fails { MidiError } {
                         (data[cur + 1].to_u32() << 8u32) |
                         data[cur + 2].to_u32()
                     if us > 0u32 {
-                        file.bpm = 60_000_000.0 / us.to_f64()
+                        let bpm = 60_000_000.0 / us.to_f64()
+                        if abs_tick > 0 && bpm != file.bpm { file.timing_changes = true }
+                        file.bpm = bpm
                     }
                 } else if meta_type == 0x58u8 && mlen >= 2 {
+                    if abs_tick > 0 && (data[cur] != file.time_num || data[cur + 1] != file.time_den_pow2) {
+                        file.timing_changes = true
+                    }
                     file.time_num = data[cur]
                     file.time_den_pow2 = data[cur + 1]
                 } else if meta_type == 0x59u8 && mlen >= 2 {
+                    file.has_key_signature = true
                     let sf_raw = data[cur].to_i32()
                     let sf_signed = if sf_raw >= 128i32 { sf_raw - 256i32 } else { sf_raw }
                     file.key_sharps = sf_signed.to_i8()
@@ -475,7 +482,9 @@ pub fn decode_smf(data: [u8]) -> MidiFile fails { MidiError } {
                     cur += 2
                     let is_note_on = kind == 0x90u8 && d2 > 0u8
                     let is_note_off = kind == 0x80u8 || (kind == 0x90u8 && d2 == 0u8)
-                    if is_note_on {
+                    if kind == 0xB0u8 {
+                        ccs.push(MidiCc { tick: abs_tick, channel: ch, cc: d1, value: d2 })
+                    } else if is_note_on {
                         if !has_channel {
                             trk_channel = ch
                             has_channel = true
@@ -505,9 +514,8 @@ pub fn decode_smf(data: [u8]) -> MidiFile fails { MidiError } {
                                 velocity: an.velocity
                             })
                             let last = active.len() - 1
-                            if ix != last {
-                                active[ix] = active[last]
-                            }
+                            // Match repeated overlapping strikes to releases in onset order.
+                            for j in ix..last { active[j] = active[j + 1] }
                             let _ = active.pop() catch { NotFound { .. } => an }
                         }
                     }
@@ -530,21 +538,26 @@ pub fn decode_smf(data: [u8]) -> MidiFile fails { MidiError } {
             })
         }
 
-        if notes.is_empty() && parsed_tracks == 1u16 && format == 1u16 {
+        file.end_tick = std.num.max(file.end_tick, abs_tick)
+        if notes.is_empty() && ccs.is_empty() && parsed_tracks == 1u16 && format == 1u16 {
             if !trk_name.is_empty() {
                 file.title = trk_name
             }
-        } else if !notes.is_empty() || trk_program.is_some() {
+        } else if !notes.is_empty() || !ccs.is_empty() || trk_program.is_some() {
             notes.sort_by { a, b => cmp_midi_note(a, b) }
             file.tracks.push(MidiTrack {
                 name: trk_name
                 channel: trk_channel
                 program: trk_program
                 notes
+                ccs
             })
         }
     }
 
+    if parsed_tracks != ntrks {
+        fail MidiError { detail: "missing MIDI track chunk" }
+    }
     if file.title.is_empty() {
         file.title = "Untitled"
     }
@@ -604,7 +617,7 @@ test "smf type-1 round trip preserves metadata, tracks, programs, and notes" {
     assert decoded.ppqn == 480u16
     assert decoded.time_num == 3u8
     assert decoded.time_den_pow2 == 2u8
-    assert decoded.key_sharps == 2i8
+    assert decoded.has_key_signature && decoded.key_sharps == 2i8
     assert !decoded.is_minor
     assert std.f64.abs(decoded.bpm - 108.0) < 0.01
     assert decoded.tracks.len() == 2
@@ -616,6 +629,36 @@ test "smf type-1 round trip preserves metadata, tracks, programs, and notes" {
     assert decoded.tracks[1].name == "Upright Bass"
     assert decoded.tracks[1].notes.len() == 2
     assert decoded.tracks[1].notes[1].start_tick == 960u32
+}
+
+test "a type 0 take without a key keeps running status, pedal, and end silence" {
+    let raw: Vec<u8> = [
+        77, 84, 104, 100, 0, 0, 0, 6, 0, 0, 0, 1, 1, 224,
+        77, 84, 114, 107, 0, 0, 0, 17,
+        0, 0xB4, 64, 127,
+        3, 0x94, 61, 86,
+        0x83, 0x60, 61, 0,
+        0x87, 0x40, 0xFF, 0x2F, 0
+    ]
+    let file = decode_smf(raw)?
+    assert !file.has_key_signature && !file.timing_changes
+    assert file.end_tick == 1443 && file.tracks.len() == 1
+    assert file.tracks[0].notes[0].start_tick == 3 && file.tracks[0].notes[0].dur_tick == 480
+    assert file.tracks[0].ccs[0] == MidiCc { tick: 0, channel: 4, cc: 64, value: 127 }
+    let again = decode_smf(encode_smf(file))?
+    assert !again.has_key_signature
+    assert again.end_tick == file.end_tick && again.tracks == file.tracks
+    assert (try decode_smf(raw.slice(0, raw.len() - 1))).is_err()
+}
+
+test "SMF import flags a change in tempo after the first beat" {
+    let raw: Vec<u8> = [
+        77, 84, 104, 100, 0, 0, 0, 6, 0, 0, 0, 1, 1, 224,
+        77, 84, 114, 107, 0, 0, 0, 12,
+        0x83, 0x60, 0xFF, 0x51, 3, 9, 39, 192,
+        0, 0xFF, 0x2F, 0
+    ]
+    assert decode_smf(raw)?.timing_changes
 }
 
 test "ticks_to_ns and ns_to_ticks agree" {

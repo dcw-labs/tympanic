@@ -14,9 +14,29 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  ps1-v2     [out_dir]            Export 3 odd/mixed-meter (6/8, 7/8->4/4, E Mixolydian) PS1 projects\n")?
     std.sys.Stdio.write_out("  orchestra-rpp [out_dir]         Export 'Crown of the Horizon' 11-track orchestral .RPP\n\n")?
     std.sys.Stdio.write_out("Utilities & Optional CC0 SFZ Render:\n")?
+    std.sys.Stdio.write_out("  arrange-midi <sketch.mid> <out.RPP> [--force]  Arrange a 4–8 bar sketch for 16 PS1 instruments\n")?
     std.sys.Stdio.write_out("  midi-to-rpp <in.mid> <out.RPP>  Wrap any Standard MIDI file into a REAPER 7 .RPP project\n")?
     std.sys.Stdio.write_out("  orchestra-demo [out_dir]        Render 'Crown of the Horizon' via CC0 VSCO-2 SFZ + LUFS QA\n")?
     std.sys.Stdio.write_out("  help                            Show this help message\n")?
+}
+
+priv fn arrange_midi(args: [str])
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, tympanic.midi.MidiError }
+{
+    let force = args.len() == 4 && args[3] == "--force"
+    if (args.len() != 3 && !force) || !std.text.ascii_lower_str(args[2]).ends_with(".rpp") {
+        fail tympanic.midi.MidiError { detail: "usage: arrange-midi <sketch.mid> <out.RPP> [--force]" }
+    }
+    if std.path.normalize(args[1]) == std.path.normalize(args[2]) || (!force && std.sys.Fs.exists(args[2])?) {
+        fail tympanic.midi.MidiError { detail: "choose a new .RPP path or use --force to replace an existing project" }
+    }
+    let sketch = tympanic.midi.read_midi(args[1])?
+    let proj = tympanic.seed.arrange(sketch)?
+    let parent = std.path.parent(args[2]) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    tympanic.reaper.write_rpp(args[2], proj)?
+    std.sys.Stdio.write_out("Wrote ${args[2]} (${proj.total_bars} bars, ${proj.time_num}/${proj.time_den}, ${proj.ppqn} PPQN, 16 instruments + 2 returns)\n")?
 }
 
 pub fn main()
@@ -57,6 +77,19 @@ pub fn main()
     if cmd == "orchestra-rpp" {
         let out_dir = if args.len() >= 2 { args[1] } else { "out/orchestral_demo" }
         tympanic.orchestra.export_crown_rpp(out_dir)?
+        return
+    }
+    if cmd == "arrange-midi" {
+        arrange_midi(args) catch {
+            tympanic.midi.MidiError { detail } => {
+                std.sys.Stdio.eprintln("arrange-midi: $detail")
+                fail tympanic.midi.MidiError { detail }
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("arrange-midi: cannot access $path")
+                fail std.sys.IoError { kind, path }
+            }
+        }
         return
     }
     if cmd == "midi-to-rpp" && args.len() >= 3 {

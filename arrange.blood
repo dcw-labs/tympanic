@@ -1,0 +1,308 @@
+namespace tympanic.arrange
+
+// Pattern positions are absolute MIDI ticks, including after a meter change.
+pub const PPQN: u16 = 480
+pub const EIGHTH: u32 = PPQN.to_u32() / 2
+pub const SIXTEENTH: u32 = EIGHTH / 2
+pub const BAR_4_4: u32 = 8 * EIGHTH
+
+/// An editable instrument line. Track naming, routing and synth state belong to the caller.
+pub struct Part {
+    pub notes: Vec<tympanic.midi.MidiNote> = []
+}
+
+/// Preserve the original packs' short grace note for a zero duration.
+priv fn duration(ticks: u32) -> u32 {
+    if ticks == 0 { 60 } else { ticks }
+}
+
+pub fn Part.note(mut part: Part, tick: u32, dur: u32, pitch: u8, vel: u8)
+    requires pitch <= 127 && vel >= 1 && vel <= 127
+{
+    part.notes.push(tympanic.midi.MidiNote {
+        start_tick: tick, dur_tick: duration(dur), note: pitch, velocity: vel
+    })
+}
+
+// MIDI note-on velocity zero means note-off. Keep quiet strums audible.
+priv fn soften(vel: u8, drop: u64) -> u8 {
+    if drop < vel.to_u64() { vel - drop.to_u8() } else { 1 }
+}
+
+/// Each successive voice starts strum ticks later and plays slightly softer.
+pub fn Part.chord(mut part: Part, tick: u32, dur: u32, pitches: [u8], vel: u8, strum: u32) {
+    for i in 0..pitches.len() {
+        part.note(tick + i.to_u32() * strum, dur, pitches[i], soften(vel, 2 * i))
+    }
+}
+
+/// Sequential events use the same duration, pitch, velocity order as Part.note.
+/// A rest advances time without reserving a MIDI pitch or emitting a note.
+@derive(Copy)
+pub enum Step {
+    Note(u32, u8, u8)
+    Rest(u32)
+}
+
+/// Return the end tick, including leading and trailing rests.
+pub fn Part.phrase(mut part: Part, start: u32, steps: [Step]) -> u32 {
+    let tick = start
+    for step in steps {
+        match step {
+            .Note(dur, pitch, vel) => {
+                part.note(tick, dur, pitch, vel)
+                tick += duration(dur)
+            }
+            .Rest(ticks) => { tick += ticks }
+        }
+    }
+    tick
+}
+
+/// End the call with a Rest to leave space before the answer enters.
+pub fn call_and_response(
+    mut caller: Part, mut responder: Part, start: u32, call: [Step], response: [Step],
+) -> u32 {
+    let entry = caller.phrase(start, call)
+    responder.phrase(entry, response)
+}
+
+priv fn accent(base: u8, offset: i32, floor: i32) -> u8 {
+    std.num.clamp(base.to_i32() + offset, floor, 124).to_u8()
+}
+
+/// One 6/8 bar with two groups of three eighths.
+pub fn Part.arp6(mut part: Part, tick: u32, seq: [u8; 6], dur: u32, vel: u8) {
+    for i in 0..6 {
+        let offset: i32 = if i == 0 { 10 } else if i == 3 { 5 } else { -8 }
+        part.note(tick + i.to_u32() * EIGHTH, dur, seq[i], accent(vel, offset, 28))
+    }
+}
+
+/// One 4/4 bar of eighths with accents on beats one and three.
+pub fn Part.arp8(mut part: Part, tick: u32, seq: [u8; 8], dur: u32, vel: u8) {
+    for i in 0..8 {
+        let offset: i32 = if i == 0 { 8 } else if i == 4 { 4 } else { -6 }
+        part.note(tick + i.to_u32() * EIGHTH, dur, seq[i], accent(vel, offset, 24))
+    }
+}
+
+/// Repeat a four-note cell for one 4/4 bar of sixteenths.
+pub fn Part.arp16(mut part: Part, tick: u32, cell: [u8; 4], dur: u32, vel: u8) {
+    for i in 0..16 {
+        let offset: i32 = if i % 4 == 0 { 10 } else if i % 2 == 0 { 0 } else { -8 }
+        part.note(tick + i.to_u32() * SIXTEENTH, dur, cell[i % 4], accent(vel, offset, 24))
+    }
+}
+
+pub fn Part.guitar_pick(mut part: Part, tick: u32, ch: tympanic.theory.Chord, dur: u32, vel: u8) {
+    let r = ch.root
+    part.arp8(tick, [
+        r, r + ch.fifth, r + 12, r + ch.third,
+        r + 12 + ch.third, r + 12, r + ch.fifth, r + ch.third
+    ], dur, vel)
+}
+
+/// Wide 12-string strums on 1, 2&, 3, 4&.
+pub fn Part.guitar_strum(mut part: Part, tick: u32, ch: tympanic.theory.Chord, vel: u8) {
+    let voicing = ch.open_voicing()
+    part.chord(tick, 440, voicing, vel, 18)
+    part.chord(tick + 720, 240, voicing, soften(vel, 10), 14)
+    part.chord(tick + 960, 420, voicing, soften(vel, 4), 16)
+    part.chord(tick + 1680, 220, voicing, soften(vel, 12), 12)
+}
+
+/// Eighth-note shaker or hi-hat. Each entry is a velocity, with zero for a gap.
+pub fn Part.shaker(mut part: Part, tick: u32, dur: u32, velocities: [u8]) {
+    for i in 0..velocities.len() {
+        if velocities[i] > 0 {
+            part.note(tick + i.to_u32() * EIGHTH, dur, 74, velocities[i])
+        }
+    }
+}
+
+pub fn Part.shaker_4_4(mut part: Part, tick: u32, dur: u32, strong: u8, weak: u8) {
+    part.shaker(tick, dur, [strong, weak, strong, weak, strong, weak, strong, weak])
+}
+
+/// Crescendo by five velocity units per sixteenth, saturating at MIDI fortissimo.
+pub fn Part.snare_roll(mut part: Part, tick: u32, hits: u8, dur: u32, vel: u8) {
+    for i in 0..hits.to_u32() {
+        let v = std.num.min(127u32, vel.to_u32() + i * 5)
+        part.note(tick + i * SIXTEENTH, dur, 50, v.to_u8())
+    }
+}
+
+/// One bar of the PS1 kit, independent of shaker, pitched drums and fills.
+/// Suffixes 4, 6 and 7 indicate 4/4, 6/8 and 7/8 (2+2+3) respectively.
+@derive(Copy)
+pub enum Groove {
+    Folk4, Dance4, Rock4, DoubleKick4, March4, HalfTime4, Lilt6, Prog7
+}
+
+pub fn kick_snare(mut kick: Part, mut snare: Part, tick: u32, groove: Groove) {
+    match groove {
+        .Folk4 => {
+            kick.note(tick, 240, 36, 96)
+            kick.note(tick + 720, 220, 36, 78)
+            kick.note(tick + 960, 240, 36, 88)
+            snare.note(tick + 480, 160, 52, 74)
+            snare.note(tick + 1440, 160, 52, 82)
+        }
+        .Dance4 => {
+            kick.note(tick, 200, 36, 92)
+            kick.note(tick + 960, 200, 36, 84)
+            snare.note(tick + 480, 140, 55, 72)
+            snare.note(tick + 1440, 140, 55, 78)
+        }
+        .Rock4 => {
+            kick.note(tick, 200, 36, 114)
+            kick.note(tick + 720, 180, 36, 98)
+            kick.note(tick + 960, 200, 36, 108)
+            kick.note(tick + 1680, 160, 36, 96)
+            snare.note(tick + 480, 160, 50, 108)
+            snare.note(tick + 1440, 160, 50, 114)
+        }
+        .DoubleKick4 => {
+            kick.note(tick, 180, 36, 116)
+            kick.note(tick + 240, 160, 36, 98)
+            kick.note(tick + 720, 180, 36, 104)
+            kick.note(tick + 960, 180, 36, 114)
+            kick.note(tick + 1680, 160, 36, 102)
+            snare.note(tick + 480, 160, 50, 114)
+            snare.note(tick + 1440, 160, 50, 118)
+        }
+        .March4 => {
+            kick.note(tick, 200, 36, 110)
+            kick.note(tick + 720, 180, 36, 92)
+            kick.note(tick + 960, 200, 36, 102)
+            snare.note(tick + 480, 150, 50, 100)
+            snare.note(tick + 1440, 150, 50, 108)
+            snare.note(tick + 1680, 120, 50, 78)
+        }
+        .HalfTime4 => {
+            kick.note(tick, 260, 36, 120)
+            kick.note(tick + 720, 220, 36, 108)
+            kick.note(tick + 1440, 220, 36, 112)
+            snare.note(tick + 960, 200, 50, 120)
+        }
+        .Lilt6 => {
+            kick.note(tick, 220, 36, 96)
+            kick.note(tick + 480, 180, 36, 74)
+            kick.note(tick + 960, 180, 36, 82)
+            snare.note(tick + 720, 150, 55, 76)
+        }
+        .Prog7 => {
+            kick.note(tick, 180, 36, 118)
+            kick.note(tick + 480, 180, 36, 108)
+            kick.note(tick + 960, 180, 36, 114)
+            kick.note(tick + 1440, 160, 36, 102)
+            snare.note(tick + 240, 150, 50, 104)
+            snare.note(tick + 1200, 160, 50, 118)
+        }
+    }
+}
+
+/// Cosine-interpolate CC11 and CC1 together every eighth, omitting repeated
+/// values. The last knot lands at end_tick, then both controllers hold.
+/// A zero-length curve sets the final value immediately.
+pub fn expression_curve(end_tick: u32, knots: [u8]) -> Vec<tympanic.midi.MidiCc> {
+    let out: Vec<tympanic.midi.MidiCc> = []
+    if knots.is_empty() { return out }
+    let last = knots.len() - 1
+    let segment = if last == 0 { 1.0 } else { end_tick.to_f64() / last.to_f64() }
+    let tick = 0u32
+    let previous: Option<u8> = .None
+    while true {
+        let position = if tick == end_tick { last.to_f64() } else { tick.to_f64() / segment }
+        let i = std.num.min(last, position.to_u64())
+        let a = std.num.min(knots[i], 127).to_f64()
+        let b = std.num.min(knots[std.num.min(last, i + 1)], 127).to_f64()
+        let smooth = 0.5 - 0.5 * std.f64.cos((position - i.to_f64()) * 3.14159265359)
+        let value = std.f64.round(a + (b - a) * smooth).to_u8()
+        if previous != .Some(value) {
+            out.push(tympanic.midi.MidiCc { tick, cc: 11, value })
+            out.push(tympanic.midi.MidiCc { tick, cc: 1, value })
+            previous = .Some(value)
+        }
+        if tick == end_tick || last == 0 { break }
+        tick += std.num.min(EIGHTH, end_tick - tick)
+    }
+    out
+}
+
+test "rests leave real silence between two parts and keep pitch zero playable" {
+    let call = Part {}
+    let reply = Part {}
+    let end = call_and_response(mut call, mut reply, 1680,
+        [.Rest(240), .Note(480, 0, 91), .Rest(720)],
+        [.Note(240, 57, 88), .Rest(120), .Note(0, 60, 92), .Rest(60)])
+    assert call.notes.len() == 1 && reply.notes.len() == 2
+    assert call.notes[0] == tympanic.midi.MidiNote { start_tick: 1920, dur_tick: 480, note: 0, velocity: 91 }
+    assert reply.notes[0].start_tick == 3120
+    assert reply.notes[1].start_tick == 3480 && reply.notes[1].dur_tick == 60
+    assert end == 3600
+}
+
+test "strums keep their voicing, offsets and individual note lengths" {
+    let guitar = Part {}
+    guitar.guitar_strum(1680, tympanic.theory.maj(39, 53), 74)
+    assert guitar.notes.len() == 16
+    assert guitar.notes[3] == tympanic.midi.MidiNote { start_tick: 1734, dur_tick: 440, note: 69, velocity: 68 }
+    assert guitar.notes[12].start_tick == 3360 && guitar.notes[12].velocity == 62
+    let quiet = Part {}
+    quiet.guitar_strum(0, tympanic.theory.sus4(38, 50), 4)
+    for n in quiet.notes {
+        assert n.velocity > 0 && n.velocity <= 4
+    }
+}
+
+test "compound and straight arpeggios retain their accents and velocity bounds" {
+    let line = Part {}
+    line.arp6(240, [60, 67, 72, 64, 76, 67], 460, 76)
+    line.arp8(1680, [60, 67, 72, 64, 76, 72, 67, 64], 220, 20)
+    line.arp16(3600, [60, 67, 72, 64], 95, 120)
+    assert line.notes.len() == 30
+    assert line.notes[0].velocity == 86 && line.notes[1].velocity == 68
+    assert line.notes[3].start_tick == 960 && line.notes[3].velocity == 81
+    assert line.notes[6].start_tick == 1680 && line.notes[6].velocity == 28
+    assert line.notes[7].velocity == 24 && line.notes[10].velocity == 24
+    assert line.notes[14].velocity == 124 && line.notes[16].velocity == 120
+    assert line.notes[29].start_tick == 5400 && line.notes[29].velocity == 112
+}
+
+test "the kit can switch meter at an absolute tick without resetting its clock" {
+    let kick = Part {}
+    let snare = Part {}
+    let hat = Part {}
+    kick_snare(mut kick, mut snare, 0, .Lilt6)
+    kick_snare(mut kick, mut snare, 1440, .Prog7)
+    kick_snare(mut kick, mut snare, 3120, .HalfTime4)
+    assert kick.notes.len() == 10 && snare.notes.len() == 4
+    assert snare.notes[0].start_tick == 720 && snare.notes[0].note == 55
+    assert snare.notes[1].start_tick == 1680 && snare.notes[2].start_tick == 2640
+    assert kick.notes[6].start_tick == 2880 && kick.notes[7].start_tick == 3120
+    assert snare.notes[3].start_tick == 4080
+    hat.shaker(1440, 80, [100, 0, 100, 66, 100, 66, 66])
+    assert hat.notes.len() == 6 && hat.notes[1].start_tick == 1920
+    snare.snare_roll(2400, 6, 85, 110)
+    assert snare.notes[9].start_tick == 3000 && snare.notes[9].velocity == 127
+}
+
+test "expression sends matching CC11 and CC1 only on changes and includes the last knot" {
+    let cc = expression_curve(960, [60, 100, 100])
+    assert cc.len() == 6
+    assert cc[0].value == 60 && cc[2].value == 80 && cc[4].value == 100
+    for i in 0..3 {
+        let a = cc[2 * i]
+        let b = cc[2 * i + 1]
+        assert a.cc == 11 && b.cc == 1 && a.value == b.value
+        assert a.tick == b.tick && a.tick == i.to_u32() * EIGHTH
+    }
+    let short = expression_curve(300, [40, 84])
+    assert short[4].tick == 300 && short[4].value == 84
+    assert expression_curve(0, [40, 84])[0].value == 84
+    assert expression_curve(480, [255])[0].value == 127
+    assert expression_curve(1440, [70]).len() == 2
+    assert expression_curve(1440, []).is_empty()
+}
