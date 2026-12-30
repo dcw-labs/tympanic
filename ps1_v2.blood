@@ -13,199 +13,6 @@ namespace tympanic.ps1_v2
 //   - Pure MIDI REAPER 7 `.RPP` (+ `.mid`), 16 stereo tracks + Dragonfly Room/Hall + active -14 LUFS `master_me`!
 // =============================================================================
 
-priv const PPQN: u16 = 480u16
-priv const QTR: u32 = 480u32
-priv const EIGHTH: u32 = 240u32
-priv const SIXTEENTH: u32 = 120u32
-
-@derive(Copy)
-priv struct Chord {
-    bass: u8
-    root: u8
-    third: u8  // 3=min, 4=maj, 5=sus4
-    fifth: u8  // 6=dim, 7=perf
-    sev: u8    // 9=dim7/6, 10=m7/dom7, 11=maj7, 12=oct
-}
-
-priv fn c_maj(bass: u8, root: u8) -> Chord { Chord { bass, root, third: 4u8, fifth: 7u8, sev: 12u8 } }
-priv fn c_maj7(bass: u8, root: u8) -> Chord { Chord { bass, root, third: 4u8, fifth: 7u8, sev: 11u8 } }
-priv fn c_dom7(bass: u8, root: u8) -> Chord { Chord { bass, root, third: 4u8, fifth: 7u8, sev: 10u8 } }
-priv fn c_min(bass: u8, root: u8) -> Chord { Chord { bass, root, third: 3u8, fifth: 7u8, sev: 12u8 } }
-priv fn c_min7(bass: u8, root: u8) -> Chord { Chord { bass, root, third: 3u8, fifth: 7u8, sev: 10u8 } }
-priv fn c_sus4(bass: u8, root: u8) -> Chord { Chord { bass, root, third: 5u8, fifth: 7u8, sev: 12u8 } }
-
-// -----------------------------------------------------------------------------
-// Shared Helpers & PS1 Toolkit Loader
-// -----------------------------------------------------------------------------
-
-priv fn n(mut dst: Vec<tympanic.midi.MidiNote>, tick: u32, dur: u32, pitch: u8, vel: u8) {
-    dst.push(tympanic.midi.MidiNote {
-        start_tick: tick
-        dur_tick: if dur == 0u32 { 60u32 } else { dur }
-        channel: 0u8
-        note: pitch
-        velocity: vel
-    })
-}
-
-priv fn chord(mut dst: Vec<tympanic.midi.MidiNote>, tick: u32, dur: u32, pitches: [u8], vel: u8, strum: u32) {
-    for i in 0..pitches.len() {
-        let off = i.to_u32() * strum
-        let v = if vel > (i.to_u8() * 2u8) { vel - i.to_u8() * 2u8 } else { 40u8 }
-        n(mut dst, tick + off, dur, pitches[i], v)
-    }
-}
-
-/// 6/8 rolling folk guitar arpeggio (6 eighth notes = 1440 ticks, lilting 1-2-3 4-5-6 feel!).
-priv fn arp6(mut dst: Vec<tympanic.midi.MidiNote>, bt: u32, seq: [u8; 6], dur: u32, base_vel: u8) {
-    for s in 0..6u64 {
-        let acc: i32 = if s == 0u64 { 10i32 } else if s == 3u64 { 5i32 } else { -8i32 }
-        let raw = base_vel.to_i32() + acc
-        let vel = if raw < 28i32 { 28u8 } else if raw > 124i32 { 124u8 } else { raw.to_u8() }
-        n(mut dst, bt + s.to_u32() * EIGHTH, dur, seq[s], vel)
-    }
-}
-
-/// Smooth CC11 + CC1 phrase automation spanning `total_ticks` across 8 control knots.
-priv fn build_cc_curve(total_ticks: u32, knots: [u8; 8]) -> Vec<tympanic.midi.MidiCc> {
-    let out: Vec<tympanic.midi.MidiCc> = []
-    let step = 240u32
-    let t = 0u32
-    let last_v = 255u8
-    let seg_len = total_ticks.to_f64() / 7.0
-    while t <= total_ticks {
-        let sf = t.to_f64() / seg_len
-        let i0 = std.num.min(7u64, sf.to_u64())
-        let i1 = std.num.min(7u64, i0 + 1u64)
-        let frac = sf - i0.to_f64()
-        let sm = 0.5 - 0.5 * std.f64.cos(frac * 3.14159265359)
-        let v0 = knots[i0].to_f64()
-        let v1 = knots[i1].to_f64()
-        let v = std.f64.round(v0 + (v1 - v0) * sm).to_u8()
-        if v != last_v {
-            out.push(tympanic.midi.MidiCc { tick: t, channel: 0u8, cc: 11u8, value: v })
-            out.push(tympanic.midi.MidiCc { tick: t, channel: 0u8, cc: 1u8, value: v })
-            last_v = v
-        }
-        t += step
-    }
-    out
-}
-
-priv struct Pal {
-    s_nylon:     tympanic.reaper.RppClapFx
-    s_twelve:    tympanic.reaper.RppClapFx
-    s_whistle:   tympanic.reaper.RppClapFx
-    s_accordion: tympanic.reaper.RppClapFx
-    s_fiddle:    tympanic.reaper.RppClapFx
-    s_cello:     tympanic.reaper.RppClapFx
-    s_strings:   tympanic.reaper.RppClapFx
-    s_spicc:     tympanic.reaper.RppClapFx
-    s_fretless:  tympanic.reaper.RppClapFx
-    s_glasspad:  tympanic.reaper.RppClapFx
-    s_brass:     tympanic.reaper.RppClapFx
-    s_lead:      tympanic.reaper.RppClapFx
-    s_kick:      tympanic.reaper.RppClapFx
-    s_snare:     tympanic.reaper.RppClapFx
-    s_shaker:    tympanic.reaper.RppClapFx
-    s_timpani:   tympanic.reaper.RppClapFx
-    d_mandolin:  tympanic.reaper.RppClapFx
-    d_harp:      tympanic.reaper.RppClapFx
-    d_piano:     tympanic.reaper.RppClapFx
-    d_rhodes:    tympanic.reaper.RppClapFx
-    d_panflute:  tympanic.reaper.RppClapFx
-    d_bagpipe:   tympanic.reaper.RppClapFx
-    d_darkchoir: tympanic.reaper.RppClapFx
-    d_horn:      tympanic.reaper.RppClapFx
-    d_slapbass:  tympanic.reaper.RppClapFx
-    d_progorg:   tympanic.reaper.RppClapFx
-    d_pipeorg:   tympanic.reaper.RppClapFx
-    d_harpsi:    tympanic.reaper.RppClapFx
-    d_kalimba:   tympanic.reaper.RppClapFx
-    d_glocken:   tympanic.reaper.RppClapFx
-    d_conga:     tympanic.reaper.RppClapFx
-}
-
-priv fn load_pal() -> Pal needs { std.sys.Fs, std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? "."
-    let s = "$home/Documents/Surge XT/Patches/Tympanic PS1 JRPG"
-    let d = "$home/.var/app/fm.reaper.Reaper/data/DigitalSuburban/Dexed/Cartridges/Tympanic/Tympanic_PS1_JRPG.syx"
-    Pal {
-        s_nylon:     tympanic.reaper.surge_xt_preset_fx("$s/01 - Chrono Nylon Guitar.fxp")
-        s_twelve:    tympanic.reaper.surge_xt_preset_fx("$s/02 - 12-String Folk Guitar.fxp")
-        s_whistle:   tympanic.reaper.surge_xt_preset_fx("$s/03 - Celtic Tin Whistle.fxp")
-        s_accordion: tympanic.reaper.surge_xt_preset_fx("$s/04 - Harbor Accordion.fxp")
-        s_fiddle:    tympanic.reaper.surge_xt_preset_fx("$s/05 - Expressive Solo Fiddle.fxp")
-        s_cello:     tympanic.reaper.surge_xt_preset_fx("$s/06 - Velvet Solo Cello.fxp")
-        s_strings:   tympanic.reaper.surge_xt_preset_fx("$s/07 - PS1 Wide Symphony Strings.fxp")
-        s_spicc:     tympanic.reaper.surge_xt_preset_fx("$s/08 - Urgent Spiccato Ensemble.fxp")
-        s_fretless:  tympanic.reaper.surge_xt_preset_fx("$s/09 - Fretless Melodic Bass.fxp")
-        s_glasspad:  tympanic.reaper.surge_xt_preset_fx("$s/10 - JV-1080 Glass Choir Pad.fxp")
-        s_brass:     tympanic.reaper.surge_xt_preset_fx("$s/11 - PS1 Heroic Brass Swell.fxp")
-        s_lead:      tympanic.reaper.surge_xt_preset_fx("$s/12 - Boss Overdrive Prog Lead.fxp")
-        s_kick:      tympanic.reaper.surge_xt_preset_fx("$s/13 - PS1 Acoustic Kick & Bodhran.fxp")
-        s_snare:     tympanic.reaper.surge_xt_preset_fx("$s/14 - PS1 Crisp Snare & Rim.fxp")
-        s_shaker:    tympanic.reaper.surge_xt_preset_fx("$s/15 - Coastal Shaker & HiHat.fxp")
-        s_timpani:   tympanic.reaper.surge_xt_preset_fx("$s/16 - Orchestral Timpani & Toms.fxp")
-        d_mandolin:  tympanic.reaper.dexed_preset_fx(d, 2u8)
-        d_harp:      tympanic.reaper.dexed_preset_fx(d, 3u8)
-        d_piano:     tympanic.reaper.dexed_preset_fx(d, 4u8)
-        d_rhodes:    tympanic.reaper.dexed_preset_fx(d, 5u8)
-        d_panflute:  tympanic.reaper.dexed_preset_fx(d, 7u8)
-        d_bagpipe:   tympanic.reaper.dexed_preset_fx(d, 10u8)
-        d_darkchoir: tympanic.reaper.dexed_preset_fx(d, 16u8)
-        d_horn:      tympanic.reaper.dexed_preset_fx(d, 18u8)
-        d_slapbass:  tympanic.reaper.dexed_preset_fx(d, 20u8)
-        d_progorg:   tympanic.reaper.dexed_preset_fx(d, 22u8)
-        d_pipeorg:   tympanic.reaper.dexed_preset_fx(d, 23u8)
-        d_harpsi:    tympanic.reaper.dexed_preset_fx(d, 24u8)
-        d_kalimba:   tympanic.reaper.dexed_preset_fx(d, 25u8)
-        d_glocken:   tympanic.reaper.dexed_preset_fx(d, 27u8)
-        d_conga:     tympanic.reaper.dexed_preset_fx(d, 29u8)
-    }
-}
-
-priv fn mk_trk(
-    name: str,
-    color_rgb: u32,
-    pan: f64,
-    vol_lin: f64,
-    notes: Vec<tympanic.midi.MidiNote>,
-    ccs: Vec<tympanic.midi.MidiCc>,
-    fx: tympanic.reaper.RppClapFx,
-) -> tympanic.reaper.RppTrackSpec {
-    tympanic.reaper.RppTrackSpec {
-        name: name.clone(), color_rgb, pan, vol_lin, midi_channel: 0u8,
-        notes: notes.clone(), ccs: ccs.clone(), fx: [fx.clone()], aux_recvs: [],
-    }
-}
-
-priv fn room_bus(sends: [f64; 16], vol: f64) -> tympanic.reaper.RppTrackSpec {
-    let recvs: Vec<tympanic.reaper.RppAuxRecv> = []
-    for i in 0..16u64 {
-        if sends[i] > 0.01 { recvs.push(tympanic.reaper.RppAuxRecv { src_track_idx: i.to_u32(), vol_lin: sends[i] }) }
-    }
-    tympanic.reaper.RppTrackSpec {
-        name: "17. ACOUSTIC ROOM (Dragonfly Room)", color_rgb: 0x3D9E8Cu32, vol_lin: vol,
-        notes: [], ccs: [], fx: [tympanic.reaper.dragonfly_room_fx("0.55", "14")], aux_recvs: recvs,
-    }
-}
-
-priv fn hall_bus(sends: [f64; 16], vol: f64, decay: str) -> tympanic.reaper.RppTrackSpec {
-    let recvs: Vec<tympanic.reaper.RppAuxRecv> = []
-    for i in 0..16u64 {
-        if sends[i] > 0.01 { recvs.push(tympanic.reaper.RppAuxRecv { src_track_idx: i.to_u32(), vol_lin: sends[i] }) }
-    }
-    tympanic.reaper.RppTrackSpec {
-        name: "18. PS1 CONCERT HALL (Dragonfly Hall)", color_rgb: 0x2C7FA8u32, vol_lin: vol,
-        notes: [], ccs: [], fx: [tympanic.reaper.dragonfly_hall_fx(decay, "30")], aux_recvs: recvs,
-    }
-}
-
-priv fn master_chain() -> Vec<tympanic.reaper.RppClapFx> {
-    [tympanic.reaper.master_me_lufs_fx("-14", "1.5"), tympanic.reaper.chow_tape_fx(true)]
-}
-
 priv fn export_v2(out_dir: str, stem: str, proj: tympanic.reaper.RppProject, den_pow2: u8, key_sharps: i8, is_minor: bool)
     needs { std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError }
@@ -248,43 +55,43 @@ priv fn export_v2(out_dir: str, stem: str, proj: tympanic.reaper.RppProject, den
 //   - True Whistle (question) vs Velvet Solo Cello (answer) call-and-response with real rests
 //   - Jaw-dropping Chromatic Mediant bridge: Eb -> GbMaj7 -> Ab/Gb -> Ebm9 -> Bmaj7 -> Db6 -> F7/C!
 // =============================================================================
-priv fn build_01_saltwind_moor(pal: Pal) -> tympanic.reaper.RppProject {
+priv fn build_01_saltwind_moor(pal: tympanic.ps1.Palette) -> tympanic.reaper.RppProject {
     let bpm = 116.0
-    let bar6: u32 = 1440u32 // 6 eighth notes
+    let bar6 = 6 * tympanic.arrange.EIGHTH // 6 eighth notes
     let total_ticks: u32 = 32u32 * bar6
-    let sec_per_tick = 60.0 / (bpm * PPQN.to_f64())
+    let sec_per_tick = 60.0 / (bpm * tympanic.arrange.PPQN.to_f64())
 
-    let t_whs: Vec<tympanic.midi.MidiNote> = []
-    let t_cel: Vec<tympanic.midi.MidiNote> = []
-    let t_fid: Vec<tympanic.midi.MidiNote> = []
-    let t_nyl: Vec<tympanic.midi.MidiNote> = []
-    let t_t12: Vec<tympanic.midi.MidiNote> = []
-    let t_acc: Vec<tympanic.midi.MidiNote> = []
-    let t_bag: Vec<tympanic.midi.MidiNote> = []
-    let t_str: Vec<tympanic.midi.MidiNote> = []
-    let t_pad: Vec<tympanic.midi.MidiNote> = []
-    let t_hrp: Vec<tympanic.midi.MidiNote> = []
-    let t_kal: Vec<tympanic.midi.MidiNote> = []
-    let t_bas: Vec<tympanic.midi.MidiNote> = []
-    let t_kck: Vec<tympanic.midi.MidiNote> = []
-    let t_snr: Vec<tympanic.midi.MidiNote> = []
-    let t_shk: Vec<tympanic.midi.MidiNote> = []
-    let t_cng: Vec<tympanic.midi.MidiNote> = []
+    let t_whs = tympanic.arrange.Part {}
+    let t_cel = tympanic.arrange.Part {}
+    let t_fid = tympanic.arrange.Part {}
+    let t_nyl = tympanic.arrange.Part {}
+    let t_t12 = tympanic.arrange.Part {}
+    let t_acc = tympanic.arrange.Part {}
+    let t_bag = tympanic.arrange.Part {}
+    let t_str = tympanic.arrange.Part {}
+    let t_pad = tympanic.arrange.Part {}
+    let t_hrp = tympanic.arrange.Part {}
+    let t_kal = tympanic.arrange.Part {}
+    let t_bas = tympanic.arrange.Part {}
+    let t_kck = tympanic.arrange.Part {}
+    let t_snr = tympanic.arrange.Part {}
+    let t_shk = tympanic.arrange.Part {}
+    let t_cng = tympanic.arrange.Part {}
 
     // 32-bar Eb Lydian / C Dorian / Chromatic Mediant chart (bass in oct 2, chord root in oct 3):
     // 0..7:   Eb | Eb | F/Eb (#4 Lydian!) | F/Eb | Cm7 | F9 (Dorian IV!) | Abmaj7 | Bb6
     // 8..15:  Eb | Eb | F/Eb | F/Eb | Gm7 | Cm7 | Dbmaj7 (bVII!) | Bb (modal breath)
     // 16..23: Gbmaj7 (bIII chromatic mediant!) | Gbmaj7 | Ab/Gb (Gb Lydian!) | Ebm7 | Bmaj7 (Cb mediant!) | Bmaj7 | Db | F/C
     // 24..31: Cm7 | F/C (C Dorian!) | Abmaj7 | Fm7 | Eb | F/Eb | Dbmaj7 | Eb (modal bVII->I!)
-    let chs: [Chord; 32] = [
-        c_maj(39u8, 51u8), c_maj(39u8, 51u8), c_maj(39u8, 53u8), c_maj(39u8, 53u8),
-        c_min7(36u8, 48u8), c_dom7(41u8, 53u8), c_maj7(44u8, 56u8), c_maj(34u8, 58u8),
-        c_maj(39u8, 51u8), c_maj(39u8, 51u8), c_maj(39u8, 53u8), c_maj(39u8, 53u8),
-        c_min7(43u8, 55u8), c_min7(36u8, 48u8), c_maj7(37u8, 49u8), c_maj(34u8, 58u8),
-        c_maj7(42u8, 54u8), c_maj7(42u8, 54u8), c_maj(42u8, 56u8), c_min7(39u8, 51u8),
-        c_maj7(35u8, 59u8), c_maj7(35u8, 59u8), c_maj(37u8, 49u8), c_maj(36u8, 53u8),
-        c_min7(36u8, 48u8), c_maj(36u8, 53u8), c_maj7(44u8, 56u8), c_min7(41u8, 53u8),
-        c_maj(39u8, 51u8), c_maj(39u8, 53u8), c_maj7(37u8, 49u8), c_maj(39u8, 51u8),
+    let chs: [tympanic.theory.Chord; 32] = [
+        tympanic.theory.maj(39, 51), tympanic.theory.maj(39, 51), tympanic.theory.maj(39, 53), tympanic.theory.maj(39, 53),
+        tympanic.theory.min7(36, 48), tympanic.theory.dom7(41, 53), tympanic.theory.maj7(44, 56), tympanic.theory.maj(34, 58),
+        tympanic.theory.maj(39, 51), tympanic.theory.maj(39, 51), tympanic.theory.maj(39, 53), tympanic.theory.maj(39, 53),
+        tympanic.theory.min7(43, 55), tympanic.theory.min7(36, 48), tympanic.theory.maj7(37, 49), tympanic.theory.maj(34, 58),
+        tympanic.theory.maj7(42, 54), tympanic.theory.maj7(42, 54), tympanic.theory.maj(42, 56), tympanic.theory.min7(39, 51),
+        tympanic.theory.maj7(35, 59), tympanic.theory.maj7(35, 59), tympanic.theory.maj(37, 49), tympanic.theory.maj(36, 53),
+        tympanic.theory.min7(36, 48), tympanic.theory.maj(36, 53), tympanic.theory.maj7(44, 56), tympanic.theory.min7(41, 53),
+        tympanic.theory.maj(39, 51), tympanic.theory.maj(39, 53), tympanic.theory.maj7(37, 49), tympanic.theory.maj(39, 51),
     ]
 
     for b in 0..32u64 {
@@ -293,181 +100,169 @@ priv fn build_01_saltwind_moor(pal: Pal) -> tympanic.reaper.RppProject {
         let r = ch.root
 
         // Rolling 6/8 Left Nylon Guitar fingerpicking (lilting 1-2-3 4-5-6!)
-        arp6(mut t_nyl, bt, [r, r + ch.fifth, r + 12u8, r + ch.third, r + 12u8 + ch.third, r + ch.fifth], 460u32, 76u8)
+        t_nyl.arp6(bt, [r, r + ch.fifth, r + 12u8, r + ch.third, r + 12u8 + ch.third, r + ch.fifth], 460u32, 76u8)
         // Right 12-String gentle 6/8 swell on beats 1 and 4 from Bar 4 onward!
         if b >= 4u64 && b < 31u64 {
-            let v12 = [r, r + ch.fifth, r + 12u8, r + 12u8 + ch.third]
-            chord(mut t_t12, bt, 680u32, v12, 72u8, 22u32)
-            chord(mut t_t12, bt + 720u32, 640u32, v12, 64u8, 18u32)
+            let v12 = ch.open_voicing()
+            t_t12.chord(bt, 680u32, v12, 72u8, 22u32)
+            t_t12.chord(bt + 720u32, 640u32, v12, 64u8, 18u32)
         }
         // Subtle Celtic Bagpipe open-5th drone during the Eb Lydian pedal bars (0..3, 8..11, 28..29)!
         if b < 4u64 || (b >= 8u64 && b < 12u64) || b == 28u64 || b == 29u64 {
-            chord(mut t_bag, bt, bar6 + 40u32, [39u8, 46u8], 66u8, 0u32)
+            t_bag.chord(bt, bar6 + 40u32, [39u8, 46u8], 66u8, 0u32)
         }
         // Singing Fretless Bass in warm 6/8 dotted-quarter stride!
-        n(mut t_bas, bt, 680u32, ch.bass, 86u8)
+        t_bas.note(bt, 680u32, ch.bass, 86u8)
         if b < 31u64 {
-            n(mut t_bas, bt + 720u32, 460u32, ch.bass + 7u8, 76u8)
-            n(mut t_bas, bt + 1200u32, 220u32, ch.bass, 72u8)
+            t_bas.note(bt + 720u32, 460u32, ch.bass + 7u8, 76u8)
+            t_bas.note(bt + 1200u32, 220u32, ch.bass, 72u8)
         }
         // Celtic Harp 6/8 glints on phrase openings & chromatic mediant surprises!
         if (b & 1u64) == 0u64 {
-            arp6(mut t_hrp, bt, [r + 12u8, r + 12u8 + ch.third, r + 19u8, r + 24u8, r + 19u8, r + 12u8 + ch.third], 560u32, 68u8)
+            t_hrp.arp6(bt, [r + 12u8, r + 12u8 + ch.third, r + 19u8, r + 24u8, r + 19u8, r + 12u8 + ch.third], 560u32, 68u8)
         }
         // Kalimba airy 6/8 offbeat ticks (beats 2, 3, 5, 6) in Sections I & IV!
         if b < 12u64 || b >= 24u64 {
-            n(mut t_kal, bt + 240u32, 220u32, r + 19u8, 62u8)
-            n(mut t_kal, bt + 960u32, 220u32, r + 24u8, 66u8)
-            n(mut t_kal, bt + 1200u32, 200u32, r + 12u8 + ch.third, 58u8)
+            t_kal.note(bt + 240u32, 220u32, r + 19u8, 62u8)
+            t_kal.note(bt + 960u32, 220u32, r + 24u8, 66u8)
+            t_kal.note(bt + 1200u32, 200u32, r + 12u8 + ch.third, 58u8)
         }
         // Silky 6/8 Shaker (accent on 1 and 4!) + Conga lilt
-        for s in 0..6u64 {
-            let sv: u8 = if s == 0u64 { 82u8 } else if s == 3u64 { 72u8 } else { 48u8 }
-            n(mut t_shk, bt + s.to_u32()*EIGHTH, 85u32, 74u8, sv)
-        }
+        t_shk.shaker(bt, 85, [82, 48, 48, 72, 48, 48])
         if b >= 4u64 && b < 30u64 {
-            n(mut t_cng, bt + 480u32, 180u32, 58u8, 70u8)
-            n(mut t_cng, bt + 720u32, 200u32, 63u8, 76u8)
-            n(mut t_cng, bt + 1200u32, 160u32, 58u8, 66u8)
+            t_cng.note(bt + 480u32, 180u32, 58u8, 70u8)
+            t_cng.note(bt + 720u32, 200u32, 63u8, 76u8)
+            t_cng.note(bt + 1200u32, 160u32, 58u8, 66u8)
         }
         // Authentic 6/8 Celtic Bodhran + Rim backbeat (Bars 8..29!)
         if b >= 8u64 && b < 30u64 {
-            n(mut t_kck, bt, 220u32, 36u8, 96u8)
-            n(mut t_kck, bt + 480u32, 180u32, 36u8, 74u8)
-            n(mut t_kck, bt + 960u32, 180u32, 36u8, 82u8)
-            n(mut t_snr, bt + 720u32, 150u32, 55u8, 76u8) // Beat 4 rim/snare lilt!
+            tympanic.arrange.kick_snare(mut t_kck, mut t_snr, bt, .Lilt6)
         }
         // Accordion breathes in warm 2-bar swells in Section II & IV
         if (b >= 8u64 && b < 16u64) || (b >= 24u64 && b < 30u64) {
-            chord(mut t_acc, bt, bar6 - 120u32, [r, r + ch.third, r + ch.fifth], 66u8, 12u32)
+            t_acc.chord(bt, bar6 - 120u32, ch.triad(), 66u8, 12u32)
         }
         // Wide Symphony Strings + JV-1080 Glass Pad bloom in the Chromatic Mediant Bridge (Bars 16..29!)
         if b >= 16u64 && b < 30u64 {
-            chord(mut t_str, bt, bar6 + 60u32, [r + 12u8, r + 12u8 + ch.third, r + 19u8], 88u8, 10u32)
-            chord(mut t_pad, bt, bar6 + 80u32, [r + 12u8 + ch.third, r + 19u8, r + 24u8], 72u8, 16u32)
+            t_str.chord(bt, bar6 + 60u32, [r + 12u8, r + 12u8 + ch.third, r + 19u8], 88u8, 10u32)
+            t_pad.chord(bt, bar6 + 80u32, [r + 12u8 + ch.third, r + 19u8, r + 24u8], 72u8, 16u32)
         }
     }
 
     // === MOTIF A (Sections I & II: True Whistle Question -> REST -> Solo Cello Answer!) ===
-    // Built on leaping 5th + Lydian #4 (A natural = 81!) + genuine breathing rests!
+    // The whistle leaves a dotted quarter before the cello answers over F/Eb.
+    let eb = tympanic.theory.scale(75, .Lydian)
+    let cello_a = tympanic.theory.nearest_octave(eb[3], 60)
     for pass in 0..2u64 {
-        let sb: u32 = if pass == 0u64 { 0u32 } else { 8u32 }
-        let b0 = sb * bar6
-        // Whistle Question (Bars +0..+1 over Eb): Pickup Bb4 -> leap Eb5 -> F5 -> A5 (#4!) -> G5, then REST!
-        n(mut t_whs, b0 + 240u32, 240u32, 70u8, 82u8)        // Bb4 pickup
-        n(mut t_whs, b0 + 480u32, 480u32, 75u8, 92u8)        // Eb5 leap!
-        n(mut t_whs, b0 + 960u32, 240u32, 77u8, 88u8)        // F5
-        n(mut t_whs, b0 + 1200u32, 240u32, 81u8, 96u8)       // A5 (#4 Lydian spark!)
-        n(mut t_whs, b0 + bar6, 720u32, 79u8, 90u8)          // G5 held -> REST for beats 4-5-6!
-
-        // Velvet Solo Cello Answer (Bars +2..+3 over F/Eb — low singing baritone voice while Whistle rests!)
-        let b2 = (sb + 2u32) * bar6
-        n(mut t_cel, b2, 480u32, 60u8, 92u8)                 // C4
-        n(mut t_cel, b2 + 480u32, 240u32, 57u8, 86u8)        // A3 (Lydian #4 in bass-baritone!)
-        n(mut t_cel, b2 + 720u32, 480u32, 53u8, 88u8)        // F3
-        n(mut t_cel, b2 + 1200u32, 240u32, 57u8, 86u8)       // A3
-        n(mut t_cel, b2 + bar6, 960u32, 60u8, 92u8)          // C4 -> rests beats 5-6!
-
-        // Pass 1 continuation (Bars 4..7: Cm7 | F9 | Abmaj7 | Bb6) vs Pass 2 (Bars 12..15: Gm7 | Cm7 | Dbmaj7 | Bb)
-        let b4 = (sb + 4u32) * bar6
+        let b0 = pass.to_u32() * 8 * bar6
+        let b4 = tympanic.arrange.call_and_response(mut t_whs, mut t_cel, b0,
+            [
+                .Rest(240), .Note(240, 70, 82), .Note(480, eb[0], 92),
+                .Note(240, eb[1], 88), .Note(240, eb[3], 96), .Note(720, eb[2], 90), .Rest(720)
+            ],
+            [
+                .Note(480, 60, 92), .Note(240, cello_a, 86), .Note(480, 53, 88),
+                .Note(240, cello_a, 86), .Note(960, 60, 92), .Rest(480)
+            ])
+        // Continue at bar 4 on the first pass, bar 12 on the repeat.
         if pass == 0u64 {
             // Whistle asks again with Dorian fall -> leaping resolve, then leaves Bar 7 open to breathe!
-            n(mut t_whs, b4, 480u32, 79u8, 92u8)             // G5 (Cm7)
-            n(mut t_whs, b4 + 480u32, 240u32, 77u8, 86u8)    // F5
-            n(mut t_whs, b4 + 720u32, 480u32, 75u8, 90u8)    // Eb5
-            n(mut t_whs, b4 + 1200u32, 240u32, 72u8, 84u8)   // C5
-            n(mut t_whs, b4 + bar6, 720u32, 81u8, 96u8)      // A5 (F9 Dorian peak!)
-            n(mut t_whs, b4 + bar6 + 720u32, 480u32, 77u8, 88u8) // F5
-            n(mut t_whs, b4 + 2u32*bar6, 960u32, 79u8, 92u8) // G5 (Abmaj7!) -> breathes across Bar 7!
+            t_whs.note(b4, 480u32, 79u8, 92u8)             // G5 (Cm7)
+            t_whs.note(b4 + 480u32, 240u32, 77u8, 86u8)    // F5
+            t_whs.note(b4 + 720u32, 480u32, 75u8, 90u8)    // Eb5
+            t_whs.note(b4 + 1200u32, 240u32, 72u8, 84u8)   // C5
+            t_whs.note(b4 + bar6, 720u32, 81u8, 96u8)      // A5 (F9 Dorian peak!)
+            t_whs.note(b4 + bar6 + 720u32, 480u32, 77u8, 88u8) // F5
+            t_whs.note(b4 + 2u32*bar6, 960u32, 79u8, 92u8) // G5 (Abmaj7!) -> breathes across Bar 7!
             // Cello sighs gently in Bar 7 (Bb6)
-            n(mut t_cel, b4 + 3u32*bar6, 960u32, 58u8, 82u8) // Bb3
+            t_cel.note(b4 + 3u32*bar6, 960u32, 58u8, 82u8) // Bb3
         } else {
             // Pass 2: Solo Fiddle joins Whistle in soaring upper call over Gm7 | Cm7 | Dbmaj7 | Bb!
-            n(mut t_fid, b4, 480u32, 79u8, 96u8)             // G5 (Gm7)
-            n(mut t_fid, b4 + 480u32, 240u32, 82u8, 94u8)    // Bb5
-            n(mut t_fid, b4 + 720u32, 720u32, 86u8, 100u8)   // D6!
-            n(mut t_fid, b4 + bar6, 720u32, 84u8, 96u8)      // C6 (Cm7)
-            n(mut t_fid, b4 + bar6 + 720u32, 720u32, 79u8, 90u8) // G5
-            n(mut t_fid, b4 + 2u32*bar6, 960u32, 80u8, 98u8) // Ab5 (Dbmaj7 bVII!)
-            n(mut t_fid, b4 + 2u32*bar6 + 960u32, 480u32, 77u8, 90u8) // F5
-            n(mut t_fid, b4 + 3u32*bar6, 960u32, 77u8, 92u8) // F5 (Bb) -> rests into Gb Chromatic Mediant!
+            t_fid.note(b4, 480u32, 79u8, 96u8)             // G5 (Gm7)
+            t_fid.note(b4 + 480u32, 240u32, 82u8, 94u8)    // Bb5
+            t_fid.note(b4 + 720u32, 720u32, 86u8, 100u8)   // D6!
+            t_fid.note(b4 + bar6, 720u32, 84u8, 96u8)      // C6 (Cm7)
+            t_fid.note(b4 + bar6 + 720u32, 720u32, 79u8, 90u8) // G5
+            t_fid.note(b4 + 2u32*bar6, 960u32, 80u8, 98u8) // Ab5 (Dbmaj7 bVII!)
+            t_fid.note(b4 + 2u32*bar6 + 960u32, 480u32, 77u8, 90u8) // F5
+            t_fid.note(b4 + 3u32*bar6, 960u32, 77u8, 92u8) // F5 (Bb) -> rests into Gb Chromatic Mediant!
             // Cello warm counterline under Pass 2
-            n(mut t_cel, b4, 1200u32, 55u8, 86u8)
-            n(mut t_cel, b4 + bar6, 1200u32, 51u8, 86u8)
-            n(mut t_cel, b4 + 2u32*bar6, 1200u32, 53u8, 88u8)
+            t_cel.note(b4, 1200u32, 55u8, 86u8)
+            t_cel.note(b4 + bar6, 1200u32, 51u8, 86u8)
+            t_cel.note(b4 + 2u32*bar6, 1200u32, 53u8, 88u8)
         }
     }
 
     // === MOTIF B (Section III, Bars 16..23: Chromatic Mediant Wonder — Gb -> Ab/Gb -> Ebm7 -> Bmaj7 -> Db -> F/C!) ===
     // Fiddle + Cello duet with huge spacious leaps & Lydian shimmer!
     let b16 = 16u32 * bar6
-    n(mut t_fid, b16, 720u32, 78u8, 98u8)                    // Gb5 (GbMaj7)
-    n(mut t_fid, b16 + 720u32, 480u32, 82u8, 102u8)          // Bb5
-    n(mut t_fid, b16 + 1200u32, 240u32, 85u8, 104u8)         // Db6
-    n(mut t_fid, b16 + bar6, 960u32, 82u8, 96u8)             // Bb5 (rest beats 5-6!)
-    n(mut t_fid, b16 + 2u32*bar6, 720u32, 84u8, 104u8)       // C6 (Gb Lydian #4 over Ab/Gb!!)
-    n(mut t_fid, b16 + 2u32*bar6 + 720u32, 720u32, 80u8, 96u8) // Ab5
-    n(mut t_fid, b16 + 3u32*bar6, 1200u32, 78u8, 94u8)       // Gb5 (Ebm7)
+    t_fid.note(b16, 720u32, 78u8, 98u8)                    // Gb5 (GbMaj7)
+    t_fid.note(b16 + 720u32, 480u32, 82u8, 102u8)          // Bb5
+    t_fid.note(b16 + 1200u32, 240u32, 85u8, 104u8)         // Db6
+    t_fid.note(b16 + bar6, 960u32, 82u8, 96u8)             // Bb5 (rest beats 5-6!)
+    t_fid.note(b16 + 2u32*bar6, 720u32, 84u8, 104u8)       // C6 (Gb Lydian #4 over Ab/Gb!!)
+    t_fid.note(b16 + 2u32*bar6 + 720u32, 720u32, 80u8, 96u8) // Ab5
+    t_fid.note(b16 + 3u32*bar6, 1200u32, 78u8, 94u8)       // Gb5 (Ebm7)
     // Jaw-dropping Bmaj7 (Cb) chromatic drop (Bars 20..21) — Whistle floats angelically!
-    n(mut t_whs, b16 + 4u32*bar6, 720u32, 82u8, 92u8)        // A#5 (maj7 of B!)
-    n(mut t_whs, b16 + 4u32*bar6 + 720u32, 720u32, 78u8, 88u8) // F#5
-    n(mut t_whs, b16 + 5u32*bar6, 960u32, 75u8, 88u8)        // D#5
-    n(mut t_fid, b16 + 6u32*bar6, 720u32, 77u8, 96u8)        // F5 (Db)
-    n(mut t_fid, b16 + 6u32*bar6 + 720u32, 720u32, 80u8, 98u8) // Ab5
-    n(mut t_fid, b16 + 7u32*bar6, 960u32, 81u8, 102u8)       // A5 (F/C bright lift!) -> breath!
+    t_whs.note(b16 + 4u32*bar6, 720u32, 82u8, 92u8)        // A#5 (maj7 of B!)
+    t_whs.note(b16 + 4u32*bar6 + 720u32, 720u32, 78u8, 88u8) // F#5
+    t_whs.note(b16 + 5u32*bar6, 960u32, 75u8, 88u8)        // D#5
+    t_fid.note(b16 + 6u32*bar6, 720u32, 77u8, 96u8)        // F5 (Db)
+    t_fid.note(b16 + 6u32*bar6 + 720u32, 720u32, 80u8, 98u8) // Ab5
+    t_fid.note(b16 + 7u32*bar6, 960u32, 81u8, 102u8)       // A5 (F/C bright lift!) -> breath!
     // Deep Cello anchors Section III
-    n(mut t_cel, b16, 2u32*bar6 - 120u32, 54u8, 88u8)
-    n(mut t_cel, b16 + 2u32*bar6, bar6 - 60u32, 56u8, 88u8)
-    n(mut t_cel, b16 + 3u32*bar6, bar6 - 60u32, 58u8, 88u8)
-    n(mut t_cel, b16 + 4u32*bar6, 2u32*bar6 - 120u32, 59u8, 90u8)
-    n(mut t_cel, b16 + 6u32*bar6, bar6 - 60u32, 61u8, 90u8)
-    n(mut t_cel, b16 + 7u32*bar6, bar6 - 60u32, 60u8, 92u8)
+    t_cel.note(b16, 2u32*bar6 - 120u32, 54u8, 88u8)
+    t_cel.note(b16 + 2u32*bar6, bar6 - 60u32, 56u8, 88u8)
+    t_cel.note(b16 + 3u32*bar6, bar6 - 60u32, 58u8, 88u8)
+    t_cel.note(b16 + 4u32*bar6, 2u32*bar6 - 120u32, 59u8, 90u8)
+    t_cel.note(b16 + 6u32*bar6, bar6 - 60u32, 61u8, 90u8)
+    t_cel.note(b16 + 7u32*bar6, bar6 - 60u32, 60u8, 92u8)
 
     // === SECTION IV (Bars 24..31: C Dorian Groove -> Return of Eb Lydian Motif & Airy Fade!) ===
     let b24 = 24u32 * bar6
-    n(mut t_whs, b24, 480u32, 79u8, 92u8)                    // G5 (Cm7)
-    n(mut t_whs, b24 + 480u32, 240u32, 75u8, 86u8)           // Eb5
-    n(mut t_whs, b24 + 720u32, 720u32, 72u8, 88u8)           // C5
-    n(mut t_whs, b24 + bar6, 720u32, 81u8, 96u8)             // A5 (F/C Dorian!)
-    n(mut t_whs, b24 + bar6 + 720u32, 480u32, 77u8, 88u8)    // F5
-    n(mut t_fid, b24 + 2u32*bar6, 960u32, 79u8, 94u8)        // G5 (Abmaj7)
-    n(mut t_fid, b24 + 3u32*bar6, 960u32, 77u8, 90u8)        // F5 (Fm7)
+    t_whs.note(b24, 480u32, 79u8, 92u8)                    // G5 (Cm7)
+    t_whs.note(b24 + 480u32, 240u32, 75u8, 86u8)           // Eb5
+    t_whs.note(b24 + 720u32, 720u32, 72u8, 88u8)           // C5
+    t_whs.note(b24 + bar6, 720u32, 81u8, 96u8)             // A5 (F/C Dorian!)
+    t_whs.note(b24 + bar6 + 720u32, 480u32, 77u8, 88u8)    // F5
+    t_fid.note(b24 + 2u32*bar6, 960u32, 79u8, 94u8)        // G5 (Abmaj7)
+    t_fid.note(b24 + 3u32*bar6, 960u32, 77u8, 90u8)        // F5 (Fm7)
     // Original Eb Lydian leaping motif returns!
-    n(mut t_whs, b24 + 4u32*bar6 + 240u32, 240u32, 70u8, 84u8)
-    n(mut t_whs, b24 + 4u32*bar6 + 480u32, 480u32, 75u8, 94u8)
-    n(mut t_whs, b24 + 4u32*bar6 + 960u32, 240u32, 77u8, 90u8)
-    n(mut t_whs, b24 + 4u32*bar6 + 1200u32, 240u32, 81u8, 98u8) // A5 (#4!)
-    n(mut t_whs, b24 + 5u32*bar6, 960u32, 79u8, 92u8)        // G5 over F/Eb
-    n(mut t_whs, b24 + 6u32*bar6, 960u32, 77u8, 86u8)        // F5 over Dbmaj7
-    n(mut t_whs, b24 + 7u32*bar6, 1200u32, 75u8, 80u8)       // Eb5 peaceful home landing!
-    n(mut t_cel, b24 + 7u32*bar6, 1200u32, 55u8, 76u8)       // G3 warm 3rd underneath
+    t_whs.note(b24 + 4u32*bar6 + 240u32, 240u32, 70u8, 84u8)
+    t_whs.note(b24 + 4u32*bar6 + 480u32, 480u32, 75u8, 94u8)
+    t_whs.note(b24 + 4u32*bar6 + 960u32, 240u32, 77u8, 90u8)
+    t_whs.note(b24 + 4u32*bar6 + 1200u32, 240u32, 81u8, 98u8) // A5 (#4!)
+    t_whs.note(b24 + 5u32*bar6, 960u32, 79u8, 92u8)        // G5 over F/Eb
+    t_whs.note(b24 + 6u32*bar6, 960u32, 77u8, 86u8)        // F5 over Dbmaj7
+    t_whs.note(b24 + 7u32*bar6, 1200u32, 75u8, 80u8)       // Eb5 peaceful home landing!
+    t_cel.note(b24 + 7u32*bar6, 1200u32, 55u8, 76u8)       // G3 warm 3rd underneath
 
-    let cc_dyn = build_cc_curve(total_ticks, [78u8, 86u8, 94u8, 98u8, 112u8, 116u8, 102u8, 76u8])
+    let cc_dyn = tympanic.arrange.expression_curve(total_ticks, [78, 86, 94, 98, 112, 116, 102, 76])
     let cc_none: Vec<tympanic.midi.MidiCc> = []
     let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
-        mk_trk("01. Celtic Tin Whistle [Surge]",  0x49A374u32, -0.14, 0.36, t_whs, cc_dyn,  pal.s_whistle)
-        mk_trk("02. Velvet Solo Cello [Surge]",   0x2A548Cu32,  0.22, 0.50, t_cel, cc_dyn,  pal.s_cello)
-        mk_trk("03. Expressive Fiddle [Surge]",   0x5CA0E6u32,  0.10, 0.48, t_fid, cc_dyn,  pal.s_fiddle)
-        mk_trk("04. Nylon Guitar L [Surge XT]",   0xD6A246u32, -0.58, 0.34, t_nyl, cc_none, pal.s_nylon)
-        mk_trk("05. 12-String Guitar R [Surge]",  0xE8B93Cu32,  0.58, 0.34, t_t12, cc_none, pal.s_twelve)
-        mk_trk("06. Harbor Accordion [Surge]",    0xBF8326u32, -0.36, 0.28, t_acc, cc_dyn,  pal.s_accordion)
-        mk_trk("07. Celtic Bagpipe Drone [Dex]",  0x8F5E18u32,  0.00, 0.22, t_bag, cc_none, pal.d_bagpipe)
-        mk_trk("08. PS1 Wide Strings [Surge]",    0x3B73B8u32, -0.28, 0.36, t_str, cc_dyn,  pal.s_strings)
-        mk_trk("09. JV-1080 Glass Pad [Surge]",   0x9766C7u32,  0.00, 0.24, t_pad, cc_dyn,  pal.s_glasspad)
-        mk_trk("10. Celtic Harp [Dexed]",         0x8C57B8u32, -0.44, 0.38, t_hrp, cc_none, pal.d_harp)
-        mk_trk("11. Kalimba Sparkle [Dexed]",     0x4EA8DEu32,  0.46, 0.38, t_kal, cc_none, pal.d_kalimba)
-        mk_trk("12. Fretless Bass [Surge XT]",    0x2B4C7Eu32,  0.00, 0.38, t_bas, cc_none, pal.s_fretless)
-        mk_trk("13. 6/8 Bodhran [Surge XT]",      0xCC5858u32,  0.00, 0.46, t_kck, cc_none, pal.s_kick)
-        mk_trk("14. 6/8 Rim Backbeat [Surge]",    0xB84646u32, -0.14, 0.44, t_snr, cc_none, pal.s_snare)
-        mk_trk("15. 6/8 Moor Shaker [Surge]",     0x5CA88Cu32,  0.42, 0.48, t_shk, cc_none, pal.s_shaker)
-        mk_trk("16. Hand Congas [Dexed]",         0xA86A3Au32, -0.36, 0.38, t_cng, cc_none, pal.d_conga)
-        room_bus([0.32, 0.22, 0.26, 0.44, 0.42, 0.32, 0.16, 0.14, 0.08, 0.32, 0.36, 0.08, 0.26, 0.42, 0.38, 0.44], 0.54)
-        hall_bus([0.42, 0.48, 0.46, 0.18, 0.22, 0.26, 0.38, 0.58, 0.64, 0.46, 0.30, 0.05, 0.08, 0.14, 0.12, 0.14], 0.60, "2.5")
+        tympanic.ps1.track("01. Celtic Tin Whistle [Surge]",  0x49A374u32, -0.14, 0.36, move t_whs, cc_dyn,  pal.s_whistle)
+        tympanic.ps1.track("02. Velvet Solo Cello [Surge]",   0x2A548Cu32,  0.22, 0.50, move t_cel, cc_dyn,  pal.s_cello)
+        tympanic.ps1.track("03. Expressive Fiddle [Surge]",   0x5CA0E6u32,  0.10, 0.48, move t_fid, cc_dyn,  pal.s_fiddle)
+        tympanic.ps1.track("04. Nylon Guitar L [Surge XT]",   0xD6A246u32, -0.58, 0.34, move t_nyl, cc_none, pal.s_nylon)
+        tympanic.ps1.track("05. 12-String Guitar R [Surge]",  0xE8B93Cu32,  0.58, 0.34, move t_t12, cc_none, pal.s_twelve)
+        tympanic.ps1.track("06. Harbor Accordion [Surge]",    0xBF8326u32, -0.36, 0.28, move t_acc, cc_dyn,  pal.s_accordion)
+        tympanic.ps1.track("07. Celtic Bagpipe Drone [Dex]",  0x8F5E18u32,  0.00, 0.22, move t_bag, cc_none, pal.d_bagpipe)
+        tympanic.ps1.track("08. PS1 Wide Strings [Surge]",    0x3B73B8u32, -0.28, 0.36, move t_str, cc_dyn,  pal.s_strings)
+        tympanic.ps1.track("09. JV-1080 Glass Pad [Surge]",   0x9766C7u32,  0.00, 0.24, move t_pad, cc_dyn,  pal.s_glasspad)
+        tympanic.ps1.track("10. Celtic Harp [Dexed]",         0x8C57B8u32, -0.44, 0.38, move t_hrp, cc_none, pal.d_harp)
+        tympanic.ps1.track("11. Kalimba Sparkle [Dexed]",     0x4EA8DEu32,  0.46, 0.38, move t_kal, cc_none, pal.d_kalimba)
+        tympanic.ps1.track("12. Fretless Bass [Surge XT]",    0x2B4C7Eu32,  0.00, 0.38, move t_bas, cc_none, pal.s_fretless)
+        tympanic.ps1.track("13. 6/8 Bodhran [Surge XT]",      0xCC5858u32,  0.00, 0.46, move t_kck, cc_none, pal.s_kick)
+        tympanic.ps1.track("14. 6/8 Rim Backbeat [Surge]",    0xB84646u32, -0.14, 0.44, move t_snr, cc_none, pal.s_snare)
+        tympanic.ps1.track("15. 6/8 Moor Shaker [Surge]",     0x5CA88Cu32,  0.42, 0.48, move t_shk, cc_none, pal.s_shaker)
+        tympanic.ps1.track("16. Hand Congas [Dexed]",         0xA86A3Au32, -0.36, 0.38, move t_cng, cc_none, pal.d_conga)
+        tympanic.ps1.room_bus([0.32, 0.22, 0.26, 0.44, 0.42, 0.32, 0.16, 0.14, 0.08, 0.32, 0.36, 0.08, 0.26, 0.42, 0.38, 0.44], 0.54)
+        tympanic.ps1.hall_bus([0.42, 0.48, 0.46, 0.18, 0.22, 0.26, 0.38, 0.58, 0.64, 0.46, 0.30, 0.05, 0.08, 0.14, 0.12, 0.14], 0.60, "2.5")
     ]
 
     tympanic.reaper.RppProject {
         title: "Saltwind Moor — 6/8 Eb Lydian PS1 Field"
-        ppqn: PPQN, bpm, time_num: 6u8, time_den: 8u8, sample_rate: audio.SR, total_bars: 32u32
+        ppqn: tympanic.arrange.PPQN, bpm, time_num: 6u8, time_den: 8u8, sample_rate: audio.SR, total_bars: 32u32
         total_ticks_override: total_ticks
         markers: [
             tympanic.reaper.RppMarker { id: 1u32, time_sec: 0.0,                        name: "I. Eb Lydian Moor (6/8)",   color_rgb: 0x49A374u32 }
@@ -475,7 +270,7 @@ priv fn build_01_saltwind_moor(pal: Pal) -> tympanic.reaper.RppProject {
             tympanic.reaper.RppMarker { id: 3u32, time_sec: (16u32*bar6).to_f64()*sec_per_tick, name: "III. Chromatic Mediants",   color_rgb: 0x9766C7u32 }
             tympanic.reaper.RppMarker { id: 4u32, time_sec: (24u32*bar6).to_f64()*sec_per_tick, name: "IV. C Dorian -> Eb Coda",   color_rgb: 0xE8B93Cu32 }
         ]
-        tracks, master_fx: master_chain()
+        tracks, master_fx: tympanic.ps1.master_chain("0")
     }
 }
 
@@ -484,11 +279,11 @@ priv fn build_01_saltwind_moor(pal: Pal) -> tympanic.reaper.RppProject {
 // Mixed meter! 16 bars of jagged 2+2+3 (7/8, 1680 ticks/bar) -> 8 bars heavy 4/4 (1920 ticks/bar)
 // -> 8 bars 7/8 finale! Zero Andalusian, zero 1-2-b3-5, zero recycled harmonic-minor runs!
 // =============================================================================
-priv fn build_02_iron_pendulum(pal: Pal) -> tympanic.reaper.RppProject {
+priv fn build_02_iron_pendulum(pal: tympanic.ps1.Palette) -> tympanic.reaper.RppProject {
     let bpm = 146.0
-    let bar7: u32 = 1680u32 // 7 eighth notes (2+2+3: 0, 480, 960..1680)
-    let bar4: u32 = 1920u32 // 8 eighth notes (4/4 breakdown!)
-    let sec_per_tick = 60.0 / (bpm * PPQN.to_f64())
+    let bar7 = 7 * tympanic.arrange.EIGHTH // 7 eighth notes (2+2+3: 0, 480, 960..1680)
+    let bar4 = tympanic.arrange.BAR_4_4 // 8 eighth notes (4/4 breakdown!)
+    let sec_per_tick = 60.0 / (bpm * tympanic.arrange.PPQN.to_f64())
 
     // Compute exact bar start tick & bar length for each of 32 mixed-meter bars!
     let bar_t: Vec<u32> = Vec.with_capacity(32u64)
@@ -502,37 +297,37 @@ priv fn build_02_iron_pendulum(pal: Pal) -> tympanic.reaper.RppProject {
     }
     let total_ticks = cur
 
-    let t_ld:  Vec<tympanic.midi.MidiNote> = []
-    let t_fid: Vec<tympanic.midi.MidiNote> = []
-    let t_brs: Vec<tympanic.midi.MidiNote> = []
-    let t_porg:Vec<tympanic.midi.MidiNote> = []
-    let t_rorg:Vec<tympanic.midi.MidiNote> = []
-    let t_spc: Vec<tympanic.midi.MidiNote> = []
-    let t_str: Vec<tympanic.midi.MidiNote> = []
-    let t_dch: Vec<tympanic.midi.MidiNote> = []
-    let t_hpc: Vec<tympanic.midi.MidiNote> = []
-    let t_glk: Vec<tympanic.midi.MidiNote> = []
-    let t_bas: Vec<tympanic.midi.MidiNote> = []
-    let t_slp: Vec<tympanic.midi.MidiNote> = []
-    let t_kck: Vec<tympanic.midi.MidiNote> = []
-    let t_snr: Vec<tympanic.midi.MidiNote> = []
-    let t_hat: Vec<tympanic.midi.MidiNote> = []
-    let t_tmp: Vec<tympanic.midi.MidiNote> = []
+    let t_ld = tympanic.arrange.Part {}
+    let t_fid = tympanic.arrange.Part {}
+    let t_brs = tympanic.arrange.Part {}
+    let t_porg = tympanic.arrange.Part {}
+    let t_rorg = tympanic.arrange.Part {}
+    let t_spc = tympanic.arrange.Part {}
+    let t_str = tympanic.arrange.Part {}
+    let t_dch = tympanic.arrange.Part {}
+    let t_hpc = tympanic.arrange.Part {}
+    let t_glk = tympanic.arrange.Part {}
+    let t_bas = tympanic.arrange.Part {}
+    let t_slp = tympanic.arrange.Part {}
+    let t_kck = tympanic.arrange.Part {}
+    let t_snr = tympanic.arrange.Part {}
+    let t_hat = tympanic.arrange.Part {}
+    let t_tmp = tympanic.arrange.Part {}
 
     // 32-bar Bb Minor / F Phrygian Dominant / Chromatic Prog chart:
     //  0.. 7 (7/8): Bbm | Bbm | Bbm | Bbm | Ebm | Ebm | Gbmaj7 | F7 (Angular 2+2+3 ostinato!)
     //  8..15 (7/8): Bbm | Bbm | B(Cb)maj7 (bII!) | F7 | Dbm (chromatic minor mediant!) | Em (tritone!) | Gb | F7
     // 16..23 (4/4): Gbmaj7 | Fm7 | Ebm7 | Dbmaj7 | B(Cb)maj7 | Bbm7 | E7 (tritone sub!) | F7
     // 24..31 (7/8): Bbm | B(Cb) | Ebm | F7 | Gbmaj7 | Em (tritone!) | B(Cb) | F7
-    let chs: [Chord; 32] = [
-        c_min(34u8, 58u8), c_min(34u8, 58u8), c_min(34u8, 58u8), c_min(34u8, 58u8),
-        c_min(39u8, 51u8), c_min(39u8, 51u8), c_maj7(42u8, 54u8), c_dom7(41u8, 53u8),
-        c_min(34u8, 58u8), c_min(34u8, 58u8), c_maj7(35u8, 59u8), c_dom7(41u8, 53u8),
-        c_min(37u8, 49u8), c_min(40u8, 52u8), c_maj(42u8, 54u8), c_dom7(41u8, 53u8),
-        c_maj7(42u8, 54u8), c_min7(41u8, 53u8), c_min7(39u8, 51u8), c_maj7(37u8, 49u8),
-        c_maj7(35u8, 59u8), c_min7(34u8, 58u8), c_dom7(40u8, 52u8), c_dom7(41u8, 53u8),
-        c_min(34u8, 58u8), c_maj(35u8, 59u8), c_min(39u8, 51u8), c_dom7(41u8, 53u8),
-        c_maj7(42u8, 54u8), c_min(40u8, 52u8), c_maj(35u8, 59u8), c_dom7(41u8, 53u8),
+    let chs: [tympanic.theory.Chord; 32] = [
+        tympanic.theory.min(34, 58), tympanic.theory.min(34, 58), tympanic.theory.min(34, 58), tympanic.theory.min(34, 58),
+        tympanic.theory.min(39, 51), tympanic.theory.min(39, 51), tympanic.theory.maj7(42, 54), tympanic.theory.dom7(41, 53),
+        tympanic.theory.min(34, 58), tympanic.theory.min(34, 58), tympanic.theory.maj7(35, 59), tympanic.theory.dom7(41, 53),
+        tympanic.theory.min(37, 49), tympanic.theory.min(40, 52), tympanic.theory.maj(42, 54), tympanic.theory.dom7(41, 53),
+        tympanic.theory.maj7(42, 54), tympanic.theory.min7(41, 53), tympanic.theory.min7(39, 51), tympanic.theory.maj7(37, 49),
+        tympanic.theory.maj7(35, 59), tympanic.theory.min7(34, 58), tympanic.theory.dom7(40, 52), tympanic.theory.dom7(41, 53),
+        tympanic.theory.min(34, 58), tympanic.theory.maj(35, 59), tympanic.theory.min(39, 51), tympanic.theory.dom7(41, 53),
+        tympanic.theory.maj7(42, 54), tympanic.theory.min(40, 52), tympanic.theory.maj(35, 59), tympanic.theory.dom7(41, 53),
     ]
 
     for b in 0..32u64 {
@@ -544,107 +339,97 @@ priv fn build_02_iron_pendulum(pal: Pal) -> tympanic.reaper.RppProject {
         if bl == bar7 {
             // === 7/8 (2 + 2 + 3) JAGGED PROG ENGINE ===
             // Drum kit locks tightly into 2+2+3 (kicks on 1, 3, 5, 7; snare cracks on 2 and 6!)
-            n(mut t_kck, bt, 180u32, 36u8, 118u8)
-            n(mut t_kck, bt + 480u32, 180u32, 36u8, 108u8)
-            n(mut t_kck, bt + 960u32, 180u32, 36u8, 114u8)
-            n(mut t_kck, bt + 1440u32, 160u32, 36u8, 102u8)
-            n(mut t_snr, bt + 240u32, 150u32, 50u8, 104u8)
-            n(mut t_snr, bt + 1200u32, 160u32, 50u8, 118u8)
-            for s in 0..7u64 {
-                let hv: u8 = if s == 0u64 || s == 2u64 || s == 4u64 { 100u8 } else { 66u8 }
-                n(mut t_hat, bt + s.to_u32()*EIGHTH, 80u32, 74u8, hv)
-            }
-            n(mut t_tmp, bt, 220u32, ch.bass, 112u8)
-            n(mut t_tmp, bt + 960u32, 220u32, ch.bass + ch.fifth, 104u8)
+            tympanic.arrange.kick_snare(mut t_kck, mut t_snr, bt, .Prog7)
+            t_hat.shaker(bt, 80, [100, 66, 100, 66, 100, 66, 66])
+            t_tmp.note(bt, 220u32, ch.bass, 112u8)
+            t_tmp.note(bt + 960u32, 220u32, ch.bass + ch.fifth, 104u8)
 
             // Angular Phrygian 7/8 Slap Bass + Harpsichord + Spiccato unison riff!
             // 7 eighth notes: root, root, +1 (Phrygian b2 bite on minor bars!), +7, +8/7, +7, +third!
-            let step2: u8 = if ch.third == 3u8 { 1u8 } else { 2u8 }
-            let riff7: [u8; 7] = [ch.bass, ch.bass, ch.bass + step2, ch.bass + ch.fifth, ch.bass + 12u8, ch.bass + ch.fifth, ch.bass + ch.third]
+            let mode: tympanic.theory.Mode = if ch.third == 3 { .Phrygian } else { .Ionian }
+            let second = tympanic.theory.scale(ch.bass, mode)[1]
+            let riff7 = [ch.bass, ch.bass, second, ch.bass + ch.fifth, ch.bass + 12, ch.bass + ch.fifth, ch.bass + ch.third]
             for s in 0..7u64 {
-                let tk = bt + s.to_u32()*EIGHTH
+                let tk = bt + s.to_u32() * tympanic.arrange.EIGHTH
                 let v: u8 = if s == 0u64 || s == 2u64 || s == 4u64 { 116u8 } else { 94u8 }
-                n(mut t_slp, tk, 160u32, riff7[s], v)
-                n(mut t_spc, tk, 110u32, riff7[s] + 24u8, v - 14u8)
+                t_slp.note(tk, 160u32, riff7[s], v)
+                t_spc.note(tk, 110u32, riff7[s] + 24u8, v - 14u8)
                 if b < 8u64 || b >= 24u64 {
-                    n(mut t_hpc, tk, 110u32, riff7[s] + 24u8, v - 18u8)
+                    t_hpc.note(tk, 110u32, riff7[s] + 24u8, v - 18u8)
                 }
             }
-            n(mut t_bas, bt, 900u32, ch.bass, 88u8)
+            t_bas.note(bt, 900u32, ch.bass, 88u8)
 
             // Punchy Prog Organ + Brass accent hits on the 2+2+3 grouping boundaries (beats 1, 3, 5)!
-            let och = [r, r + ch.third, r + ch.fifth]
+            let och = ch.triad()
             if b >= 4u64 {
-                chord(mut t_rorg, bt, 220u32, och, 86u8, 0u32)
-                chord(mut t_rorg, bt + 480u32, 220u32, och, 84u8, 0u32)
-                chord(mut t_rorg, bt + 960u32, 420u32, och, 90u8, 0u32)
+                t_rorg.chord(bt, 220u32, och, 86u8, 0u32)
+                t_rorg.chord(bt + 480u32, 220u32, och, 84u8, 0u32)
+                t_rorg.chord(bt + 960u32, 420u32, och, 90u8, 0u32)
             }
             if b == 6u64 || b == 7u64 || b == 10u64 || b == 13u64 || b == 15u64 || b >= 24u64 {
                 // Sharp Brass rhythmic blasts on beat 5 (the 3-group!)
-                chord(mut t_brs, bt + 960u32, 480u32, [r, r + ch.third, r + ch.fifth], 112u8, 0u32)
+                t_brs.chord(bt + 960u32, 480u32, ch.triad(), 112u8, 0u32)
             }
             if b == 7u64 || b == 15u64 || b == 31u64 {
                 // Explosive 7/8 unison drum + glockenspiel turnaround!
-                n(mut t_glk, bt, 720u32, r + 24u8, 96u8)
-                for f in 0..6u64 { n(mut t_snr, bt + 960u32 + f.to_u32()*SIXTEENTH, 85u32, 50u8, (90u64 + f*5u64).to_u8()) }
+                t_glk.note(bt, 720u32, r + 24u8, 96u8)
+                t_snr.snare_roll(bt + 960, 6, 85, 90)
             }
         } else {
             // === SECTION III (Bars 16..23): SUDDEN HEAVY 4/4 HALFTIME CATACLYSM! ===
-            n(mut t_kck, bt, 260u32, 36u8, 120u8)
-            n(mut t_kck, bt + 720u32, 220u32, 36u8, 108u8)
-            n(mut t_kck, bt + 1440u32, 220u32, 36u8, 112u8)
-            n(mut t_snr, bt + 960u32, 200u32, 50u8, 120u8) // Colossal halftime snare on beat 3!
-            for s in 0..8u64 { n(mut t_hat, bt + s.to_u32()*EIGHTH, 85u32, 74u8, if (s&1u64)==0u64 { 92u8 } else { 64u8 }) }
-            n(mut t_tmp, bt, 480u32, ch.bass, 118u8)
-            n(mut t_tmp, bt + 960u32, 480u32, ch.bass + ch.fifth, 110u8)
-            n(mut t_bas, bt, bar4 - 40u32, ch.bass, 96u8)
-            n(mut t_slp, bt, 420u32, ch.bass, 108u8)
-            n(mut t_slp, bt + 720u32, 220u32, ch.bass + ch.fifth, 100u8)
-            n(mut t_slp, bt + 960u32, 420u32, ch.bass + 12u8, 106u8)
+            tympanic.arrange.kick_snare(mut t_kck, mut t_snr, bt, .HalfTime4)
+            t_hat.shaker_4_4(bt, 85, 92, 64)
+            t_tmp.note(bt, 480u32, ch.bass, 118u8)
+            t_tmp.note(bt + 960u32, 480u32, ch.bass + ch.fifth, 110u8)
+            t_bas.note(bt, bar4 - 40u32, ch.bass, 96u8)
+            t_slp.note(bt, 420u32, ch.bass, 108u8)
+            t_slp.note(bt + 720u32, 220u32, ch.bass + ch.fifth, 100u8)
+            t_slp.note(bt + 960u32, 420u32, ch.bass + 12u8, 106u8)
 
             // Massive Cathedral Pipe Organ + Dark Choir + Wide Strings + Brass sustain!
-            chord(mut t_porg, bt, bar4 - 40u32, [ch.bass, r, r + ch.third, r + ch.fifth], 88u8, 0u32)
-            chord(mut t_dch, bt, bar4, [r + 12u8, r + 12u8 + ch.third, r + 12u8 + ch.fifth], 96u8, 8u32)
-            chord(mut t_str, bt, bar4 + 40u32, [r + 12u8, r + 12u8 + ch.fifth, r + 24u8], 96u8, 6u32)
-            chord(mut t_brs, bt, 720u32, [r, r + ch.fifth, r + 12u8], 110u8, 0u32)
-            if b == 16u64 || b == 20u64 { n(mut t_glk, bt, 1440u32, r + 24u8, 96u8) }
+            t_porg.chord(bt, bar4 - 40u32, [ch.bass, r, r + ch.third, r + ch.fifth], 88u8, 0u32)
+            t_dch.chord(bt, bar4, [r + 12u8, r + 12u8 + ch.third, r + 12u8 + ch.fifth], 96u8, 8u32)
+            t_str.chord(bt, bar4 + 40u32, [r + 12u8, r + 12u8 + ch.fifth, r + 24u8], 96u8, 6u32)
+            t_brs.chord(bt, 720u32, [r, r + ch.fifth, r + 12u8], 110u8, 0u32)
+            if b == 16u64 || b == 20u64 { t_glk.note(bt, 1440u32, r + 24u8, 96u8) }
             if b == 23u64 {
                 // Manic 16th snare build slamming back into 7/8!
-                for f in 0..8u64 { n(mut t_snr, bt + 960u32 + f.to_u32()*SIXTEENTH, 85u32, 50u8, (88u64 + f*5u64).to_u8()) }
+                t_snr.snare_roll(bt + 960, 8, 85, 88)
             }
         }
     }
 
     // === ANGULAR 7/8 PROG MOTIF (Bars 8..15: Overdrive Lead w/ crisp rests & leaping tritone/b2 hooks!) ===
     // Bar 8 (Bbm): Bb5 -> F5 (down 4th!) -> B5/Cb6? No: F5 -> Bb5 -> Db6 (beat 5 accent!) -> REST!
-    n(mut t_ld, bar_t[8u64], 240u32, 82u8, 118u8)                // Bb5
-    n(mut t_ld, bar_t[8u64] + 240u32, 240u32, 77u8, 110u8)       // F5
-    n(mut t_ld, bar_t[8u64] + 480u32, 480u32, 85u8, 120u8)       // Db6 (leaping 6th!)
+    t_ld.note(bar_t[8u64], 240u32, 82u8, 118u8)                // Bb5
+    t_ld.note(bar_t[8u64] + 240u32, 240u32, 77u8, 110u8)       // F5
+    t_ld.note(bar_t[8u64] + 480u32, 480u32, 85u8, 120u8)       // Db6 (leaping 6th!)
     // Bar 9 (Bbm): C6 -> Bb5 -> Ab5 -> F5 (syncopated 3-group!)
-    n(mut t_ld, bar_t[9u64] + 240u32, 240u32, 84u8, 114u8)
-    n(mut t_ld, bar_t[9u64] + 480u32, 480u32, 82u8, 116u8)
-    n(mut t_ld, bar_t[9u64] + 960u32, 480u32, 77u8, 114u8)
+    t_ld.note(bar_t[9u64] + 240u32, 240u32, 84u8, 114u8)
+    t_ld.note(bar_t[9u64] + 480u32, 480u32, 82u8, 116u8)
+    t_ld.note(bar_t[9u64] + 960u32, 480u32, 77u8, 114u8)
     // Bar 10 (B/Cb Maj7 Neapolitan!): B5 -> F#5 -> D#5 -> A#5! (Shocking semitone shift up!)
-    n(mut t_ld, bar_t[10u64], 480u32, 83u8, 120u8)               // B5
-    n(mut t_ld, bar_t[10u64] + 480u32, 480u32, 78u8, 114u8)      // F#5
-    n(mut t_ld, bar_t[10u64] + 960u32, 720u32, 82u8, 118u8)      // A#5 (maj7 tension!)
+    t_ld.note(bar_t[10u64], 480u32, 83u8, 120u8)               // B5
+    t_ld.note(bar_t[10u64] + 480u32, 480u32, 78u8, 114u8)      // F#5
+    t_ld.note(bar_t[10u64] + 960u32, 720u32, 82u8, 118u8)      // A#5 (maj7 tension!)
     // Bar 11 (F7): A5 -> F5 -> REST on beats 5-7 while Brass stabs!
-    n(mut t_ld, bar_t[11u64], 480u32, 81u8, 120u8)               // A5
-    n(mut t_ld, bar_t[11u64] + 480u32, 480u32, 77u8, 114u8)      // F5
+    t_ld.note(bar_t[11u64], 480u32, 81u8, 120u8)               // A5
+    t_ld.note(bar_t[11u64] + 480u32, 480u32, 77u8, 114u8)      // F5
     // Bar 12 (Dbm chromatic mediant!) & Bar 13 (Em tritone pole!): Fiddle bursts in!
-    n(mut t_fid, bar_t[12u64], 480u32, 80u8, 116u8)              // Ab5 (5th of Dbm)
-    n(mut t_fid, bar_t[12u64] + 480u32, 480u32, 76u8, 114u8)     // E5 (min3 of Dbm)
-    n(mut t_fid, bar_t[12u64] + 960u32, 720u32, 85u8, 120u8)     // Db6
-    n(mut t_fid, bar_t[13u64], 480u32, 83u8, 120u8)              // B5 (5th of Em!)
-    n(mut t_fid, bar_t[13u64] + 480u32, 480u32, 79u8, 116u8)     // G5 (min3 of Em!)
-    n(mut t_fid, bar_t[13u64] + 960u32, 720u32, 76u8, 116u8)     // E5
+    t_fid.note(bar_t[12u64], 480u32, 80u8, 116u8)              // Ab5 (5th of Dbm)
+    t_fid.note(bar_t[12u64] + 480u32, 480u32, 76u8, 114u8)     // E5 (min3 of Dbm)
+    t_fid.note(bar_t[12u64] + 960u32, 720u32, 85u8, 120u8)     // Db6
+    t_fid.note(bar_t[13u64], 480u32, 83u8, 120u8)              // B5 (5th of Em!)
+    t_fid.note(bar_t[13u64] + 480u32, 480u32, 79u8, 116u8)     // G5 (min3 of Em!)
+    t_fid.note(bar_t[13u64] + 960u32, 720u32, 76u8, 116u8)     // E5
     // Bar 14 (Gb) & Bar 15 (F7): Unison jagged leap down to launch 4/4 Cataclysm!
-    n(mut t_ld, bar_t[14u64], 480u32, 82u8, 118u8)               // Bb5 (3rd of Gb)
-    n(mut t_ld, bar_t[14u64] + 480u32, 480u32, 78u8, 114u8)      // Gb5
-    n(mut t_ld, bar_t[14u64] + 960u32, 720u32, 85u8, 122u8)      // Db6
-    n(mut t_ld, bar_t[15u64], 480u32, 84u8, 120u8)               // C6 (F7)
-    n(mut t_ld, bar_t[15u64] + 480u32, 480u32, 81u8, 118u8)      // A5
-    n(mut t_ld, bar_t[15u64] + 960u32, 720u32, 77u8, 116u8)      // F5
+    t_ld.note(bar_t[14u64], 480u32, 82u8, 118u8)               // Bb5 (3rd of Gb)
+    t_ld.note(bar_t[14u64] + 480u32, 480u32, 78u8, 114u8)      // Gb5
+    t_ld.note(bar_t[14u64] + 960u32, 720u32, 85u8, 122u8)      // Db6
+    t_ld.note(bar_t[15u64], 480u32, 84u8, 120u8)               // C6 (F7)
+    t_ld.note(bar_t[15u64] + 480u32, 480u32, 81u8, 118u8)      // A5
+    t_ld.note(bar_t[15u64] + 960u32, 720u32, 77u8, 116u8)      // F5
 
     // === SECTION III (Bars 16..23, 4/4): Sweeping Tragic Solo Fiddle over Halftime Choir & Organ ===
     let s3_p: [u8; 12] = [82u8, 85u8, 84u8, 80u8, 82u8, 78u8, 77u8, 83u8, 82u8, 80u8, 83u8, 81u8]
@@ -655,66 +440,60 @@ priv fn build_02_iron_pendulum(pal: Pal) -> tympanic.reaper.RppProject {
     ]
     let s3_d: [u32; 12] = [960u32, 960u32, 960u32, 960u32, 960u32, 960u32, 1680u32, 1680u32, 960u32, 960u32, 1680u32, 1440u32]
     for k in 0..12u64 {
-        n(mut t_fid, s3_t[k], s3_d[k] + 40u32, s3_p[k], 116u8)
+        t_fid.note(s3_t[k], s3_d[k] + 40u32, s3_p[k], 116u8)
     }
 
     // === SECTION IV (Bars 24..31, BACK TO 7/8!): Call-and-Response Shred Duel (Lead vs Fiddle!) ===
     // Bar 24 (Bbm — Lead asks) -> Bar 25 (B/Cb — Fiddle answers!)
-    n(mut t_ld, bar_t[24u64], 240u32, 82u8, 120u8)
-    n(mut t_ld, bar_t[24u64] + 240u32, 240u32, 85u8, 118u8)
-    n(mut t_ld, bar_t[24u64] + 480u32, 480u32, 89u8, 122u8)      // F6 scream!
-    n(mut t_fid, bar_t[25u64], 240u32, 83u8, 118u8)              // B5
-    n(mut t_fid, bar_t[25u64] + 240u32, 240u32, 87u8, 118u8)     // D#6
-    n(mut t_fid, bar_t[25u64] + 480u32, 720u32, 90u8, 122u8)     // F#6!
-    // Bar 26 (Ebm — Lead asks) -> Bar 27 (F7 — Fiddle answers!)
-    n(mut t_ld, bar_t[26u64], 480u32, 87u8, 120u8)               // Eb6
-    n(mut t_ld, bar_t[26u64] + 480u32, 480u32, 82u8, 116u8)      // Bb5
-    n(mut t_ld, bar_t[26u64] + 960u32, 480u32, 78u8, 114u8)      // Gb5
-    n(mut t_fid, bar_t[27u64], 480u32, 81u8, 120u8)              // A5 (F7)
-    n(mut t_fid, bar_t[27u64] + 480u32, 480u32, 84u8, 118u8)     // C6
-    n(mut t_fid, bar_t[27u64] + 960u32, 480u32, 89u8, 122u8)     // F6!
+    let bar26 = tympanic.arrange.call_and_response(mut t_ld, mut t_fid, bar_t[24],
+        [.Note(240, 82, 120), .Note(240, 85, 118), .Note(480, 89, 122), .Rest(720)],
+        [.Note(240, 83, 118), .Note(240, 87, 118), .Note(720, 90, 122), .Rest(480)])
+    // The second exchange moves from Ebm to F7, with one eighth of air in each bar.
+    let _ = tympanic.arrange.call_and_response(mut t_ld, mut t_fid, bar26,
+        [.Note(480, 87, 120), .Note(480, 82, 116), .Note(480, 78, 114), .Rest(240)],
+        [.Note(480, 81, 120), .Note(480, 84, 118), .Note(480, 89, 122), .Rest(240)])
     // Bars 28..31 (Gbmaj7 | Em | B(Cb) | F7): Both Lead & Fiddle lock in syncopated 7/8 power hits!
     let fin_b: [u64; 4] = [28u64, 29u64, 30u64, 31u64]
     let fin_p1: [u8; 4] = [85u8, 83u8, 83u8, 84u8]               // Db6 (Gb) | B5 (Em) | B5 (Cb) | C6 (F7)
     let fin_p2: [u8; 4] = [82u8, 79u8, 78u8, 81u8]               // Bb5 | G5 | F#5 | A5
     for fi in 0..4u64 {
         let bt = bar_t[fin_b[fi]]
-        n(mut t_ld, bt, 440u32, fin_p1[fi], 120u8)
-        n(mut t_ld, bt + 480u32, 440u32, fin_p2[fi], 116u8)
-        n(mut t_ld, bt + 960u32, 660u32, fin_p1[fi], 122u8)
-        n(mut t_fid, bt, 440u32, fin_p2[fi], 116u8)
-        n(mut t_fid, bt + 480u32, 440u32, fin_p1[fi], 118u8)
-        n(mut t_fid, bt + 960u32, 660u32, fin_p2[fi], 120u8)
+        t_ld.note(bt, 440u32, fin_p1[fi], 120u8)
+        t_ld.note(bt + 480u32, 440u32, fin_p2[fi], 116u8)
+        t_ld.note(bt + 960u32, 660u32, fin_p1[fi], 122u8)
+        t_fid.note(bt, 440u32, fin_p2[fi], 116u8)
+        t_fid.note(bt + 480u32, 440u32, fin_p1[fi], 118u8)
+        t_fid.note(bt + 960u32, 660u32, fin_p2[fi], 120u8)
     }
 
-    let cc_dyn = build_cc_curve(total_ticks, [102u8, 112u8, 118u8, 122u8, 116u8, 124u8, 126u8, 127u8])
+    let cc_dyn = tympanic.arrange.expression_curve(total_ticks, [102, 112, 118, 122, 116, 124, 126, 127])
     let cc_none: Vec<tympanic.midi.MidiCc> = []
     let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
-        mk_trk("01. Boss Overdrive Lead [Surge]", 0xE05A47u32, -0.14, 0.56, t_ld,   cc_none, pal.s_lead)
-        mk_trk("02. Fiery Solo Fiddle [Surge]",   0x5CA0E6u32,  0.16, 0.54, t_fid,  cc_dyn,  pal.s_fiddle)
-        mk_trk("03. PS1 Heroic Brass [Surge XT]", 0xBF8326u32,  0.26, 0.54, t_brs,  cc_dyn,  pal.s_brass)
-        mk_trk("04. Cathedral Pipe Organ [Dexed]",0x8C57B8u32, -0.32, 0.28, t_porg, cc_none, pal.d_pipeorg)
-        mk_trk("05. Prog Rock Organ [Dexed]",     0x9766C7u32,  0.34, 0.24, t_rorg, cc_none, pal.d_progorg)
-        mk_trk("06. Urgent Spiccato [Surge XT]",  0x4D8ACCu32, -0.44, 0.44, t_spc,  cc_none, pal.s_spicc)
-        mk_trk("07. PS1 Wide Strings [Surge XT]", 0x3B73B8u32,  0.38, 0.36, t_str,  cc_dyn,  pal.s_strings)
-        mk_trk("08. Dark Boss Choir [Dexed]",     0x7644A8u32,  0.00, 0.34, t_dch,  cc_dyn,  pal.d_darkchoir)
-        mk_trk("09. Baroque Harpsichord [Dexed]", 0xD6A246u32,  0.46, 0.38, t_hpc,  cc_none, pal.d_harpsi)
-        mk_trk("10. Doom Glockenspiel [Dexed]",   0x49A374u32, -0.46, 0.42, t_glk,  cc_none, pal.d_glocken)
-        mk_trk("11. Fretless Sub Body [Surge]",   0x2A548Cu32,  0.00, 0.32, t_bas,  cc_none, pal.s_fretless)
-        mk_trk("12. 7/8 Slap Riff Bass [Dexed]",  0x8F5E18u32,  0.00, 0.50, t_slp,  cc_none, pal.d_slapbass)
-        mk_trk("13. 7/8 Prog Kick [Surge XT]",    0xCC5858u32,  0.00, 0.52, t_kck,  cc_none, pal.s_kick)
-        mk_trk("14. Crisp Boss Snare [Surge XT]", 0xB84646u32, -0.10, 0.56, t_snr,  cc_none, pal.s_snare)
-        mk_trk("15. Driving HiHat [Surge XT]",    0x5CA88Cu32,  0.38, 0.54, t_hat,  cc_none, pal.s_shaker)
-        mk_trk("16. Boss Timpani & Toms [Surge]", 0xA83A3Au32, -0.22, 0.46, t_tmp,  cc_none, pal.s_timpani)
-        room_bus([0.20, 0.22, 0.22, 0.18, 0.22, 0.28, 0.14, 0.12, 0.34, 0.28, 0.06, 0.08, 0.22, 0.44, 0.34, 0.26], 0.48)
-        hall_bus([0.34, 0.40, 0.42, 0.44, 0.24, 0.24, 0.48, 0.56, 0.26, 0.48, 0.04, 0.04, 0.06, 0.14, 0.10, 0.36], 0.48, "2.0")
+        tympanic.ps1.track("01. Boss Overdrive Lead [Surge]", 0xE05A47u32, -0.14, 0.56, move t_ld,   cc_none, pal.s_lead)
+        tympanic.ps1.track("02. Fiery Solo Fiddle [Surge]",   0x5CA0E6u32,  0.16, 0.54, move t_fid,  cc_dyn,  pal.s_fiddle)
+        tympanic.ps1.track("03. PS1 Heroic Brass [Surge XT]", 0xBF8326u32,  0.26, 0.54, move t_brs,  cc_dyn,  pal.s_brass)
+        tympanic.ps1.track("04. Cathedral Pipe Organ [Dexed]",0x8C57B8u32, -0.32, 0.28, move t_porg, cc_none, pal.d_pipeorg)
+        tympanic.ps1.track("05. Prog Rock Organ [Dexed]",     0x9766C7u32,  0.34, 0.24, move t_rorg, cc_none, pal.d_progorg)
+        tympanic.ps1.track("06. Urgent Spiccato [Surge XT]",  0x4D8ACCu32, -0.44, 0.44, move t_spc,  cc_none, pal.s_spicc)
+        tympanic.ps1.track("07. PS1 Wide Strings [Surge XT]", 0x3B73B8u32,  0.38, 0.36, move t_str,  cc_dyn,  pal.s_strings)
+        tympanic.ps1.track("08. Dark Boss Choir [Dexed]",     0x7644A8u32,  0.00, 0.34, move t_dch,  cc_dyn,  pal.d_darkchoir)
+        tympanic.ps1.track("09. Baroque Harpsichord [Dexed]", 0xD6A246u32,  0.46, 0.38, move t_hpc,  cc_none, pal.d_harpsi)
+        tympanic.ps1.track("10. Doom Glockenspiel [Dexed]",   0x49A374u32, -0.46, 0.42, move t_glk,  cc_none, pal.d_glocken)
+        tympanic.ps1.track("11. Fretless Sub Body [Surge]",   0x2A548Cu32,  0.00, 0.32, move t_bas,  cc_none, pal.s_fretless)
+        tympanic.ps1.track("12. 7/8 Slap Riff Bass [Dexed]",  0x8F5E18u32,  0.00, 0.50, move t_slp,  cc_none, pal.d_slapbass)
+        tympanic.ps1.track("13. 7/8 Prog Kick [Surge XT]",    0xCC5858u32,  0.00, 0.52, move t_kck,  cc_none, pal.s_kick)
+        tympanic.ps1.track("14. Crisp Boss Snare [Surge XT]", 0xB84646u32, -0.10, 0.56, move t_snr,  cc_none, pal.s_snare)
+        tympanic.ps1.track("15. Driving HiHat [Surge XT]",    0x5CA88Cu32,  0.38, 0.54, move t_hat,  cc_none, pal.s_shaker)
+        tympanic.ps1.track("16. Boss Timpani & Toms [Surge]", 0xA83A3Au32, -0.22, 0.46, move t_tmp,  cc_none, pal.s_timpani)
+        tympanic.ps1.room_bus([0.20, 0.22, 0.22, 0.18, 0.22, 0.28, 0.14, 0.12, 0.34, 0.28, 0.06, 0.08, 0.22, 0.44, 0.34, 0.26], 0.48)
+        tympanic.ps1.hall_bus([0.34, 0.40, 0.42, 0.44, 0.24, 0.24, 0.48, 0.56, 0.26, 0.48, 0.04, 0.04, 0.06, 0.14, 0.10, 0.36], 0.48, "2.0")
     ]
 
     let t16_sec = bar_t[16u64].to_f64() * sec_per_tick
     let t24_sec = bar_t[24u64].to_f64() * sec_per_tick
     tympanic.reaper.RppProject {
         title: "Iron Pendulum — 7/8 -> 4/4 Bb Phrygian PS1 Boss"
-        ppqn: PPQN, bpm, time_num: 7u8, time_den: 8u8, sample_rate: audio.SR, total_bars: 32u32
+        ppqn: tympanic.arrange.PPQN, bpm, time_num: 7u8, time_den: 8u8, sample_rate: audio.SR, total_bars: 32u32
         total_ticks_override: total_ticks
         tempo_points: [
             tympanic.reaper.RppTempoPoint { time_sec: 0.0,     bpm, time_num: 7u8, time_den: 8u8 }
@@ -727,7 +506,7 @@ priv fn build_02_iron_pendulum(pal: Pal) -> tympanic.reaper.RppProject {
             tympanic.reaper.RppMarker { id: 3u32, time_sec: t16_sec,                             name: "III. 4/4 Cataclysm Shift", color_rgb: 0x8C57B8u32 }
             tympanic.reaper.RppMarker { id: 4u32, time_sec: t24_sec,                             name: "IV. 7/8 Overdrive Finale", color_rgb: 0xBF8326u32 }
         ]
-        tracks, master_fx: master_chain()
+        tracks, master_fx: tympanic.ps1.master_chain("0")
     }
 }
 
@@ -736,28 +515,28 @@ priv fn build_02_iron_pendulum(pal: Pal) -> tympanic.reaper.RppProject {
 // Wind-in-your-hair PS1 sky adventure! Pure E Mixolydian (E, D bVII, Bm7 v, A, C#m7)
 // + heroic bIII (G Major) & Dorian IV7 (F#7) sky lifts! Zero Pachelbel, zero Andalusian!
 // =============================================================================
-priv fn build_03_skyward_clipper(pal: Pal) -> tympanic.reaper.RppProject {
+priv fn build_03_skyward_clipper(pal: tympanic.ps1.Palette) -> tympanic.reaper.RppProject {
     let bpm = 134.0
-    let bar: u32 = 1920u32
+    let bar = tympanic.arrange.BAR_4_4
     let total_ticks: u32 = 32u32 * bar
     let bar_sec = (4.0 * 60.0) / bpm
 
-    let t_brs: Vec<tympanic.midi.MidiNote> = []
-    let t_fid: Vec<tympanic.midi.MidiNote> = []
-    let t_whs: Vec<tympanic.midi.MidiNote> = []
-    let t_hrn: Vec<tympanic.midi.MidiNote> = []
-    let t_str: Vec<tympanic.midi.MidiNote> = []
-    let t_spc: Vec<tympanic.midi.MidiNote> = []
-    let t_t12: Vec<tympanic.midi.MidiNote> = []
-    let t_mnd: Vec<tympanic.midi.MidiNote> = []
-    let t_acc: Vec<tympanic.midi.MidiNote> = []
-    let t_pno: Vec<tympanic.midi.MidiNote> = []
-    let t_pad: Vec<tympanic.midi.MidiNote> = []
-    let t_bas: Vec<tympanic.midi.MidiNote> = []
-    let t_kck: Vec<tympanic.midi.MidiNote> = []
-    let t_snr: Vec<tympanic.midi.MidiNote> = []
-    let t_shk: Vec<tympanic.midi.MidiNote> = []
-    let t_tmp: Vec<tympanic.midi.MidiNote> = []
+    let t_brs = tympanic.arrange.Part {}
+    let t_fid = tympanic.arrange.Part {}
+    let t_whs = tympanic.arrange.Part {}
+    let t_hrn = tympanic.arrange.Part {}
+    let t_str = tympanic.arrange.Part {}
+    let t_spc = tympanic.arrange.Part {}
+    let t_t12 = tympanic.arrange.Part {}
+    let t_mnd = tympanic.arrange.Part {}
+    let t_acc = tympanic.arrange.Part {}
+    let t_pno = tympanic.arrange.Part {}
+    let t_pad = tympanic.arrange.Part {}
+    let t_bas = tympanic.arrange.Part {}
+    let t_kck = tympanic.arrange.Part {}
+    let t_snr = tympanic.arrange.Part {}
+    let t_shk = tympanic.arrange.Part {}
+    let t_tmp = tympanic.arrange.Part {}
 
     // 32-bar pure E Mixolydian Airship chart (bass oct 2, root oct 3):
     //  0.. 3: E | E | D/E (Mixolydian pedal fanfare!) | A/E (launch!)
@@ -765,15 +544,15 @@ priv fn build_03_skyward_clipper(pal: Pal) -> tympanic.reaper.RppProject {
     // 12..19: E | D | A | G (bIII sky burst!) | A | Bm7 | D | E
     // 20..27: C#m7 | F#7 (bright Dorian IV7!) | Amaj7 | Dmaj7 | Gmaj7 | D/F# | Bm7 | D
     // 28..31: E | D/E | A/E | Bsus4 (soaring takeoff back to Bar 0!)
-    let chs: [Chord; 32] = [
-        c_maj(40u8, 52u8), c_maj(40u8, 52u8), c_maj(40u8, 50u8), c_maj(40u8, 57u8),
-        c_maj(40u8, 52u8), c_maj(38u8, 50u8), c_maj(37u8, 57u8), c_maj(40u8, 52u8),
-        c_maj(33u8, 57u8), c_min7(35u8, 59u8), c_min7(37u8, 49u8), c_maj(38u8, 50u8),
-        c_maj(40u8, 52u8), c_maj(38u8, 50u8), c_maj(33u8, 57u8), c_maj(43u8, 55u8),
-        c_maj(33u8, 57u8), c_min7(35u8, 59u8), c_maj(38u8, 50u8), c_maj(40u8, 52u8),
-        c_min7(37u8, 49u8), c_dom7(42u8, 54u8), c_maj7(33u8, 57u8), c_maj7(38u8, 50u8),
-        c_maj7(43u8, 55u8), c_maj(42u8, 50u8), c_min7(35u8, 59u8), c_maj(38u8, 50u8),
-        c_maj(40u8, 52u8), c_maj(40u8, 50u8), c_maj(40u8, 57u8), c_sus4(35u8, 59u8),
+    let chs: [tympanic.theory.Chord; 32] = [
+        tympanic.theory.maj(40, 52), tympanic.theory.maj(40, 52), tympanic.theory.maj(40, 50), tympanic.theory.maj(40, 57),
+        tympanic.theory.maj(40, 52), tympanic.theory.maj(38, 50), tympanic.theory.maj(37, 57), tympanic.theory.maj(40, 52),
+        tympanic.theory.maj(33, 57), tympanic.theory.min7(35, 59), tympanic.theory.min7(37, 49), tympanic.theory.maj(38, 50),
+        tympanic.theory.maj(40, 52), tympanic.theory.maj(38, 50), tympanic.theory.maj(33, 57), tympanic.theory.maj(43, 55),
+        tympanic.theory.maj(33, 57), tympanic.theory.min7(35, 59), tympanic.theory.maj(38, 50), tympanic.theory.maj(40, 52),
+        tympanic.theory.min7(37, 49), tympanic.theory.dom7(42, 54), tympanic.theory.maj7(33, 57), tympanic.theory.maj7(38, 50),
+        tympanic.theory.maj7(43, 55), tympanic.theory.maj(42, 50), tympanic.theory.min7(35, 59), tympanic.theory.maj(38, 50),
+        tympanic.theory.maj(40, 52), tympanic.theory.maj(40, 50), tympanic.theory.maj(40, 57), tympanic.theory.sus4(35, 59),
     ]
 
     for b in 0..32u64 {
@@ -782,128 +561,122 @@ priv fn build_03_skyward_clipper(pal: Pal) -> tympanic.reaper.RppProject {
         let r = ch.root
 
         // Buoyant airship snare-march & heroic aviation groove (syncopated 1, 2&, 3, 4&!)
-        n(mut t_kck, bt, 200u32, 36u8, 110u8)
-        n(mut t_kck, bt + 720u32, 180u32, 36u8, 92u8)
-        n(mut t_kck, bt + 960u32, 200u32, 36u8, 102u8)
-        n(mut t_snr, bt + 480u32, 150u32, 50u8, 100u8)
-        n(mut t_snr, bt + 1440u32, 150u32, 50u8, 108u8)
-        // Jaunty military/airship snare ghost skip on beat 4-and!
-        n(mut t_snr, bt + 1680u32, 120u32, 50u8, 78u8)
-        for s in 0..8u64 { n(mut t_shk, bt + s.to_u32()*EIGHTH, 85u32, 74u8, if (s&1u64)==0u64 { 90u8 } else { 62u8 }) }
-        n(mut t_tmp, bt, 280u32, ch.bass, 104u8)
-        n(mut t_tmp, bt + 1440u32, 240u32, ch.bass + ch.fifth, 94u8)
+        tympanic.arrange.kick_snare(mut t_kck, mut t_snr, bt, .March4)
+        t_shk.shaker_4_4(bt, 85, 90, 62)
+        t_tmp.note(bt, 280u32, ch.bass, 104u8)
+        t_tmp.note(bt + 1440u32, 240u32, ch.bass + ch.fifth, 94u8)
         if b == 3u64 || b == 19u64 || b == 27u64 || b == 31u64 {
             // Energetic airship snare roll lifting into next sky horizon!
-            for f in 0..8u64 { n(mut t_snr, bt + 960u32 + f.to_u32()*SIXTEENTH, 85u32, 50u8, (82u64 + f*5u64).to_u8()) }
+            t_snr.snare_roll(bt + 960, 8, 85, 82)
         }
 
         // Driving melodic Fretless Bass (bouncing octaves + fifths!)
-        n(mut t_bas, bt, 440u32, ch.bass, 96u8)
-        n(mut t_bas, bt + 480u32, 220u32, ch.bass + 12u8, 86u8)
-        n(mut t_bas, bt + 720u32, 220u32, ch.bass + ch.fifth, 88u8)
-        n(mut t_bas, bt + 960u32, 440u32, ch.bass + ch.fifth, 92u8)
-        n(mut t_bas, bt + 1440u32, 420u32, ch.bass + 12u8, 90u8)
+        t_bas.note(bt, 440u32, ch.bass, 96u8)
+        t_bas.note(bt + 480u32, 220u32, ch.bass + 12u8, 86u8)
+        t_bas.note(bt + 720u32, 220u32, ch.bass + ch.fifth, 88u8)
+        t_bas.note(bt + 960u32, 440u32, ch.bass + ch.fifth, 92u8)
+        t_bas.note(bt + 1440u32, 420u32, ch.bass + 12u8, 90u8)
 
         // Bright 12-String Acoustic + Mandolin sky-wind propulsion!
-        let vo = [r, r + ch.fifth, r + 12u8, r + 12u8 + ch.third]
-        chord(mut t_t12, bt, 360u32, vo, 82u8, 16u32)
-        chord(mut t_t12, bt + 720u32, 220u32, vo, 74u8, 12u32)
-        chord(mut t_t12, bt + 960u32, 360u32, vo, 80u8, 16u32)
-        chord(mut t_t12, bt + 1680u32, 200u32, vo, 74u8, 12u32)
+        let vo = ch.open_voicing()
+        t_t12.chord(bt, 360u32, vo, 82u8, 16u32)
+        t_t12.chord(bt + 720u32, 220u32, vo, 74u8, 12u32)
+        t_t12.chord(bt + 960u32, 360u32, vo, 80u8, 16u32)
+        t_t12.chord(bt + 1680u32, 200u32, vo, 74u8, 12u32)
 
         // Crisp Spiccato wind-engine on 8ths (syncopated 3+3+2 pulse!)
         let sp_t: [u32; 6] = [0u32, 240u32, 720u32, 960u32, 1200u32, 1680u32]
         let sp_p: [u8; 6]  = [r + 12u8, r + 12u8 + ch.third, r + 19u8, r + 12u8 + ch.third, r + 24u8, r + 19u8]
-        for k in 0..6u64 { n(mut t_spc, bt + sp_t[k], 140u32, sp_p[k], 86u8) }
+        for k in 0..6u64 { t_spc.note(bt + sp_t[k], 140u32, sp_p[k], 86u8) }
 
         // Mandolin sparkles & Piano chord strums in Sections II..IV
         if b >= 4u64 {
-            n(mut t_mnd, bt + 240u32, 160u32, r + 19u8, 72u8)
-            n(mut t_mnd, bt + 720u32, 160u32, r + 24u8, 76u8)
-            n(mut t_mnd, bt + 1200u32, 160u32, r + 19u8, 72u8)
-            n(mut t_mnd, bt + 1680u32, 160u32, r + 12u8 + ch.third, 74u8)
-            chord(mut t_pno, bt, 680u32, [r, r + ch.third, r + ch.fifth], 76u8, 8u32)
-            chord(mut t_pno, bt + 960u32, 680u32, [r + ch.third, r + ch.fifth, r + 12u8], 72u8, 8u32)
+            t_mnd.note(bt + 240u32, 160u32, r + 19u8, 72u8)
+            t_mnd.note(bt + 720u32, 160u32, r + 24u8, 76u8)
+            t_mnd.note(bt + 1200u32, 160u32, r + 19u8, 72u8)
+            t_mnd.note(bt + 1680u32, 160u32, r + 12u8 + ch.third, 74u8)
+            t_pno.chord(bt, 680u32, ch.triad(), 76u8, 8u32)
+            t_pno.chord(bt + 960u32, 680u32, [r + ch.third, r + ch.fifth, r + 12u8], 72u8, 8u32)
         }
         // Warm Horn swells + Wide Strings + Accordion + Sky Glass Pad!
-        chord(mut t_hrn, bt, bar - 120u32, [r, r + ch.fifth], 82u8, 0u32)
+        t_hrn.chord(bt, bar - 120u32, [r, r + ch.fifth], 82u8, 0u32)
         if b >= 12u64 {
-            chord(mut t_str, bt, bar + 40u32, [r + 12u8, r + 12u8 + ch.third, r + 19u8], 88u8, 8u32)
-            chord(mut t_acc, bt + 480u32, 360u32, [r, r + ch.third, r + ch.fifth], 68u8, 6u32)
-            chord(mut t_acc, bt + 1440u32, 360u32, [r, r + ch.third, r + ch.fifth], 70u8, 6u32)
+            t_str.chord(bt, bar + 40u32, [r + 12u8, r + 12u8 + ch.third, r + 19u8], 88u8, 8u32)
+            t_acc.chord(bt + 480u32, 360u32, ch.triad(), 68u8, 6u32)
+            t_acc.chord(bt + 1440u32, 360u32, ch.triad(), 70u8, 6u32)
         }
         if b >= 20u64 {
-            chord(mut t_pad, bt, bar + 60u32, [r + 12u8 + ch.third, r + 19u8, r + 24u8], 70u8, 14u32)
+            t_pad.chord(bt, bar + 60u32, [r + 12u8 + ch.third, r + 19u8, r + 24u8], 70u8, 14u32)
         }
     }
 
     // === SECTION I (Bars 0..3): Cast-Off Mixolydian Brass & Whistle Fanfare! ===
-    n(mut t_brs, 0u32, 720u32, 64u8, 112u8)                     // E4
-    n(mut t_brs, 720u32, 240u32, 71u8, 110u8)                   // B4
-    n(mut t_brs, 960u32, 960u32, 76u8, 118u8)                   // E5!
-    n(mut t_brs, 1u32*bar, 960u32, 76u8, 110u8)                 // E5 held -> rest beats 3-4!
-    n(mut t_brs, 2u32*bar, 720u32, 74u8, 116u8)                 // D5 (MIXOLYDIAN b7 FANFARE!)
-    n(mut t_brs, 2u32*bar + 720u32, 240u32, 78u8, 114u8)        // F#5
-    n(mut t_brs, 2u32*bar + 960u32, 960u32, 81u8, 120u8)        // A5!
-    n(mut t_brs, 3u32*bar, 1200u32, 76u8, 116u8)                // E5 (A/E) -> pickup B4 into Bar 4!
-    n(mut t_brs, 3u32*bar + 1680u32, 240u32, 71u8, 112u8)       // B4 anacrusis pickup!
+    t_brs.note(0u32, 720u32, 64u8, 112u8)                     // E4
+    t_brs.note(720u32, 240u32, 71u8, 110u8)                   // B4
+    t_brs.note(960u32, 960u32, 76u8, 118u8)                   // E5!
+    t_brs.note(1u32*bar, 960u32, 76u8, 110u8)                 // E5 held -> rest beats 3-4!
+    t_brs.note(2u32*bar, 720u32, 74u8, 116u8)                 // D5 (MIXOLYDIAN b7 FANFARE!)
+    t_brs.note(2u32*bar + 720u32, 240u32, 78u8, 114u8)        // F#5
+    t_brs.note(2u32*bar + 960u32, 960u32, 81u8, 120u8)        // A5!
+    t_brs.note(3u32*bar, 1200u32, 76u8, 116u8)                // E5 (A/E) -> pickup B4 into Bar 4!
+    t_brs.note(3u32*bar + 1680u32, 240u32, 71u8, 112u8)       // B4 anacrusis pickup!
 
     // === SECTION II (Bars 4..19): E Mixolydian Swagger Anthem (Brass Lead + Whistle Echo + Fiddle Lift!) ===
     // Phrase 1 (Bars 4..7: E | D | A/C# | E) — Leaping 5th + flat-7th D hook + breathing rests!
-    n(mut t_brs, 4u32*bar, 720u32, 76u8, 116u8)                 // E5
-    n(mut t_brs, 4u32*bar + 720u32, 240u32, 83u8, 120u8)        // B5 (sky leap!)
-    n(mut t_brs, 4u32*bar + 960u32, 480u32, 80u8, 114u8)        // G#5
-    n(mut t_brs, 4u32*bar + 1440u32, 480u32, 76u8, 110u8)       // E5
-    n(mut t_brs, 5u32*bar, 480u32, 78u8, 116u8)                 // F#5 (D bVII!)
-    n(mut t_brs, 5u32*bar + 480u32, 480u32, 74u8, 114u8)        // D5 (Mixolydian flat-7!!)
-    n(mut t_brs, 5u32*bar + 960u32, 720u32, 81u8, 118u8)        // A5 -> REST beat 4!
-    n(mut t_brs, 6u32*bar, 480u32, 81u8, 114u8)                 // A5 (A/C#)
-    n(mut t_brs, 6u32*bar + 480u32, 480u32, 80u8, 112u8)        // G#5
-    n(mut t_brs, 6u32*bar + 960u32, 480u32, 78u8, 112u8)        // F#5
-    n(mut t_brs, 6u32*bar + 1440u32, 480u32, 76u8, 110u8)       // E5
-    n(mut t_brs, 7u32*bar, 960u32, 80u8, 116u8)                 // G#5 (E) -> Brass rests beats 3-4!
-    // Tin Whistle dances an airy answer in Bar 7 beats 3-4!
-    n(mut t_whs, 7u32*bar + 960u32, 240u32, 83u8, 90u8)         // B5
-    n(mut t_whs, 7u32*bar + 1200u32, 240u32, 86u8, 94u8)        // D6 (Mixolydian high spark!)
-    n(mut t_whs, 7u32*bar + 1440u32, 480u32, 85u8, 92u8)        // C#6!
+    t_brs.note(4u32*bar, 720u32, 76u8, 116u8)                 // E5
+    t_brs.note(4u32*bar + 720u32, 240u32, 83u8, 120u8)        // B5 (sky leap!)
+    t_brs.note(4u32*bar + 960u32, 480u32, 80u8, 114u8)        // G#5
+    t_brs.note(4u32*bar + 1440u32, 480u32, 76u8, 110u8)       // E5
+    t_brs.note(5u32*bar, 480u32, 78u8, 116u8)                 // F#5 (D bVII!)
+    t_brs.note(5u32*bar + 480u32, 480u32, 74u8, 114u8)        // D5 (Mixolydian flat-7!!)
+    t_brs.note(5u32*bar + 960u32, 720u32, 81u8, 118u8)        // A5 -> REST beat 4!
+    t_brs.note(6u32*bar, 480u32, 81u8, 114u8)                 // A5 (A/C#)
+    t_brs.note(6u32*bar + 480u32, 480u32, 80u8, 112u8)        // G#5
+    t_brs.note(6u32*bar + 960u32, 480u32, 78u8, 112u8)        // F#5
+    t_brs.note(6u32*bar + 1440u32, 480u32, 76u8, 110u8)       // E5
+    // The whistle answers the brass on beats three and four, touching D6 (b7).
+    let e = tympanic.theory.scale(76, .Mixolydian)
+    let _ = tympanic.arrange.call_and_response(mut t_brs, mut t_whs, 7 * bar,
+        [.Note(960, e[2], 116)],
+        [.Note(240, e[4], 90), .Note(240, e[6], 94), .Note(480, e[5], 92)])
 
     // Phrase 2 (Bars 8..11: A | Bm7 | C#m7 | D) — Solo Fiddle takes the joyous Mixolydian melody!
-    n(mut t_fid, 8u32*bar, 720u32, 81u8, 114u8)                 // A5 (A)
-    n(mut t_fid, 8u32*bar + 720u32, 240u32, 85u8, 116u8)        // C#6
-    n(mut t_fid, 8u32*bar + 960u32, 960u32, 83u8, 114u8)        // B5
-    n(mut t_fid, 9u32*bar, 720u32, 86u8, 118u8)                 // D6 (Bm7 Mixolydian v!)
-    n(mut t_fid, 9u32*bar + 720u32, 240u32, 83u8, 112u8)        // B5
-    n(mut t_fid, 9u32*bar + 960u32, 960u32, 78u8, 112u8)        // F#5
-    n(mut t_fid, 10u32*bar, 720u32, 80u8, 114u8)                // G#5 (C#m7)
-    n(mut t_fid, 10u32*bar + 720u32, 240u32, 83u8, 116u8)       // B5
-    n(mut t_fid, 10u32*bar + 960u32, 960u32, 85u8, 118u8)       // C#6
-    n(mut t_fid, 11u32*bar, 1200u32, 86u8, 120u8)               // D6 (D bVII!) -> breath!
-    n(mut t_brs, 11u32*bar + 1680u32, 240u32, 71u8, 112u8)      // B4 pickup into Phrase 3!
+    t_fid.note(8u32*bar, 720u32, 81u8, 114u8)                 // A5 (A)
+    t_fid.note(8u32*bar + 720u32, 240u32, 85u8, 116u8)        // C#6
+    t_fid.note(8u32*bar + 960u32, 960u32, 83u8, 114u8)        // B5
+    t_fid.note(9u32*bar, 720u32, 86u8, 118u8)                 // D6 (Bm7 Mixolydian v!)
+    t_fid.note(9u32*bar + 720u32, 240u32, 83u8, 112u8)        // B5
+    t_fid.note(9u32*bar + 960u32, 960u32, 78u8, 112u8)        // F#5
+    t_fid.note(10u32*bar, 720u32, 80u8, 114u8)                // G#5 (C#m7)
+    t_fid.note(10u32*bar + 720u32, 240u32, 83u8, 116u8)       // B5
+    t_fid.note(10u32*bar + 960u32, 960u32, 85u8, 118u8)       // C#6
+    t_fid.note(11u32*bar, 1200u32, 86u8, 120u8)               // D6 (D bVII!) -> breath!
+    t_brs.note(11u32*bar + 1680u32, 240u32, 71u8, 112u8)      // B4 pickup into Phrase 3!
 
     // Phrase 3 (Bars 12..19: E | D | A | G (bIII sky burst!!) | A | Bm7 | D | E)
-    n(mut t_brs, 12u32*bar, 720u32, 76u8, 118u8)
-    n(mut t_brs, 12u32*bar + 720u32, 240u32, 83u8, 120u8)
-    n(mut t_brs, 12u32*bar + 960u32, 480u32, 80u8, 114u8)
-    n(mut t_brs, 12u32*bar + 1440u32, 480u32, 76u8, 112u8)
-    n(mut t_brs, 13u32*bar, 480u32, 78u8, 116u8)
-    n(mut t_brs, 13u32*bar + 480u32, 480u32, 74u8, 114u8)
-    n(mut t_brs, 13u32*bar + 960u32, 960u32, 81u8, 118u8)
-    n(mut t_brs, 14u32*bar, 960u32, 85u8, 118u8)                // C#6 (A)
-    n(mut t_brs, 14u32*bar + 960u32, 960u32, 81u8, 114u8)       // A5
+    t_brs.note(12u32*bar, 720u32, 76u8, 118u8)
+    t_brs.note(12u32*bar + 720u32, 240u32, 83u8, 120u8)
+    t_brs.note(12u32*bar + 960u32, 480u32, 80u8, 114u8)
+    t_brs.note(12u32*bar + 1440u32, 480u32, 76u8, 112u8)
+    t_brs.note(13u32*bar, 480u32, 78u8, 116u8)
+    t_brs.note(13u32*bar + 480u32, 480u32, 74u8, 114u8)
+    t_brs.note(13u32*bar + 960u32, 960u32, 81u8, 118u8)
+    t_brs.note(14u32*bar, 960u32, 85u8, 118u8)                // C#6 (A)
+    t_brs.note(14u32*bar + 960u32, 960u32, 81u8, 114u8)       // A5
     // Bar 15 (G Major — bIII adventure burst!): Fiddle + Brass soar on B5 -> D6 -> G5!
-    n(mut t_brs, 15u32*bar, 720u32, 79u8, 120u8)                // G5!
-    n(mut t_brs, 15u32*bar + 720u32, 240u32, 83u8, 120u8)       // B5
-    n(mut t_brs, 15u32*bar + 960u32, 960u32, 86u8, 122u8)       // D6!!
-    n(mut t_fid, 15u32*bar, 720u32, 83u8, 116u8)
-    n(mut t_fid, 15u32*bar + 720u32, 1200u32, 86u8, 120u8)
+    t_brs.note(15u32*bar, 720u32, 79u8, 120u8)                // G5!
+    t_brs.note(15u32*bar + 720u32, 240u32, 83u8, 120u8)       // B5
+    t_brs.note(15u32*bar + 960u32, 960u32, 86u8, 122u8)       // D6!!
+    t_fid.note(15u32*bar, 720u32, 83u8, 116u8)
+    t_fid.note(15u32*bar + 720u32, 1200u32, 86u8, 120u8)
     // Bars 16..19 (A | Bm7 | D | E): Triumphant landing!
-    n(mut t_fid, 16u32*bar, 960u32, 85u8, 118u8)                // C#6 (A)
-    n(mut t_fid, 16u32*bar + 960u32, 960u32, 81u8, 114u8)       // A5
-    n(mut t_fid, 17u32*bar, 960u32, 83u8, 116u8)                // B5 (Bm7)
-    n(mut t_fid, 17u32*bar + 960u32, 960u32, 78u8, 112u8)       // F#5
-    n(mut t_brs, 18u32*bar, 960u32, 81u8, 118u8)                // A5 (D)
-    n(mut t_brs, 18u32*bar + 960u32, 960u32, 78u8, 116u8)       // F#5
-    n(mut t_brs, 19u32*bar, 1200u32, 76u8, 120u8)               // E5 -> crisp 2-beat breath!
+    t_fid.note(16u32*bar, 960u32, 85u8, 118u8)                // C#6 (A)
+    t_fid.note(16u32*bar + 960u32, 960u32, 81u8, 114u8)       // A5
+    t_fid.note(17u32*bar, 960u32, 83u8, 116u8)                // B5 (Bm7)
+    t_fid.note(17u32*bar + 960u32, 960u32, 78u8, 112u8)       // F#5
+    t_brs.note(18u32*bar, 960u32, 81u8, 118u8)                // A5 (D)
+    t_brs.note(18u32*bar + 960u32, 960u32, 78u8, 116u8)       // F#5
+    t_brs.note(19u32*bar, 1200u32, 76u8, 120u8)               // E5 -> crisp 2-beat breath!
 
     // === SECTION III (Bars 20..27): Above the Cloudbank (C#m7 | F#7 | Amaj7 | Dmaj7 | Gmaj7 | D/F# | Bm7 | D) ===
     // Whistle + Solo Fiddle panoramic sky duet!
@@ -917,69 +690,69 @@ priv fn build_03_skyward_clipper(pal: Pal) -> tympanic.reaper.RppProject {
     // C#m7(G#5-B5) | F#7(A#5-F#5 bright Dorian IV7!) | Amaj7(G#5-E5) | Dmaj7(F#5) | Gmaj7(B5-F#5) | D/F#(A5-D5) | Bm7(F#5-B5) | D(A5)!
     let b3_p: [u8; 14]  = [80u8, 83u8, 82u8, 78u8, 80u8, 76u8, 78u8, 83u8, 78u8, 81u8, 74u8, 78u8, 83u8, 81u8]
     for k in 0..14u64 {
-        n(mut t_whs, b3_t[k], b3_d[k], b3_p[k], 96u8)
-        n(mut t_fid, b3_t[k], b3_d[k] + 30u32, b3_p[k], 102u8)
+        t_whs.note(b3_t[k], b3_d[k], b3_p[k], 96u8)
+        t_fid.note(b3_t[k], b3_d[k] + 30u32, b3_p[k], 102u8)
     }
 
     // === SECTION IV (Bars 28..31): Full-Sail E Mixolydian Finale Fanfare! ===
-    n(mut t_brs, 28u32*bar, 720u32, 76u8, 120u8)
-    n(mut t_brs, 28u32*bar + 720u32, 240u32, 83u8, 122u8)
-    n(mut t_brs, 28u32*bar + 960u32, 960u32, 80u8, 118u8)
-    n(mut t_brs, 29u32*bar, 720u32, 78u8, 120u8)                // F#5 (D/E!)
-    n(mut t_brs, 29u32*bar + 720u32, 240u32, 81u8, 122u8)       // A5
-    n(mut t_brs, 29u32*bar + 960u32, 960u32, 86u8, 124u8)       // D6 (Mixolydian sky crest!!)
-    n(mut t_brs, 30u32*bar, 960u32, 85u8, 122u8)                // C#6 (A/E!)
-    n(mut t_brs, 30u32*bar + 960u32, 960u32, 81u8, 118u8)       // A5
-    n(mut t_brs, 31u32*bar, 1440u32, 83u8, 124u8)               // B5 (Bsus4) -> soaring back to Bar 0!
+    t_brs.note(28u32*bar, 720u32, 76u8, 120u8)
+    t_brs.note(28u32*bar + 720u32, 240u32, 83u8, 122u8)
+    t_brs.note(28u32*bar + 960u32, 960u32, 80u8, 118u8)
+    t_brs.note(29u32*bar, 720u32, 78u8, 120u8)                // F#5 (D/E!)
+    t_brs.note(29u32*bar + 720u32, 240u32, 81u8, 122u8)       // A5
+    t_brs.note(29u32*bar + 960u32, 960u32, 86u8, 124u8)       // D6 (Mixolydian sky crest!!)
+    t_brs.note(30u32*bar, 960u32, 85u8, 122u8)                // C#6 (A/E!)
+    t_brs.note(30u32*bar + 960u32, 960u32, 81u8, 118u8)       // A5
+    t_brs.note(31u32*bar, 1440u32, 83u8, 124u8)               // B5 (Bsus4) -> soaring back to Bar 0!
     // Whistle & Fiddle crown the finale octave above!
-    n(mut t_fid, 28u32*bar, 1920u32, 83u8, 116u8)
-    n(mut t_fid, 29u32*bar, 1920u32, 86u8, 120u8)
-    n(mut t_fid, 30u32*bar, 1920u32, 85u8, 118u8)
-    n(mut t_fid, 31u32*bar, 1440u32, 83u8, 120u8)
-    n(mut t_whs, 29u32*bar, 1920u32, 86u8, 96u8)
-    n(mut t_whs, 30u32*bar, 1920u32, 85u8, 94u8)
-    n(mut t_whs, 31u32*bar, 1440u32, 83u8, 96u8)
+    t_fid.note(28u32*bar, 1920u32, 83u8, 116u8)
+    t_fid.note(29u32*bar, 1920u32, 86u8, 120u8)
+    t_fid.note(30u32*bar, 1920u32, 85u8, 118u8)
+    t_fid.note(31u32*bar, 1440u32, 83u8, 120u8)
+    t_whs.note(29u32*bar, 1920u32, 86u8, 96u8)
+    t_whs.note(30u32*bar, 1920u32, 85u8, 94u8)
+    t_whs.note(31u32*bar, 1440u32, 83u8, 96u8)
 
-    let cc_dyn = build_cc_curve(total_ticks, [96u8, 108u8, 112u8, 116u8, 118u8, 114u8, 120u8, 126u8])
+    let cc_dyn = tympanic.arrange.expression_curve(total_ticks, [96, 108, 112, 116, 118, 114, 120, 126])
     let cc_none: Vec<tympanic.midi.MidiCc> = []
     let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
-        mk_trk("01. PS1 Heroic Brass [Surge XT]", 0xBF8326u32, -0.10, 0.68, t_brs, cc_dyn,  pal.s_brass)
-        mk_trk("02. Sky Solo Fiddle [Surge XT]",  0x5CA0E6u32,  0.14, 0.56, t_fid, cc_dyn,  pal.s_fiddle)
-        mk_trk("03. Celtic Tin Whistle [Surge]",  0x49A374u32, -0.22, 0.36, t_whs, cc_dyn,  pal.s_whistle)
-        mk_trk("04. French Horn Swell [Dexed]",   0xC4943Eu32, -0.34, 0.32, t_hrn, cc_dyn,  pal.d_horn)
-        mk_trk("05. PS1 Wide Strings [Surge XT]", 0x3B73B8u32,  0.34, 0.36, t_str, cc_dyn,  pal.s_strings)
-        mk_trk("06. Wind Spiccato [Surge XT]",    0x4D8ACCu32, -0.44, 0.42, t_spc, cc_none, pal.s_spicc)
-        mk_trk("07. 12-String Air Guitar [Surge]",0xE8B93Cu32,  0.54, 0.27, t_t12, cc_none, pal.s_twelve)
-        mk_trk("08. Sky Mandolin [Dexed]",        0xF0A848u32, -0.52, 0.36, t_mnd, cc_none, pal.d_mandolin)
-        mk_trk("09. Deck Accordion [Surge XT]",   0xD6A246u32,  0.38, 0.28, t_acc, cc_dyn,  pal.s_accordion)
-        mk_trk("10. PS1 Grand Piano [Dexed]",     0x7644A8u32, -0.26, 0.32, t_pno, cc_none, pal.d_piano)
-        mk_trk("11. JV-1080 Sky Pad [Surge XT]",  0x9766C7u32,  0.00, 0.22, t_pad, cc_dyn,  pal.s_glasspad)
-        mk_trk("12. Melodic Fretless [Surge XT]", 0x2B4C7Eu32,  0.00, 0.40, t_bas, cc_none, pal.s_fretless)
-        mk_trk("13. Airship Kick [Surge XT]",     0xCC5858u32,  0.00, 0.48, t_kck, cc_none, pal.s_kick)
-        mk_trk("14. March Snare [Surge XT]",      0xB84646u32, -0.12, 0.50, t_snr, cc_none, pal.s_snare)
-        mk_trk("15. Wind Shaker [Surge XT]",      0x5CA88Cu32,  0.40, 0.50, t_shk, cc_none, pal.s_shaker)
-        mk_trk("16. Hull Timpani [Surge XT]",     0xA83A3Au32, -0.24, 0.42, t_tmp, cc_none, pal.s_timpani)
-        room_bus([0.22, 0.24, 0.26, 0.20, 0.14, 0.28, 0.42, 0.40, 0.30, 0.28, 0.08, 0.06, 0.22, 0.44, 0.36, 0.24], 0.50)
-        hall_bus([0.44, 0.44, 0.40, 0.38, 0.54, 0.26, 0.20, 0.20, 0.24, 0.30, 0.60, 0.04, 0.06, 0.14, 0.10, 0.34], 0.52, "2.1")
+        tympanic.ps1.track("01. PS1 Heroic Brass [Surge XT]", 0xBF8326u32, -0.10, 0.68, move t_brs, cc_dyn,  pal.s_brass)
+        tympanic.ps1.track("02. Sky Solo Fiddle [Surge XT]",  0x5CA0E6u32,  0.14, 0.56, move t_fid, cc_dyn,  pal.s_fiddle)
+        tympanic.ps1.track("03. Celtic Tin Whistle [Surge]",  0x49A374u32, -0.22, 0.36, move t_whs, cc_dyn,  pal.s_whistle)
+        tympanic.ps1.track("04. French Horn Swell [Dexed]",   0xC4943Eu32, -0.34, 0.32, move t_hrn, cc_dyn,  pal.d_horn)
+        tympanic.ps1.track("05. PS1 Wide Strings [Surge XT]", 0x3B73B8u32,  0.34, 0.36, move t_str, cc_dyn,  pal.s_strings)
+        tympanic.ps1.track("06. Wind Spiccato [Surge XT]",    0x4D8ACCu32, -0.44, 0.42, move t_spc, cc_none, pal.s_spicc)
+        tympanic.ps1.track("07. 12-String Air Guitar [Surge]",0xE8B93Cu32,  0.54, 0.27, move t_t12, cc_none, pal.s_twelve)
+        tympanic.ps1.track("08. Sky Mandolin [Dexed]",        0xF0A848u32, -0.52, 0.36, move t_mnd, cc_none, pal.d_mandolin)
+        tympanic.ps1.track("09. Deck Accordion [Surge XT]",   0xD6A246u32,  0.38, 0.28, move t_acc, cc_dyn,  pal.s_accordion)
+        tympanic.ps1.track("10. PS1 Grand Piano [Dexed]",     0x7644A8u32, -0.26, 0.32, move t_pno, cc_none, pal.d_piano)
+        tympanic.ps1.track("11. JV-1080 Sky Pad [Surge XT]",  0x9766C7u32,  0.00, 0.22, move t_pad, cc_dyn,  pal.s_glasspad)
+        tympanic.ps1.track("12. Melodic Fretless [Surge XT]", 0x2B4C7Eu32,  0.00, 0.40, move t_bas, cc_none, pal.s_fretless)
+        tympanic.ps1.track("13. Airship Kick [Surge XT]",     0xCC5858u32,  0.00, 0.48, move t_kck, cc_none, pal.s_kick)
+        tympanic.ps1.track("14. March Snare [Surge XT]",      0xB84646u32, -0.12, 0.50, move t_snr, cc_none, pal.s_snare)
+        tympanic.ps1.track("15. Wind Shaker [Surge XT]",      0x5CA88Cu32,  0.40, 0.50, move t_shk, cc_none, pal.s_shaker)
+        tympanic.ps1.track("16. Hull Timpani [Surge XT]",     0xA83A3Au32, -0.24, 0.42, move t_tmp, cc_none, pal.s_timpani)
+        tympanic.ps1.room_bus([0.22, 0.24, 0.26, 0.20, 0.14, 0.28, 0.42, 0.40, 0.30, 0.28, 0.08, 0.06, 0.22, 0.44, 0.36, 0.24], 0.50)
+        tympanic.ps1.hall_bus([0.44, 0.44, 0.40, 0.38, 0.54, 0.26, 0.20, 0.20, 0.24, 0.30, 0.60, 0.04, 0.06, 0.14, 0.10, 0.34], 0.52, "2.1")
     ]
 
     tympanic.reaper.RppProject {
         title: "Skyward Clipper — E Mixolydian PS1 Airship"
-        ppqn: PPQN, bpm, time_num: 4u8, time_den: 4u8, sample_rate: audio.SR, total_bars: 32u32
+        ppqn: tympanic.arrange.PPQN, bpm, time_num: 4u8, time_den: 4u8, sample_rate: audio.SR, total_bars: 32u32
         markers: [
             tympanic.reaper.RppMarker { id: 1u32, time_sec: 0.0*bar_sec,  name: "I. Cast Off (E -> D/E)",     color_rgb: 0xE8B93Cu32 }
             tympanic.reaper.RppMarker { id: 2u32, time_sec: 4.0*bar_sec,  name: "II. Open Sky (E Mixolydian)",color_rgb: 0x5CA0E6u32 }
             tympanic.reaper.RppMarker { id: 3u32, time_sec: 20.0*bar_sec, name: "III. Above the Cloudbank",   color_rgb: 0x49A374u32 }
             tympanic.reaper.RppMarker { id: 4u32, time_sec: 28.0*bar_sec, name: "IV. Full-Sail Finale",       color_rgb: 0xBF8326u32 }
         ]
-        tracks, master_fx: master_chain()
+        tracks, master_fx: tympanic.ps1.master_chain("0")
     }
 }
 
 /// Exports all 3 anti-cliché PS1 16-track pure-MIDI `.RPP` + `.mid` projects into `out_dir`!
 pub fn export_ps1_v2(out_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(out_dir)?
-    let pal = load_pal()
+    let pal = tympanic.ps1.load_palette()
     std.sys.Stdio.write_out("Exporting 3 Anti-Cliche PS1 16-track MIDI-only REAPER 7 projects (+ active -14 LUFS master_me)...\n")?
 
     export_v2(out_dir, "01_field_saltwind_moor_6_8_eb_lydian",   build_01_saltwind_moor(pal), 3u8, -3i8, false)?
@@ -990,7 +763,7 @@ pub fn export_ps1_v2(out_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.En
 
 test "all 3 anti-cliche PS1 projects emit valid odd/mixed-meter REAPER sessions with 16 MIDI tracks, dual reverbs, and active master_me" {
     provide { std.sys.Host } {
-        let pal = load_pal()
+        let pal = tympanic.ps1.load_palette()
         let s1 = build_01_saltwind_moor(pal)
         let s2 = build_02_iron_pendulum(pal)
         let s3 = build_03_skyward_clipper(pal)
@@ -1005,5 +778,35 @@ test "all 3 anti-cliche PS1 projects emit valid odd/mixed-meter REAPER sessions 
         assert r2.contains("trummerschlunk.master_me")
         assert r3.contains("trummerschlunk.master_me")
         assert !r1.contains(".wav") && !r2.contains(".wav") && !r3.contains(".wav")
+
+        // The whistle leaves the last three eighths of bar 1 for breath.
+        let last_call = s1.tracks[0].notes[4]
+        let answer = s1.tracks[1].notes[0]
+        assert answer.start_tick == 2 * 1440
+        assert answer.start_tick - (last_call.start_tick + last_call.dur_tick) == 720
+        let dynamics = s1.tracks[0].ccs
+        assert dynamics[dynamics.len() - 1].tick > 28 * 1440
+
+        // Iron Pendulum returns to 7/8 after sixteen 7/8 and eight 4/4 bars.
+        let return_tick: u32 = 16 * 1680 + 8 * 1920
+        assert s2.total_ticks_override == return_tick + 8 * 1680
+        assert s2.tempo_points.len() == 3
+        assert s2.tempo_points[1].time_num == 4 && s2.tempo_points[1].time_den == 4
+        assert s2.tempo_points[2].time_num == 7 && s2.tempo_points[2].time_den == 8
+        assert s2.tracks[0].notes.contains(tympanic.midi.MidiNote {
+            start_tick: return_tick, dur_tick: 240, note: 82, velocity: 120
+        })
+        assert s2.tracks[1].notes.contains(tympanic.midi.MidiNote {
+            start_tick: return_tick + 1680, dur_tick: 240, note: 83, velocity: 118
+        })
+        for song in [s1, s2, s3] {
+            assert song.ppqn == 480 && song.tracks.len() == 18
+            for i in 0..16 {
+                assert !song.tracks[i].notes.is_empty()
+            }
+            assert song.tracks[16].fx[0].clap_id == "michaelwillis.dragonfly.room"
+            assert song.tracks[17].fx[0].clap_id == "michaelwillis.dragonfly.hall"
+            assert !song.master_fx[0].bypassed
+        }
     }
 }

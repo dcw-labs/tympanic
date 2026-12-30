@@ -823,9 +823,18 @@ pub fn dragonfly_room_fx(decay: str, size: str) -> RppClapFx {
     }
 }
 
-/// Builds an active `master_me` CLAP mastering chain configured for broadcast/game LUFS loudness
-/// (e.g. `target_lufs="-14"`, `-1.0 dBTP` brickwall ceiling, subtle M/S width sheen, transparent bus glue).
+/// Input trim and sample ceiling are independent of the integrated loudness target.
+pub struct MasterMeLevels {
+    pub input_gain_db: str = "0"
+    pub ceiling_dbfs: str = "-1"
+}
+
 pub fn master_me_lufs_fx(target_lufs: str, side_gain_db: str) -> RppClapFx {
+    master_me_fx(target_lufs, side_gain_db, MasterMeLevels {})
+}
+
+/// The brickwall limits samples. Verify the true peak separately on the rendered master.
+pub fn master_me_fx(target_lufs: str, side_gain_db: str, levels: MasterMeLevels) -> RppClapFx {
     let b = std.bytes.Bytes.with_capacity(1400u64)
     push_dpf_kv(mut b, "__dpf_program__", "0")
     b.push_str("__dpf_state_begin__")
@@ -837,7 +846,7 @@ pub fn master_me_lufs_fx(target_lufs: str, side_gain_db: str) -> RppClapFx {
     b.push_byte(0u8)
     push_dpf_kv(mut b, "dpf_bypass", "0")
     push_dpf_kv(mut b, "target", target_lufs)
-    push_dpf_kv(mut b, "in_gain", "0")
+    push_dpf_kv(mut b, "in_gain", levels.input_gain_db)
     push_dpf_kv(mut b, "phase_l", "0")
     push_dpf_kv(mut b, "phase_r", "0")
     push_dpf_kv(mut b, "mono", "0")
@@ -894,7 +903,7 @@ pub fn master_me_lufs_fx(target_lufs: str, side_gain_db: str) -> RppClapFx {
     push_dpf_kv(mut b, "limiter_fffb", "50")
     push_dpf_kv(mut b, "limiter_makeup", "0")
     push_dpf_kv(mut b, "brickwall_bypass", "0")
-    push_dpf_kv(mut b, "brickwall_ceiling", "-1")
+    push_dpf_kv(mut b, "brickwall_ceiling", levels.ceiling_dbfs)
     push_dpf_kv(mut b, "brickwall_release", "75")
     b.push_str("__dpf_parameters_end__")
     b.push_byte(0u8)
