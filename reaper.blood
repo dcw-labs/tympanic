@@ -1,0 +1,994 @@
+namespace tympanic.reaper
+
+/// A REAPER timeline marker (`MARKER` line inside `<REAPER_PROJECT>`).
+pub struct RppMarker {
+    pub id: u32
+    pub time_sec: f64
+    pub name: str
+    pub color_rgb: u32
+}
+
+/// A tempo/time-signature change point (`PT` inside `<TEMPOENVEX>` for mixed-meter projects like `7/8 -> 4/4`).
+@derive(Copy)
+pub struct RppTempoPoint {
+    pub time_sec: f64
+    pub bpm: f64
+    pub time_num: u8
+    pub time_den: u8
+}
+
+/// A CLAP plugin slot inside `<FXCHAIN>` or `<MASTERFXLIST>`, with optional raw CLAP state bytes.
+pub struct RppClapFx {
+    pub display_name: str
+    pub clap_id: str
+    pub bypassed: bool = false
+    pub state_bytes: Vec<u8>
+}
+
+/// A post-fader audio receive (`AUXRECV`) from another track index (0-based).
+@derive(Copy)
+pub struct RppAuxRecv {
+    pub src_track_idx: u32
+    pub vol_lin: f64
+}
+
+/// A single track in a MIDI-only REAPER `.RPP` project (folder bus, MIDI track, or FX return bus).
+pub struct RppTrackSpec {
+    pub name: str
+    pub color_rgb: u32
+    pub pan: f64 = 0.0
+    pub vol_lin: f64 = 1.0
+    pub is_bus_open: bool = false
+    pub is_bus_close: bool = false
+    pub midi_channel: u8 = 0u8
+    pub notes: Vec<tympanic.midi.MidiNote>
+    pub ccs: Vec<tympanic.midi.MidiCc>
+    pub fx: Vec<RppClapFx>
+    pub aux_recvs: Vec<RppAuxRecv>
+}
+
+/// Complete MIDI-only REAPER `.RPP` project definition.
+pub struct RppProject {
+    pub title: str
+    pub ppqn: u16
+    pub bpm: f64
+    pub time_num: u8
+    pub time_den: u8
+    pub sample_rate: u32
+    pub total_bars: u32
+    pub total_ticks_override: u32 = 0u32
+    pub tempo_points: Vec<RppTempoPoint> = []
+    pub markers: Vec<RppMarker>
+    pub tracks: Vec<RppTrackSpec>
+    pub master_fx: Vec<RppClapFx>
+}
+
+@derive(Copy)
+priv struct RppMidiEvent {
+    tick: u32
+    order: u8
+    status: u8
+    d1: u8
+    d2: u8
+}
+
+priv fn cmp_rpp_event(a: RppMidiEvent, b: RppMidiEvent) -> Ordering {
+    if a.tick < b.tick { return .Less }
+    if a.tick > b.tick { return .Greater }
+    if a.order < b.order { return .Less }
+    if a.order > b.order { return .Greater }
+    if a.d1 < b.d1 { return .Less }
+    if a.d1 > b.d1 { return .Greater }
+    .Equal
+}
+
+priv fn push_hex_u8(mut out: std.bytes.Bytes, v: u8) {
+    let hex = "0123456789abcdef"
+    let hi = ((v >> 4u8) & 0x0Fu8).to_u64()
+    let lo = (v & 0x0Fu8).to_u64()
+    out.push_byte(hex.byte(hi))
+    out.push_byte(hex.byte(lo))
+}
+
+priv fn push_hex_u8_upper(mut out: std.bytes.Bytes, v: u8) {
+    let hex = "0123456789ABCDEF"
+    let hi = ((v >> 4u8) & 0x0Fu8).to_u64()
+    let lo = (v & 0x0Fu8).to_u64()
+    out.push_byte(hex.byte(hi))
+    out.push_byte(hex.byte(lo))
+}
+
+@overflow(wrap)
+priv fn splitmix64(x0: u64) -> u64 {
+    let z = x0 + 0x9E37_79B9_7F4A_7C15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Generates a deterministic, valid REAPER `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` GUID from a seed.
+priv fn push_guid(mut out: std.bytes.Bytes, seed: u64) {
+    let a = splitmix64(seed)
+    let b = splitmix64(a ^ 0x517C_C1B7_2722_0A95u64)
+    out.push_byte('{')
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte('-')
+        }
+        let byte_val: u8 = if i < 8u64 {
+            ((a >> ((7u64 - i) * 8u64)) & 0xFFu64).to_u8()
+        } else {
+            ((b >> ((15u64 - i) * 8u64)) & 0xFFu64).to_u8()
+        }
+        push_hex_u8_upper(mut out, byte_val)
+    }
+    out.push_byte('}')
+}
+
+/// Formats `v` as a clean fixed-decimal string (4 fractional digits, e.g. `-0.3400` or `96.0000`).
+priv fn push_f64_fixed4(mut out: std.bytes.Bytes, v: f64) {
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scaled = std.f64.round(mag * 10000.0).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    if neg && scaled > 0u64 {
+        out.push_byte('-')
+    }
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 1000u64 { out.push_byte('0') }
+    if frac < 100u64 { out.push_byte('0') }
+    if frac < 10u64 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+/// Escapes double quotes inside REAPER quoted strings so project parsing never breaks.
+priv fn push_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte('\'')
+        } else if b != 10u8 && b != 13u8 {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Converts `0xRRGGBB` to REAPER `PEAKCOL` (`0x01BBGGRR`, native COLORREF with custom-color bit).
+priv fn rgb_to_peakcol(rgb: u32) -> u64 {
+    if rgb == 0u32 { return 16576u64 }
+    let r = (rgb >> 16u32) & 0xFFu32
+    let g = (rgb >> 8u32) & 0xFFu32
+    let b = rgb & 0xFFu32
+    (0x0100_0000u32 | r | (g << 8u32) | (b << 16u32)).to_u64()
+}
+
+/// Converts `0xRRGGBB` to REAPER `MARKER` color (`0x01RRGGBB` paired with the `B` flag).
+priv fn rgb_to_marker_col(rgb: u32) -> u64 {
+    if rgb == 0u32 { return 0u64 }
+    (0x0100_0000u32 | (rgb & 0x00FF_FFFFu32)).to_u64()
+}
+
+/// Encodes `raw` bytes as REAPER-canonical RFC-4648 base64 lines (96 raw bytes = 128 chars per line).
+priv fn push_reaper_base64_lines(mut out: std.bytes.Bytes, indent: str, raw: [u8]) {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        out.push_str(indent)
+        let line_end = std.num.min(pos + 96u64, n)
+        let i = pos
+        while i < line_end {
+            let rem = line_end - i
+            let b0 = raw[i].to_u32()
+            let b1 = if rem >= 2u64 { raw[i + 1u64].to_u32() } else { 0u32 }
+            let b2 = if rem >= 3u64 { raw[i + 2u64].to_u32() } else { 0u32 }
+            let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+            out.push_byte(alpha.byte(((triple >> 18u32) & 63u32).to_u64()))
+            out.push_byte(alpha.byte(((triple >> 12u32) & 63u32).to_u64()))
+            if rem >= 2u64 {
+                out.push_byte(alpha.byte(((triple >> 6u32) & 63u32).to_u64()))
+            } else {
+                out.push_byte('=')
+            }
+            if rem >= 3u64 {
+                out.push_byte(alpha.byte((triple & 63u32).to_u64()))
+            } else {
+                out.push_byte('=')
+            }
+            i += 3u64
+        }
+        out.push_byte('\n')
+        pos = line_end
+    }
+}
+
+/// Encodes `raw` bytes using JUCE's `MemoryBlock::toBase64Encoding()` format (used by Dexed XML).
+priv fn push_juce_base64(mut out: std.bytes.Bytes, raw: [u8]) {
+    let alpha = ".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
+    let n = raw.len()
+    out.push_u64(n)
+    out.push_byte('.')
+    let num_bits = n * 8u64
+    let bit_pos: u64 = 0u64
+    while bit_pos < num_bits {
+        let byte_idx = bit_pos >> 3u64
+        let bit_off = (bit_pos & 7u64).to_u32()
+        let val = raw[byte_idx].to_u32() >> bit_off
+        if bit_off > 2u32 && byte_idx + 1u64 < n {
+            val = val | (raw[byte_idx + 1u64].to_u32() << (8u32 - bit_off))
+        }
+        out.push_byte(alpha.byte((val & 63u32).to_u64()))
+        bit_pos += 6u64
+    }
+}
+
+/// Unpacks a 128-byte packed DX7 SYSEX voice into Dexed's 161-byte unpacked VCED voice format.
+priv fn unpack_dx7_128_to_161(v128: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(161u64, 0u8)
+    for op in 0..6u64 {
+        let s = op * 17u64
+        let d = op * 21u64
+        for k in 0..11u64 {
+            out[d + k] = v128[s + k]
+        }
+        out[d + 11u64] = v128[s + 11u64] & 3u8
+        out[d + 12u64] = (v128[s + 11u64] >> 2u8) & 3u8
+        out[d + 13u64] = v128[s + 12u64] & 7u8
+        out[d + 14u64] = v128[s + 13u64] & 3u8
+        out[d + 15u64] = (v128[s + 13u64] >> 2u8) & 7u8
+        out[d + 16u64] = v128[s + 14u64] & 127u8
+        out[d + 17u64] = v128[s + 15u64] & 1u8
+        out[d + 18u64] = (v128[s + 15u64] >> 1u8) & 31u8
+        out[d + 19u64] = v128[s + 16u64] & 127u8
+        out[d + 20u64] = (v128[s + 12u64] >> 3u8) & 15u8
+    }
+    for k in 0..8u64 {
+        out[126u64 + k] = v128[102u64 + k]
+    }
+    out[134u64] = v128[110u64] & 31u8
+    out[135u64] = v128[111u64] & 7u8
+    out[136u64] = (v128[111u64] >> 3u8) & 1u8
+    for k in 0..4u64 {
+        out[137u64 + k] = v128[112u64 + k]
+    }
+    out[141u64] = v128[116u64] & 1u8
+    out[142u64] = (v128[116u64] >> 1u8) & 7u8
+    out[143u64] = (v128[116u64] >> 4u8) & 7u8
+    out[144u64] = v128[117u64] & 63u8
+    for k in 0..10u64 {
+        out[145u64 + k] = v128[118u64 + k]
+    }
+    out
+}
+
+/// Extracts Surge XT's native CLAP `sub3` state chunk directly from a Surge XT `.fxp` preset file.
+pub fn surge_xt_preset_fx(fxp_path: str) -> RppClapFx needs { std.sys.Fs } {
+    let state: Vec<u8> = []
+    let raw_opt = try { std.sys.Fs.read(fxp_path)? } catch { std.sys.IoError { .. } => [] }
+    if raw_opt.len() >= 68u64 {
+        let sub3_off: Option<u64> = .None
+        let limit = std.num.min(raw_opt.len() - 4u64, 256u64)
+        for i in 0..limit {
+            if raw_opt[i] == 115u8 && raw_opt[i + 1u64] == 117u8 && raw_opt[i + 2u64] == 98u8 && raw_opt[i + 3u64] == 51u8 {
+                sub3_off = .Some(i)
+                break
+            }
+        }
+        if sub3_off is .Some(off) {
+            state = raw_opt.slice(off, raw_opt.len())
+        }
+    }
+    RppClapFx {
+        display_name: "CLAPi: Surge XT (Surge Synth Team)"
+        clap_id: "org.surge-synth-team.surge-xt"
+        bypassed: false
+        state_bytes: state
+    }
+}
+
+/// Builds a native Dexed CLAP preset state chunk (`VC2!` + JUCE XML) from a 4,104-byte DX7 `.syx`
+/// cartridge file and voice index (`0..31`).
+pub fn dexed_preset_fx(syx_path: str, program_idx: u8) -> RppClapFx needs { std.sys.Fs } {
+    let state: Vec<u8> = []
+    let raw_opt = try { std.sys.Fs.read(syx_path)? } catch { std.sys.IoError { .. } => [] }
+    if raw_opt.len() >= 4104u64 && raw_opt[0] == 0xF0u8 {
+        let prog = if program_idx > 31u8 { 0u8 } else { program_idx }
+        let syx_4104 = raw_opt.slice(0u64, 4104u64)
+        let v_start = 6u64 + prog.to_u64() * 128u64
+        let v128 = raw_opt.slice(v_start, v_start + 128u64)
+        let prg161 = unpack_dx7_128_to_161(v128.view_of())
+
+        let xml = std.bytes.Bytes.with_capacity(6200u64)
+        xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?> <dexedState cutoff=\"1.0\" reso=\"0.0\" gain=\"1.0\" currentProgram=\"")
+        xml.push_u64(prog.to_u64())
+        xml.push_str("\" engineType=\"1\" masterTune=\"0\" opSwitch=\"111111\" transpose12AsScale=\"1\" mpeEnabled=\"1\" mpePitchBendRange=\"24\" monoMode=\"0\" portamento=\"0\" glissando=\"0\" wheelMod=\"0 0 0 0\" footMod=\"0 0 0 0\" breathMod=\"0 0 0 0\" aftertouchMod=\"0 0 0 0\"><dexedBlob base64:sysex=\"")
+        push_juce_base64(mut xml, syx_4104.view_of())
+        xml.push_str("\" base64:program=\"")
+        push_juce_base64(mut xml, prg161.view_of())
+        xml.push_str("\"/><midiCC/></dexedState>")
+
+        let blob = std.bytes.Bytes.with_capacity(xml.len() + 9u64)
+        blob.push_str("VC2!")
+        blob.push_u32_le(xml.len().to_u32())
+        blob.push_bytes(xml.view_of())
+        blob.push_byte(0u8)
+        state = std.bytes.Bytes.into_vec(move blob)
+    }
+    RppClapFx {
+        display_name: "CLAPi: Dexed (Digital Suburban)"
+        clap_id: "com.digital-suburban.dexed"
+        bypassed: false
+        state_bytes: state
+    }
+}
+
+priv fn push_clap_fx(mut out: std.bytes.Bytes, indent: str, fx: RppClapFx, guid_seed: u64) {
+    out.push_str(indent)
+    out.push_str(if fx.bypassed { "BYPASS 1 0 0\n" } else { "BYPASS 0 0 0\n" })
+    out.push_str(indent)
+    out.push_str("<CLAP ")
+    push_quoted(mut out, fx.display_name)
+    out.push_byte(' ')
+    out.push_str(fx.clap_id)
+    out.push_str(" \"\"\n")
+    if !fx.state_bytes.is_empty() {
+        out.push_str(indent)
+        out.push_str("  CFG 0 0 0 \"\"\n")
+        out.push_str(indent)
+        out.push_str("  <STATE\n")
+        push_reaper_base64_lines(mut out, "$indent    ", fx.state_bytes.view_of())
+        out.push_str(indent)
+        out.push_str("  >\n")
+    }
+    out.push_str(indent)
+    out.push_str(">\n")
+    out.push_str(indent)
+    out.push_str("FLOATPOS 0 0 0 0\n")
+    out.push_str(indent)
+    out.push_str("FXID ")
+    push_guid(mut out, guid_seed)
+    out.push_byte('\n')
+    out.push_str(indent)
+    out.push_str("WAK 0 0\n")
+}
+
+/// Encodes a `RppProject` into REAPER 7 `.RPP` plain-text format (MIDI-only, inline `<SOURCE MIDI>`).
+pub fn encode_rpp(proj: RppProject) -> str {
+    let out = std.bytes.Bytes.with_capacity(262144u64)
+    let ppqn = if proj.ppqn == 0u16 { 480u16 } else { proj.ppqn }
+    let bpm = if proj.bpm <= 1.0 { 120.0 } else { proj.bpm }
+    let t_num = if proj.time_num == 0u8 { 4u8 } else { proj.time_num }
+    let t_den = if proj.time_den == 0u8 { 4u8 } else { proj.time_den }
+    let sr = if proj.sample_rate == 0u32 { 48000u32 } else { proj.sample_rate }
+
+    let ticks_per_bar = (ppqn.to_u64() * 4u64 * t_num.to_u64()) / t_den.to_u64()
+    // Add 1 buffer bar at the end so legato note-offs never get truncated at the final barline.
+    let item_ticks: u32 = if proj.total_ticks_override > 0u32 {
+        proj.total_ticks_override + ticks_per_bar.to_u32()
+    } else {
+        ((proj.total_bars.to_u64() + 1u64) * ticks_per_bar).to_u32()
+    }
+    let item_len_sec = (item_ticks.to_f64() / ppqn.to_f64()) * (60.0 / bpm)
+
+    out.push_str("<REAPER_PROJECT 0.1 \"7.86/linux64\" 1767014400\n")
+    out.push_str("  RIPPLE 0\n")
+    out.push_str("  GROUPOVERRIDE 0 0 0\n")
+    out.push_str("  AUTOXFADE 129\n")
+    out.push_str("  ENVATTACH 3\n")
+    out.push_str("  POOLEDENVATTACH 0\n")
+    out.push_str("  MIXERUIFLAGS 11 48\n")
+    out.push_str("  PEAKGAIN 1\n")
+    out.push_str("  FEEDBACK 0\n")
+    out.push_str("  PANLAW 1\n")
+    out.push_str("  PROJOFFS 0 0 0\n")
+    out.push_str("  MAXPROJLEN 0 600\n")
+    out.push_str("  GRID 3199 8 1 8 1 0 0 0\n")
+    out.push_str("  TIMEMODE 1 5 -1 30 0 0 -1\n")
+    out.push_str("  VIDEO_CONFIG 0 0 256\n")
+    out.push_str("  PANMODE 3\n")
+    out.push_str("  CURSOR 0\n")
+    out.push_str("  ZOOM 14 0 0\n")
+    out.push_str("  VZOOMEX 6 0\n")
+    out.push_str("  USE_REC_CFG 0\n")
+    out.push_str("  RECMODE 1\n")
+    out.push_str("  SMPTESYNC 0 30 100 40 1000 300 0 0 1 0 0\n")
+    out.push_str("  LOOP 0\n")
+    out.push_str("  LOOPGRAN 0 4\n")
+    out.push_str("  RECORD_PATH \"\" \"\"\n")
+    out.push_str("  SAMPLERATE ")
+    out.push_u64(sr.to_u64())
+    out.push_str(" 1 0\n")
+    out.push_str("  LOCK 0\n")
+    out.push_str("  TEMPO ")
+    push_f64_fixed4(mut out, bpm)
+    out.push_byte(' ')
+    out.push_u64(t_num.to_u64())
+    out.push_byte(' ')
+    out.push_u64(t_den.to_u64())
+    out.push_byte('\n')
+    out.push_str("  PLAYRATE 1 0 0.25 4\n")
+    out.push_str("  SELECTION 0 0\n")
+    out.push_str("  MASTER_NCH 2 2\n")
+    out.push_str("  MASTER_VOLUME 1 0 -1 -1 1\n")
+    out.push_str("  MASTER_PANMODE 3\n")
+    out.push_str("  MASTER_FX 1\n")
+    out.push_str("  <NOTES 0 2\n")
+    out.push_str("    |Generated by Tympanic (MIDI-only REAPER session with pre-assigned Surge XT & Dexed CLAP presets)\n")
+    out.push_str("    |Project: ")
+    out.push_str(proj.title)
+    out.push_str("\n  >\n")
+
+    if !proj.master_fx.is_empty() {
+        out.push_str("  <MASTERFXLIST\n")
+        out.push_str("    WNDRECT 0 0 0 0\n")
+        out.push_str("    SHOW 0\n")
+        out.push_str("    LASTSEL 0\n")
+        out.push_str("    DOCKED 0\n")
+        for mi in 0..proj.master_fx.len() {
+            push_clap_fx(mut out, "    ", proj.master_fx[mi], 0xAA00_0001u64 + mi * 17u64)
+        }
+        out.push_str("  >\n")
+    }
+
+    // Optional mixed-meter / tempo map (<TEMPOENVEX>)
+    if !proj.tempo_points.is_empty() {
+        out.push_str("  <TEMPOENVEX\n")
+        out.push_str("    EGUID ")
+        push_guid(mut out, 0xAB12_0001u64)
+        out.push_str("\n    ACT 1 -1\n")
+        out.push_str("    VIS 1 0 1\n")
+        out.push_str("    LANEHEIGHT 0 0\n")
+        out.push_str("    ARM 0\n")
+        out.push_str("    DEFSHAPE 1 -1 -1\n")
+        for ti in 0..proj.tempo_points.len() {
+            let tp = proj.tempo_points[ti]
+            let packed_ts = (tp.time_den.to_u64() << 16u64) | tp.time_num.to_u64()
+            out.push_str("    PT ")
+            push_f64_fixed4(mut out, tp.time_sec)
+            out.push_byte(' ')
+            push_f64_fixed4(mut out, tp.bpm)
+            out.push_str(" 1 ")
+            out.push_u64(packed_ts)
+            out.push_str(" 0 1\n")
+        }
+        out.push_str("  >\n")
+    }
+
+    // Timeline section markers
+    for mi in 0..proj.markers.len() {
+        let m = proj.markers[mi]
+        out.push_str("  MARKER ")
+        out.push_u64(m.id.to_u64())
+        out.push_byte(' ')
+        push_f64_fixed4(mut out, m.time_sec)
+        out.push_byte(' ')
+        push_quoted(mut out, m.name)
+        out.push_str(" 0 ")
+        out.push_u64(rgb_to_marker_col(m.color_rgb))
+        out.push_str(" 1 B ")
+        push_guid(mut out, 0xBB00_0001u64 + mi * 31u64)
+        out.push_str(" 0\n")
+    }
+
+    // Tracks (folder buses + MIDI instrument tracks + FX send buses)
+    for ti in 0..proj.tracks.len() {
+        let trk = proj.tracks[ti]
+        let trk_seed = 0xCC00_0001u64 + ti * 1009u64
+        out.push_str("  <TRACK ")
+        push_guid(mut out, trk_seed)
+        out.push_byte('\n')
+
+        out.push_str("    NAME ")
+        push_quoted(mut out, trk.name)
+        out.push_byte('\n')
+
+        out.push_str("    PEAKCOL ")
+        out.push_u64(rgb_to_peakcol(trk.color_rgb))
+        out.push_byte('\n')
+
+        out.push_str("    BEAT -1\n")
+        out.push_str("    AUTOMODE 0\n")
+        out.push_str("    VOLPAN ")
+        push_f64_fixed4(mut out, trk.vol_lin)
+        out.push_byte(' ')
+        push_f64_fixed4(mut out, trk.pan)
+        out.push_str(" -1 -1 1\n")
+        out.push_str("    MUTESOLO 0 0 0\n")
+        out.push_str("    IPHASE 0\n")
+        out.push_str("    PLAYOFFS 0 1\n")
+
+        if trk.is_bus_open {
+            out.push_str("    ISBUS 1 1\n")
+        } else if trk.is_bus_close {
+            out.push_str("    ISBUS 2 -1\n")
+        } else {
+            out.push_str("    ISBUS 0 0\n")
+        }
+        out.push_str("    BUSCOMP 0 0 0 0 0\n")
+        out.push_str("    SHOWINMIX 1 0.6667 0.5 1 0.5 0 0 0\n")
+        out.push_str("    SEL 0\n")
+        out.push_str("    REC 0 0 1 0 0 0 0 0\n")
+        out.push_str("    VU 2\n")
+        out.push_str("    TRACKHEIGHT 0 0 0 0 0 0 0\n")
+        out.push_str("    INQ 0 0 0 0.5 100 0 0 100\n")
+        out.push_str("    NCHAN 2\n")
+        out.push_str("    FX 1\n")
+        out.push_str("    TRACKID ")
+        push_guid(mut out, trk_seed)
+        out.push_byte('\n')
+        out.push_str("    PERF 0\n")
+        out.push_str("    MIDIOUT -1\n")
+        out.push_str("    MAINSEND 1 0\n")
+
+        // Post-fader audio receives (e.g., Hall Reverb bus receiving from section folders or tracks)
+        for ri in 0..trk.aux_recvs.len() {
+            let rv = trk.aux_recvs[ri]
+            out.push_str("    AUXRECV ")
+            out.push_u64(rv.src_track_idx.to_u64())
+            out.push_str(" 0 ")
+            push_f64_fixed4(mut out, rv.vol_lin)
+            out.push_str(" 0 0 0 0 0 0 -1:U 0 -1 ''\n")
+        }
+
+        if !trk.fx.is_empty() {
+            out.push_str("    <FXCHAIN\n")
+            out.push_str("      WNDRECT 0 0 0 0\n")
+            out.push_str("      SHOW 0\n")
+            out.push_str("      LASTSEL 0\n")
+            out.push_str("      DOCKED 0\n")
+            for fi in 0..trk.fx.len() {
+                push_clap_fx(mut out, "      ", trk.fx[fi], trk_seed + 500u64 + fi * 13u64)
+            }
+            out.push_str("    >\n")
+        }
+
+        // Inline MIDI item (only on tracks that contain notes or CC automation)
+        if !trk.notes.is_empty() || !trk.ccs.is_empty() {
+            let evs: Vec<RppMidiEvent> = Vec.with_capacity(trk.notes.len() * 2 + trk.ccs.len())
+            let ch = trk.midi_channel & 0x0Fu8
+
+            for ci in 0..trk.ccs.len() {
+                let c = trk.ccs[ci]
+                let tick = std.num.min(c.tick, item_ticks)
+                evs.push(RppMidiEvent {
+                    tick
+                    order: 1u8
+                    status: 0xB0u8 | ch
+                    d1: c.cc & 0x7Fu8
+                    d2: c.value & 0x7Fu8
+                })
+            }
+
+            for ni in 0..trk.notes.len() {
+                let n = trk.notes[ni]
+                let on_t = std.num.min(n.start_tick, item_ticks)
+                let raw_off = n.start_tick + (if n.dur_tick == 0u32 { 1u32 } else { n.dur_tick })
+                let off_t = std.num.min(raw_off, item_ticks)
+                let vel = if n.velocity == 0u8 { 1u8 } else if n.velocity > 127u8 { 127u8 } else { n.velocity }
+                let pitch = n.note & 0x7Fu8
+                evs.push(RppMidiEvent {
+                    tick: on_t
+                    order: 2u8
+                    status: 0x90u8 | ch
+                    d1: pitch
+                    d2: vel
+                })
+                evs.push(RppMidiEvent {
+                    tick: off_t
+                    order: 0u8
+                    status: 0x80u8 | ch
+                    d1: pitch
+                    d2: 0u8
+                })
+            }
+
+            evs.sort_by { a, b => cmp_rpp_event(a, b) }
+
+            out.push_str("    <ITEM\n")
+            out.push_str("      POSITION 0\n")
+            out.push_str("      SNAPOFFS 0\n")
+            out.push_str("      LENGTH ")
+            push_f64_fixed4(mut out, item_len_sec)
+            out.push_byte('\n')
+            out.push_str("      LOOP 0\n")
+            out.push_str("      ALLTAKES 0\n")
+            out.push_str("      FADEIN 1 0 0 1 0 0 0\n")
+            out.push_str("      FADEOUT 1 0 0 1 0 0 0\n")
+            out.push_str("      MUTE 0 0\n")
+            out.push_str("      SEL 0\n")
+            out.push_str("      IGUID ")
+            push_guid(mut out, trk_seed + 111u64)
+            out.push_byte('\n')
+            out.push_str("      IID ")
+            out.push_u64(ti + 1u64)
+            out.push_byte('\n')
+            out.push_str("      NAME ")
+            push_quoted(mut out, trk.name)
+            out.push_byte('\n')
+            out.push_str("      VOLPAN 1 0 1 -1\n")
+            out.push_str("      SOFFS 0\n")
+            out.push_str("      PLAYRATE 1 1 0 -1 0 0.0025\n")
+            out.push_str("      CHANMODE 0\n")
+            out.push_str("      GUID ")
+            push_guid(mut out, trk_seed + 222u64)
+            out.push_byte('\n')
+            out.push_str("      <SOURCE MIDI\n")
+            out.push_str("        HASDATA 1 ")
+            out.push_u64(ppqn.to_u64())
+            out.push_str(" QN\n")
+            out.push_str("        CCINTERP 32\n")
+
+            let prev_tick: u32 = 0u32
+            for ei in 0..evs.len() {
+                let ev = evs[ei]
+                let delta = if ev.tick >= prev_tick { ev.tick - prev_tick } else { 0u32 }
+                prev_tick = ev.tick
+                out.push_str("        E ")
+                out.push_u64(delta.to_u64())
+                out.push_byte(' ')
+                push_hex_u8(mut out, ev.status)
+                out.push_byte(' ')
+                push_hex_u8(mut out, ev.d1)
+                out.push_byte(' ')
+                push_hex_u8(mut out, ev.d2)
+                out.push_byte('\n')
+            }
+
+            // Standard REAPER end-of-item All-Notes-Off sentinel (sets exact MIDI pool length)
+            let tail_delta = if item_ticks >= prev_tick { item_ticks - prev_tick } else { 0u32 }
+            out.push_str("        E ")
+            out.push_u64(tail_delta.to_u64())
+            out.push_byte(' ')
+            push_hex_u8(mut out, 0xB0u8 | ch)
+            out.push_str(" 7b 00\n")
+
+            out.push_str("        GUID ")
+            push_guid(mut out, trk_seed + 333u64)
+            out.push_byte('\n')
+            out.push_str("        IGNTEMPO 0 ")
+            push_f64_fixed4(mut out, bpm)
+            out.push_byte(' ')
+            out.push_u64(t_num.to_u64())
+            out.push_byte(' ')
+            out.push_u64(t_den.to_u64())
+            out.push_byte('\n')
+            out.push_str("        SRCCOLOR 0\n")
+            if !trk.ccs.is_empty() {
+                out.push_str("        VELLANE -1 60 0\n")
+                out.push_str("        VELLANE 11 52 0\n")
+                out.push_str("        VELLANE 1 44 0\n")
+            } else {
+                out.push_str("        VELLANE -1 72 0\n")
+            }
+            out.push_str("        CFGEDITVIEW 0 0.05 64 14 0 0 0 0\n")
+            out.push_str("        CFGEDIT 1 1 0 1 0 0 1 1 1 1 1 0.25 0 0 1200 800 0 0 0 0 0 0 0 0 0 0.5 0 0 1 64\n")
+            out.push_str("      >\n")
+            out.push_str("    >\n")
+        }
+
+        out.push_str("  >\n")
+    }
+
+    out.push_str(">\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Writes a MIDI-only REAPER `.RPP` project directly to disk.
+pub fn write_rpp(path: str, proj: RppProject) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = encode_rpp(proj)
+    std.sys.write_text(path, text)?
+}
+
+/// Converts any decoded `MidiFile` into a clean, color-coded MIDI-only REAPER `.RPP` project.
+pub fn midi_file_to_rpp(file: tympanic.midi.MidiFile) -> RppProject {
+    let den: u8 = (1u32 << file.time_den_pow2.to_u32()).to_u8()
+    let ticks_per_bar = (file.ppqn.to_u64() * 4u64 * file.time_num.to_u64()) / (if den == 0u8 { 4u8 } else { den }).to_u64()
+    let max_tick: u32 = 0u32
+    for ti in 0..file.tracks.len() {
+        let tr = file.tracks[ti]
+        for ni in 0..tr.notes.len() {
+            let end_t = tr.notes[ni].start_tick + tr.notes[ni].dur_tick
+            if end_t > max_tick { max_tick = end_t }
+        }
+    }
+    let bars: u32 = if ticks_per_bar == 0u64 {
+        16u32
+    } else {
+        let b = ((max_tick.to_u64() + ticks_per_bar - 1u64) / ticks_per_bar).to_u32()
+        if b == 0u32 { 4u32 } else { b }
+    }
+
+    let palette: [u32; 6] = [0x3B73B8u32, 0xC99634u32, 0x3D9468u32, 0x8C57B8u32, 0xC44B4Bu32, 0x3E98A8u32]
+    let tracks: Vec<RppTrackSpec> = Vec.with_capacity(file.tracks.len())
+    for ti in 0..file.tracks.len() {
+        let tr = file.tracks[ti]
+        let name = if tr.name.is_empty() { "Track ${ti + 1}" } else { tr.name.clone() }
+        tracks.push(RppTrackSpec {
+            name
+            color_rgb: palette[ti % 6u64]
+            midi_channel: tr.channel
+            notes: tr.notes.clone()
+            ccs: []
+            fx: []
+            aux_recvs: []
+        })
+    }
+
+    RppProject {
+        title: file.title.clone()
+        ppqn: file.ppqn
+        bpm: file.bpm
+        time_num: file.time_num
+        time_den: den
+        sample_rate: 48000u32
+        total_bars: bars
+        markers: [RppMarker { id: 1u32, time_sec: 0.0, name: "Start", color_rgb: 0x4EA8DEu32 }]
+        tracks
+        master_fx: []
+    }
+}
+
+priv fn push_dpf_kv(mut b: std.bytes.Bytes, key: str, val: str) {
+    b.push_str(key)
+    b.push_byte(0u8)
+    b.push_str(val)
+    b.push_byte(0u8)
+}
+
+/// Builds a 100%-wet (`dry_level=0`) Dragonfly Hall Reverb CLAP FX ready for a REAPER send bus.
+pub fn dragonfly_hall_fx(decay: str, size: str) -> RppClapFx {
+    let b = std.bytes.Bytes.with_capacity(384u64)
+    b.push_str("__dpf_state_begin__")
+    b.push_byte(0u8)
+    push_dpf_kv(mut b, "preset", "Concert Hall")
+    b.push_str("__dpf_state_end__")
+    b.push_byte(0u8)
+    b.push_str("__dpf_parameters_begin__")
+    b.push_byte(0u8)
+    push_dpf_kv(mut b, "dry_level", "0")
+    push_dpf_kv(mut b, "early_level", "16")
+    push_dpf_kv(mut b, "late_level", "56")
+    push_dpf_kv(mut b, "size", size)
+    push_dpf_kv(mut b, "width", "100")
+    push_dpf_kv(mut b, "delay", "12")
+    push_dpf_kv(mut b, "diffuse", "90")
+    push_dpf_kv(mut b, "low_cut", "120")
+    push_dpf_kv(mut b, "low_xo", "500")
+    push_dpf_kv(mut b, "low_mult", "1.1")
+    push_dpf_kv(mut b, "high_cut", "6800")
+    push_dpf_kv(mut b, "high_xo", "4800")
+    push_dpf_kv(mut b, "high_mult", "0.5")
+    push_dpf_kv(mut b, "spin", "2.4")
+    push_dpf_kv(mut b, "wander", "18")
+    push_dpf_kv(mut b, "decay", decay)
+    push_dpf_kv(mut b, "early_send", "20")
+    push_dpf_kv(mut b, "modulation", "14")
+    b.push_str("__dpf_parameters_end__")
+    b.push_byte(0u8)
+    b.push_byte(0xFEu8)
+    b.push_byte(0u8)
+    RppClapFx {
+        display_name: "CLAP: Dragonfly Hall Reverb (Michael Willis and Rob vd Berg)"
+        clap_id: "michaelwillis.dragonfly.hall"
+        bypassed: false
+        state_bytes: std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+/// Builds a 100%-wet (`dry_level=0`) Dragonfly Room Reverb CLAP FX for intimate acoustic/percussion space.
+pub fn dragonfly_room_fx(decay: str, size: str) -> RppClapFx {
+    let b = std.bytes.Bytes.with_capacity(384u64)
+    b.push_str("__dpf_state_begin__")
+    b.push_byte(0u8)
+    push_dpf_kv(mut b, "preset", "Medium Clear Room")
+    b.push_str("__dpf_state_end__")
+    b.push_byte(0u8)
+    b.push_str("__dpf_parameters_begin__")
+    b.push_byte(0u8)
+    push_dpf_kv(mut b, "dry_level", "0")
+    push_dpf_kv(mut b, "early_level", "34")
+    push_dpf_kv(mut b, "early_send", "24")
+    push_dpf_kv(mut b, "late_level", "42")
+    push_dpf_kv(mut b, "size", size)
+    push_dpf_kv(mut b, "width", "100")
+    push_dpf_kv(mut b, "predelay", "8")
+    push_dpf_kv(mut b, "decay", decay)
+    push_dpf_kv(mut b, "diffuse", "75")
+    push_dpf_kv(mut b, "spin", "0.8")
+    push_dpf_kv(mut b, "wander", "32")
+    push_dpf_kv(mut b, "in_high_cut", "12000")
+    push_dpf_kv(mut b, "early_damp", "9000")
+    push_dpf_kv(mut b, "late_damp", "7500")
+    push_dpf_kv(mut b, "low_boost", "20")
+    push_dpf_kv(mut b, "boost_freq", "450")
+    push_dpf_kv(mut b, "in_low_cut", "120")
+    b.push_str("__dpf_parameters_end__")
+    b.push_byte(0u8)
+    b.push_byte(0xFEu8)
+    b.push_byte(0u8)
+    RppClapFx {
+        display_name: "CLAP: Dragonfly Room Reverb (Michael Willis)"
+        clap_id: "michaelwillis.dragonfly.room"
+        bypassed: false
+        state_bytes: std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+/// Builds an active `master_me` CLAP mastering chain configured for broadcast/game LUFS loudness
+/// (e.g. `target_lufs="-14"`, `-1.0 dBTP` brickwall ceiling, subtle M/S width sheen, transparent bus glue).
+pub fn master_me_lufs_fx(target_lufs: str, side_gain_db: str) -> RppClapFx {
+    let b = std.bytes.Bytes.with_capacity(1400u64)
+    push_dpf_kv(mut b, "__dpf_program__", "0")
+    b.push_str("__dpf_state_begin__")
+    b.push_byte(0u8)
+    push_dpf_kv(mut b, "mode", "")
+    b.push_str("__dpf_state_end__")
+    b.push_byte(0u8)
+    b.push_str("__dpf_parameters_begin__")
+    b.push_byte(0u8)
+    push_dpf_kv(mut b, "dpf_bypass", "0")
+    push_dpf_kv(mut b, "target", target_lufs)
+    push_dpf_kv(mut b, "in_gain", "0")
+    push_dpf_kv(mut b, "phase_l", "0")
+    push_dpf_kv(mut b, "phase_r", "0")
+    push_dpf_kv(mut b, "mono", "0")
+    push_dpf_kv(mut b, "dc_blocker", "1")
+    push_dpf_kv(mut b, "stereo_correct", "0")
+    push_dpf_kv(mut b, "gate_bypass", "1")
+    push_dpf_kv(mut b, "gate_threshold", "-90")
+    push_dpf_kv(mut b, "gate_attack", "0")
+    push_dpf_kv(mut b, "gate_hold", "50")
+    push_dpf_kv(mut b, "gate_release", "500")
+    push_dpf_kv(mut b, "eq_bypass", "0")
+    push_dpf_kv(mut b, "eq_highpass_freq", "24")
+    push_dpf_kv(mut b, "eq_tilt_gain", "0.3")
+    push_dpf_kv(mut b, "eq_side_gain", side_gain_db)
+    push_dpf_kv(mut b, "eq_side_freq", "700")
+    push_dpf_kv(mut b, "eq_side_bandwidth", "1")
+    push_dpf_kv(mut b, "leveler_bypass", "0")
+    push_dpf_kv(mut b, "leveler_speed", "14")
+    push_dpf_kv(mut b, "leveler_brake_threshold", "-16")
+    push_dpf_kv(mut b, "leveler_max_plus", "10")
+    push_dpf_kv(mut b, "leveler_max_minus", "8")
+    push_dpf_kv(mut b, "kneecomp_bypass", "0")
+    push_dpf_kv(mut b, "kneecomp_strength", "18")
+    push_dpf_kv(mut b, "kneecomp_threshold", "-6")
+    push_dpf_kv(mut b, "kneecomp_attack", "25")
+    push_dpf_kv(mut b, "kneecomp_release", "220")
+    push_dpf_kv(mut b, "kneecomp_knee", "6")
+    push_dpf_kv(mut b, "kneecomp_link", "60")
+    push_dpf_kv(mut b, "kneecomp_fffb", "50")
+    push_dpf_kv(mut b, "kneecomp_makeup", "0")
+    push_dpf_kv(mut b, "kneecomp_drywet", "100")
+    push_dpf_kv(mut b, "mscomp_bypass", "0")
+    push_dpf_kv(mut b, "mscomp_low_strength", "10")
+    push_dpf_kv(mut b, "mscomp_low_threshold", "-6")
+    push_dpf_kv(mut b, "mscomp_low_attack", "15")
+    push_dpf_kv(mut b, "mscomp_low_release", "150")
+    push_dpf_kv(mut b, "mscomp_low_knee", "12")
+    push_dpf_kv(mut b, "mscomp_low_link", "60")
+    push_dpf_kv(mut b, "mscomp_low_crossover", "60")
+    push_dpf_kv(mut b, "mscomp_high_strength", "10")
+    push_dpf_kv(mut b, "mscomp_high_threshold", "-12")
+    push_dpf_kv(mut b, "mscomp_high_attack", "3")
+    push_dpf_kv(mut b, "mscomp_high_release", "30")
+    push_dpf_kv(mut b, "mscomp_high_knee", "12")
+    push_dpf_kv(mut b, "mscomp_high_link", "30")
+    push_dpf_kv(mut b, "mscomp_high_crossover", "8000")
+    push_dpf_kv(mut b, "mscomp_output_gain", "1")
+    push_dpf_kv(mut b, "limiter_bypass", "0")
+    push_dpf_kv(mut b, "limiter_strength", "70")
+    push_dpf_kv(mut b, "limiter_threshold", "4")
+    push_dpf_kv(mut b, "limiter_attack", "1")
+    push_dpf_kv(mut b, "limiter_release", "50")
+    push_dpf_kv(mut b, "limiter_knee", "0")
+    push_dpf_kv(mut b, "limiter_fffb", "50")
+    push_dpf_kv(mut b, "limiter_makeup", "0")
+    push_dpf_kv(mut b, "brickwall_bypass", "0")
+    push_dpf_kv(mut b, "brickwall_ceiling", "-1")
+    push_dpf_kv(mut b, "brickwall_release", "75")
+    b.push_str("__dpf_parameters_end__")
+    b.push_byte(0u8)
+    b.push_byte(0xFEu8)
+    b.push_byte(0u8)
+    RppClapFx {
+        display_name: "CLAP: master_me (Klaus Scheuermann)"
+        clap_id: "trummerschlunk.master_me"
+        bypassed: false
+        state_bytes: std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+/// Optional analog tape glue slot (`CHOWTapeModel`), bypassed by default so users can toggle warmth in REAPER.
+pub fn chow_tape_fx(bypassed: bool) -> RppClapFx {
+    RppClapFx {
+        display_name: "CLAP: CHOWTapeModel (chowdsp)"
+        clap_id: "org.chowdsp.CHOWTapeModel"
+        bypassed
+        state_bytes: []
+    }
+}
+
+test "encode_rpp emits valid REAPER MIDI-only project with CLAP STATE base64 and inline CC11 events" {
+    let fake_state: Vec<u8> = [115u8, 117u8, 98u8, 51u8, 0u8, 1u8] // "sub3\0\1" -> "c3ViMwAB"
+    let proj = RppProject {
+        title: "Test Score"
+        ppqn: 480u16
+        bpm: 96.0
+        time_num: 4u8
+        time_den: 4u8
+        sample_rate: 48000u32
+        total_bars: 4u32
+        markers: [
+            RppMarker { id: 1u32, time_sec: 0.0, name: "I. Dawn", color_rgb: 0x3B73B8u32 }
+        ]
+        tracks: [
+            RppTrackSpec {
+                name: "Solo Violin"
+                color_rgb: 0x5C95DBu32
+                pan: -0.34
+                vol_lin: 0.55
+                midi_channel: 0u8
+                notes: [
+                    tympanic.midi.MidiNote { start_tick: 0u32, dur_tick: 480u32, channel: 0u8, note: 69u8, velocity: 84u8 }
+                    tympanic.midi.MidiNote { start_tick: 480u32, dur_tick: 960u32, channel: 0u8, note: 74u8, velocity: 96u8 }
+                ]
+                ccs: [
+                    tympanic.midi.MidiCc { tick: 0u32, channel: 0u8, cc: 11u8, value: 64u8 }
+                    tympanic.midi.MidiCc { tick: 480u32, channel: 0u8, cc: 11u8, value: 110u8 }
+                ]
+                fx: [
+                    RppClapFx {
+                        display_name: "CLAPi: Surge XT (Surge Synth Team)"
+                        clap_id: "org.surge-synth-team.surge-xt"
+                        bypassed: false
+                        state_bytes: fake_state
+                    }
+                ]
+                aux_recvs: []
+            }
+            RppTrackSpec {
+                name: "HALL REVERB"
+                color_rgb: 0x3B9EA8u32
+                notes: []
+                ccs: []
+                fx: [
+                    RppClapFx {
+                        display_name: "CLAP: Dragonfly Hall Reverb (Michael Willis and Rob vd Berg)"
+                        clap_id: "michaelwillis.dragonfly.hall"
+                        bypassed: false
+                        state_bytes: []
+                    }
+                ]
+                aux_recvs: [RppAuxRecv { src_track_idx: 0u32, vol_lin: 0.35 }]
+            }
+        ]
+        master_fx: [
+            RppClapFx {
+                display_name: "CLAP: CHOWTapeModel (chowdsp)"
+                clap_id: "org.chowdsp.CHOWTapeModel"
+                bypassed: true
+                state_bytes: []
+            }
+        ]
+    }
+
+    let rpp = encode_rpp(proj)
+    assert rpp.starts_with("<REAPER_PROJECT 0.1 ")
+    assert rpp.contains("TEMPO 96.0000 4 4")
+    assert rpp.contains("HASDATA 1 480 QN")
+    assert rpp.contains("E 0 b0 0b 40")
+    assert rpp.contains("E 0 90 45 54")
+    assert rpp.contains("E 480 80 45 00")
+    assert rpp.contains("VELLANE 11 52 0")
+    assert rpp.contains("<CLAP \"CLAPi: Surge XT (Surge Synth Team)\" org.surge-synth-team.surge-xt \"\"")
+    assert rpp.contains("CFG 0 0 0 \"\"")
+    assert rpp.contains("<STATE")
+    assert rpp.contains("c3ViMwAB")
+    assert rpp.contains("AUXRECV 0 0 0.3500 ")
+    assert !rpp.contains(".wav")
+}

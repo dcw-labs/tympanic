@@ -1,0 +1,87 @@
+namespace tympanic
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        "Tympanic — Pure-Blood MIDI Composition, Synth Preset Forge & REAPER 7 Session Engine\n\n"
+    )?
+    std.sys.Stdio.write_out("Usage: blood run -- <command> [args...]\n\n")?
+    std.sys.Stdio.write_out("Preset Forges (Surge XT .fxp + Yamaha DX7 .syx cartridges):\n")?
+    std.sys.Stdio.write_out("  forge-jrpg [out_dir]            Forge 16 Surge XT + 32 Dexed SNES/Uematsu JRPG presets\n")?
+    std.sys.Stdio.write_out("  forge-ps1  [out_dir]            Forge 16 Surge XT + 32 Dexed PS1 Mitsuda x Uematsu presets\n\n")?
+    std.sys.Stdio.write_out("Pure-MIDI REAPER 7 (.RPP + .mid) Project Packs:\n")?
+    std.sys.Stdio.write_out("  ff6-pack   [out_dir]            Export 5 SNES/FF6-inspired 10-track .RPP + .mid projects\n")?
+    std.sys.Stdio.write_out("  ps1-pack   [out_dir]            Export 5 PS1 16-track .RPP + .mid projects (+ -14 LUFS master_me)\n")?
+    std.sys.Stdio.write_out("  ps1-v2     [out_dir]            Export 3 odd/mixed-meter (6/8, 7/8->4/4, E Mixolydian) PS1 projects\n")?
+    std.sys.Stdio.write_out("  orchestra-rpp [out_dir]         Export 'Crown of the Horizon' 11-track orchestral .RPP\n\n")?
+    std.sys.Stdio.write_out("Utilities & Optional CC0 SFZ Render:\n")?
+    std.sys.Stdio.write_out("  midi-to-rpp <in.mid> <out.RPP>  Wrap any Standard MIDI file into a REAPER 7 .RPP project\n")?
+    std.sys.Stdio.write_out("  orchestra-demo [out_dir]        Render 'Crown of the Horizon' via CC0 VSCO-2 SFZ + LUFS QA\n")?
+    std.sys.Stdio.write_out("  help                            Show this help message\n")?
+}
+
+pub fn main()
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, tympanic.midi.MidiError, tympanic.sfz.SfzLoadError, tympanic.presets.PresetForgeError }
+{
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        print_usage()?
+        return
+    }
+    let cmd = args[0]
+    if cmd == "forge-jrpg" {
+        let out_dir = if args.len() >= 2 { args[1] } else { "out/jrpg_toolkit" }
+        tympanic.presets.forge_jrpg_toolkit(out_dir)?
+        return
+    }
+    if cmd == "forge-ps1" {
+        let out_dir = if args.len() >= 2 { args[1] } else { "out/ps1_toolkit" }
+        tympanic.ps1_presets.forge_ps1_toolkit(out_dir)?
+        return
+    }
+    if cmd == "ff6-pack" {
+        let out_dir = if args.len() >= 2 { args[1] } else { "out/ff6_pack" }
+        tympanic.ff6_pack.export_ff6_pack(out_dir)?
+        return
+    }
+    if cmd == "ps1-pack" {
+        let out_dir = if args.len() >= 2 { args[1] } else { "out/ps1_pack" }
+        tympanic.ps1_pack.export_ps1_pack(out_dir)?
+        return
+    }
+    if cmd == "ps1-v2" {
+        let out_dir = if args.len() >= 2 { args[1] } else { "out/ps1_v2" }
+        tympanic.ps1_v2.export_ps1_v2(out_dir)?
+        return
+    }
+    if cmd == "orchestra-rpp" {
+        let out_dir = if args.len() >= 2 { args[1] } else { "out/orchestral_demo" }
+        tympanic.orchestra.export_crown_rpp(out_dir)?
+        return
+    }
+    if cmd == "midi-to-rpp" && args.len() >= 3 {
+        let midi_file = tympanic.midi.read_midi(args[1])?
+        let rpp = tympanic.reaper.midi_file_to_rpp(midi_file)
+        tympanic.reaper.write_rpp(args[2], rpp)?
+        std.sys.Stdio.write_out("Wrote MIDI-only REAPER project ${args[2]} (${midi_file.tracks.len()} tracks @ ${midi_file.bpm} BPM)\n")?
+        return
+    }
+    if cmd == "orchestra-demo" {
+        let out_dir = if args.len() >= 2 { args[1] } else { "out/orchestral_demo" }
+        let (qa, critic) = tympanic.orchestra.render_crown_of_the_horizon(out_dir) catch {
+            tympanic.sfz.SfzLoadError { detail } => {
+                std.sys.Stdio.eprintln("SFZ error: $detail")
+                fail tympanic.sfz.SfzLoadError { detail }
+            }
+            std.sys.IoError { .. } => fail tympanic.sfz.SfzLoadError { detail: "io error" }
+            audio.Error { detail } => fail tympanic.sfz.SfzLoadError { detail: "audio error: $detail" }
+        }
+        std.sys.Stdio.write_out("\n=== Silent Critic QA (crown_of_the_horizon.wav) ===\n")?
+        std.sys.Stdio.write_out(qa.to_table())?
+        std.sys.Stdio.write_out("\nCritic JSON: ${critic.to_json()}\n")?
+        return
+    }
+
+    std.sys.Stdio.eprintln("Unknown command '$cmd'\n")
+    print_usage()?
+}

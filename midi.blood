@@ -1,0 +1,626 @@
+namespace tympanic.midi
+
+@derive(Eq, Show)
+pub struct MidiError {
+    pub detail: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct MidiNote {
+    pub start_tick: u32
+    pub dur_tick: u32
+    pub channel: u8 = 0u8
+    pub note: u8
+    pub velocity: u8 = 100u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct MidiCc {
+    pub tick: u32
+    pub channel: u8 = 0u8
+    pub cc: u8       // e.g. 1 = Modwheel, 11 = Expression, 64 = Sustain
+    pub value: u8    // 0..=127
+}
+
+@derive(Eq, Show)
+pub struct MidiTrack {
+    pub name: str
+    pub channel: u8 = 0u8
+    pub program: Option<u8> = .None
+    pub notes: Vec<MidiNote>
+}
+
+@derive(Eq, Show)
+pub struct MidiFile {
+    pub title: str = "Untitled"
+    pub ppqn: u16 = 480u16
+    pub bpm: f64 = 120.0
+    pub time_num: u8 = 4u8
+    pub time_den_pow2: u8 = 2u8
+    pub key_sharps: i8 = 0i8
+    pub is_minor: bool = false
+    pub tracks: Vec<MidiTrack>
+}
+
+@derive(Copy)
+priv struct RawEvent {
+    tick: u32
+    order: u8
+    status: u8
+    data1: u8
+    data2: u8
+}
+
+@derive(Copy)
+priv struct ActiveNote {
+    channel: u8
+    note: u8
+    velocity: u8
+    start_tick: u32
+}
+
+pub fn ticks_to_ns(tick: u64, ppqn: u16, bpm: f64) -> u64 {
+    if ppqn == 0u16 || bpm <= 0.0 {
+        return 0u64
+    }
+    let ns_per_quarter = 60_000_000_000.0 / bpm
+    let ns = (tick.to_f64() * ns_per_quarter) / ppqn.to_f64()
+    if ns <= 0.0 { 0u64 } else { std.f64.round(ns).to_u64() }
+}
+
+priv fn ns_to_ticks(ns: u64, ppqn: u16, bpm: f64) -> u32 {
+    if ppqn == 0u16 || bpm <= 0.0 {
+        return 0u32
+    }
+    let ns_per_quarter = 60_000_000_000.0 / bpm
+    let ticks = (ns.to_f64() * ppqn.to_f64()) / ns_per_quarter
+    if ticks <= 0.0 { 0u32 } else { std.f64.round(ticks).to_u32() }
+}
+
+priv fn push_vlq(mut out: std.bytes.Bytes, value: u32) {
+    let v = value & 0x0FFF_FFFFu32
+    if v >= 0x0020_0000u32 {
+        out.push_byte((((v >> 21u32) & 0x7Fu32) | 0x80u32).to_u8())
+    }
+    if v >= 0x0000_4000u32 {
+        out.push_byte((((v >> 14u32) & 0x7Fu32) | 0x80u32).to_u8())
+    }
+    if v >= 0x0000_0080u32 {
+        out.push_byte((((v >> 7u32) & 0x7Fu32) | 0x80u32).to_u8())
+    }
+    out.push_byte((v & 0x7Fu32).to_u8())
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8]) {
+    out.push_str(tag)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+priv fn push_meta_str(mut trk: std.bytes.Bytes, delta: u32, meta_type: u8, text: str) {
+    push_vlq(mut trk, delta)
+    trk.push_byte(0xFFu8)
+    trk.push_byte(meta_type)
+    let raw = std.bytes.of_str(text)
+    push_vlq(mut trk, raw.len().to_u32())
+    trk.push_bytes(raw.view_of())
+}
+
+priv fn encode_conductor_track(file: MidiFile) -> Vec<u8> {
+    let trk = std.bytes.Bytes.new()
+    if !file.title.is_empty() {
+        push_meta_str(mut trk, 0u32, 0x03u8, file.title)
+    }
+
+    // Time Signature: FF 58 04 nn dd cc bb
+    push_vlq(mut trk, 0u32)
+    trk.push_byte(0xFFu8)
+    trk.push_byte(0x58u8)
+    trk.push_byte(0x04u8)
+    trk.push_byte(file.time_num)
+    trk.push_byte(file.time_den_pow2)
+    trk.push_byte(24u8)
+    trk.push_byte(8u8)
+
+    // Key Signature: FF 59 02 sf mi
+    push_vlq(mut trk, 0u32)
+    trk.push_byte(0xFFu8)
+    trk.push_byte(0x59u8)
+    trk.push_byte(0x02u8)
+    let sf_u8 = if file.key_sharps < 0i8 {
+        (256i32 + file.key_sharps.to_i32()).to_u8()
+    } else {
+        file.key_sharps.to_u8()
+    }
+    trk.push_byte(sf_u8)
+    trk.push_byte(if file.is_minor { 1u8 } else { 0u8 })
+
+    // Set Tempo: FF 51 03 tt tt tt (microseconds per quarter note)
+    let safe_bpm = if file.bpm < 20.0 { 20.0 } else if file.bpm > 400.0 { 400.0 } else { file.bpm }
+    let us_per_q = std.f64.round(60_000_000.0 / safe_bpm).to_u32()
+    push_vlq(mut trk, 0u32)
+    trk.push_byte(0xFFu8)
+    trk.push_byte(0x51u8)
+    trk.push_byte(0x03u8)
+    trk.push_u24_be(us_per_q)
+
+    // End of Track
+    push_vlq(mut trk, 0u32)
+    trk.push_byte(0xFFu8)
+    trk.push_byte(0x2Fu8)
+    trk.push_byte(0x00u8)
+    std.bytes.Bytes.into_vec(move trk)
+}
+
+priv fn cmp_raw_event(a: RawEvent, b: RawEvent) -> Ordering {
+    if a.tick < b.tick { return .Less }
+    if a.tick > b.tick { return .Greater }
+    if a.order < b.order { return .Less }
+    if a.order > b.order { return .Greater }
+    if a.data1 < b.data1 { return .Less }
+    if a.data1 > b.data1 { return .Greater }
+    .Equal
+}
+
+priv fn encode_note_track_with_cc(track: MidiTrack, ccs: [MidiCc]) -> Vec<u8> {
+    let trk = std.bytes.Bytes.new()
+    if !track.name.is_empty() {
+        push_meta_str(mut trk, 0u32, 0x03u8, track.name)
+    }
+
+    if track.program is .Some(prog) {
+        let ch = track.channel & 0x0Fu8
+        push_vlq(mut trk, 0u32)
+        trk.push_byte(0xC0u8 | ch)
+        trk.push_byte(prog & 0x7Fu8)
+    }
+
+    let events: Vec<RawEvent> = Vec.with_capacity(track.notes.len() * 2 + ccs.len())
+    for i in 0..ccs.len() {
+        let c = ccs[i]
+        let ch = c.channel & 0x0Fu8
+        let val = if c.value > 127u8 { 127u8 } else { c.value }
+        events.push(RawEvent {
+            tick: c.tick
+            order: 0u8
+            status: 0xB0u8 | ch
+            data1: c.cc & 0x7Fu8
+            data2: val
+        })
+    }
+    for i in 0..track.notes.len() {
+        let n = track.notes[i]
+        let ch = n.channel & 0x0Fu8
+        let pitch = n.note & 0x7Fu8
+        let vel = if n.velocity == 0u8 { 1u8 } else if n.velocity > 127u8 { 127u8 } else { n.velocity }
+        let dur = if n.dur_tick == 0u32 { 1u32 } else { n.dur_tick }
+        events.push(RawEvent {
+            tick: n.start_tick
+            order: 2u8
+            status: 0x90u8 | ch
+            data1: pitch
+            data2: vel
+        })
+        events.push(RawEvent {
+            tick: n.start_tick + dur
+            order: 1u8
+            status: 0x80u8 | ch
+            data1: pitch
+            data2: 0u8
+        })
+    }
+
+    events.sort_by { a, b => cmp_raw_event(a, b) }
+
+    let prev_tick: u32 = 0u32
+    for i in 0..events.len() {
+        let ev = events[i]
+        let delta = ev.tick - prev_tick
+        prev_tick = ev.tick
+        push_vlq(mut trk, delta)
+        trk.push_byte(ev.status)
+        trk.push_byte(ev.data1)
+        trk.push_byte(ev.data2)
+    }
+
+    push_vlq(mut trk, 0u32)
+    trk.push_byte(0xFFu8)
+    trk.push_byte(0x2Fu8)
+    trk.push_byte(0x00u8)
+    std.bytes.Bytes.into_vec(move trk)
+}
+
+priv fn encode_note_track(track: MidiTrack) -> Vec<u8> {
+    let empty: Vec<MidiCc> = []
+    encode_note_track_with_cc(track, empty.view_of())
+}
+
+/// Encodes a `MidiFile` with optional per-track CC automation (CC1 Modwheel, CC11 Expression)
+/// for expressive orchestral playback inside REAPER and modern VST3/CLAP orchestral libraries!
+pub fn encode_smf_with_cc(file: MidiFile, track_ccs: [Vec<MidiCc>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let hdr = std.bytes.Bytes.with_capacity(6)
+    let ntrks = (1 + file.tracks.len()).to_u16()
+    hdr.push_u16_be(1u16)
+    hdr.push_u16_be(ntrks)
+    hdr.push_u16_be(if file.ppqn == 0u16 { 480u16 } else { file.ppqn })
+    let hdr_vec = std.bytes.Bytes.into_vec(move hdr)
+    push_chunk(mut out, "MThd", hdr_vec.view_of())
+
+    let cond = encode_conductor_track(file)
+    push_chunk(mut out, "MTrk", cond.view_of())
+
+    let empty: Vec<MidiCc> = []
+    for i in 0..file.tracks.len() {
+        let trk_bytes = if i < track_ccs.len() {
+            encode_note_track_with_cc(file.tracks[i], track_ccs[i].view_of())
+        } else {
+            encode_note_track_with_cc(file.tracks[i], empty.view_of())
+        }
+        push_chunk(mut out, "MTrk", trk_bytes.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a `MidiFile` as a Standard MIDI File (SMF Format 1) compatible with Reaper and other DAWs.
+pub fn encode_smf(file: MidiFile) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let hdr = std.bytes.Bytes.with_capacity(6)
+    let ntrks = (1 + file.tracks.len()).to_u16()
+    hdr.push_u16_be(1u16)
+    hdr.push_u16_be(ntrks)
+    hdr.push_u16_be(if file.ppqn == 0u16 { 480u16 } else { file.ppqn })
+    let hdr_vec = std.bytes.Bytes.into_vec(move hdr)
+    push_chunk(mut out, "MThd", hdr_vec.view_of())
+
+    let cond = encode_conductor_track(file)
+    push_chunk(mut out, "MTrk", cond.view_of())
+
+    for i in 0..file.tracks.len() {
+        let trk_bytes = encode_note_track(file.tracks[i])
+        push_chunk(mut out, "MTrk", trk_bytes.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_u16_be(data: [u8], pos: u64) -> u16 fails { MidiError } {
+    if pos + 2 > data.len() {
+        fail MidiError { detail: "unexpected EOF reading u16" }
+    }
+    ((data[pos].to_u16() << 8u16) | data[pos + 1].to_u16())
+}
+
+priv fn read_u32_be(data: [u8], pos: u64) -> u32 fails { MidiError } {
+    if pos + 4 > data.len() {
+        fail MidiError { detail: "unexpected EOF reading u32" }
+    }
+    (data[pos].to_u32() << 24u32) |
+    (data[pos + 1].to_u32() << 16u32) |
+    (data[pos + 2].to_u32() << 8u32) |
+    data[pos + 3].to_u32()
+}
+
+priv fn match_tag(data: [u8], pos: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if pos + 4 > data.len() { return false }
+    data[pos] == a && data[pos + 1] == b && data[pos + 2] == c && data[pos + 3] == d
+}
+
+priv fn read_vlq(data: [u8], mut pos: u64, limit: u64) -> u32 fails { MidiError } {
+    let val: u32 = 0u32
+    let count: u32 = 0u32
+    loop {
+        if pos >= limit || count >= 4u32 {
+            fail MidiError { detail: "invalid MIDI variable-length quantity" }
+        }
+        let b = data[pos]
+        pos += 1
+        count += 1u32
+        val = (val << 7u32) | (b & 0x7Fu8).to_u32()
+        if (b & 0x80u8) == 0u8 {
+            return val
+        }
+    }
+}
+
+priv fn cmp_midi_note(a: MidiNote, b: MidiNote) -> Ordering {
+    if a.start_tick < b.start_tick { return .Less }
+    if a.start_tick > b.start_tick { return .Greater }
+    if a.note < b.note { return .Less }
+    if a.note > b.note { return .Greater }
+    .Equal
+}
+
+/// Decodes an SMF Format 0 or Format 1 `.mid` byte buffer into a `MidiFile`.
+pub fn decode_smf(data: [u8]) -> MidiFile fails { MidiError } {
+    // 'M'=77, 'T'=84, 'h'=104, 'd'=100
+    if !match_tag(data, 0, 77u8, 84u8, 104u8, 100u8) {
+        fail MidiError { detail: "missing MThd header" }
+    }
+    let hdr_len = read_u32_be(data, 4)?.to_u64()
+    if hdr_len < 6 || 8 + hdr_len > data.len() {
+        fail MidiError { detail: "invalid MThd header length" }
+    }
+    let format = read_u16_be(data, 8)?
+    if format != 0u16 && format != 1u16 {
+        fail MidiError { detail: "unsupported SMF format (only 0 and 1 supported)" }
+    }
+    let ntrks = read_u16_be(data, 10)?
+    let division = read_u16_be(data, 12)?
+    if (division & 0x8000u16) != 0u16 || division == 0u16 {
+        fail MidiError { detail: "SMPTE timecode division is not supported" }
+    }
+
+    let file = MidiFile {
+        title: ""
+        ppqn: division
+        bpm: 120.0
+        time_num: 4u8
+        time_den_pow2: 2u8
+        key_sharps: 0i8
+        is_minor: false
+        tracks: []
+    }
+
+    let pos: u64 = 8 + hdr_len
+    let parsed_tracks: u16 = 0u16
+    while parsed_tracks < ntrks && pos + 8 <= data.len() {
+        // 'M'=77, 'T'=84, 'r'=114, 'k'=107
+        let is_mtrk = match_tag(data, pos, 77u8, 84u8, 114u8, 107u8)
+        let chunk_len = read_u32_be(data, pos + 4)?.to_u64()
+        let chunk_start = pos + 8
+        let chunk_end = chunk_start + chunk_len
+        if chunk_end > data.len() {
+            fail MidiError { detail: "truncated MIDI chunk" }
+        }
+        pos = chunk_end
+        if !is_mtrk {
+            continue
+        }
+        parsed_tracks += 1u16
+
+        let cur = chunk_start
+        let abs_tick: u32 = 0u32
+        let running_status: u8 = 0u8
+        let trk_name: str = ""
+        let trk_program: Option<u8> = .None
+        let trk_channel: u8 = 0u8
+        let has_channel = false
+        let active: Vec<ActiveNote> = []
+        let notes: Vec<MidiNote> = []
+
+        while cur < chunk_end {
+            let delta = read_vlq(data, mut cur, chunk_end)?
+            abs_tick += delta
+            if cur >= chunk_end {
+                break
+            }
+            let first = data[cur]
+            let status: u8 = if (first & 0x80u8) != 0u8 {
+                cur += 1
+                if first < 0xF0u8 {
+                    running_status = first
+                }
+                first
+            } else {
+                if running_status == 0u8 {
+                    fail MidiError { detail: "MIDI running status without prior status byte" }
+                }
+                running_status
+            }
+
+            if status == 0xFFu8 {
+                if cur >= chunk_end {
+                    fail MidiError { detail: "truncated meta event" }
+                }
+                let meta_type = data[cur]
+                cur += 1
+                let mlen = read_vlq(data, mut cur, chunk_end)?.to_u64()
+                if cur + mlen > chunk_end {
+                    fail MidiError { detail: "truncated meta event payload" }
+                }
+                if meta_type == 0x03u8 {
+                    let sbytes = std.bytes.Bytes.with_capacity(mlen)
+                    for bi in 0..mlen {
+                        sbytes.push_byte(data[cur + bi])
+                    }
+                    trk_name = std.bytes.Bytes.into_str_lossy(move sbytes)
+                } else if meta_type == 0x51u8 && mlen == 3 {
+                    let us = (data[cur].to_u32() << 16u32) |
+                        (data[cur + 1].to_u32() << 8u32) |
+                        data[cur + 2].to_u32()
+                    if us > 0u32 {
+                        file.bpm = 60_000_000.0 / us.to_f64()
+                    }
+                } else if meta_type == 0x58u8 && mlen >= 2 {
+                    file.time_num = data[cur]
+                    file.time_den_pow2 = data[cur + 1]
+                } else if meta_type == 0x59u8 && mlen >= 2 {
+                    let sf_raw = data[cur].to_i32()
+                    let sf_signed = if sf_raw >= 128i32 { sf_raw - 256i32 } else { sf_raw }
+                    file.key_sharps = sf_signed.to_i8()
+                    file.is_minor = data[cur + 1] != 0u8
+                }
+                cur += mlen
+                if meta_type == 0x2Fu8 {
+                    break
+                }
+            } else if status == 0xF0u8 || status == 0xF7u8 {
+                let slen = read_vlq(data, mut cur, chunk_end)?.to_u64()
+                if cur + slen > chunk_end {
+                    fail MidiError { detail: "truncated sysex payload" }
+                }
+                cur += slen
+            } else {
+                let kind = status & 0xF0u8
+                let ch = status & 0x0Fu8
+                if kind == 0xC0u8 || kind == 0xD0u8 {
+                    if cur >= chunk_end {
+                        fail MidiError { detail: "truncated 1-byte channel message" }
+                    }
+                    let d1 = data[cur] & 0x7Fu8
+                    cur += 1
+                    if kind == 0xC0u8 {
+                        trk_program = .Some(d1)
+                        if !has_channel {
+                            trk_channel = ch
+                            has_channel = true
+                        }
+                    }
+                } else if kind == 0x80u8 || kind == 0x90u8 || kind == 0xA0u8 || kind == 0xB0u8 || kind == 0xE0u8 {
+                    if cur + 2 > chunk_end {
+                        fail MidiError { detail: "truncated 2-byte channel message" }
+                    }
+                    let d1 = data[cur] & 0x7Fu8
+                    let d2 = data[cur + 1] & 0x7Fu8
+                    cur += 2
+                    let is_note_on = kind == 0x90u8 && d2 > 0u8
+                    let is_note_off = kind == 0x80u8 || (kind == 0x90u8 && d2 == 0u8)
+                    if is_note_on {
+                        if !has_channel {
+                            trk_channel = ch
+                            has_channel = true
+                        }
+                        active.push(ActiveNote {
+                            channel: ch
+                            note: d1
+                            velocity: d2
+                            start_tick: abs_tick
+                        })
+                    } else if is_note_off {
+                        let found_ix: Option<u64> = .None
+                        for ai in 0..active.len() {
+                            if active[ai].channel == ch && active[ai].note == d1 {
+                                found_ix = .Some(ai)
+                                break
+                            }
+                        }
+                        if found_ix is .Some(ix) {
+                            let an = active[ix]
+                            let dur = if abs_tick > an.start_tick { abs_tick - an.start_tick } else { 1u32 }
+                            notes.push(MidiNote {
+                                start_tick: an.start_tick
+                                dur_tick: dur
+                                channel: an.channel
+                                note: an.note
+                                velocity: an.velocity
+                            })
+                            let last = active.len() - 1
+                            if ix != last {
+                                active[ix] = active[last]
+                            }
+                            let _ = active.pop() catch { NotFound { .. } => an }
+                        }
+                    }
+                } else {
+                    fail MidiError { detail: "unsupported MIDI status byte" }
+                }
+            }
+        }
+
+        // Flush any unclosed notes at the track's final tick
+        for ai in 0..active.len() {
+            let an = active[ai]
+            let dur = if abs_tick > an.start_tick { abs_tick - an.start_tick } else { 1u32 }
+            notes.push(MidiNote {
+                start_tick: an.start_tick
+                dur_tick: dur
+                channel: an.channel
+                note: an.note
+                velocity: an.velocity
+            })
+        }
+
+        if notes.is_empty() && parsed_tracks == 1u16 && format == 1u16 {
+            if !trk_name.is_empty() {
+                file.title = trk_name
+            }
+        } else if !notes.is_empty() || trk_program.is_some() {
+            notes.sort_by { a, b => cmp_midi_note(a, b) }
+            file.tracks.push(MidiTrack {
+                name: trk_name
+                channel: trk_channel
+                program: trk_program
+                notes
+            })
+        }
+    }
+
+    if file.title.is_empty() {
+        file.title = "Untitled"
+    }
+    file
+}
+
+pub fn write_midi(path: str, file: MidiFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = encode_smf(file)
+    std.sys.Fs.write(path, raw)?
+}
+
+pub fn write_midi_with_cc(path: str, file: MidiFile, track_ccs: [Vec<MidiCc>]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = encode_smf_with_cc(file, track_ccs)
+    std.sys.Fs.write(path, raw)?
+}
+
+pub fn read_midi(path: str) -> MidiFile needs { std.sys.Fs } fails { std.sys.IoError, MidiError } {
+    let raw = std.sys.Fs.read(path)?
+    decode_smf(raw.view_of())?
+}
+
+test "smf type-1 round trip preserves metadata, tracks, programs, and notes" {
+    let t1 = MidiTrack {
+        name: "Lead Lute"
+        channel: 0u8
+        program: .Some(24u8)
+        notes: [
+            MidiNote { start_tick: 0u32, dur_tick: 480u32, channel: 0u8, note: 62u8, velocity: 96u8 }
+            MidiNote { start_tick: 480u32, dur_tick: 240u32, channel: 0u8, note: 66u8, velocity: 84u8 }
+            MidiNote { start_tick: 720u32, dur_tick: 720u32, channel: 0u8, note: 69u8, velocity: 108u8 }
+        ]
+    }
+    let t2 = MidiTrack {
+        name: "Upright Bass"
+        channel: 1u8
+        program: .Some(32u8)
+        notes: [
+            MidiNote { start_tick: 0u32, dur_tick: 960u32, channel: 1u8, note: 38u8, velocity: 110u8 }
+            MidiNote { start_tick: 960u32, dur_tick: 480u32, channel: 1u8, note: 45u8, velocity: 92u8 }
+        ]
+    }
+    let orig = MidiFile {
+        title: "Old Tower Inn"
+        ppqn: 480u16
+        bpm: 108.0
+        time_num: 3u8
+        time_den_pow2: 2u8
+        key_sharps: 2i8
+        is_minor: false
+        tracks: [t1, t2]
+    }
+
+    let bytes = encode_smf(orig)
+    let decoded = decode_smf(bytes.view_of())?
+
+    assert decoded.title == "Old Tower Inn"
+    assert decoded.ppqn == 480u16
+    assert decoded.time_num == 3u8
+    assert decoded.time_den_pow2 == 2u8
+    assert decoded.key_sharps == 2i8
+    assert !decoded.is_minor
+    assert std.f64.abs(decoded.bpm - 108.0) < 0.01
+    assert decoded.tracks.len() == 2
+    assert decoded.tracks[0].name == "Lead Lute"
+    assert decoded.tracks[0].program == .Some(24u8)
+    assert decoded.tracks[0].notes.len() == 3
+    assert decoded.tracks[0].notes[2].note == 69u8
+    assert decoded.tracks[0].notes[2].dur_tick == 720u32
+    assert decoded.tracks[1].name == "Upright Bass"
+    assert decoded.tracks[1].notes.len() == 2
+    assert decoded.tracks[1].notes[1].start_tick == 960u32
+}
+
+test "ticks_to_ns and ns_to_ticks agree" {
+    let ns = ticks_to_ns(480u64, 480u16, 120.0)
+    assert ns == 500_000_000u64
+    let ticks = ns_to_ticks(ns, 480u16, 120.0)
+    assert ticks == 480u32
+}

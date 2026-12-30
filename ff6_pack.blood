@@ -1,0 +1,1284 @@
+namespace tympanic.ff6_pack
+
+// =============================================================================
+// TYMPANIC FF6-INSPIRED JRPG 5-SONG PACK (100% Original Compositions)
+//   01. Title Screen — "Iron Overture"     (E Minor -> E Major, 84 BPM, 32 bars)
+//   02. World Map    — "Ashen Compass"     (A Minor / C Major,  98 BPM, 32 bars)
+//   03. Battle       — "Steel Tempo"       (D Minor / Dorian,  154 BPM, 32 bars)
+//   04. Boss         — "Iron Crown"        (C Minor Baroque,   164 BPM, 32 bars)
+//   05. Beach Town   — "Saltwater Quay"    (G Major / Lydian,  110 BPM, 32 bars)
+//
+// Each song outputs a clean 10-track MIDI-only REAPER 7 `.RPP` (+ `.mid`) pre-wired
+// with our ear-verified Tympanic JRPG Surge XT & Dexed CLAP presets + Dragonfly Hall!
+// =============================================================================
+
+priv const PPQN: u16 = 480u16
+priv const QTR: u32 = 480u32
+priv const EIGHTH: u32 = 240u32
+priv const SIXTEENTH: u32 = 120u32
+priv const BAR: u32 = 1920u32
+
+// -----------------------------------------------------------------------------
+// Shared Musical Composition Helpers
+// -----------------------------------------------------------------------------
+
+priv fn n(mut dst: Vec<tympanic.midi.MidiNote>, tick: u32, dur: u32, pitch: u8, vel: u8) {
+    dst.push(tympanic.midi.MidiNote {
+        start_tick: tick
+        dur_tick: if dur == 0u32 { 60u32 } else { dur }
+        channel: 0u8
+        note: pitch
+        velocity: vel
+    })
+}
+
+priv fn chord(mut dst: Vec<tympanic.midi.MidiNote>, tick: u32, dur: u32, pitches: [u8], vel: u8, strum: u32) {
+    for i in 0..pitches.len() {
+        let off = i.to_u32() * strum
+        let v = if vel > (i.to_u8() * 2u8) { vel - i.to_u8() * 2u8 } else { 40u8 }
+        n(mut dst, tick + off, dur, pitches[i], v)
+    }
+}
+
+priv fn arp8(mut dst: Vec<tympanic.midi.MidiNote>, bar: u32, seq: [u8; 8], dur: u32, base_vel: u8) {
+    let bt = bar * BAR
+    for s in 0..8u64 {
+        let acc: i32 = if s == 0u64 { 8i32 } else if s == 4u64 { 4i32 } else { -6i32 }
+        let raw = base_vel.to_i32() + acc
+        let vel = if raw < 24i32 { 24u8 } else if raw > 125i32 { 125u8 } else { raw.to_u8() }
+        n(mut dst, bt + s.to_u32() * EIGHTH, dur, seq[s], vel)
+    }
+}
+
+priv fn arp16(mut dst: Vec<tympanic.midi.MidiNote>, bar: u32, pat4: [u8; 4], dur: u32, base_vel: u8) {
+    let bt = bar * BAR
+    for s in 0..16u64 {
+        let acc: i32 = if (s & 3u64) == 0u64 { 10i32 } else if (s & 1u64) == 0u64 { 0i32 } else { -8i32 }
+        let raw = base_vel.to_i32() + acc
+        let vel = if raw < 24i32 { 24u8 } else if raw > 125i32 { 125u8 } else { raw.to_u8() }
+        n(mut dst, bt + s.to_u32() * SIXTEENTH, dur, pat4[s & 3u64], vel)
+    }
+}
+
+/// Builds smooth CC11 + CC1 dynamic phrase curves across `bars` bars from per-4-bar target levels (0..127).
+priv fn build_section_cc(levels_4bar: [u8; 8]) -> Vec<tympanic.midi.MidiCc> {
+    let out: Vec<tympanic.midi.MidiCc> = []
+    let total_ticks = 32u32 * BAR
+    let step = 240u32
+    let t = 0u32
+    let last_v = 255u8
+    while t <= total_ticks {
+        let seg_f = t.to_f64() / (4.0 * BAR.to_f64())
+        let i0 = std.num.min(7u64, seg_f.to_u64())
+        let i1 = std.num.min(7u64, i0 + 1u64)
+        let frac = seg_f - i0.to_f64()
+        let sm = 0.5 - 0.5 * std.f64.cos(frac * 3.14159265359)
+        let v0 = levels_4bar[i0].to_f64()
+        let v1 = levels_4bar[i1].to_f64()
+        let v = std.f64.round(v0 + (v1 - v0) * sm).to_u8()
+        if v != last_v {
+            out.push(tympanic.midi.MidiCc { tick: t, channel: 0u8, cc: 11u8, value: v })
+            out.push(tympanic.midi.MidiCc { tick: t, channel: 0u8, cc: 1u8, value: v })
+            last_v = v
+        }
+        t += step
+    }
+    out
+}
+
+priv struct PackPalette {
+    surge_harp: tympanic.reaper.RppClapFx
+    surge_strings: tympanic.reaper.RppClapFx
+    surge_spicc: tympanic.reaper.RppClapFx
+    surge_violin: tympanic.reaper.RppClapFx
+    surge_cellos: tympanic.reaper.RppClapFx
+    surge_brass: tympanic.reaper.RppClapFx
+    surge_horn: tympanic.reaper.RppClapFx
+    surge_flute: tympanic.reaper.RppClapFx
+    surge_oboe: tympanic.reaper.RppClapFx
+    surge_pipe_org: tympanic.reaper.RppClapFx
+    surge_rock_org: tympanic.reaper.RppClapFx
+    surge_choir: tympanic.reaper.RppClapFx
+    surge_lead: tympanic.reaper.RppClapFx
+    surge_bass: tympanic.reaper.RppClapFx
+    surge_chimes: tympanic.reaper.RppClapFx
+    surge_timpani: tympanic.reaper.RppClapFx
+    dex_harp: tympanic.reaper.RppClapFx
+    dex_piano: tympanic.reaper.RppClapFx
+    dex_epiano: tympanic.reaper.RppClapFx
+    dex_flute: tympanic.reaper.RppClapFx
+    dex_lute: tympanic.reaper.RppClapFx
+    dex_harpsichord: tympanic.reaper.RppClapFx
+    dex_clav: tympanic.reaper.RppClapFx
+    dex_marimba: tympanic.reaper.RppClapFx
+    dex_sub: tympanic.reaper.RppClapFx
+    dex_timpani: tympanic.reaper.RppClapFx
+    dex_chime: tympanic.reaper.RppClapFx
+}
+
+priv fn load_jrpg_palette() -> PackPalette needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let s = "$home/Documents/Surge XT/Patches/Tympanic JRPG"
+    let d = "$home/.var/app/fm.reaper.Reaper/data/DigitalSuburban/Dexed/Cartridges/Tympanic/Tympanic_JRPG_Uematsu.syx"
+    PackPalette {
+        surge_harp:     tympanic.reaper.surge_xt_preset_fx("$s/01 - Prelude Crystal Harp.fxp")
+        surge_strings:  tympanic.reaper.surge_xt_preset_fx("$s/02 - Overworld Strings.fxp")
+        surge_spicc:    tympanic.reaper.surge_xt_preset_fx("$s/03 - Battle Spiccato Strings.fxp")
+        surge_violin:   tympanic.reaper.surge_xt_preset_fx("$s/04 - Solo Singing Violin.fxp")
+        surge_cellos:   tympanic.reaper.surge_xt_preset_fx("$s/05 - Symphonic Cellos & Bass.fxp")
+        surge_brass:    tympanic.reaper.surge_xt_preset_fx("$s/06 - Airship Heroic Brass.fxp")
+        surge_horn:     tympanic.reaper.surge_xt_preset_fx("$s/07 - Castle French Horn.fxp")
+        surge_flute:    tympanic.reaper.surge_xt_preset_fx("$s/08 - Village Flute.fxp")
+        surge_oboe:     tympanic.reaper.surge_xt_preset_fx("$s/09 - Pastoral Oboe.fxp")
+        surge_pipe_org: tympanic.reaper.surge_xt_preset_fx("$s/10 - Cathedral Pipe Organ.fxp")
+        surge_rock_org: tympanic.reaper.surge_xt_preset_fx("$s/11 - Prog Boss Rock Organ.fxp")
+        surge_choir:    tympanic.reaper.surge_xt_preset_fx("$s/12 - One-Winged Choir Pad.fxp")
+        surge_lead:     tympanic.reaper.surge_xt_preset_fx("$s/13 - Boss Overdrive Lead.fxp")
+        surge_bass:     tympanic.reaper.surge_xt_preset_fx("$s/14 - Battle Picked Bass.fxp")
+        surge_chimes:   tympanic.reaper.surge_xt_preset_fx("$s/15 - Crystal Theme Chimes.fxp")
+        surge_timpani:  tympanic.reaper.surge_xt_preset_fx("$s/16 - Orchestral Timpani.fxp")
+        dex_harp:        tympanic.reaper.dexed_preset_fx(d, 0u8)  // PRELUDE HP
+        dex_piano:       tympanic.reaper.dexed_preset_fx(d, 1u8)  // AERITH PNO
+        dex_epiano:      tympanic.reaper.dexed_preset_fx(d, 2u8)  // TIFA E.PNO
+        dex_flute:       tympanic.reaper.dexed_preset_fx(d, 11u8) // TOWN FLUTE
+        dex_lute:        tympanic.reaper.dexed_preset_fx(d, 15u8) // TOWN LUTE
+        dex_harpsichord: tympanic.reaper.dexed_preset_fx(d, 16u8) // HARPSICHOD
+        dex_clav:        tympanic.reaper.dexed_preset_fx(d, 17u8) // CHOCOBO CL
+        dex_marimba:     tympanic.reaper.dexed_preset_fx(d, 20u8) // MARIMBA
+        dex_sub:         tympanic.reaper.dexed_preset_fx(d, 29u8) // SUB ANCHOR
+        dex_timpani:     tympanic.reaper.dexed_preset_fx(d, 30u8) // TIMPANI
+        dex_chime:       tympanic.reaper.dexed_preset_fx(d, 31u8) // TUB CHIME
+    }
+}
+
+priv fn mk_trk(
+    name: str,
+    color_rgb: u32,
+    pan: f64,
+    vol_lin: f64,
+    notes: Vec<tympanic.midi.MidiNote>,
+    ccs: Vec<tympanic.midi.MidiCc>,
+    fx: tympanic.reaper.RppClapFx,
+) -> tympanic.reaper.RppTrackSpec {
+    tympanic.reaper.RppTrackSpec {
+        name: name.clone(), color_rgb, pan, vol_lin, midi_channel: 0u8,
+        notes: notes.clone(), ccs: ccs.clone(), fx: [fx.clone()], aux_recvs: [],
+    }
+}
+
+priv fn push_dpf_kv(mut b: std.bytes.Bytes, key: str, val: str) {
+    b.push_str(key)
+    b.push_byte(0u8)
+    b.push_str(val)
+    b.push_byte(0u8)
+}
+
+/// Builds a 100%-wet (Dry = 0%) DPF CLAP state chunk for Dragonfly Hall Reverb
+/// so Track 11 acts as a true concert-hall send bus in REAPER with zero dry doubling.
+priv fn dragonfly_wet_hall_state() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(384u64)
+    b.push_str("__dpf_state_begin__")
+    b.push_byte(0u8)
+    push_dpf_kv(mut b, "preset", "Concert Hall")
+    b.push_str("__dpf_state_end__")
+    b.push_byte(0u8)
+    b.push_str("__dpf_parameters_begin__")
+    b.push_byte(0u8)
+    push_dpf_kv(mut b, "dry_level", "0")
+    push_dpf_kv(mut b, "early_level", "16")
+    push_dpf_kv(mut b, "late_level", "56")
+    push_dpf_kv(mut b, "size", "26")
+    push_dpf_kv(mut b, "width", "100")
+    push_dpf_kv(mut b, "delay", "10")
+    push_dpf_kv(mut b, "diffuse", "90")
+    push_dpf_kv(mut b, "low_cut", "120")
+    push_dpf_kv(mut b, "low_xo", "500")
+    push_dpf_kv(mut b, "low_mult", "1.1")
+    push_dpf_kv(mut b, "high_cut", "6600")
+    push_dpf_kv(mut b, "high_xo", "4800")
+    push_dpf_kv(mut b, "high_mult", "0.5")
+    push_dpf_kv(mut b, "spin", "2.4")
+    push_dpf_kv(mut b, "wander", "18")
+    push_dpf_kv(mut b, "decay", "2.0")
+    push_dpf_kv(mut b, "early_send", "20")
+    push_dpf_kv(mut b, "modulation", "14")
+    b.push_str("__dpf_parameters_end__")
+    b.push_byte(0u8)
+    b.push_byte(0xFEu8)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn hall_reverb_track(sends: [f64; 10], bus_vol: f64) -> tympanic.reaper.RppTrackSpec {
+    let recvs: Vec<tympanic.reaper.RppAuxRecv> = []
+    for i in 0..10u64 {
+        if sends[i] > 0.01 {
+            recvs.push(tympanic.reaper.RppAuxRecv { src_track_idx: i.to_u32(), vol_lin: sends[i] })
+        }
+    }
+    tympanic.reaper.RppTrackSpec {
+        name: "11. HALL REVERB (Dragonfly)"
+        color_rgb: 0x2C8E9Eu32
+        vol_lin: bus_vol
+        notes: []
+        ccs: []
+        fx: [
+            tympanic.reaper.RppClapFx {
+                display_name: "CLAP: Dragonfly Hall Reverb (Michael Willis and Rob vd Berg)"
+                clap_id: "michaelwillis.dragonfly.hall"
+                bypassed: false
+                state_bytes: dragonfly_wet_hall_state()
+            }
+        ]
+        aux_recvs: recvs
+    }
+}
+
+priv fn default_master_fx() -> Vec<tympanic.reaper.RppClapFx> {
+    [
+        tympanic.reaper.RppClapFx {
+            display_name: "CLAP: CHOWTapeModel (chowdsp)"
+            clap_id: "org.chowdsp.CHOWTapeModel"
+            bypassed: true
+            state_bytes: []
+        }
+    ]
+}
+
+priv fn export_song_pair(out_dir: str, stem: str, proj: tympanic.reaper.RppProject, key_sharps: i8, is_minor: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    tympanic.reaper.write_rpp("$out_dir/$stem.RPP", proj)?
+
+    // Also export standalone multi-track Standard MIDI (.mid) with CC1 & CC11!
+    let midi_tracks: Vec<tympanic.midi.MidiTrack> = []
+    let track_ccs: Vec<Vec<tympanic.midi.MidiCc>> = []
+    for ti in 0..proj.tracks.len() {
+        let tr = proj.tracks[ti]
+        if tr.notes.is_empty() { continue }
+        let ch = (midi_tracks.len() % 15u64).to_u8()
+        let ch_fixed = if ch >= 9u8 { ch + 1u8 } else { ch }
+        let notes_ch: Vec<tympanic.midi.MidiNote> = Vec.with_capacity(tr.notes.len())
+        for ni in 0..tr.notes.len() {
+            let x = tr.notes[ni]
+            notes_ch.push(tympanic.midi.MidiNote {
+                start_tick: x.start_tick, dur_tick: x.dur_tick, channel: ch_fixed, note: x.note, velocity: x.velocity,
+            })
+        }
+        let ccs_ch: Vec<tympanic.midi.MidiCc> = Vec.with_capacity(tr.ccs.len())
+        for ci in 0..tr.ccs.len() {
+            let c = tr.ccs[ci]
+            ccs_ch.push(tympanic.midi.MidiCc { tick: c.tick, channel: ch_fixed, cc: c.cc, value: c.value })
+        }
+        midi_tracks.push(tympanic.midi.MidiTrack {
+            name: tr.name.clone(), channel: ch_fixed, program: .None, notes: notes_ch,
+        })
+        track_ccs.push(ccs_ch)
+    }
+    let mf = tympanic.midi.MidiFile {
+        title: proj.title.clone()
+        ppqn: proj.ppqn
+        bpm: proj.bpm
+        time_num: proj.time_num
+        time_den_pow2: 2u8
+        key_sharps
+        is_minor
+        tracks: midi_tracks
+    }
+    tympanic.midi.write_midi_with_cc("$out_dir/$stem.mid", mf, track_ccs.view_of())?
+    std.sys.Stdio.write_out("  -> Wrote $out_dir/$stem.RPP + .mid (${proj.bpm} BPM, ${proj.total_bars} bars)\n")?
+}
+
+// =============================================================================
+// SONG 1: TITLE SCREEN — "Iron Overture" (E Minor -> E Major, 84 BPM, 32 Bars)
+// Sections:
+//   Bars  0.. 7: I. Cathedral Prelude (Harp + Pipe Organ + Solo Violin)
+//   Bars  8..15: II. Gathering Omen (Chromatic Cellos + Castle Horn + Choir)
+//   Bars 16..23: III. Heroic Overture (Full Brass + Sweeping Strings + Timpani)
+//   Bars 24..31: IV. E-Major Coronation & Whisper Fade
+// =============================================================================
+priv fn build_song_01_title(pal: PackPalette) -> tympanic.reaper.RppProject {
+    let bpm = 84.0
+    let bar_sec = (4.0 * 60.0) / bpm
+    let t_harp: Vec<tympanic.midi.MidiNote> = []
+    let t_vln: Vec<tympanic.midi.MidiNote> = []
+    let t_str: Vec<tympanic.midi.MidiNote> = []
+    let t_cel: Vec<tympanic.midi.MidiNote> = []
+    let t_hrn: Vec<tympanic.midi.MidiNote> = []
+    let t_brs: Vec<tympanic.midi.MidiNote> = []
+    let t_org: Vec<tympanic.midi.MidiNote> = []
+    let t_chr: Vec<tympanic.midi.MidiNote> = []
+    let t_chm: Vec<tympanic.midi.MidiNote> = []
+    let t_tmp: Vec<tympanic.midi.MidiNote> = []
+
+    // --- Section I (Bars 0..7): Gothic Prelude — Em | Em/D# | Em/D | C#m7b5 | Cmaj7 | B7sus4 | Cmaj7 | B7 ---
+    let s1_bass: [u8; 8] = [40u8, 39u8, 38u8, 37u8, 36u8, 35u8, 36u8, 35u8]
+    for b in 0..8u64 {
+        let bar = b.to_u32()
+        let bt = bar * BAR
+        n(mut t_cel, bt, BAR + 40u32, s1_bass[b], 74u8)
+        if b == 0u64 {
+            arp8(mut t_harp, bar, [52u8, 59u8, 64u8, 66u8, 67u8, 71u8, 67u8, 64u8], 720u32, 72u8)
+            chord(mut t_org, bt, BAR, [40u8, 52u8, 59u8, 64u8], 66u8, 0u32)
+            n(mut t_chm, bt, 1440u32, 76u8, 68u8)
+        } else if b == 1u64 {
+            arp8(mut t_harp, bar, [51u8, 59u8, 64u8, 66u8, 67u8, 71u8, 66u8, 63u8], 720u32, 72u8)
+            chord(mut t_org, bt, BAR, [39u8, 51u8, 59u8, 64u8], 64u8, 0u32)
+        } else if b == 2u64 {
+            arp8(mut t_harp, bar, [50u8, 59u8, 64u8, 67u8, 71u8, 76u8, 71u8, 67u8], 720u32, 74u8)
+            chord(mut t_org, bt, BAR, [38u8, 50u8, 59u8, 64u8], 66u8, 0u32)
+        } else if b == 3u64 {
+            arp8(mut t_harp, bar, [49u8, 55u8, 61u8, 64u8, 67u8, 71u8, 67u8, 64u8], 720u32, 76u8)
+            chord(mut t_org, bt, BAR, [37u8, 49u8, 55u8, 64u8], 68u8, 0u32)
+        } else if b == 4u64 || b == 6u64 {
+            arp8(mut t_harp, bar, [48u8, 55u8, 60u8, 64u8, 67u8, 71u8, 76u8, 71u8], 720u32, 78u8)
+            chord(mut t_org, bt, BAR, [36u8, 48u8, 55u8, 64u8], 70u8, 0u32)
+            chord(mut t_str, bt, BAR + 60u32, [60u8, 64u8, 67u8], 70u8, 12u32)
+            if b == 4u64 { n(mut t_chm, bt, 1440u32, 79u8, 70u8) }
+        } else {
+            arp8(mut t_harp, bar, [47u8, 54u8, 59u8, 63u8, 66u8, 71u8, 66u8, 63u8], 720u32, 80u8)
+            chord(mut t_org, bt, BAR, [35u8, 47u8, 54u8, 63u8], 74u8, 0u32)
+            chord(mut t_str, bt, BAR + 60u32, [59u8, 63u8, 66u8], 74u8, 12u32)
+        }
+    }
+    // Solo Violin haunting opening motif (Bars 2..7)
+    n(mut t_vln, 2u32*BAR, 960u32, 71u8, 78u8)         // B4
+    n(mut t_vln, 2u32*BAR+960u32, 480u32, 76u8, 84u8)  // E5
+    n(mut t_vln, 2u32*BAR+1440u32, 480u32, 78u8, 86u8) // F#5
+    n(mut t_vln, 3u32*BAR, 1440u32, 79u8, 90u8)        // G5
+    n(mut t_vln, 3u32*BAR+1440u32, 480u32, 76u8, 82u8) // E5
+    n(mut t_vln, 4u32*BAR, 960u32, 74u8, 86u8)         // D5
+    n(mut t_vln, 4u32*BAR+960u32, 960u32, 76u8, 88u8)  // E5
+    n(mut t_vln, 5u32*BAR, 1920u32, 75u8, 84u8)        // D#5
+    n(mut t_vln, 6u32*BAR, 960u32, 76u8, 92u8)         // E5
+    n(mut t_vln, 6u32*BAR+960u32, 480u32, 79u8, 96u8)  // G5
+    n(mut t_vln, 6u32*BAR+1440u32, 480u32, 81u8, 98u8) // A5
+    n(mut t_vln, 7u32*BAR, 1440u32, 83u8, 102u8)       // B5
+    n(mut t_vln, 7u32*BAR+1440u32, 480u32, 78u8, 92u8) // F#5
+    // Timpani roll launching Section II
+    for r in 0..8u64 { n(mut t_tmp, 7u32*BAR + 960u32 + r.to_u32()*SIXTEENTH, 110u32, 35u8, (66u64 + r*6u64).to_u8()) }
+
+    // --- Section II (Bars 8..15): Gathering Omen — Em | C | D | Bm | C | Am | F#dim7 | B7 ---
+    let s2_root: [u8; 8] = [40u8, 36u8, 38u8, 35u8, 36u8, 33u8, 42u8, 35u8]
+    for b in 0..8u64 {
+        let bar = 8u32 + b.to_u32()
+        let bt = bar * BAR
+        n(mut t_cel, bt, BAR + 40u32, s2_root[b], 92u8)
+        n(mut t_tmp, bt, 480u32, s2_root[b], 88u8)
+        n(mut t_tmp, bt + 1440u32, 360u32, s2_root[b], 74u8)
+        if b == 0u64 {
+            chord(mut t_str, bt, BAR + 60u32, [64u8, 67u8, 71u8], 88u8, 8u32)
+            chord(mut t_chr, bt, BAR, [64u8, 71u8], 78u8, 12u32)
+            arp8(mut t_harp, bar, [52u8, 59u8, 64u8, 67u8, 71u8, 76u8, 71u8, 67u8], 600u32, 78u8)
+        } else if b == 1u64 || b == 4u64 {
+            chord(mut t_str, bt, BAR + 60u32, [60u8, 64u8, 67u8], 90u8, 8u32)
+            chord(mut t_chr, bt, BAR, [60u8, 67u8], 80u8, 12u32)
+            arp8(mut t_harp, bar, [48u8, 55u8, 60u8, 64u8, 67u8, 72u8, 67u8, 64u8], 600u32, 80u8)
+        } else if b == 2u64 {
+            chord(mut t_str, bt, BAR + 60u32, [62u8, 66u8, 69u8], 92u8, 8u32)
+            chord(mut t_chr, bt, BAR, [62u8, 69u8], 82u8, 12u32)
+            arp8(mut t_harp, bar, [50u8, 57u8, 62u8, 66u8, 69u8, 74u8, 69u8, 66u8], 600u32, 82u8)
+        } else if b == 3u64 {
+            chord(mut t_str, bt, BAR + 60u32, [59u8, 62u8, 66u8], 88u8, 8u32)
+            chord(mut t_chr, bt, BAR, [59u8, 66u8], 78u8, 12u32)
+        } else if b == 5u64 {
+            chord(mut t_str, bt, BAR + 60u32, [60u8, 64u8, 69u8], 94u8, 8u32)
+            chord(mut t_chr, bt, BAR, [60u8, 69u8], 84u8, 12u32)
+        } else if b == 6u64 {
+            chord(mut t_str, bt, BAR + 60u32, [60u8, 63u8, 69u8], 98u8, 8u32) // Gothic F#dim7!
+            chord(mut t_chr, bt, BAR, [63u8, 69u8], 90u8, 12u32)
+            chord(mut t_org, bt, BAR, [42u8, 54u8, 60u8, 63u8], 84u8, 0u32)
+        } else {
+            chord(mut t_str, bt, BAR + 60u32, [59u8, 63u8, 66u8], 104u8, 8u32)
+            chord(mut t_chr, bt, BAR, [63u8, 66u8, 71u8], 96u8, 12u32)
+            chord(mut t_org, bt, BAR, [35u8, 47u8, 54u8, 63u8], 92u8, 0u32)
+        }
+    }
+    // Noble Castle French Horn takes the main heroic theme! (Bars 8..15)
+    n(mut t_hrn, 8u32*BAR, 720u32, 64u8, 96u8)
+    n(mut t_hrn, 8u32*BAR+720u32, 240u32, 66u8, 92u8)
+    n(mut t_hrn, 8u32*BAR+960u32, 960u32, 67u8, 102u8)
+    n(mut t_hrn, 9u32*BAR, 960u32, 64u8, 98u8)
+    n(mut t_hrn, 9u32*BAR+960u32, 960u32, 60u8, 94u8)
+    n(mut t_hrn, 10u32*BAR, 720u32, 62u8, 100u8)
+    n(mut t_hrn, 10u32*BAR+720u32, 240u32, 64u8, 96u8)
+    n(mut t_hrn, 10u32*BAR+960u32, 960u32, 66u8, 104u8)
+    n(mut t_hrn, 11u32*BAR, 1920u32, 59u8, 96u8)
+    n(mut t_hrn, 12u32*BAR, 720u32, 60u8, 102u8)
+    n(mut t_hrn, 12u32*BAR+720u32, 240u32, 62u8, 98u8)
+    n(mut t_hrn, 12u32*BAR+960u32, 960u32, 64u8, 106u8)
+    n(mut t_hrn, 13u32*BAR, 960u32, 69u8, 110u8)
+    n(mut t_hrn, 13u32*BAR+960u32, 960u32, 67u8, 104u8)
+    n(mut t_hrn, 14u32*BAR, 1920u32, 66u8, 108u8)
+    n(mut t_hrn, 15u32*BAR, 1920u32, 63u8, 112u8)
+    for r in 0..8u64 { n(mut t_tmp, 15u32*BAR + 960u32 + r.to_u32()*SIXTEENTH, 110u32, 35u8, (76u64 + r*6u64).to_u8()) }
+
+    // --- Section III (Bars 16..23): Heroic Overture — Em | C | D | G/B | C | D | Em | D/F# ---
+    let s3_root: [u8; 8] = [40u8, 36u8, 38u8, 35u8, 36u8, 38u8, 40u8, 42u8]
+    for b in 0..8u64 {
+        let bar = 16u32 + b.to_u32()
+        let bt = bar * BAR
+        n(mut t_cel, bt, BAR + 40u32, s3_root[b], 108u8)
+        n(mut t_tmp, bt, 480u32, s3_root[b], 108u8)
+        n(mut t_tmp, bt + 720u32, 240u32, s3_root[b], 90u8)
+        n(mut t_tmp, bt + 1440u32, 420u32, s3_root[b], 100u8)
+        if b == 0u64 || b == 6u64 {
+            chord(mut t_str, bt, BAR + 60u32, [64u8, 67u8, 71u8, 76u8], 106u8, 8u32)
+            chord(mut t_chr, bt, BAR, [64u8, 71u8, 76u8], 100u8, 10u32)
+            chord(mut t_org, bt, BAR, [40u8, 52u8, 59u8, 67u8], 96u8, 0u32)
+        } else if b == 1u64 || b == 4u64 {
+            chord(mut t_str, bt, BAR + 60u32, [60u8, 64u8, 67u8, 72u8], 108u8, 8u32)
+            chord(mut t_chr, bt, BAR, [60u8, 67u8, 72u8], 102u8, 10u32)
+            chord(mut t_org, bt, BAR, [36u8, 48u8, 55u8, 64u8], 96u8, 0u32)
+        } else if b == 2u64 || b == 5u64 || b == 7u64 {
+            chord(mut t_str, bt, BAR + 60u32, [62u8, 66u8, 69u8, 74u8], 110u8, 8u32)
+            chord(mut t_chr, bt, BAR, [62u8, 69u8, 74u8], 104u8, 10u32)
+            chord(mut t_org, bt, BAR, [38u8, 50u8, 57u8, 66u8], 98u8, 0u32)
+        } else {
+            chord(mut t_str, bt, BAR + 60u32, [62u8, 67u8, 71u8, 74u8], 108u8, 8u32)
+            chord(mut t_chr, bt, BAR, [62u8, 67u8, 71u8], 100u8, 10u32)
+            chord(mut t_org, bt, BAR, [35u8, 47u8, 55u8, 62u8], 96u8, 0u32)
+        }
+    }
+    // Triumphant Brass + Solo Violin soaring octave anthem!
+    let mel3_t: [u32; 16] = [
+        16u32*BAR, 16u32*BAR+720u32, 16u32*BAR+960u32, 17u32*BAR, 17u32*BAR+960u32,
+        18u32*BAR, 18u32*BAR+720u32, 18u32*BAR+960u32, 19u32*BAR,
+        20u32*BAR, 20u32*BAR+960u32, 21u32*BAR, 21u32*BAR+960u32,
+        22u32*BAR, 22u32*BAR+960u32, 23u32*BAR,
+    ]
+    let mel3_d: [u32; 16] = [720u32, 240u32, 960u32, 960u32, 960u32, 720u32, 240u32, 960u32, 1920u32, 960u32, 960u32, 960u32, 960u32, 960u32, 960u32, 1920u32]
+    let mel3_p: [u8; 16]  = [71u8, 74u8, 76u8, 79u8, 76u8, 74u8, 76u8, 78u8, 79u8, 76u8, 79u8, 81u8, 78u8, 79u8, 83u8, 81u8]
+    for m in 0..16u64 {
+        n(mut t_brs, mel3_t[m], mel3_d[m] + 40u32, mel3_p[m] - 12u8, 110u8)
+        n(mut t_vln, mel3_t[m], mel3_d[m] + 50u32, mel3_p[m], 112u8)
+        if m == 0u64 || m == 8u64 || m == 14u64 {
+            n(mut t_chm, mel3_t[m], 1440u32, mel3_p[m] + 12u8, 86u8)
+        }
+    }
+
+    // --- Section IV (Bars 24..31): E-Major Coronation (C | D | E Major!! | Eadd9 | Cmaj7 | D | Em9 fade!) ---
+    chord(mut t_str, 24u32*BAR, BAR + 60u32, [60u8, 64u8, 67u8, 72u8], 114u8, 8u32)
+    chord(mut t_brs, 24u32*BAR, BAR, [60u8, 64u8, 67u8], 112u8, 6u32)
+    chord(mut t_chr, 24u32*BAR, BAR, [64u8, 72u8], 108u8, 10u32)
+    n(mut t_cel, 24u32*BAR, BAR, 36u8, 114u8)
+    n(mut t_tmp, 24u32*BAR, 480u32, 36u8, 114u8)
+
+    chord(mut t_str, 25u32*BAR, BAR + 60u32, [62u8, 66u8, 69u8, 74u8], 118u8, 8u32)
+    chord(mut t_brs, 25u32*BAR, BAR, [62u8, 66u8, 69u8], 116u8, 6u32)
+    chord(mut t_chr, 25u32*BAR, BAR, [66u8, 74u8], 112u8, 10u32)
+    n(mut t_cel, 25u32*BAR, BAR, 38u8, 116u8)
+    for r in 0..8u64 { n(mut t_tmp, 25u32*BAR + 960u32 + r.to_u32()*SIXTEENTH, 110u32, 38u8, (80u64 + r*6u64).to_u8()) }
+
+    // Glorious Picardy E-Major Sunrise (Bars 26..27!)
+    chord(mut t_str, 26u32*BAR, BAR*2u32 + 80u32, [64u8, 68u8, 71u8, 76u8], 122u8, 8u32)
+    chord(mut t_brs, 26u32*BAR, BAR*2u32, [56u8, 59u8, 64u8, 68u8], 120u8, 6u32)
+    chord(mut t_hrn, 26u32*BAR, BAR*2u32, [59u8, 64u8, 68u8], 116u8, 8u32)
+    chord(mut t_org, 26u32*BAR, BAR*2u32, [40u8, 52u8, 56u8, 64u8], 110u8, 0u32)
+    chord(mut t_chr, 26u32*BAR, BAR*2u32, [64u8, 68u8, 76u8], 118u8, 12u32)
+    n(mut t_cel, 26u32*BAR, BAR*2u32, 40u8, 120u8)
+    n(mut t_tmp, 26u32*BAR, 960u32, 40u8, 122u8)
+    n(mut t_chm, 26u32*BAR, 1920u32, 88u8, 96u8)
+    n(mut t_vln, 26u32*BAR, BAR*2u32, 80u8, 118u8) // Radiant G#5!
+    arp8(mut t_harp, 26u32, [52u8, 59u8, 64u8, 68u8, 71u8, 76u8, 80u8, 83u8], 840u32, 92u8)
+    arp8(mut t_harp, 27u32, [83u8, 80u8, 76u8, 71u8, 68u8, 64u8, 59u8, 52u8], 840u32, 82u8)
+
+    // Peaceful Title Whisper Coda (Bars 28..31: Am9 | B7 | Em9 held!)
+    arp8(mut t_harp, 28u32, [45u8, 52u8, 57u8, 59u8, 60u8, 64u8, 60u8, 57u8], 840u32, 70u8)
+    arp8(mut t_harp, 29u32, [47u8, 54u8, 59u8, 63u8, 66u8, 71u8, 66u8, 63u8], 840u32, 66u8)
+    arp8(mut t_harp, 30u32, [52u8, 59u8, 64u8, 66u8, 67u8, 71u8, 76u8, 78u8], 1200u32, 62u8)
+    chord(mut t_str, 28u32*BAR, BAR, [60u8, 64u8, 67u8], 66u8, 10u32)
+    chord(mut t_str, 29u32*BAR, BAR, [59u8, 63u8, 66u8], 62u8, 10u32)
+    chord(mut t_str, 30u32*BAR, BAR*2u32, [59u8, 64u8, 66u8, 71u8], 56u8, 14u32)
+    n(mut t_cel, 30u32*BAR, BAR*2u32, 40u8, 58u8)
+    n(mut t_vln, 28u32*BAR, 960u32, 76u8, 72u8)
+    n(mut t_vln, 28u32*BAR+960u32, 960u32, 72u8, 68u8)
+    n(mut t_vln, 29u32*BAR, 1920u32, 71u8, 64u8)
+    n(mut t_vln, 30u32*BAR, BAR*2u32, 76u8, 58u8)
+    n(mut t_chm, 31u32*BAR, 1920u32, 88u8, 66u8)
+
+    let cc_dyn = build_section_cc([62u8, 76u8, 86u8, 96u8, 108u8, 114u8, 126u8, 64u8])
+    let cc_none: Vec<tympanic.midi.MidiCc> = []
+    let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
+        mk_trk("01. Prelude Harp [Dexed]",        0x9766C7u32, -0.34, 0.52, t_harp, cc_none, pal.dex_harp)
+        mk_trk("02. Solo Violin [Surge XT]",      0x5CA0E6u32, -0.22, 0.64, t_vln,  cc_dyn,  pal.surge_violin)
+        mk_trk("03. Overworld Strings [Surge XT]",0x3B73B8u32, -0.36, 0.44, t_str,  cc_dyn,  pal.surge_strings)
+        mk_trk("04. Cellos & Bass [Surge XT]",    0x2A548Cu32,  0.34, 0.50, t_cel,  cc_dyn,  pal.surge_cellos)
+        mk_trk("05. Castle Horn [Surge XT]",      0xD6A246u32, -0.24, 0.66, t_hrn,  cc_dyn,  pal.surge_horn)
+        mk_trk("06. Airship Brass [Surge XT]",    0xBF8326u32,  0.26, 0.60, t_brs,  cc_dyn,  pal.surge_brass)
+        mk_trk("07. Pipe Organ [Surge XT]",       0x8C57B8u32,  0.00, 0.30, t_org,  cc_none, pal.surge_pipe_org)
+        mk_trk("08. Symphonic Choir [Surge XT]",  0x7644A8u32,  0.00, 0.35, t_chr,  cc_dyn,  pal.surge_choir)
+        mk_trk("09. Crystal Chimes [Surge XT]",   0x49A374u32,  0.30, 0.50, t_chm,  cc_none, pal.surge_chimes)
+        mk_trk("10. Timpani [Surge XT]",          0xCC5858u32, -0.16, 0.52, t_tmp,  cc_none, pal.surge_timpani)
+        hall_reverb_track([0.48, 0.42, 0.44, 0.30, 0.46, 0.48, 0.52, 0.56, 0.55, 0.42], 0.62)
+    ]
+
+    tympanic.reaper.RppProject {
+        title: "Iron Overture — JRPG Title Screen"
+        ppqn: PPQN, bpm, time_num: 4u8, time_den: 4u8, sample_rate: audio.SR, total_bars: 32u32
+        markers: [
+            tympanic.reaper.RppMarker { id: 1u32, time_sec: 0.0*bar_sec,  name: "I. Cathedral Prelude", color_rgb: 0x5CA0E6u32 }
+            tympanic.reaper.RppMarker { id: 2u32, time_sec: 8.0*bar_sec,  name: "II. Gathering Omen",   color_rgb: 0xD6A246u32 }
+            tympanic.reaper.RppMarker { id: 3u32, time_sec: 16.0*bar_sec, name: "III. Heroic Overture", color_rgb: 0xCC5858u32 }
+            tympanic.reaper.RppMarker { id: 4u32, time_sec: 24.0*bar_sec, name: "IV. E-Major Coronation",color_rgb: 0xE8B93Cu32 }
+        ]
+        tracks, master_fx: default_master_fx()
+    }
+}
+
+// =============================================================================
+// SONG 2: WORLD MAP — "Ashen Compass" (A Minor / C Major, 98 BPM, 32 Bars)
+// Sections:
+//   Bars  0.. 7: I. Wandering Theme A (Flute + Lute + Walking Cellos)
+//   Bars  8..15: II. Theme A Reprise (Oboe Harmony + Castle Horn + Marching Pulse)
+//   Bars 16..23: III. Sunbreak Horizon B (C Major Lift + Solo Violin + Piano)
+//   Bars 24..31: IV. Determination & Seamless Loop Turnaround
+// =============================================================================
+priv fn build_song_02_world_map(pal: PackPalette) -> tympanic.reaper.RppProject {
+    let bpm = 98.0
+    let bar_sec = (4.0 * 60.0) / bpm
+    let t_flt: Vec<tympanic.midi.MidiNote> = []
+    let t_obo: Vec<tympanic.midi.MidiNote> = []
+    let t_vln: Vec<tympanic.midi.MidiNote> = []
+    let t_str: Vec<tympanic.midi.MidiNote> = []
+    let t_spc: Vec<tympanic.midi.MidiNote> = []
+    let t_cel: Vec<tympanic.midi.MidiNote> = []
+    let t_hrn: Vec<tympanic.midi.MidiNote> = []
+    let t_lut: Vec<tympanic.midi.MidiNote> = []
+    let t_pno: Vec<tympanic.midi.MidiNote> = []
+    let t_tmp: Vec<tympanic.midi.MidiNote> = []
+
+    // Progression A (Bars 0..7 & 8..15): Am | Fmaj7 | G | Em7 | Fmaj7 | G | E7/G# | Am
+    let a_roots: [u8; 8] = [45u8, 41u8, 43u8, 40u8, 41u8, 43u8, 44u8, 45u8]
+    for pass in 0..2u64 {
+        let base_bar = (pass * 8u64).to_u32()
+        for b in 0..8u64 {
+            let bar = base_bar + b.to_u32()
+            let bt = bar * BAR
+            let r = a_roots[b]
+            n(mut t_cel, bt, 960u32, r, 82u8 + (pass * 8u64).to_u8())
+            n(mut t_cel, bt + 960u32, 960u32, r + 7u8, 76u8 + (pass * 8u64).to_u8())
+            if pass == 1u64 {
+                // Travelling march pulse enters on repeat!
+                n(mut t_tmp, bt, 420u32, r, 82u8)
+                n(mut t_tmp, bt + 960u32, 360u32, r, 70u8)
+                n(mut t_tmp, bt + 1440u32, 240u32, r, 74u8)
+            }
+            if b == 0u64 || b == 7u64 {
+                arp8(mut t_lut, bar, [57u8, 64u8, 69u8, 72u8, 69u8, 64u8, 60u8, 64u8], 420u32, 74u8)
+                chord(mut t_str, bt, BAR + 40u32, [60u8, 64u8, 69u8], (72u64 + pass*12u64).to_u8(), 10u32)
+                if pass == 1u64 { arp8(mut t_spc, bar, [57u8, 60u8, 64u8, 60u8, 57u8, 64u8, 60u8, 64u8], 160u32, 72u8) }
+            } else if b == 1u64 || b == 4u64 {
+                arp8(mut t_lut, bar, [53u8, 60u8, 65u8, 69u8, 64u8, 60u8, 57u8, 60u8], 420u32, 76u8)
+                chord(mut t_str, bt, BAR + 40u32, [57u8, 60u8, 64u8], (74u64 + pass*12u64).to_u8(), 10u32)
+                if pass == 1u64 { arp8(mut t_spc, bar, [53u8, 57u8, 60u8, 57u8, 53u8, 60u8, 57u8, 60u8], 160u32, 74u8) }
+            } else if b == 2u64 || b == 5u64 {
+                arp8(mut t_lut, bar, [55u8, 62u8, 67u8, 71u8, 67u8, 62u8, 59u8, 62u8], 420u32, 76u8)
+                chord(mut t_str, bt, BAR + 40u32, [59u8, 62u8, 67u8], (76u64 + pass*12u64).to_u8(), 10u32)
+                if pass == 1u64 { arp8(mut t_spc, bar, [55u8, 59u8, 62u8, 59u8, 55u8, 62u8, 59u8, 62u8], 160u32, 76u8) }
+            } else if b == 3u64 {
+                arp8(mut t_lut, bar, [52u8, 59u8, 64u8, 67u8, 62u8, 59u8, 55u8, 59u8], 420u32, 72u8)
+                chord(mut t_str, bt, BAR + 40u32, [59u8, 62u8, 64u8], (72u64 + pass*12u64).to_u8(), 10u32)
+                if pass == 1u64 { arp8(mut t_spc, bar, [52u8, 55u8, 59u8, 55u8, 52u8, 59u8, 55u8, 59u8], 160u32, 72u8) }
+            } else {
+                arp8(mut t_lut, bar, [56u8, 59u8, 64u8, 68u8, 64u8, 59u8, 56u8, 59u8], 420u32, 78u8)
+                chord(mut t_str, bt, BAR + 40u32, [59u8, 64u8, 68u8], (78u64 + pass*12u64).to_u8(), 10u32)
+                if pass == 1u64 { arp8(mut t_spc, bar, [56u8, 59u8, 64u8, 59u8, 56u8, 64u8, 59u8, 64u8], 160u32, 78u8) }
+            }
+        }
+        // Signature wistful wandering melody (Flute in both passes; Oboe 3rds + Horn swells in Pass 2!)
+        let mt: [u32; 18] = [
+            0u32, 480u32, 1200u32, 1440u32,
+            1u32*BAR, 1u32*BAR+960u32, 1u32*BAR+1440u32,
+            2u32*BAR, 2u32*BAR+720u32, 2u32*BAR+960u32, 3u32*BAR,
+            4u32*BAR, 4u32*BAR+480u32, 4u32*BAR+1200u32, 4u32*BAR+1440u32,
+            5u32*BAR, 6u32*BAR, 7u32*BAR,
+        ]
+        let md: [u32; 18] = [480u32, 720u32, 240u32, 480u32, 960u32, 480u32, 480u32, 720u32, 240u32, 960u32, 1680u32, 480u32, 720u32, 240u32, 480u32, 1440u32, 1440u32, 1680u32]
+        let mp: [u8; 18]  = [69u8, 72u8, 74u8, 76u8, 72u8, 71u8, 69u8, 67u8, 69u8, 71u8, 64u8, 65u8, 69u8, 71u8, 72u8, 74u8, 76u8, 69u8]
+        let ob: [u8; 18]  = [64u8, 69u8, 69u8, 72u8, 69u8, 67u8, 64u8, 62u8, 64u8, 67u8, 59u8, 60u8, 64u8, 67u8, 69u8, 71u8, 71u8, 64u8]
+        for k in 0..18u64 {
+            let tk = base_bar * BAR + mt[k]
+            n(mut t_flt, tk, md[k], mp[k], (86u64 + pass*8u64).to_u8())
+            if pass == 1u64 {
+                n(mut t_obo, tk, md[k], ob[k], 80u8)
+            }
+        }
+        if pass == 1u64 {
+            // Warm French Horn sustained horizon calls
+            n(mut t_hrn, 8u32*BAR, BAR, 57u8, 86u8)
+            n(mut t_hrn, 9u32*BAR, BAR, 53u8, 88u8)
+            n(mut t_hrn, 10u32*BAR, BAR, 55u8, 90u8)
+            n(mut t_hrn, 11u32*BAR, BAR, 59u8, 88u8)
+            n(mut t_hrn, 12u32*BAR, BAR, 60u8, 92u8)
+            n(mut t_hrn, 13u32*BAR, BAR, 62u8, 94u8)
+            n(mut t_hrn, 14u32*BAR, BAR, 64u8, 98u8)
+            n(mut t_hrn, 15u32*BAR, BAR, 60u8, 92u8)
+        }
+    }
+
+    // --- Section III & IV (Bars 16..31): Hopeful C-Major Horizon Lift & Determination! ---
+    // Bars 16..23: C | G/B | Am7 | Em | Fmaj7 | Dm7 | Esus4 | E7
+    // Bars 24..31: Fmaj7 | G | Am7 | C/G | Dm7 | F | Esus4 | E7 (seamless loop to Am!)
+    let b_bass:  [u8; 16] = [36u8, 35u8, 33u8, 40u8, 41u8, 38u8, 40u8, 40u8, 41u8, 43u8, 45u8, 43u8, 38u8, 41u8, 40u8, 40u8]
+    let b_chord: [u8; 16] = [48u8, 55u8, 45u8, 52u8, 53u8, 50u8, 52u8, 52u8, 53u8, 55u8, 57u8, 48u8, 50u8, 53u8, 52u8, 52u8]
+    let b_mid:   [u8; 16] = [ 4u8,  4u8,  3u8,  3u8,  4u8,  3u8,  5u8,  4u8,  4u8,  4u8,  3u8,  4u8,  3u8,  4u8,  5u8,  4u8]
+    for i in 0..16u64 {
+        let bar = 16u32 + i.to_u32()
+        let bt = bar * BAR
+        let rb = b_bass[i]
+        let rc = b_chord[i]
+        let m3 = b_mid[i]
+        n(mut t_cel, bt, BAR + 40u32, rb, 96u8)
+        n(mut t_tmp, bt, 420u32, rb, 90u8)
+        n(mut t_tmp, bt + 720u32, 240u32, rb, 76u8)
+        n(mut t_tmp, bt + 1440u32, 360u32, rb, 84u8)
+        // Sparkling Aerith Piano arpeggiated chord sweeps (true slash chords G/B, C/G & Esus4!)
+        let c0 = rc
+        let c1 = rc + 7u8
+        let c2 = rc + 12u8 + m3
+        arp8(mut t_pno, bar, [c0, c1, rc + 12u8, c2, c1 + 12u8, c2, rc + 12u8, c1], 600u32, 78u8)
+        chord(mut t_str, bt, BAR + 60u32, [rc + 12u8, c2, rc + 19u8], 92u8, 8u32)
+        arp8(mut t_spc, bar, [rc + 12u8, c1, c2, c1, rc + 12u8, c2, c1, rc + 12u8], 160u32, 82u8)
+        chord(mut t_hrn, bt, BAR, [rc + 12u8, c1], 88u8, 8u32)
+    }
+
+    // Soaring Solo Violin + Flute octave melody across Bars 16..31!
+    let bmel_t: [u32; 22] = [
+        16u32*BAR, 16u32*BAR+960u32, 16u32*BAR+1440u32,
+        17u32*BAR, 17u32*BAR+960u32, 18u32*BAR, 18u32*BAR+960u32, 19u32*BAR,
+        20u32*BAR, 20u32*BAR+960u32, 21u32*BAR, 21u32*BAR+960u32, 22u32*BAR, 23u32*BAR,
+        24u32*BAR, 24u32*BAR+960u32, 25u32*BAR, 26u32*BAR, 27u32*BAR,
+        28u32*BAR, 29u32*BAR, 30u32*BAR,
+    ]
+    let bmel_d: [u32; 22] = [
+        960u32, 480u32, 480u32, 960u32, 960u32, 960u32, 960u32, 1680u32,
+        960u32, 960u32, 960u32, 960u32, 1920u32, 1680u32,
+        960u32, 960u32, 1920u32, 1920u32, 1920u32,
+        1920u32, 1920u32, 3360u32,
+    ]
+    let bmel_p: [u8; 22] = [
+        76u8, 79u8, 81u8, 79u8, 74u8, 76u8, 72u8, 71u8,
+        72u8, 76u8, 74u8, 69u8, 71u8, 76u8,
+        77u8, 79u8, 81u8, 84u8, 79u8,
+        77u8, 76u8, 76u8,
+    ]
+    for k in 0..22u64 {
+        n(mut t_vln, bmel_t[k], bmel_d[k] + 40u32, bmel_p[k], 104u8)
+        n(mut t_flt, bmel_t[k], bmel_d[k], bmel_p[k], 84u8)
+        if k >= 14u64 { n(mut t_obo, bmel_t[k], bmel_d[k], bmel_p[k] - 12u8, 82u8) }
+    }
+
+    let cc_dyn = build_section_cc([74u8, 82u8, 92u8, 98u8, 108u8, 114u8, 118u8, 102u8])
+    let cc_none: Vec<tympanic.midi.MidiCc> = []
+    let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
+        mk_trk("01. Town Flute [Dexed]",          0x49A374u32, -0.14, 0.64, t_flt, cc_dyn,  pal.dex_flute)
+        mk_trk("02. Pastoral Oboe [Surge XT]",    0x3D9468u32,  0.18, 0.56, t_obo, cc_dyn,  pal.surge_oboe)
+        mk_trk("03. Solo Violin [Surge XT]",      0x5CA0E6u32, -0.24, 0.64, t_vln, cc_dyn,  pal.surge_violin)
+        mk_trk("04. Overworld Strings [Surge XT]",0x3B73B8u32, -0.34, 0.42, t_str, cc_dyn,  pal.surge_strings)
+        mk_trk("05. Spiccato Pulse [Surge XT]",   0x4D8ACCu32,  0.22, 0.46, t_spc, cc_none, pal.surge_spicc)
+        mk_trk("06. Cellos & Bass [Surge XT]",    0x2A548Cu32,  0.34, 0.48, t_cel, cc_dyn,  pal.surge_cellos)
+        mk_trk("07. Castle Horn [Surge XT]",      0xD6A246u32, -0.28, 0.44, t_hrn, cc_dyn,  pal.surge_horn)
+        mk_trk("08. Town Lute [Dexed]",           0x9766C7u32, -0.38, 0.56, t_lut, cc_none, pal.dex_lute)
+        mk_trk("09. Aerith Piano [Dexed]",        0x8C57B8u32,  0.26, 0.44, t_pno, cc_none, pal.dex_piano)
+        mk_trk("10. Marching Timpani [Surge XT]", 0xCC5858u32, -0.12, 0.46, t_tmp, cc_none, pal.surge_timpani)
+        hall_reverb_track([0.44, 0.40, 0.42, 0.42, 0.24, 0.28, 0.46, 0.36, 0.40, 0.38], 0.60)
+    ]
+
+    tympanic.reaper.RppProject {
+        title: "Ashen Compass — JRPG World Map"
+        ppqn: PPQN, bpm, time_num: 4u8, time_den: 4u8, sample_rate: audio.SR, total_bars: 32u32
+        markers: [
+            tympanic.reaper.RppMarker { id: 1u32, time_sec: 0.0*bar_sec,  name: "I. Wandering Theme A",    color_rgb: 0x49A374u32 }
+            tympanic.reaper.RppMarker { id: 2u32, time_sec: 8.0*bar_sec,  name: "II. Marching Reprise",    color_rgb: 0xD6A246u32 }
+            tympanic.reaper.RppMarker { id: 3u32, time_sec: 16.0*bar_sec, name: "III. Sunbreak Horizon B", color_rgb: 0x5CA0E6u32 }
+            tympanic.reaper.RppMarker { id: 4u32, time_sec: 24.0*bar_sec, name: "IV. Loop Turnaround",     color_rgb: 0x9766C7u32 }
+        ]
+        tracks, master_fx: default_master_fx()
+    }
+}
+
+// =============================================================================
+// SONG 3: REGULAR BATTLE — "Steel Tempo" (D Minor / Dorian, 154 BPM, 32 Bars)
+// Sections:
+//   Bars  0.. 3: I. Encounter Ignition (Blistering Bass + Spiccato + Timpani Intro)
+//   Bars  4..15: II. Main Battle Theme A (Heroic Syncopated Brass + Rock Organ)
+//   Bars 16..23: III. Counterattack Bridge B (F-Major Modulation + Overdrive Lead!)
+//   Bars 24..31: IV. Final Rush & Chromatic Loop Launch
+// =============================================================================
+priv fn build_song_03_battle(pal: PackPalette) -> tympanic.reaper.RppProject {
+    let bpm = 154.0
+    let bar_sec = (4.0 * 60.0) / bpm
+    let t_bas: Vec<tympanic.midi.MidiNote> = []
+    let t_spc: Vec<tympanic.midi.MidiNote> = []
+    let t_brs: Vec<tympanic.midi.MidiNote> = []
+    let t_ld:  Vec<tympanic.midi.MidiNote> = []
+    let t_org: Vec<tympanic.midi.MidiNote> = []
+    let t_str: Vec<tympanic.midi.MidiNote> = []
+    let t_hrn: Vec<tympanic.midi.MidiNote> = []
+    let t_clv: Vec<tympanic.midi.MidiNote> = []
+    let t_tmp: Vec<tympanic.midi.MidiNote> = []
+    let t_sub: Vec<tympanic.midi.MidiNote> = []
+
+    // Chord root per bar (32 bars):
+    // 0..3: Dm | Dm | C | A7 (Encounter Ignition!)
+    // 4..11: Dm | C | Bb | A7 | Dm | F | Gm | A7
+    // 12..15: Bb | C | Dm | A7
+    // 16..23: F | G | Am | G/B | C | Bb | Gm | A7 (Heroic Bridge!)
+    // 24..31: Dm | C | Bb | C | Dm | Gm | Eb | A7 (Spicy Neapolitan bII turnaround!)
+    let roots: [u8; 32] = [
+        38u8, 38u8, 36u8, 33u8,
+        38u8, 36u8, 34u8, 33u8, 38u8, 41u8, 43u8, 33u8,
+        34u8, 36u8, 38u8, 33u8,
+        41u8, 43u8, 45u8, 43u8, 36u8, 34u8, 43u8, 33u8,
+        38u8, 36u8, 34u8, 36u8, 38u8, 43u8, 39u8, 33u8,
+    ]
+    for b in 0..32u64 {
+        let bar = b.to_u32()
+        let bt = bar * BAR
+        let r = roots[b]
+        // Blistering SNES octave-gallop Battle Bass!
+        for s in 0..8u64 {
+            let p = if (s & 1u64) == 0u64 { r } else if s == 7u64 { r + 7u8 } else { r + 12u8 }
+            let v = if s == 0u64 || s == 3u64 || s == 6u64 { 114u8 } else { 92u8 }
+            n(mut t_bas, bt + s.to_u32()*EIGHTH, 160u32, p, v)
+        }
+        // Machine-gun 16th-note Spiccato String battle engine! (All Major + Dominant A7 bars get major 3rd = 4!)
+        let m3: u8 = if b == 2u64 || b == 3u64 || b == 5u64 || b == 6u64 || b == 7u64 || b == 9u64 || b == 11u64 || b == 12u64 || b == 13u64 || b == 15u64 || b == 16u64 || b == 17u64 || b == 19u64 || b == 20u64 || b == 21u64 || b == 23u64 || b == 25u64 || b == 26u64 || b == 27u64 || b == 30u64 || b == 31u64 { 4u8 } else { 3u8 }
+        arp16(mut t_spc, bar, [r + 24u8, r + 24u8 + m3, r + 31u8, r + 24u8 + m3], 95u32, 86u8)
+
+        // Driving Timpani + DX7 Percussion pulse (syncopated 3+3+2 battle groove!)
+        n(mut t_tmp, bt, 220u32, r, 110u8)
+        n(mut t_tmp, bt + 720u32, 200u32, r, 96u8)
+        n(mut t_tmp, bt + 1200u32, 200u32, r + 7u8, 102u8)
+        n(mut t_sub, bt, 180u32, r, 104u8)
+        n(mut t_sub, bt + 960u32, 180u32, r, 96u8)
+        if b == 3u64 || b == 15u64 || b == 23u64 || b == 31u64 {
+            // Energetic 16th-note snare/timpani fill into next section!
+            for f in 0..8u64 {
+                n(mut t_tmp, bt + 960u32 + f.to_u32()*SIXTEENTH, 95u32, r + (if f >= 4u64 { 7u8 } else { 0u8 }), (84u64 + f*5u64).to_u8())
+            }
+        }
+
+        // Prog Rock Organ punchy syncopated comping (Bars 4..31!)
+        if b >= 4u64 {
+            let o_ch = [r + 12u8, r + 12u8 + m3, r + 19u8]
+            chord(mut t_org, bt, 300u32, o_ch, 90u8, 0u32)
+            chord(mut t_org, bt + 720u32, 240u32, o_ch, 86u8, 0u32)
+            chord(mut t_org, bt + 1200u32, 420u32, o_ch, 92u8, 0u32)
+            chord(mut t_hrn, bt, BAR - 120u32, [r + 12u8, r + 19u8], 84u8, 0u32)
+            // Retro Chocobo Clavinet 8th-note syncopated sparkle!
+            arp8(mut t_clv, bar, [r + 24u8, r + 31u8, r + 24u8 + m3, r + 31u8, r + 36u8, r + 31u8, r + 24u8 + m3, r + 24u8], 130u32, 74u8)
+        }
+        // High tension strings from Bar 16 onward!
+        if b >= 16u64 {
+            chord(mut t_str, bt, BAR, [r + 24u8, r + 31u8], 92u8, 6u32)
+        }
+    }
+
+    // --- Catchy Syncopated Brass Main Battle Theme (Bars 4..15 & 24..31) ---
+    let add_battle_theme_a = 1u8
+    if add_battle_theme_a == 1u8 {
+        for rep in 0..2u64 {
+            let sb: u32 = if rep == 0u64 { 4u32 } else { 24u32 }
+            // Bar +0 (Dm): D5 - F5 - G5 - A5!
+            n(mut t_brs, sb*BAR, 360u32, 74u8, 112u8)
+            n(mut t_brs, sb*BAR+360u32, 360u32, 77u8, 108u8)
+            n(mut t_brs, sb*BAR+720u32, 240u32, 79u8, 110u8)
+            n(mut t_brs, sb*BAR+960u32, 960u32, 81u8, 118u8)
+            // Bar +1 (C): G5 - F5 - E5 - G5
+            n(mut t_brs, (sb+1u32)*BAR, 480u32, 79u8, 110u8)
+            n(mut t_brs, (sb+1u32)*BAR+480u32, 480u32, 77u8, 106u8)
+            n(mut t_brs, (sb+1u32)*BAR+960u32, 480u32, 76u8, 108u8)
+            n(mut t_brs, (sb+1u32)*BAR+1440u32, 480u32, 79u8, 114u8)
+            // Bar +2 (Bb): F5 - D5 - F5 - G5
+            n(mut t_brs, (sb+2u32)*BAR, 720u32, 77u8, 114u8)
+            n(mut t_brs, (sb+2u32)*BAR+720u32, 240u32, 74u8, 104u8)
+            n(mut t_brs, (sb+2u32)*BAR+960u32, 480u32, 77u8, 110u8)
+            n(mut t_brs, (sb+2u32)*BAR+1440u32, 480u32, 79u8, 112u8)
+            // Bar +3: A7 (E5 -> C#5) in Pass 1; C Major (E5 -> G5!) in Final Rush!
+            n(mut t_brs, (sb+3u32)*BAR, 1200u32, 76u8, 116u8)
+            n(mut t_brs, (sb+3u32)*BAR+1200u32, 720u32, if rep == 0u64 { 73u8 } else { 79u8 }, 114u8)
+
+            // Bar +4..+7: Climbs higher to high D6!
+            n(mut t_brs, (sb+4u32)*BAR, 360u32, 74u8, 114u8)
+            n(mut t_brs, (sb+4u32)*BAR+360u32, 360u32, 77u8, 112u8)
+            n(mut t_brs, (sb+4u32)*BAR+720u32, 240u32, 81u8, 116u8)
+            n(mut t_brs, (sb+4u32)*BAR+960u32, 960u32, 86u8, 122u8) // High D6!
+            if rep == 0u64 {
+                // Over F Major (Bar 9) -> Gm (Bar 10)
+                n(mut t_brs, (sb+5u32)*BAR, 720u32, 84u8, 116u8)
+                n(mut t_brs, (sb+5u32)*BAR+720u32, 240u32, 82u8, 112u8)
+                n(mut t_brs, (sb+5u32)*BAR+960u32, 960u32, 81u8, 116u8)
+            } else {
+                // Over Gm (Bar 29) -> Eb Neapolitan (Bar 30)
+                n(mut t_brs, (sb+5u32)*BAR, 720u32, 82u8, 116u8)
+                n(mut t_brs, (sb+5u32)*BAR+720u32, 240u32, 81u8, 112u8)
+                n(mut t_brs, (sb+5u32)*BAR+960u32, 960u32, 79u8, 116u8)
+            }
+            n(mut t_brs, (sb+6u32)*BAR, 960u32, 79u8, 116u8)
+            n(mut t_brs, (sb+6u32)*BAR+960u32, 960u32, 77u8, 112u8)
+            n(mut t_brs, (sb+7u32)*BAR, 1440u32, 76u8, 118u8)
+            n(mut t_brs, (sb+7u32)*BAR+1440u32, 480u32, 73u8, 114u8)
+
+            // Double the final rush (rep == 1) with searing Overdrive Lead!
+            if rep == 1u64 {
+                n(mut t_ld, 24u32*BAR, 360u32, 74u8, 112u8)
+                n(mut t_ld, 24u32*BAR+360u32, 360u32, 77u8, 110u8)
+                n(mut t_ld, 24u32*BAR+720u32, 240u32, 79u8, 112u8)
+                n(mut t_ld, 24u32*BAR+960u32, 960u32, 81u8, 118u8)
+                n(mut t_ld, 28u32*BAR, 720u32, 86u8, 120u8)
+                n(mut t_ld, 28u32*BAR+720u32, 240u32, 84u8, 114u8)
+                n(mut t_ld, 28u32*BAR+960u32, 960u32, 81u8, 116u8)
+                n(mut t_ld, 30u32*BAR, 960u32, 82u8, 118u8) // Spicy Eb/Bb Neapolitan bite!
+                n(mut t_ld, 30u32*BAR+960u32, 960u32, 79u8, 114u8)
+                n(mut t_ld, 31u32*BAR, 1440u32, 81u8, 120u8)
+            }
+        }
+    }
+
+    // Bars 12..15 (Pre-Bridge Overdrive Guitar Riff!) + Bars 16..23 (Soaring Heroic Counterattack Solo!)
+    let solo_t: [u32; 22] = [
+        12u32*BAR, 12u32*BAR+480u32, 12u32*BAR+960u32, 13u32*BAR, 13u32*BAR+960u32,
+        14u32*BAR, 14u32*BAR+720u32, 14u32*BAR+960u32, 15u32*BAR,
+        16u32*BAR, 16u32*BAR+720u32, 16u32*BAR+960u32, 17u32*BAR, 17u32*BAR+960u32,
+        18u32*BAR, 18u32*BAR+960u32, 19u32*BAR,
+        20u32*BAR, 20u32*BAR+960u32, 21u32*BAR, 22u32*BAR, 23u32*BAR,
+    ]
+    let solo_d: [u32; 22] = [
+        480u32, 480u32, 960u32, 960u32, 960u32, 720u32, 240u32, 960u32, 1680u32,
+        720u32, 240u32, 960u32, 960u32, 960u32, 960u32, 960u32, 1680u32,
+        960u32, 960u32, 1920u32, 1920u32, 1680u32,
+    ]
+    let solo_p: [u8; 22] = [
+        70u8, 74u8, 77u8, 79u8, 76u8, 74u8, 77u8, 81u8, 76u8,
+        77u8, 79u8, 81u8, 83u8, 79u8, 81u8, 84u8, 83u8,
+        84u8, 86u8, 82u8, 79u8, 81u8,
+    ]
+    for k in 0..22u64 {
+        n(mut t_ld, solo_t[k], solo_d[k], solo_p[k], 112u8)
+    }
+
+    let cc_dyn = build_section_cc([96u8, 108u8, 112u8, 114u8, 118u8, 116u8, 122u8, 124u8])
+    let cc_none: Vec<tympanic.midi.MidiCc> = []
+    let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
+        mk_trk("01. Battle Bass [Surge XT]",      0x8F5E18u32,  0.00, 0.56, t_bas, cc_none, pal.surge_bass)
+        mk_trk("02. Battle Spiccato [Surge XT]",  0x4D8ACCu32, -0.32, 0.44, t_spc, cc_none, pal.surge_spicc)
+        mk_trk("03. Airship Brass [Surge XT]",    0xBF8326u32,  0.22, 0.76, t_brs, cc_dyn,  pal.surge_brass)
+        mk_trk("04. Boss Overdrive Lead [Surge]", 0xE05A47u32, -0.14, 0.72, t_ld,  cc_none, pal.surge_lead)
+        mk_trk("05. Prog Boss Organ [Surge XT]",  0x9766C7u32,  0.34, 0.21, t_org, cc_none, pal.surge_rock_org)
+        mk_trk("06. Tension Strings [Surge XT]",  0x3B73B8u32, -0.40, 0.44, t_str, cc_dyn,  pal.surge_strings)
+        mk_trk("07. Castle Horn [Surge XT]",      0xD6A246u32, -0.26, 0.34, t_hrn, cc_dyn,  pal.surge_horn)
+        mk_trk("08. Chocobo Clav [Dexed]",        0x49A374u32,  0.38, 0.46, t_clv, cc_none, pal.dex_clav)
+        mk_trk("09. Battle Timpani [Surge XT]",   0xCC5858u32, -0.18, 0.48, t_tmp, cc_none, pal.surge_timpani)
+        mk_trk("10. DX7 Drum Accent [Dexed]",     0xA83A3Au32,  0.16, 0.44, t_sub, cc_none, pal.dex_timpani)
+        hall_reverb_track([0.08, 0.24, 0.36, 0.32, 0.24, 0.40, 0.34, 0.20, 0.32, 0.22], 0.48)
+    ]
+
+    tympanic.reaper.RppProject {
+        title: "Steel Tempo — JRPG Battle"
+        ppqn: PPQN, bpm, time_num: 4u8, time_den: 4u8, sample_rate: audio.SR, total_bars: 32u32
+        markers: [
+            tympanic.reaper.RppMarker { id: 1u32, time_sec: 0.0*bar_sec,  name: "I. Encounter Ignition",  color_rgb: 0xCC5858u32 }
+            tympanic.reaper.RppMarker { id: 2u32, time_sec: 4.0*bar_sec,  name: "II. Main Battle Theme",  color_rgb: 0xD6A246u32 }
+            tympanic.reaper.RppMarker { id: 3u32, time_sec: 16.0*bar_sec, name: "III. Counterattack Solo",color_rgb: 0xE05A47u32 }
+            tympanic.reaper.RppMarker { id: 4u32, time_sec: 24.0*bar_sec, name: "IV. Final Rush",         color_rgb: 0x9766C7u32 }
+        ]
+        tracks, master_fx: default_master_fx()
+    }
+}
+
+// =============================================================================
+// SONG 4: BOSS BATTLE — "Iron Crown" (C Minor Baroque Prog-Rock, 164 BPM, 32 Bars)
+// Sections:
+//   Bars  0.. 7: I. Baroque Organ Toccata & Choir Doom (Dancing Mad / Fierce Battle energy!)
+//   Bars  8..15: II. Prog-Rock Boss Assault (Overdrive Lead + B3 Organ + Galloping Bass)
+//   Bars 16..23: III. Gothic Choir & Brass Descent (Ab -> G7 -> Cm -> F#dim7 -> G7!)
+//   Bars 24..31: IV. Final Duel — Organ vs Guitar Shred & Seamless Loop!
+// =============================================================================
+priv fn build_song_04_boss(pal: PackPalette) -> tympanic.reaper.RppProject {
+    let bpm = 164.0
+    let bar_sec = (4.0 * 60.0) / bpm
+    let t_porg: Vec<tympanic.midi.MidiNote> = []
+    let t_rorg: Vec<tympanic.midi.MidiNote> = []
+    let t_ld:   Vec<tympanic.midi.MidiNote> = []
+    let t_bas:  Vec<tympanic.midi.MidiNote> = []
+    let t_spc:  Vec<tympanic.midi.MidiNote> = []
+    let t_brs:  Vec<tympanic.midi.MidiNote> = []
+    let t_chr:  Vec<tympanic.midi.MidiNote> = []
+    let t_hpc:  Vec<tympanic.midi.MidiNote> = []
+    let t_chm:  Vec<tympanic.midi.MidiNote> = []
+    let t_tmp:  Vec<tympanic.midi.MidiNote> = []
+
+    // 32-bar dramatic harmonic minor progression in C Minor!
+    // 0..7:   Cm | Ab | Fm | G7 | Cm | Db (Phrygian!) | F#dim7 | G7
+    // 8..15:  Cm | Bb | Ab | G7 | Cm | Eb | Fm | G7
+    // 16..23: Ab | G7 | Cm | F#dim7 | Ab | Fm | Ddim7 | G7
+    // 24..31: Cm | Bb | Ab | G7 | Fm | Ab | Bdim7 | G7
+    let roots: [u8; 32] = [
+        36u8, 44u8, 41u8, 43u8, 36u8, 37u8, 42u8, 43u8,
+        36u8, 34u8, 44u8, 43u8, 36u8, 39u8, 41u8, 43u8,
+        44u8, 43u8, 36u8, 42u8, 44u8, 41u8, 38u8, 43u8,
+        36u8, 34u8, 44u8, 43u8, 41u8, 44u8, 35u8, 43u8,
+    ]
+
+    for b in 0..32u64 {
+        let bar = b.to_u32()
+        let bt = bar * BAR
+        let r = roots[b]
+        let is_maj = (b == 1u64 || b == 3u64 || b == 5u64 || b == 7u64 || b == 9u64 || b == 10u64 || b == 11u64 || b == 13u64 || b == 15u64 || b == 16u64 || b == 17u64 || b == 20u64 || b == 23u64 || b == 25u64 || b == 26u64 || b == 27u64 || b == 29u64 || b == 31u64)
+        let is_dim = (b == 6u64 || b == 19u64 || b == 22u64 || b == 30u64)
+        let third: u8 = if is_maj { 4u8 } else { 3u8 }
+        let fifth: u8 = if is_dim { 6u8 } else { 7u8 }
+
+        // Doom Chimes on every 4-bar structural downbeat!
+        if (b & 3u64) == 0u64 {
+            n(mut t_chm, bt, 1920u32, r + 24u8, 108u8)
+        }
+        // Thunderous Boss Timpani!
+        n(mut t_tmp, bt, 240u32, r, 118u8)
+        n(mut t_tmp, bt + 480u32, 200u32, r, 96u8)
+        n(mut t_tmp, bt + 960u32, 240u32, r + fifth, 112u8)
+        n(mut t_tmp, bt + 1440u32, 200u32, r, 104u8)
+
+        // Section I (Bars 0..7): Baroque Cathedral Organ Toccata + Harpsichord + Dark Choir!
+        if b < 8u64 {
+            chord(mut t_porg, bt, BAR - 60u32, [r, r + 12u8, r + 12u8 + third, r + 12u8 + fifth], 98u8, 0u32)
+            arp16(mut t_hpc, bar, [r + 24u8, r + 24u8 + third, r + 24u8 + fifth, r + 36u8], 95u32, 86u8)
+            chord(mut t_chr, bt, BAR, [r + 12u8 + third, r + 12u8 + fifth, r + 24u8], 94u8, 8u32)
+            // Driving bass joins Bar 4!
+            if b >= 4u64 {
+                for s in 0..8u64 { n(mut t_bas, bt + s.to_u32()*EIGHTH, 160u32, if (s&1u64)==0u64 { r } else { r + 12u8 }, 112u8) }
+                arp16(mut t_spc, bar, [r + 24u8, r + 24u8 + fifth, r + 24u8 + third, r + 24u8 + fifth], 95u32, 92u8)
+            }
+        } else {
+            // Full Prog-Rock Boss Engine (Bars 8..31)!
+            for s in 0..8u64 {
+                let bp = if s == 7u64 { r + fifth } else if (s & 1u64) == 0u64 { r } else { r + 12u8 }
+                n(mut t_bas, bt + s.to_u32()*EIGHTH, 150u32, bp, if s == 0u64 || s == 4u64 { 118u8 } else { 98u8 })
+            }
+            arp16(mut t_spc, bar, [r + 24u8, r + 24u8 + third, r + 24u8 + fifth, r + 24u8 + third], 95u32, 92u8)
+            // Prog B3 Organ rhythmic stabs (3+3+2 aggressive boss groove!)
+            let och = [r + 12u8, r + 12u8 + third, r + 12u8 + fifth]
+            chord(mut t_rorg, bt, 280u32, och, 92u8, 0u32)
+            chord(mut t_rorg, bt + 720u32, 260u32, och, 88u8, 0u32)
+            chord(mut t_rorg, bt + 1440u32, 340u32, och, 94u8, 0u32)
+
+            if b >= 16u64 && b < 24u64 {
+                // Gothic Choir + Colossal Villainous Brass Blasts!
+                chord(mut t_chr, bt, BAR, [r + 24u8, r + 24u8 + third, r + 24u8 + fifth], 108u8, 8u32)
+                chord(mut t_brs, bt, 720u32, [r + 12u8, r + 12u8 + fifth, r + 24u8], 116u8, 0u32)
+                chord(mut t_brs, bt + 960u32, 720u32, [r + 12u8, r + 12u8 + third, r + 12u8 + fifth], 112u8, 0u32)
+                chord(mut t_porg, bt, BAR, [r, r + 12u8, r + 12u8 + fifth], 94u8, 0u32)
+            }
+            if b >= 24u64 {
+                // Final Duel: Pipe Organ + Harpsichord + Brass ALL IN!
+                arp16(mut t_hpc, bar, [r + 36u8, r + 24u8 + fifth, r + 24u8 + third, r + 24u8], 90u32, 84u8)
+                chord(mut t_chr, bt, BAR, [r + 24u8, r + 24u8 + fifth], 102u8, 8u32)
+                chord(mut t_brs, bt, 480u32, [r + 12u8, r + 12u8 + fifth], 112u8, 0u32)
+                chord(mut t_brs, bt + 1200u32, 480u32, [r + 12u8, r + 12u8 + third], 110u8, 0u32)
+            }
+        }
+    }
+
+    // --- Ferocious Neo-Classical Overdrive Lead Melody (Bars 8..15 & 24..31!) ---
+    for pass in 0..2u64 {
+        let sb: u32 = if pass == 0u64 { 8u32 } else { 24u32 }
+        // C Harmonic Minor baroque shred motif (C5 - D5 - Eb5 - G5 | F5 - Eb5 - D5 - B4 | C5 - G5 - Ab5 - B5 - C6!)
+        n(mut t_ld, sb*BAR, 360u32, 72u8, 114u8)
+        n(mut t_ld, sb*BAR+360u32, 360u32, 74u8, 110u8)
+        n(mut t_ld, sb*BAR+720u32, 240u32, 75u8, 112u8)
+        n(mut t_ld, sb*BAR+960u32, 960u32, 79u8, 120u8)
+        n(mut t_ld, (sb+1u32)*BAR, 480u32, 77u8, 114u8)
+        n(mut t_ld, (sb+1u32)*BAR+480u32, 480u32, 75u8, 110u8)
+        n(mut t_ld, (sb+1u32)*BAR+960u32, 960u32, 74u8, 116u8)
+        n(mut t_ld, (sb+2u32)*BAR, 720u32, 80u8, 118u8)        // Ab5!
+        n(mut t_ld, (sb+2u32)*BAR+720u32, 240u32, 79u8, 112u8)
+        n(mut t_ld, (sb+2u32)*BAR+960u32, 960u32, 75u8, 114u8)
+        n(mut t_ld, (sb+3u32)*BAR, 960u32, 74u8, 118u8)
+        n(mut t_ld, (sb+3u32)*BAR+960u32, 960u32, 71u8, 116u8) // B4 leading tone!
+
+        // Second 4 bars escalate into shredding 8th-note neo-classical climax!
+        n(mut t_ld, (sb+4u32)*BAR, 480u32, 72u8, 118u8)
+        n(mut t_ld, (sb+4u32)*BAR+480u32, 480u32, 75u8, 114u8)
+        n(mut t_ld, (sb+4u32)*BAR+960u32, 480u32, 79u8, 118u8)
+        n(mut t_ld, (sb+4u32)*BAR+1440u32, 480u32, 84u8, 122u8) // C6!
+        if pass == 0u64 {
+            // Over Eb Major (Bar 13): heroic Bb5 -> G5!
+            n(mut t_ld, (sb+5u32)*BAR, 960u32, 82u8, 120u8)
+            n(mut t_ld, (sb+5u32)*BAR+960u32, 960u32, 79u8, 116u8)
+        } else {
+            // Over Ab Major (Bar 29): soaring C6 -> Ab5!
+            n(mut t_ld, (sb+5u32)*BAR, 960u32, 84u8, 122u8)
+            n(mut t_ld, (sb+5u32)*BAR+960u32, 960u32, 80u8, 118u8)
+        }
+        n(mut t_ld, (sb+6u32)*BAR, 720u32, 79u8, 118u8)
+        n(mut t_ld, (sb+6u32)*BAR+720u32, 240u32, 77u8, 114u8)
+        n(mut t_ld, (sb+6u32)*BAR+960u32, 960u32, 74u8, 116u8)
+        // Blistering harmonic-minor scale run up into the loop!
+        let run: [u8; 8] = [71u8, 72u8, 74u8, 75u8, 77u8, 79u8, 80u8, 83u8]
+        for ri in 0..8u64 {
+            n(mut t_ld, (sb+7u32)*BAR + ri.to_u32()*EIGHTH, 220u32, run[ri], (104u64 + ri*2u64).to_u8())
+        }
+        // In Pass 2 (Final Duel!), Pipe Organ answers with a screaming octave counter-run!
+        if pass == 1u64 {
+            for ri in 0..8u64 {
+                n(mut t_porg, 31u32*BAR + ri.to_u32()*EIGHTH, 220u32, run[ri] - 12u8, 108u8)
+            }
+        }
+    }
+
+    let cc_dyn = build_section_cc([96u8, 108u8, 116u8, 120u8, 114u8, 122u8, 126u8, 127u8])
+    let cc_none: Vec<tympanic.midi.MidiCc> = []
+    let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
+        mk_trk("01. Pipe Organ [Surge XT]",       0x8C57B8u32, -0.26, 0.31, t_porg, cc_none, pal.surge_pipe_org)
+        mk_trk("02. Prog Boss Organ [Surge XT]",  0x9766C7u32,  0.28, 0.22, t_rorg, cc_none, pal.surge_rock_org)
+        mk_trk("03. Boss Overdrive Lead [Surge]", 0xE05A47u32,  0.00, 0.74, t_ld,   cc_none, pal.surge_lead)
+        mk_trk("04. Battle Bass [Surge XT]",      0x8F5E18u32,  0.00, 0.56, t_bas,  cc_none, pal.surge_bass)
+        mk_trk("05. Battle Spiccato [Surge XT]",  0x4D8ACCu32, -0.34, 0.44, t_spc,  cc_none, pal.surge_spicc)
+        mk_trk("06. Airship Brass [Surge XT]",    0xBF8326u32,  0.24, 0.64, t_brs,  cc_dyn,  pal.surge_brass)
+        mk_trk("07. One-Winged Choir [Surge XT]", 0x7644A8u32,  0.00, 0.31, t_chr,  cc_dyn,  pal.surge_choir)
+        mk_trk("08. Harpsichord [Dexed]",         0xD6A246u32,  0.38, 0.54, t_hpc,  cc_none, pal.dex_harpsichord)
+        mk_trk("09. Tubular Chime [Dexed]",       0x49A374u32, -0.38, 0.56, t_chm,  cc_none, pal.dex_chime)
+        mk_trk("10. Boss Timpani [Surge XT]",     0xCC5858u32, -0.14, 0.48, t_tmp,  cc_none, pal.surge_timpani)
+        hall_reverb_track([0.42, 0.26, 0.32, 0.08, 0.24, 0.40, 0.52, 0.32, 0.54, 0.34], 0.50)
+    ]
+
+    tympanic.reaper.RppProject {
+        title: "Iron Crown — JRPG Boss Battle"
+        ppqn: PPQN, bpm, time_num: 4u8, time_den: 4u8, sample_rate: audio.SR, total_bars: 32u32
+        markers: [
+            tympanic.reaper.RppMarker { id: 1u32, time_sec: 0.0*bar_sec,  name: "I. Baroque Toccata",     color_rgb: 0x8C57B8u32 }
+            tympanic.reaper.RppMarker { id: 2u32, time_sec: 8.0*bar_sec,  name: "II. Prog Boss Assault",  color_rgb: 0xE05A47u32 }
+            tympanic.reaper.RppMarker { id: 3u32, time_sec: 16.0*bar_sec, name: "III. Gothic Choir",      color_rgb: 0x7644A8u32 }
+            tympanic.reaper.RppMarker { id: 4u32, time_sec: 24.0*bar_sec, name: "IV. Final Duel",         color_rgb: 0xCC5858u32 }
+        ]
+        tracks, master_fx: default_master_fx()
+    }
+}
+
+// =============================================================================
+// SONG 5: BEACH TOWN — "Saltwater Quay" (G Major / Lydian, 110 BPM, 32 Bars)
+// Sections:
+//   Bars  0.. 7: I. Sunlit Boardwalk A (Village Flute + Nylon Lute + Marimba Bossa!)
+//   Bars  8..15: II. Harbor Breeze A2 (Prelude Harp Glints + Tifa E.Piano + Warm Strings)
+//   Bars 16..23: III. Coastal Pier B (Lydian Cmaj7 Lift + Oboe Duet!)
+//   Bars 24..31: IV. Sunset Promenade & Seamless Loop
+// =============================================================================
+priv fn build_song_05_beach_town(pal: PackPalette) -> tympanic.reaper.RppProject {
+    let bpm = 110.0
+    let bar_sec = (4.0 * 60.0) / bpm
+    let t_flt: Vec<tympanic.midi.MidiNote> = []
+    let t_lut: Vec<tympanic.midi.MidiNote> = []
+    let t_mrm: Vec<tympanic.midi.MidiNote> = []
+    let t_hrp: Vec<tympanic.midi.MidiNote> = []
+    let t_epn: Vec<tympanic.midi.MidiNote> = []
+    let t_obo: Vec<tympanic.midi.MidiNote> = []
+    let t_str: Vec<tympanic.midi.MidiNote> = []
+    let t_sub: Vec<tympanic.midi.MidiNote> = []
+    let t_chm: Vec<tympanic.midi.MidiNote> = []
+    let t_prc: Vec<tympanic.midi.MidiNote> = []
+
+    // Sunny coastal progression (32 bars in G Major):
+    // 0..7 & 8..15: Gmaj7 | Em7 | Am7 | D9 | Gmaj7 | Bm7 | Cmaj7 | D7
+    // 16..23:       Cmaj7 | Bm7 | Am7 | Gmaj7 | Cmaj7 | D/C | Bm7 | E7
+    // 24..31:       Am7 | D9 | Gmaj7 | Em7 | Am7 | C/D | Gmaj7 | D7sus4
+    let roots: [u8; 32] = [
+        43u8, 40u8, 45u8, 38u8, 43u8, 47u8, 36u8, 38u8,
+        43u8, 40u8, 45u8, 38u8, 43u8, 47u8, 36u8, 38u8,
+        36u8, 47u8, 45u8, 43u8, 36u8, 38u8, 47u8, 40u8,
+        45u8, 38u8, 43u8, 40u8, 45u8, 38u8, 43u8, 38u8,
+    ]
+
+    for b in 0..32u64 {
+        let bar = b.to_u32()
+        let bt = bar * BAR
+        let r = roots[b]
+        let is_min = (b == 1u64 || b == 2u64 || b == 5u64 || b == 9u64 || b == 10u64 || b == 13u64 || b == 17u64 || b == 18u64 || b == 22u64 || b == 24u64 || b == 27u64 || b == 28u64)
+        let third: u8 = if is_min { 3u8 } else { 4u8 }
+        let sev: u8 = if is_min || b == 3u64 || b == 7u64 || b == 11u64 || b == 15u64 || b == 21u64 || b == 23u64 || b == 25u64 || b == 29u64 || b == 31u64 { 10u8 } else { 11u8 }
+
+        // Bouncy bossa-nova coastal bassline (1, 2&, 3, 4&)!
+        n(mut t_sub, bt, 600u32, r, 86u8)
+        n(mut t_sub, bt + 720u32, 220u32, r + 7u8, 76u8)
+        n(mut t_sub, bt + 960u32, 600u32, r + 7u8, 82u8)
+        n(mut t_sub, bt + 1680u32, 220u32, r, 74u8)
+
+        // Breezy soft percussion pulse (light coastal drums!)
+        n(mut t_prc, bt, 220u32, r, 68u8)
+        n(mut t_prc, bt + 720u32, 180u32, r + 7u8, 56u8)
+        n(mut t_prc, bt + 1440u32, 200u32, r + 7u8, 62u8)
+
+        // Sunny syncopated Nylon Lute bossa strums (1, 2&, 3&, 4&)!
+        let lch = [r + 12u8, r + 12u8 + third, r + 19u8, r + 12u8 + sev]
+        chord(mut t_lut, bt, 360u32, lch, 78u8, 22u32)
+        chord(mut t_lut, bt + 720u32, 240u32, lch, 72u8, 18u32)
+        chord(mut t_lut, bt + 1200u32, 300u32, lch, 74u8, 20u32)
+        chord(mut t_lut, bt + 1680u32, 200u32, lch, 68u8, 16u32)
+
+        // Playful tropical Marimba 8th-note syncopated bounce!
+        arp8(mut t_mrm, bar, [r + 24u8, r + 24u8 + third, r + 31u8, r + 24u8 + sev, r + 31u8, r + 24u8 + third, r + 24u8 + sev, r + 31u8], 180u32, 74u8)
+
+        // Warm Tifa E.Piano jazz-pop chord beds from Bar 8 onward!
+        if b >= 8u64 {
+            chord(mut t_epn, bt, 840u32, [r + 12u8 + third, r + 19u8, r + 12u8 + sev, r + 26u8], 72u8, 14u32)
+            chord(mut t_epn, bt + 960u32, 840u32, [r + 12u8 + third, r + 19u8, r + 12u8 + sev], 66u8, 14u32)
+        }
+        // Sparkling sunlit wave Harp arpeggios on even bars from Bar 8 onward!
+        if b >= 8u64 && (b & 1u64) == 0u64 {
+            arp8(mut t_hrp, bar, [r + 24u8, r + 24u8 + third, r + 31u8, r + 36u8, r + 36u8 + third, r + 31u8, r + 24u8 + sev, r + 24u8 + third], 520u32, 68u8)
+        }
+        // Soft ocean-breeze Strings in Section II, III, IV!
+        if b >= 12u64 {
+            chord(mut t_str, bt, BAR + 40u32, [r + 24u8, r + 24u8 + third, r + 31u8], 72u8, 10u32)
+        }
+        // Sunlit water-glint Chimes on phrase starts!
+        if b == 0u64 || b == 8u64 || b == 16u64 || b == 24u64 || b == 30u64 {
+            n(mut t_chm, bt, 960u32, r + 36u8 + third, 66u8)
+        }
+    }
+
+    // --- Breezy Whistling Seaside Village Flute Melody (Bars 0..7 & 8..15) ---
+    for pass in 0..2u64 {
+        let sb = (pass * 8u64).to_u32()
+        let ft: [u32; 20] = [
+            0u32, 480u32, 720u32, 1200u32, 1440u32,
+            1u32*BAR, 1u32*BAR+720u32, 1u32*BAR+960u32,
+            2u32*BAR, 2u32*BAR+480u32, 2u32*BAR+960u32, 3u32*BAR,
+            4u32*BAR, 4u32*BAR+480u32, 4u32*BAR+960u32, 4u32*BAR+1440u32,
+            5u32*BAR, 5u32*BAR+960u32, 6u32*BAR, 7u32*BAR,
+        ]
+        let fd: [u32; 20] = [
+            480u32, 240u32, 480u32, 240u32, 480u32,
+            720u32, 240u32, 960u32,
+            480u32, 480u32, 960u32, 1440u32,
+            480u32, 480u32, 480u32, 480u32,
+            960u32, 960u32, 1680u32, 1440u32,
+        ]
+        let fp: [u8; 20] = [
+            74u8, 76u8, 79u8, 78u8, 76u8,
+            74u8, 71u8, 76u8,
+            72u8, 74u8, 76u8, 74u8,
+            74u8, 76u8, 79u8, 83u8,
+            81u8, 78u8, 79u8, 78u8,
+        ]
+        // True G-Major diatonic lower-3rd/6th Pastoral Oboe harmony on repeat!
+        let ob_p: [u8; 20] = [
+            71u8, 71u8, 74u8, 74u8, 71u8,
+            71u8, 67u8, 71u8,
+            69u8, 71u8, 72u8, 66u8,
+            71u8, 71u8, 74u8, 79u8,
+            78u8, 74u8, 76u8, 72u8,
+        ]
+        for k in 0..20u64 {
+            let tk = sb * BAR + ft[k]
+            n(mut t_flt, tk, fd[k], fp[k], 86u8)
+            if pass == 1u64 {
+                n(mut t_obo, tk, fd[k], ob_p[k], 78u8)
+            }
+        }
+    }
+
+    // --- Section III & IV (Bars 16..31): Sunny Lydian Pier Duet (Flute + Oboe trading lines!) ---
+    let bt_t: [u32; 24] = [
+        16u32*BAR, 16u32*BAR+720u32, 16u32*BAR+960u32, 17u32*BAR, 17u32*BAR+960u32,
+        18u32*BAR, 18u32*BAR+720u32, 18u32*BAR+960u32, 19u32*BAR,
+        20u32*BAR, 20u32*BAR+720u32, 20u32*BAR+960u32, 21u32*BAR, 22u32*BAR, 23u32*BAR,
+        24u32*BAR, 24u32*BAR+960u32, 25u32*BAR, 26u32*BAR, 27u32*BAR, 28u32*BAR, 30u32*BAR,
+        31u32*BAR, 31u32*BAR+960u32,
+    ]
+    let bt_d: [u32; 24] = [
+        720u32, 240u32, 960u32, 960u32, 960u32,
+        720u32, 240u32, 960u32, 1680u32,
+        720u32, 240u32, 960u32, 1680u32, 1680u32, 1680u32,
+        960u32, 960u32, 1680u32, 1680u32, 1680u32, 1920u32, 1920u32,
+        960u32, 720u32,
+    ]
+    let bt_p: [u8; 24] = [
+        84u8, 83u8, 79u8, 78u8, 74u8,
+        76u8, 79u8, 81u8, 79u8,
+        84u8, 83u8, 81u8, 78u8, 78u8, 80u8, // Sunny F#5 (Bm7) -> G#5 (E7) -> A5 (Am7) glide!
+        81u8, 79u8, 78u8, 79u8, 76u8, 74u8, 79u8,
+        78u8, 81u8,                          // Clean D7 turnaround back into Gmaj7!
+    ]
+    for k in 0..24u64 {
+        if k < 9u64 {
+            n(mut t_obo, bt_t[k], bt_d[k], bt_p[k] - 12u8, 88u8)
+            n(mut t_flt, bt_t[k], bt_d[k], bt_p[k], 76u8)
+        } else {
+            n(mut t_flt, bt_t[k], bt_d[k], bt_p[k], 88u8)
+            n(mut t_obo, bt_t[k], bt_d[k], bt_p[k] - 12u8, 80u8)
+        }
+    }
+
+    let cc_dyn = build_section_cc([80u8, 86u8, 92u8, 96u8, 102u8, 104u8, 98u8, 88u8])
+    let cc_none: Vec<tympanic.midi.MidiCc> = []
+    let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
+        mk_trk("01. Village Flute [Surge XT]",    0x49A374u32, -0.14, 0.34, t_flt, cc_dyn,  pal.surge_flute)
+        mk_trk("02. Town Lute [Dexed]",           0xD6A246u32, -0.34, 0.48, t_lut, cc_none, pal.dex_lute)
+        mk_trk("03. Coastal Marimba [Dexed]",     0xE8B93Cu32,  0.32, 0.64, t_mrm, cc_none, pal.dex_marimba)
+        mk_trk("04. Prelude Harp [Surge XT]",     0x9766C7u32, -0.38, 0.44, t_hrp, cc_none, pal.surge_harp)
+        mk_trk("05. Tifa E.Piano [Dexed]",        0x5CA0E6u32,  0.24, 0.44, t_epn, cc_none, pal.dex_epiano)
+        mk_trk("06. Pastoral Oboe [Surge XT]",    0x3D9468u32,  0.18, 0.52, t_obo, cc_dyn,  pal.surge_oboe)
+        mk_trk("07. Breeze Strings [Surge XT]",   0x3B73B8u32, -0.28, 0.44, t_str, cc_dyn,  pal.surge_strings)
+        mk_trk("08. Coastal Sub Bass [Dexed]",    0x2A548Cu32,  0.00, 0.56, t_sub, cc_none, pal.dex_sub)
+        mk_trk("09. Crystal Chimes [Surge XT]",   0x4EA8DEu32,  0.36, 0.44, t_chm, cc_none, pal.surge_chimes)
+        mk_trk("10. Soft Coastal Pulse [Dexed]",  0xCC5858u32, -0.12, 0.54, t_prc, cc_none, pal.dex_timpani)
+        hall_reverb_track([0.40, 0.32, 0.30, 0.46, 0.34, 0.38, 0.44, 0.08, 0.48, 0.24], 0.56)
+    ]
+
+    tympanic.reaper.RppProject {
+        title: "Saltwater Quay — JRPG Beach Town"
+        ppqn: PPQN, bpm, time_num: 4u8, time_den: 4u8, sample_rate: audio.SR, total_bars: 32u32
+        markers: [
+            tympanic.reaper.RppMarker { id: 1u32, time_sec: 0.0*bar_sec,  name: "I. Sunlit Boardwalk",  color_rgb: 0x4EA8DEu32 }
+            tympanic.reaper.RppMarker { id: 2u32, time_sec: 8.0*bar_sec,  name: "II. Harbor Breeze",    color_rgb: 0x49A374u32 }
+            tympanic.reaper.RppMarker { id: 3u32, time_sec: 16.0*bar_sec, name: "III. Coastal Pier B",  color_rgb: 0xE8B93Cu32 }
+            tympanic.reaper.RppMarker { id: 4u32, time_sec: 24.0*bar_sec, name: "IV. Sunset Promenade", color_rgb: 0x9766C7u32 }
+        ]
+        tracks, master_fx: default_master_fx()
+    }
+}
+
+/// Exports all 5 original FF6-inspired MIDI-only REAPER `.RPP` sessions (+ `.mid` files)
+/// pre-wired with our Blood-forged Tympanic JRPG Surge XT & Dexed presets!
+pub fn export_ff6_pack(out_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let pal = load_jrpg_palette()
+    std.sys.Stdio.write_out("Exporting 5 FF6-inspired MIDI-only REAPER 7 projects (pre-wired w/ Tympanic JRPG presets)...\n")?
+
+    export_song_pair(out_dir, "01_title_screen_iron_overture", build_song_01_title(pal), 1i8, true)?
+    export_song_pair(out_dir, "02_world_map_ashen_compass",    build_song_02_world_map(pal), 0i8, true)?
+    export_song_pair(out_dir, "03_battle_steel_tempo",         build_song_03_battle(pal), -1i8, true)?
+    export_song_pair(out_dir, "04_boss_iron_crown",            build_song_04_boss(pal), -3i8, true)?
+    export_song_pair(out_dir, "05_beach_town_saltwater_quay",  build_song_05_beach_town(pal), 1i8, false)?
+    std.sys.Stdio.write_out("Done! All 5 .RPP + .mid projects written to $out_dir/\n")?
+}
+
+test "all 5 FF6-inspired JRPG projects build cleanly with 10 pre-wired MIDI tracks + Dragonfly Hall and zero wav refs" {
+    provide { std.sys.Host } {
+        let pal = load_jrpg_palette()
+        let songs = [
+            build_song_01_title(pal)
+            build_song_02_world_map(pal)
+            build_song_03_battle(pal)
+            build_song_04_boss(pal)
+            build_song_05_beach_town(pal)
+        ]
+        for i in 0..songs.len() {
+            let s = songs[i]
+            assert s.tracks.len() == 11
+            assert s.markers.len() == 4
+            for ti in 0..10u64 {
+                assert !s.tracks[ti].notes.is_empty()
+                assert s.tracks[ti].fx.len() == 1
+                assert !s.tracks[ti].fx[0].state_bytes.is_empty()
+            }
+            let rpp = tympanic.reaper.encode_rpp(s)
+            assert rpp.contains("<STATE")
+            assert rpp.contains("michaelwillis.dragonfly.hall")
+            assert !rpp.contains(".wav")
+        }
+    }
+}

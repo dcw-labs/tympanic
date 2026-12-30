@@ -1,0 +1,1146 @@
+namespace tympanic.presets
+
+// =============================================================================
+// TYMPANIC JRPG PRESET FORGE ("Uematsu Toolkit")
+// Natively generates:
+//   1. 16 bespoke Surge XT (.fxp) patches -> ~/Documents/Surge XT/Patches/Tympanic JRPG/
+//   2. 1 complete 32-voice Dexed DX7 (.syx) cartridge -> Dexed/Cartridges/Tympanic/
+// =============================================================================
+
+@derive(Eq, Show)
+pub struct PresetForgeError {
+    pub detail: str
+}
+
+// -----------------------------------------------------------------------------
+// PART 1: SURGE XT (.fxp) NATIVE SYNTHESIZER PATCH FORGE
+// -----------------------------------------------------------------------------
+
+pub struct SurgeParamOverride {
+    pub tag: str
+    pub val: str
+    pub mods: str = ""
+}
+
+pub struct SurgeFxSlot {
+    pub slot: u8     // 1..8 (1-2=A insert, 5-6=Send, 7-8=Global master)
+    pub fx_type: u8  // 1=Delay, 2=Reverb1, 4=Rotary, 5=Distortion, 6=EQ, 9=Chorus4, 11=Reverb2, 20=Ensemble
+    pub params: Vec<str>
+}
+
+pub struct SurgePatchRecipe {
+    pub filename: str
+    pub name: str
+    pub comment: str
+    pub overrides: Vec<SurgeParamOverride>
+    pub fx_slots: Vec<SurgeFxSlot>
+}
+
+/// Replaces `<a_oscN_type> .. <a_oscN_param6>` with exact Surge XT XML parameter types & clean defaults
+/// for Classic (0), Sine (1), FM2 (6), or Modern (8), eliminating stale Init Saw leftover values!
+priv fn reset_surge_osc(xml: str, osc_num: u8, osc_type: u8) -> str {
+    let pfx = "a_osc${osc_num}"
+    let start_tag = "<${pfx}_type "
+    let end_tag = "<${pfx}_keytrack "
+    let s0 = xml.find(start_tag) catch { NotFound { .. } => return xml.clone() }
+    let s1 = xml.find_from(end_tag, s0) catch { NotFound { .. } => return xml.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(xml.len() + 256u64)
+    out.push_str(xml[0..s0])
+    if osc_type == 1u8 {
+        // Sine (exact Init Sine.fxp schema: pure sine, 0 feedback, lowcut/highcut deactivated!)
+        out.push_str("<${pfx}_type type=\"0\" value=\"1\" />")
+        out.push_str("<${pfx}_octave type=\"0\" value=\"0\" />")
+        out.push_str("<${pfx}_pitch type=\"2\" value=\"0.00000000000000\" extend_range=\"0\" />")
+        out.push_str("<${pfx}_param0 type=\"0\" value=\"0\" />")
+        out.push_str("<${pfx}_param1 type=\"2\" value=\"0.00000000000000\" extend_range=\"1\" deform_type=\"0\" />")
+        out.push_str("<${pfx}_param2 type=\"0\" value=\"1\" />")
+        out.push_str("<${pfx}_param3 type=\"2\" value=\"-60.00000000000000\" deactivated=\"1\" />")
+        out.push_str("<${pfx}_param4 type=\"2\" value=\"70.00000000000000\" deactivated=\"1\" />")
+        out.push_str("<${pfx}_param5 type=\"2\" value=\"0.10000000149012\" extend_range=\"0\" />")
+        out.push_str("<${pfx}_param6 type=\"0\" value=\"1\" />")
+    } else if osc_type == 6u8 {
+        // FM2 (exact Init FM2.fxp schema: int ratios p1/p3, float feedback p6!)
+        out.push_str("<${pfx}_type type=\"0\" value=\"6\" />")
+        out.push_str("<${pfx}_octave type=\"0\" value=\"0\" />")
+        out.push_str("<${pfx}_pitch type=\"2\" value=\"0.00000000000000\" extend_range=\"0\" />")
+        out.push_str("<${pfx}_param0 type=\"2\" value=\"0.00000000000000\" />")
+        out.push_str("<${pfx}_param1 type=\"0\" value=\"1\" extend_range=\"1\" />")
+        out.push_str("<${pfx}_param2 type=\"2\" value=\"0.00000000000000\" />")
+        out.push_str("<${pfx}_param3 type=\"0\" value=\"1\" />")
+        out.push_str("<${pfx}_param4 type=\"2\" value=\"0.00000000000000\" extend_range=\"0\" />")
+        out.push_str("<${pfx}_param5 type=\"2\" value=\"0.00000000000000\" />")
+        out.push_str("<${pfx}_param6 type=\"2\" value=\"0.00000000000000\" extend_range=\"1\" deform_type=\"0\" />")
+    } else if osc_type == 8u8 {
+        // Modern (exact Init Modern.fxp schema: Saw=1, Pulse=0, Tri=0, Width=0.5, Sync=0!)
+        out.push_str("<${pfx}_type type=\"0\" value=\"8\" />")
+        out.push_str("<${pfx}_octave type=\"0\" value=\"0\" />")
+        out.push_str("<${pfx}_pitch type=\"2\" value=\"0.00000000000000\" extend_range=\"0\" />")
+        out.push_str("<${pfx}_param0 type=\"2\" value=\"1.00000000000000\" />")
+        out.push_str("<${pfx}_param1 type=\"2\" value=\"0.00000000000000\" extend_range=\"1\" />")
+        out.push_str("<${pfx}_param2 type=\"2\" value=\"0.00000000000000\" deform_type=\"0\" />")
+        out.push_str("<${pfx}_param3 type=\"2\" value=\"0.50000000000000\" />")
+        out.push_str("<${pfx}_param4 type=\"2\" value=\"0.00000000000000\" />")
+        out.push_str("<${pfx}_param5 type=\"2\" value=\"0.10000000149012\" extend_range=\"0\" />")
+        out.push_str("<${pfx}_param6 type=\"0\" value=\"1\" />")
+    } else {
+        // Classic (0) — already clean in Init Saw template
+        return xml.clone()
+    }
+    out.push_str(xml[s1..xml.len()])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Replaces `<tag ... />` or `<tag ...>...</tag>` inside a Surge XT XML template.
+pub fn set_surge_xml_param(xml: str, ovr: SurgeParamOverride) -> str {
+    let tag = ovr.tag
+    let val = ovr.val
+    let mods = ovr.mods
+    if tag == "a_osc1_type" || tag == "a_osc2_type" || tag == "a_osc3_type" {
+        let onum: u8 = if tag == "a_osc1_type" { 1u8 } else if tag == "a_osc2_type" { 2u8 } else { 3u8 }
+        let otype: u8 = (std.num.parse_u64(val) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u8()
+        if otype != 0u8 {
+            return reset_surge_osc(xml, onum, otype)
+        }
+    }
+    let needle = "<$tag "
+    let found = xml.find(needle) catch { NotFound { .. } => return xml.clone() }
+    let gt = xml.find_from(">", found) catch { NotFound { .. } => return xml.clone() }
+    let is_self_close = gt > 0u64 && xml.byte(gt - 1u64) == 47u8 // '/'
+    let end_pos: u64 = if is_self_close {
+        gt + 1u64
+    } else {
+        let close_tag = "</$tag>"
+        let cpos = xml.find_from(close_tag, gt + 1u64) catch { NotFound { .. } => return xml.clone() }
+        cpos + close_tag.len()
+    }
+
+    let head = xml[found..gt]
+    let clean_head = if is_self_close && head.len() > 0u64 {
+        head[0..(head.len() - 1u64)]
+    } else {
+        head
+    }
+
+    // Replace value="..." attribute inside the opening tag
+    let v_start = clean_head.find("value=\"") catch { NotFound { .. } => return xml.clone() }
+    let v_val_start = v_start + 7u64
+    let v_end = clean_head.find_from("\"", v_val_start) catch { NotFound { .. } => return xml.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(xml.len() + mods.len() + 32u64)
+    out.push_str(xml[0..found])
+    out.push_str(clean_head[0..v_val_start])
+    out.push_str(val)
+    out.push_str(clean_head[v_end..clean_head.len()])
+    if mods.is_empty() {
+        out.push_str(" />")
+    } else {
+        out.push_byte('>')
+        out.push_str(mods)
+        out.push_str("</")
+        out.push_str(tag)
+        out.push_byte('>')
+    }
+    out.push_str(xml[end_pos..xml.len()])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Inserts `<fxN_type>` and `<fxN_pK>` blocks right before `</parameters>` in Surge XT XML.
+pub fn inject_surge_fx(xml: str, slots: [SurgeFxSlot]) -> str {
+    if slots.is_empty() { return xml.clone() }
+    let end_p = xml.find("</parameters>") catch { NotFound { .. } => return xml.clone() }
+    let out = std.bytes.Bytes.with_capacity(xml.len() + slots.len() * 256u64)
+    out.push_str(xml[0..end_p])
+    for si in 0..slots.len() {
+        let sl = slots[si]
+        let snum = sl.slot.to_u64()
+        out.push_str("<fx")
+        out.push_u64(snum)
+        out.push_str("_type type=\"0\" value=\"")
+        out.push_u64(sl.fx_type.to_u64())
+        out.push_str("\" />")
+        for pi in 0..sl.params.len() {
+            out.push_str("<fx")
+            out.push_u64(snum)
+            out.push_str("_p")
+            out.push_u64(pi)
+            out.push_str(" type=\"2\" value=\"")
+            out.push_str(sl.params[pi])
+            out.push_str("\" />")
+        }
+    }
+    out.push_str(xml[end_p..xml.len()])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Replaces `<meta ...>` metadata with our patch name, category, author, and description.
+pub fn set_surge_meta(xml: str, rec: SurgePatchRecipe, category: str) -> str {
+    let m0 = xml.find("<meta ") catch { NotFound { .. } => return xml.clone() }
+    let m1 = xml.find_from(">", m0) catch { NotFound { .. } => return xml.clone() }
+    let out = std.bytes.Bytes.with_capacity(xml.len() + 128u64)
+    out.push_str(xml[0..m0])
+    out.push_str("<meta name=\"")
+    out.push_str(rec.name)
+    out.push_str("\" category=\"")
+    out.push_str(category)
+    out.push_str("\" comment=\"")
+    out.push_str(rec.comment)
+    out.push_str("\" author=\"Tympanic Forge\" license=\"CC0\">")
+    out.push_str(xml[(m1 + 1u64)..xml.len()])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Wraps a Surge XT XML string into a complete VST2 `.fxp` file (`CcnK`/`FPCh`/`cjs3` + `sub3` chunk).
+pub fn wrap_surge_fxp(patch_name: str, xml: str) -> Vec<u8> {
+    let xml_bytes = std.bytes.of_str(xml)
+    let sub3_len = 32u32 + xml_bytes.len().to_u32()
+    // CcnK header: 4 ('CcnK') + 4 (byteSize = 52 + sub3_len) + 52 header bytes + sub3 payload
+    let total_chunk_after_size = 52u32 + sub3_len
+    let out = std.bytes.Bytes.with_capacity((60u32 + sub3_len).to_u64())
+
+    out.push_str("CcnK")
+    out.push_u32_be(total_chunk_after_size)
+    out.push_str("FPCh")
+    out.push_u32_be(1u32)      // format version
+    out.push_str("cjs3")       // Surge XT VST2 magic ID
+    out.push_u32_be(1u32)      // fx version
+    out.push_u32_be(1u32)      // numPrograms
+    // 28-byte zero-padded patch name
+    let name_bytes = std.bytes.of_str(patch_name)
+    let copy_n = std.num.min(name_bytes.len(), 27u64)
+    for i in 0..28u64 {
+        if i < copy_n { out.push_byte(name_bytes[i]) } else { out.push_byte(0u8) }
+    }
+    out.push_u32_be(sub3_len)  // chunkSize
+
+    // Surge sub3 32-byte header: "sub3" + xml_len (LE) + 24 zero bytes (no wavetables)
+    out.push_str("sub3")
+    out.push_u32_le(xml_bytes.len().to_u32())
+    for _ in 0..24u64 { out.push_byte(0u8) }
+    out.push_bytes(xml_bytes.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ov(tag: str, val: str) -> SurgeParamOverride {
+    SurgeParamOverride { tag: tag.clone(), val: val.clone(), mods: "" }
+}
+
+pub fn ovm(tag: str, val: str, mods: str) -> SurgeParamOverride {
+    SurgeParamOverride { tag: tag.clone(), val: val.clone(), mods: mods.clone() }
+}
+
+/// Loads Surge XT's factory `Init Saw.fxp` XML skeleton cleanly for cloning into bespoke patches.
+/// Checks `$SURGE_XT_INIT_SAW` first, then common Flatpak, Linux, and macOS Surge XT install paths.
+pub fn load_surge_init_xml() -> str needs { std.sys.Fs, std.sys.Env } fails { PresetForgeError } {
+    let candidates: Vec<str> = []
+    if std.sys.Env.var("SURGE_XT_INIT_SAW") is .Some(env_path) {
+        if !env_path.is_empty() { candidates.push(env_path) }
+    }
+    candidates.push("/var/lib/flatpak/runtime/org.freedesktop.LinuxAudio.Plugins.Surge-XT/x86_64/25.08/active/files/share/surge-xt/patches_factory/Templates/Init Saw.fxp")
+    candidates.push("/var/lib/flatpak/runtime/org.freedesktop.LinuxAudio.Plugins.Surge-XT/x86_64/24.08/active/files/share/surge-xt/patches_factory/Templates/Init Saw.fxp")
+    candidates.push("/usr/share/surge-xt/patches_factory/Templates/Init Saw.fxp")
+    candidates.push("/usr/local/share/surge-xt/patches_factory/Templates/Init Saw.fxp")
+    candidates.push("/Library/Application Support/Surge XT/patches_factory/Templates/Init Saw.fxp")
+
+    let chosen = ""
+    for ci in 0..candidates.len() {
+        let p = candidates[ci]
+        let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if ok {
+            chosen = p.clone()
+            break
+        }
+    }
+    if chosen.is_empty() {
+        fail PresetForgeError { detail: "Could not locate Surge XT 'Init Saw.fxp' template; set SURGE_XT_INIT_SAW to its path" }
+    }
+    let raw_tpl = std.sys.Fs.read(chosen) catch {
+        std.sys.IoError { .. } => fail PresetForgeError { detail: "Could not read Surge XT Init Saw template at '$chosen'" }
+    }
+    let sub3_off: Option<u64> = .None
+    let limit = std.num.min(raw_tpl.len() - 4u64, 256u64)
+    for i in 0..limit {
+        if raw_tpl[i] == 115u8 && raw_tpl[i + 1u64] == 117u8 && raw_tpl[i + 2u64] == 98u8 && raw_tpl[i + 3u64] == 51u8 {
+            sub3_off = .Some(i)
+            break
+        }
+    }
+    let .Some(off) = sub3_off else {
+        fail PresetForgeError { detail: "Init Saw template missing sub3 chunk header" }
+    }
+    std.text.from_utf8(raw_tpl.slice(off + 32u64, raw_tpl.len())) catch {
+        std.Malformed { .. } => fail PresetForgeError { detail: "Invalid UTF-8 in Surge XT template XML" }
+    }
+}
+
+/// Renders a single `SurgePatchRecipe` into a complete `.fxp` binary using `base_xml`.
+pub fn build_surge_fxp(base_xml: str, category: str, rec: SurgePatchRecipe) -> Vec<u8> {
+    let xml = set_surge_meta(base_xml, rec, category)
+    for oi in 0..rec.overrides.len() {
+        xml = set_surge_xml_param(xml, rec.overrides[oi])
+    }
+    xml = inject_surge_fx(xml, rec.fx_slots.view_of())
+    wrap_surge_fxp(rec.name, xml)
+}
+
+/// Curated 16-patch Nobuo Uematsu JRPG Toolkit for Surge XT!
+/// Modsources: 1=Velocity, 2=Keytrack, 6=Modwheel(CC1), 16=FilterEG(env2), 17=LFO1(a_lfo0), 36=Expression(CC11)
+/// Osc types: 0=Classic, 1=Sine, 5=FM3, 6=FM2, 8=Modern, 9=String
+/// Filter types: 0=Off, 1=LP12 (sub 0=Clean,1=Driven,2=Smooth), 2=LP24, 3=LadderLP, 6=BP12
+/// FX types: 1=Delay, 2=Reverb1, 4=Rotary, 5=Distortion, 6=EQ, 9=Chorus4, 11=Reverb2, 20=Ensemble
+priv fn build_jrpg_surge_recipes() -> Vec<SurgePatchRecipe> {
+    let vib_mod = "<modrouting source=\"17\" depth=\"0.18\" />"
+    let vib_deep = "<modrouting source=\"17\" depth=\"0.26\" />"
+    let mw_flt = "<modrouting source=\"6\" depth=\"22.0\" />"
+    let vel_flt = "<modrouting source=\"1\" depth=\"18.0\" />"
+    let vel_flt_hi = "<modrouting source=\"1\" depth=\"28.0\" />"
+    let eg2_flt_med = "<modrouting source=\"16\" depth=\"26.0\" />"
+    let eg2_flt_hi = "<modrouting source=\"16\" depth=\"38.0\" />"
+    let expr_vca = "<modrouting source=\"36\" depth=\"0.35\" />"
+
+    [
+        // 01. PRELUDE CRYSTAL HARP — Iconic FF arpeggiated harp! Pure FM2 (1:2 + 1:3) + warm triangle body
+        SurgePatchRecipe {
+            filename: "01 - Prelude Crystal Harp.fxp"
+            name: "Prelude Crystal Harp"
+            comment: "Uematsu JRPG Toolkit: Shimmering crystal arpeggio harp (clean FM2 + warm triangle body)"
+            overrides: [
+                ov("volume", "-7.2"), ov("polylimit", "24"),
+                ov("a_vca_velsense", "0.55"),
+                // Osc 1: FM2 gentle crystalline harp harmonics (1:2 warm harp + 1:3 subtle sparkle, zero feedback)
+                ov("a_osc1_type", "6"), ov("a_osc1_param0", "0.15"), ov("a_osc1_param1", "2"),
+                ov("a_osc1_param2", "0.06"), ov("a_osc1_param3", "3"), ov("a_osc1_param6", "0.0"),
+                // Osc 2: Warm Sine/Triangle fundamental body with subtle stereo width
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.85"),
+                ov("a_osc2_type", "1"), ov("a_osc2_param0", "9"), ov("a_osc2_param5", "0.04"), ov("a_osc2_param6", "2"),
+                // Filter: silky LP 12 dB opening cleanly on velocity + finger pluck envelope
+                ov("a_filter1_type", "1"), ov("a_filter1_subtype", "0"),
+                ovm("a_filter1_cutoff", "14.0", "$vel_flt$eg2_flt_med$mw_flt"),
+                ov("a_filter1_resonance", "0.06"), ov("a_filter1_keytrack", "0.65"),
+                // Amp EG: crisp pluck with singing concert-harp ring-out
+                ov("a_env1_attack", "-7.8"), ov("a_env1_decay", "0.75"), ov("a_env1_sustain", "0.0"), ov("a_env1_release", "0.55"),
+                // Filter EG: bright initial finger pluck settling into warm resonance
+                ov("a_env2_attack", "-8.0"), ov("a_env2_decay", "-1.4"), ov("a_env2_sustain", "0.16"), ov("a_env2_release", "-0.6"),
+            ]
+            fx_slots: []
+        },
+
+        // 02. OVERWORLD STRINGS — Lush Terra/Aerith symphonic string ensemble!
+        SurgePatchRecipe {
+            filename: "02 - Overworld Strings.fxp"
+            name: "Overworld Strings"
+            comment: "Uematsu JRPG Toolkit: Lush emotional JRPG ensemble strings (CC1 Modwheel & CC11 Expression swell)"
+            overrides: [
+                ov("volume", "-3.2"), ov("polylimit", "20"),
+                ovm("a_vca_level", "-0.5", expr_vca), ov("a_vca_velsense", "0.40"),
+                ov("a_drift", "0.16"),
+                // Osc 1: Modern Saw 7-voice stereo unison (lush concert-hall width, zero pitch warble!)
+                ov("a_osc1_type", "8"), ov("a_osc1_param0", "1.0"), ov("a_osc1_param1", "0.18"),
+                ov("a_osc1_param2", "0.18"), ov("a_osc1_param5", "0.22"), ov("a_osc1_param6", "7"),
+                // Osc 2: Warm -1 oct supporting cello/viola weight
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.58"),
+                ov("a_osc2_type", "8"), ov("a_osc2_octave", "-1"), ov("a_osc2_param0", "0.85"),
+                ov("a_osc2_param2", "0.30"), ov("a_osc2_param5", "0.16"), ov("a_osc2_param6", "5"),
+                // Filter: warm LP 12 dB smooth with velocity + MW bloom
+                ov("a_filter1_type", "1"), ov("a_filter1_subtype", "2"),
+                ovm("a_filter1_cutoff", "13.0", "$vel_flt$mw_flt<modrouting source=\"16\" depth=\"14.0\" />"),
+                ov("a_filter1_resonance", "0.12"), ov("a_filter1_keytrack", "0.55"),
+                // Amp EG: 135ms bowed bloom, rich sustain, warm 520ms hall tail
+                ov("a_env1_attack", "-2.9"), ov("a_env1_decay", "0.2"), ov("a_env1_sustain", "0.88"), ov("a_env1_release", "-0.9"),
+                ov("a_env2_attack", "-2.3"), ov("a_env2_decay", "0.4"), ov("a_env2_sustain", "0.68"), ov("a_env2_release", "-1.0"),
+                // Delayed subtle symphonic vibrato (~5.3 Hz)
+                ov("a_lfo0_rate", "2.40"), ov("a_lfo0_delay", "-1.6"), ov("a_lfo0_attack", "-0.8"),
+                ovm("a_pitch", "0.0", "<modrouting source=\"17\" depth=\"0.12\" />"),
+            ]
+            fx_slots: []
+        },
+
+        // 03. BATTLE SPICCATO STRINGS — Crisp Fight On! / Decisive Battle rhythmic strings!
+        SurgePatchRecipe {
+            filename: "03 - Battle Spiccato Strings.fxp"
+            name: "Battle Spiccato Strings"
+            comment: "Uematsu JRPG Toolkit: Tight bowed 16th-note battle ostinato strings"
+            overrides: [
+                ov("volume", "-2.2"), ov("polylimit", "16"),
+                ov("a_vca_velsense", "0.55"), ov("a_drift", "0.12"),
+                // Osc 1: Classic crisp bowed sawtooth, 5-voice tight unison
+                ov("a_osc1_type", "0"), ov("a_osc1_param0", "0.12"), ov("a_osc1_param1", "0.42"),
+                ov("a_osc1_param5", "0.16"), ov("a_osc1_param6", "5"),
+                // Osc 2: Warm octave bow body
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.55"),
+                ov("a_osc2_type", "8"), ov("a_osc2_param0", "0.90"), ov("a_osc2_param2", "0.25"),
+                ov("a_osc2_param5", "0.14"), ov("a_osc2_param6", "5"),
+                // Filter: natural bowed LP 12 dB (low resonance so it sounds bowed, not synth-acid!)
+                ov("a_filter1_type", "1"), ov("a_filter1_subtype", "2"),
+                ovm("a_filter1_cutoff", "10.0", "$vel_flt<modrouting source=\"16\" depth=\"16.0\" />$mw_flt"),
+                ov("a_filter1_resonance", "0.08"), ov("a_filter1_keytrack", "0.60"),
+                // Amp EG: 20ms bow grab, tight 260ms spiccato body
+                ov("a_env1_attack", "-5.6"), ov("a_env1_decay", "-1.9"), ov("a_env1_sustain", "0.18"), ov("a_env1_release", "-2.8"),
+                ov("a_env2_attack", "-6.2"), ov("a_env2_decay", "-2.4"), ov("a_env2_sustain", "0.12"), ov("a_env2_release", "-3.0"),
+            ]
+            fx_slots: []
+        },
+
+        // 04. SOLO SINGING VIOLIN — Emotional ballad lead with legato glide & expressive vibrato!
+        SurgePatchRecipe {
+            filename: "04 - Solo Singing Violin.fxp"
+            name: "Solo Singing Violin"
+            comment: "Uematsu JRPG Toolkit: Singing expressive solo violin lead (velocity rosin + delayed vibrato)"
+            overrides: [
+                ov("volume", "-2.2"), ov("polylimit", "8"),
+                ov("a_portamento", "-4.8"),
+                ovm("a_vca_level", "-0.5", expr_vca), ov("a_vca_velsense", "0.45"),
+                ov("a_drift", "0.14"),
+                // Osc 1: Classic bow sawtooth + slight pulse edge (single solo player, gentle 2-voice warmth)
+                ov("a_osc1_type", "0"), ov("a_osc1_param0", "0.18"), ov("a_osc1_param1", "0.38"),
+                ov("a_osc1_param5", "0.06"), ov("a_osc1_param6", "2"),
+                // Osc 2: Warm woody triangle body
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.48"),
+                ov("a_osc2_type", "1"), ov("a_osc2_param0", "9"),
+                // Filter: warm LP 12 dB + moderate singing resonance
+                ov("a_filter1_type", "1"), ov("a_filter1_subtype", "1"),
+                ovm("a_filter1_cutoff", "14.0", "$vel_flt$mw_flt<modrouting source=\"16\" depth=\"12.0\" />"),
+                ov("a_filter1_resonance", "0.22"), ov("a_filter1_keytrack", "0.70"),
+                // Amp EG: 65ms expressive bow-in, full sustain, smooth 260ms release
+                ov("a_env1_attack", "-3.9"), ov("a_env1_decay", "-0.5"), ov("a_env1_sustain", "0.90"), ov("a_env1_release", "-1.9"),
+                ov("a_env2_attack", "-3.4"), ov("a_env2_decay", "-0.6"), ov("a_env2_sustain", "0.72"), ov("a_env2_release", "-2.0"),
+                // Expressive violinist vibrato (5.6 Hz, delayed 220ms)
+                ov("a_lfo0_rate", "2.48"), ov("a_lfo0_delay", "-2.1"), ov("a_lfo0_attack", "-1.2"),
+                ovm("a_pitch", "0.0", vib_deep),
+            ]
+            fx_slots: []
+        },
+
+        // 05. SYMPHONIC CELLOS & BASS — Deep velvety low strings!
+        SurgePatchRecipe {
+            filename: "05 - Symphonic Cellos & Bass.fxp"
+            name: "Symphonic Cellos & Bass"
+            comment: "Uematsu JRPG Toolkit: Deep warm orchestral cellos & basses foundation"
+            overrides: [
+                ov("volume", "-2.4"), ov("polylimit", "16"),
+                ovm("a_vca_level", "-0.5", expr_vca), ov("a_vca_velsense", "0.45"),
+                ov("a_drift", "0.15"),
+                // Osc 1: Classic rich saw, 5-voice ensemble unison
+                ov("a_osc1_type", "0"), ov("a_osc1_param0", "0.0"), ov("a_osc1_param3", "0.25"),
+                ov("a_osc1_param5", "0.20"), ov("a_osc1_param6", "5"),
+                // Osc 2: Deep -1 octave double bass anchor
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.52"),
+                ov("a_osc2_type", "8"), ov("a_osc2_octave", "-1"), ov("a_osc2_param0", "0.75"),
+                ov("a_osc2_param2", "0.45"), ov("a_osc2_param5", "0.14"), ov("a_osc2_param6", "3"),
+                // Filter: rich LP 24 dB warm cello cavity
+                ov("a_filter1_type", "2"), ov("a_filter1_subtype", "2"),
+                ovm("a_filter1_cutoff", "8.0", "$vel_flt$mw_flt<modrouting source=\"16\" depth=\"14.0\" />"),
+                ov("a_filter1_resonance", "0.14"), ov("a_filter1_keytrack", "0.55"),
+                ov("a_env1_attack", "-3.1"), ov("a_env1_decay", "0.0"), ov("a_env1_sustain", "0.90"), ov("a_env1_release", "-1.1"),
+                ov("a_env2_attack", "-2.7"), ov("a_env2_decay", "0.2"), ov("a_env2_sustain", "0.62"), ov("a_env2_release", "-1.2"),
+                ov("a_lfo0_rate", "2.25"), ov("a_lfo0_delay", "-1.4"), ov("a_lfo0_attack", "-0.8"),
+                ovm("a_pitch", "0.0", "<modrouting source=\"17\" depth=\"0.12\" />"),
+            ]
+            fx_slots: []
+        },
+
+        // 06. AIRSHIP HEROIC BRASS — Bold FFVI/FFVII triumphant fanfare brass!
+        SurgePatchRecipe {
+            filename: "06 - Airship Heroic Brass.fxp"
+            name: "Airship Heroic Brass"
+            comment: "Uematsu JRPG Toolkit: Bold triumphant fanfare brass with authentic brass filter flare"
+            overrides: [
+                ov("volume", "-2.2"), ov("polylimit", "16"),
+                ovm("a_vca_level", "-0.5", expr_vca), ov("a_vca_velsense", "0.50"),
+                ov("a_drift", "0.20"),
+                // Osc 1: 7-voice Modern bold saw brass choir
+                ov("a_osc1_type", "8"), ov("a_osc1_param0", "1.0"), ov("a_osc1_param1", "0.22"),
+                ov("a_osc1_param5", "0.19"), ov("a_osc1_param6", "7"),
+                // Osc 2: Detuned brass reinforcement (+7 cents warmth)
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.75"),
+                ov("a_osc2_type", "0"), ov("a_osc2_pitch", "0.07"), ov("a_osc2_param0", "0.0"),
+                ov("a_osc2_param5", "0.16"), ov("a_osc2_param6", "5"),
+                // Osc 3: -1 oct trombone/tuba weight
+                ov("a_mute_o3", "0"), ov("a_level_o3", "0.45"),
+                ov("a_osc3_type", "8"), ov("a_osc3_octave", "-1"), ov("a_osc3_param0", "1.0"),
+                // Filter: Driven LP 24 dB with classic brass blat swell from Filter EG!
+                ov("a_filter1_type", "2"), ov("a_filter1_subtype", "1"),
+                ovm("a_filter1_cutoff", "2.0", "$vel_flt_hi$eg2_flt_hi$mw_flt"),
+                ov("a_filter1_resonance", "0.18"), ov("a_filter1_keytrack", "0.60"),
+                // Amp EG: crisp 30ms brass attack, full sustain
+                ov("a_env1_attack", "-5.1"), ov("a_env1_decay", "-0.6"), ov("a_env1_sustain", "0.88"), ov("a_env1_release", "-2.2"),
+                // Filter EG: 65ms brass flare opening into golden bright sustain!
+                ov("a_env2_attack", "-3.9"), ov("a_env2_decay", "-0.4"), ov("a_env2_sustain", "0.62"), ov("a_env2_release", "-2.2"),
+            ]
+            fx_slots: []
+        },
+
+        // 07. CASTLE FRENCH HORN — Warm noble horn for overworld & heroic melodies!
+        SurgePatchRecipe {
+            filename: "07 - Castle French Horn.fxp"
+            name: "Castle French Horn"
+            comment: "Uematsu JRPG Toolkit: Warm noble orchestral French horn section"
+            overrides: [
+                ov("volume", "-1.8"), ov("polylimit", "12"),
+                ovm("a_vca_level", "0.0", expr_vca), ov("a_vca_velsense", "0.45"),
+                ov("a_drift", "0.14"),
+                // Osc 1: Warm Modern saw+triangle horn timbre (Pulse=0, Width=0.5, 5-voice section!)
+                ov("a_osc1_type", "8"), ov("a_osc1_param0", "0.85"), ov("a_osc1_param1", "0.0"), ov("a_osc1_param2", "0.45"),
+                ov("a_osc1_param5", "0.14"), ov("a_osc1_param6", "5"),
+                // Osc 2: Pure Sine fundamental warmth (shape=0, feedback=0!)
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.55"),
+                ov("a_osc2_type", "1"), ov("a_osc2_param0", "0"), ov("a_osc2_param5", "0.08"), ov("a_osc2_param6", "2"),
+                // Filter: warm rich LP 24 dB smooth (open enough to sing clearly, zero harsh highs!)
+                ov("a_filter1_type", "2"), ov("a_filter1_subtype", "2"),
+                ovm("a_filter1_cutoff", "2.0", "$vel_flt$eg2_flt_med$mw_flt"),
+                ov("a_filter1_resonance", "0.12"), ov("a_filter1_keytrack", "0.60"),
+                ov("a_env1_attack", "-3.8"), ov("a_env1_decay", "-0.4"), ov("a_env1_sustain", "0.90"), ov("a_env1_release", "-1.8"),
+                ov("a_env2_attack", "-3.2"), ov("a_env2_decay", "-0.2"), ov("a_env2_sustain", "0.58"), ov("a_env2_release", "-1.8"),
+            ]
+            fx_slots: []
+        },
+
+        // 08. VILLAGE FLUTE — Sweet, lyrical RPG town & meadow flute!
+        SurgePatchRecipe {
+            filename: "08 - Village Flute.fxp"
+            name: "Village Flute"
+            comment: "Uematsu JRPG Toolkit: Sweet lyrical town & overworld flute with gentle breath chiff"
+            overrides: [
+                ov("volume", "-1.2"), ov("polylimit", "12"),
+                ovm("a_vca_level", "0.0", expr_vca), ov("a_vca_velsense", "0.40"),
+                ov("a_drift", "0.10"),
+                // Osc 1: Pure warm concert flute sine-triangle
+                ov("a_osc1_type", "1"), ov("a_osc1_param0", "0"), ov("a_osc1_param1", "0.08"),
+                // Osc 2: Soft hollow Modern triangle body (same octave — no shrill whistling!)
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.52"),
+                ov("a_osc2_type", "8"), ov("a_osc2_param0", "0.12"), ov("a_osc2_param2", "1.0"),
+                // Delicate breath chiff
+                ov("a_mute_noise", "0"), ov("a_level_noise", "0.05"), ov("a_noisecol", "0.35"),
+                // Filter: silky LP 12 dB
+                ov("a_filter1_type", "1"), ov("a_filter1_subtype", "0"),
+                ovm("a_filter1_cutoff", "16.0", "$vel_flt$mw_flt<modrouting source=\"16\" depth=\"10.0\" />"),
+                ov("a_filter1_resonance", "0.08"), ov("a_filter1_keytrack", "0.75"),
+                ov("a_env1_attack", "-4.3"), ov("a_env1_decay", "-0.6"), ov("a_env1_sustain", "0.90"), ov("a_env1_release", "-2.2"),
+                ov("a_env2_attack", "-6.0"), ov("a_env2_decay", "-3.2"), ov("a_env2_sustain", "0.30"), ov("a_env2_release", "-2.5"),
+                // Sweet flute vibrato (5.1 Hz, delayed 250ms)
+                ov("a_lfo0_rate", "2.35"), ov("a_lfo0_delay", "-2.0"), ov("a_lfo0_attack", "-1.1"),
+                ovm("a_pitch", "0.0", vib_mod),
+            ]
+            fx_slots: []
+        },
+
+        // 09. PASTORAL OBOE — Poignant singing reed for RPG towns & emotional themes!
+        SurgePatchRecipe {
+            filename: "09 - Pastoral Oboe.fxp"
+            name: "Pastoral Oboe"
+            comment: "Uematsu JRPG Toolkit: Poignant double-reed oboe (no breath controller required!)"
+            overrides: [
+                ov("volume", "-2.4"), ov("polylimit", "12"),
+                ovm("a_vca_level", "-0.5", expr_vca), ov("a_vca_velsense", "0.45"),
+                ov("a_drift", "0.12"),
+                // Osc 1: Narrow pulse nasal double-reed core
+                ov("a_osc1_type", "0"), ov("a_osc1_param0", "0.75"), ov("a_osc1_param1", "0.24"),
+                // Osc 2: FM2 1:2 singing formant body
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.52"),
+                ov("a_osc2_type", "6"), ov("a_osc2_param0", "0.24"), ov("a_osc2_param1", "2"),
+                // Filter: warm resonant LP 12 dB
+                ov("a_filter1_type", "1"), ov("a_filter1_subtype", "1"),
+                ovm("a_filter1_cutoff", "11.0", "$vel_flt$mw_flt<modrouting source=\"16\" depth=\"10.0\" />"),
+                ov("a_filter1_resonance", "0.30"), ov("a_filter1_keytrack", "0.75"),
+                ov("a_env1_attack", "-4.1"), ov("a_env1_decay", "-0.6"), ov("a_env1_sustain", "0.88"), ov("a_env1_release", "-2.4"),
+                ov("a_env2_attack", "-4.5"), ov("a_env2_decay", "-1.5"), ov("a_env2_sustain", "0.55"), ov("a_env2_release", "-2.4"),
+                ov("a_lfo0_rate", "2.42"), ov("a_lfo0_delay", "-1.9"), ov("a_lfo0_attack", "-1.0"),
+                ovm("a_pitch", "0.0", vib_mod),
+            ]
+            fx_slots: []
+        },
+
+        // 10. CATHEDRAL PIPE ORGAN — Dancing Mad! Pure harmonic 16' + 8' + 4' pipe ranks (zero pitch wobble!)
+        SurgePatchRecipe {
+            filename: "10 - Cathedral Pipe Organ.fxp"
+            name: "Cathedral Pipe Organ"
+            comment: "Uematsu JRPG Toolkit: Majestic baroque cathedral organ (16'+8'+4' pure pipe ranks)"
+            overrides: [
+                ov("volume", "-5.2"), ov("polylimit", "20"),
+                ov("a_vca_velsense", "0.18"), ov("a_drift", "0.04"),
+                // Osc 1: 8' Principal (Modern crisp organ saw+pulse, tight 3-pipe chorus)
+                ov("a_osc1_type", "8"), ov("a_osc1_param0", "0.65"), ov("a_osc1_param1", "0.70"),
+                ov("a_osc1_param3", "0.50"), ov("a_osc1_param5", "0.05"), ov("a_osc1_param6", "3"),
+                // Osc 2: 16' Sub-Bourdon (-1 oct warm foundation pipe)
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.82"),
+                ov("a_osc2_type", "1"), ov("a_osc2_octave", "-1"), ov("a_osc2_param0", "0"),
+                // Osc 3: 4' Octave Principal (+1 oct clear upper pipe, 2-pipe stereo!)
+                ov("a_mute_o3", "0"), ov("a_level_o3", "0.52"),
+                ov("a_osc3_type", "8"), ov("a_osc3_octave", "1"), ov("a_osc3_param0", "0.55"),
+                ov("a_osc3_param2", "0.65"), ov("a_osc3_param5", "0.05"), ov("a_osc3_param6", "2"),
+                // Filter: warm open cathedral brilliance
+                ov("a_filter1_type", "1"), ov("a_filter1_subtype", "0"),
+                ovm("a_filter1_cutoff", "22.0", mw_flt),
+                ov("a_filter1_resonance", "0.06"), ov("a_filter1_keytrack", "0.50"),
+                // Instant pipe speech with natural stone-hall key release
+                ov("a_env1_attack", "-6.0"), ov("a_env1_decay", "0.0"), ov("a_env1_sustain", "1.0"), ov("a_env1_release", "-2.0"),
+            ]
+            fx_slots: []
+        },
+
+        // 11. PROG BOSS ROCK ORGAN — Jon Lord / FFV-FFVII Boss Fight Hammond B3 drawbars + subtle warmth!
+        SurgePatchRecipe {
+            filename: "11 - Prog Boss Rock Organ.fxp"
+            name: "Prog Boss Rock Organ"
+            comment: "Uematsu JRPG Toolkit: Prog-rock boss fight B3 organ (8'+4'+2-2/3' drawbars + warm amp grit)"
+            overrides: [
+                ov("volume", "-5.2"), ov("polylimit", "16"),
+                ov("a_vca_velsense", "0.22"),
+                // Osc 1: 8' + 16' drawbar core (pure Sine with gentle harmonic warmth, 2-voice Leslie width)
+                ov("a_osc1_type", "1"), ov("a_osc1_param0", "0"), ov("a_osc1_param1", "0.14"),
+                ov("a_osc1_param5", "0.08"), ov("a_osc1_param6", "2"),
+                // Osc 2: +1 oct 4' drawbar
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.68"),
+                ov("a_osc2_type", "1"), ov("a_osc2_octave", "1"), ov("a_osc2_param0", "0"),
+                // Osc 3: +19 st (2-2/3' classic Hammond harmonic fifth bite!)
+                ov("a_mute_o3", "0"), ov("a_level_o3", "0.34"),
+                ov("a_osc3_type", "1"), ov("a_osc3_octave", "1"), ov("a_osc3_pitch", "7.0"), ov("a_osc3_param0", "0"),
+                // Subtle warm tube overdrive (3.5 dB — musical grit, zero harsh buzz!)
+                ov("a_ws_type", "1"), ov("a_ws_drive", "3.8"),
+                ov("a_filter1_type", "1"), ov("a_filter1_subtype", "2"),
+                ovm("a_filter1_cutoff", "18.0", mw_flt), ov("a_filter1_resonance", "0.12"),
+                ov("a_env1_attack", "-7.5"), ov("a_env1_decay", "0.0"), ov("a_env1_sustain", "1.0"), ov("a_env1_release", "-4.0"),
+                // Classic Hammond fast-Leslie shimmer vibrato (6.0 Hz!)
+                ov("a_lfo0_rate", "2.58"), ov("a_lfo0_delay", "-8.0"),
+                ovm("a_pitch", "0.0", "<modrouting source=\"17\" depth=\"0.14\" />"),
+            ]
+            fx_slots: []
+        },
+
+        // 12. ONE-WINGED CHOIR PAD — Huge lush ethereal symphonic vocal choir pad!
+        SurgePatchRecipe {
+            filename: "12 - One-Winged Choir Pad.fxp"
+            name: "One-Winged Choir Pad"
+            comment: "Uematsu JRPG Toolkit: Sweeping symphonic choir pad with vocal bloom & CC1/CC11 swell"
+            overrides: [
+                ov("volume", "-2.0"), ov("polylimit", "16"),
+                ovm("a_vca_level", "0.0", expr_vca), ov("a_vca_velsense", "0.35"),
+                ov("a_drift", "0.22"),
+                // Osc 1: 7-voice Modern warm vocal saw/pulse chorus
+                ov("a_osc1_type", "8"), ov("a_osc1_param0", "0.65"), ov("a_osc1_param1", "0.52"),
+                ov("a_osc1_param2", "0.45"), ov("a_osc1_param5", "0.26"), ov("a_osc1_param6", "7"),
+                // Osc 2: Ethereal octave-up soprano choir voice
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.56"),
+                ov("a_osc2_type", "1"), ov("a_osc2_octave", "1"), ov("a_osc2_param0", "9"),
+                ov("a_osc2_param5", "0.18"), ov("a_osc2_param6", "5"),
+                // Osc 3: Warm baritone/tenor body (-1 oct pure sine!)
+                ov("a_mute_o3", "0"), ov("a_level_o3", "0.45"),
+                ov("a_osc3_type", "1"), ov("a_osc3_octave", "-1"), ov("a_osc3_param0", "0"),
+                // Subtle vocal breath air
+                ov("a_mute_noise", "0"), ov("a_level_noise", "0.05"), ov("a_noisecol", "0.20"),
+                // Smooth vocal LP 12 dB with gentle formant resonance (no serial BP attenuation!)
+                ov("a_filter1_type", "1"), ov("a_filter1_subtype", "2"),
+                ovm("a_filter1_cutoff", "9.0", "$vel_flt$mw_flt<modrouting source=\"16\" depth=\"14.0\" />"),
+                ov("a_filter1_resonance", "0.26"), ov("a_filter1_keytrack", "0.35"),
+                // Lush cathedral choral bloom
+                ov("a_env1_attack", "-1.9"), ov("a_env1_decay", "0.5"), ov("a_env1_sustain", "0.92"), ov("a_env1_release", "-0.4"),
+                ov("a_env2_attack", "-1.5"), ov("a_env2_decay", "0.8"), ov("a_env2_sustain", "0.70"), ov("a_env2_release", "-0.5"),
+                ov("a_lfo0_rate", "2.30"), ov("a_lfo0_delay", "-1.4"), ov("a_lfo0_attack", "-0.6"),
+                ovm("a_pitch", "0.0", "<modrouting source=\"17\" depth=\"0.14\" />"),
+            ]
+            fx_slots: []
+        },
+
+        // 13. BOSS OVERDRIVE LEAD — Warm singing Black Mages / Still More Fighting prog-rock lead!
+        SurgePatchRecipe {
+            filename: "13 - Boss Overdrive Lead.fxp"
+            name: "Boss Overdrive Lead"
+            comment: "Uematsu JRPG Toolkit: Singing overdrive prog-rock boss lead guitar/synth with legato & vibrato"
+            overrides: [
+                ov("volume", "-4.5"), ov("polylimit", "8"),
+                ov("a_portamento", "-5.0"),
+                ov("a_vca_velsense", "0.45"), ov("a_drift", "0.10"),
+                // Osc 1: Thick singing Modern saw+square lead (3-voice tight power unison, zero robotic sync!)
+                ov("a_osc1_type", "8"), ov("a_osc1_param0", "1.0"), ov("a_osc1_param1", "0.55"),
+                ov("a_osc1_param3", "0.36"), ov("a_osc1_param5", "0.12"), ov("a_osc1_param6", "3"),
+                // Osc 2: Subtle +12 st harmonic overtone sustain
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.28"),
+                ov("a_osc2_type", "8"), ov("a_osc2_octave", "1"), ov("a_osc2_param0", "0.85"),
+                // Warm singing guitar-amp drive (6.5 dB!)
+                ov("a_ws_type", "1"), ov("a_ws_drive", "6.5"),
+                // Filter: warm guitar-cab focused LP 24 dB
+                ov("a_filter1_type", "2"), ov("a_filter1_subtype", "1"),
+                ovm("a_filter1_cutoff", "10.0", "$vel_flt$mw_flt<modrouting source=\"16\" depth=\"14.0\" />"),
+                ov("a_filter1_resonance", "0.22"), ov("a_filter1_keytrack", "0.60"),
+                ov("a_env1_attack", "-6.8"), ov("a_env1_decay", "-0.8"), ov("a_env1_sustain", "0.90"), ov("a_env1_release", "-2.6"),
+                ov("a_env2_attack", "-7.5"), ov("a_env2_decay", "-2.2"), ov("a_env2_sustain", "0.42"), ov("a_env2_release", "-2.6"),
+                ov("a_lfo0_rate", "2.52"), ov("a_lfo0_delay", "-1.9"), ov("a_lfo0_attack", "-1.2"),
+                ovm("a_pitch", "0.0", vib_deep),
+            ]
+            fx_slots: []
+        },
+
+        // 14. BATTLE PICKED BASS — Punchy, focused JRPG battle rock & hybrid sub bass!
+        SurgePatchRecipe {
+            filename: "14 - Battle Picked Bass.fxp"
+            name: "Battle Picked Bass"
+            comment: "Uematsu JRPG Toolkit: Punchy, articulate picked JRPG boss-battle bass + deep sub core"
+            overrides: [
+                ov("volume", "-2.6"), ov("polylimit", "8"),
+                ov("a_vca_velsense", "0.55"),
+                // Osc 1: Tight Classic saw+sub bass
+                ov("a_osc1_type", "0"), ov("a_osc1_param0", "0.15"), ov("a_osc1_param1", "0.45"),
+                ov("a_osc1_param3", "0.55"), ov("a_osc1_param6", "1"),
+                // Osc 2: Deep clean Sine sub weight
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.75"),
+                ov("a_osc2_type", "1"), ov("a_osc2_param0", "0"),
+                // Subtle warm drive
+                ov("a_ws_type", "1"), ov("a_ws_drive", "3.5"),
+                // Filter: Ladder LP 24 dB with punchy pick attack!
+                ov("a_filter1_type", "3"), ov("a_filter1_subtype", "3"),
+                ovm("a_filter1_cutoff", "-8.0", "$vel_flt_hi$eg2_flt_hi$mw_flt"),
+                ov("a_filter1_resonance", "0.14"), ov("a_filter1_keytrack", "0.55"),
+                ov("a_env1_attack", "-7.8"), ov("a_env1_decay", "-0.6"), ov("a_env1_sustain", "0.74"), ov("a_env1_release", "-3.6"),
+                ov("a_env2_attack", "-8.0"), ov("a_env2_decay", "-2.6"), ov("a_env2_sustain", "0.14"), ov("a_env2_release", "-3.5"),
+            ]
+            fx_slots: []
+        },
+
+        // 15. CRYSTAL THEME CHIMES — Pure FF Crystal Theme celesta & sparkling glockenspiel (zero pitch wobble!)
+        SurgePatchRecipe {
+            filename: "15 - Crystal Theme Chimes.fxp"
+            name: "Crystal Theme Chimes"
+            comment: "Uematsu JRPG Toolkit: Sparkling crystal celesta & glockenspiel chimes (pure FM2 1:3 + 1:7)"
+            overrides: [
+                ov("volume", "-6.2"), ov("polylimit", "24"),
+                ov("a_vca_velsense", "0.60"),
+                // Osc 1: Pure FM2 crystalline bell-chime (1:3 warm chime + 1:7 glassy sparkle)
+                ov("a_osc1_type", "6"), ov("a_osc1_param0", "0.26"), ov("a_osc1_param1", "3"),
+                ov("a_osc1_param2", "0.12"), ov("a_osc1_param3", "7"), ov("a_osc1_param6", "0.0"),
+                // Osc 2: Pure crystalline sine fundamental
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.85"),
+                ov("a_osc2_type", "1"), ov("a_osc2_param0", "0"), ov("a_osc2_param5", "0.03"), ov("a_osc2_param6", "2"),
+                // Filter: gentle LP 12 dB keeping highs glassy, never harsh
+                ov("a_filter1_type", "1"), ov("a_filter1_subtype", "0"),
+                ovm("a_filter1_cutoff", "20.0", "$vel_flt$eg2_flt_med"),
+                ov("a_filter1_resonance", "0.05"), ov("a_filter1_keytrack", "0.65"),
+                ov("a_env1_attack", "-8.0"), ov("a_env1_decay", "0.85"), ov("a_env1_sustain", "0.0"), ov("a_env1_release", "0.60"),
+                ov("a_env2_attack", "-8.0"), ov("a_env2_decay", "-1.6"), ov("a_env2_sustain", "0.10"), ov("a_env2_release", "-1.0"),
+            ]
+            fx_slots: []
+        },
+
+        // 16. ORCHESTRAL TIMPANI — Clean pitched kettle drum across the full keyboard!
+        SurgePatchRecipe {
+            filename: "16 - Orchestral Timpani.fxp"
+            name: "Orchestral Timpani"
+            comment: "Uematsu JRPG Toolkit: Focused orchestral kettle drum (clean pitched membrane + mallet thump)"
+            overrides: [
+                ov("volume", "-2.5"), ov("polylimit", "12"),
+                ov("a_vca_velsense", "0.70"),
+                // Osc 1: Deep drumhead fundamental (Sine)
+                ov("a_osc1_type", "1"), ov("a_osc1_param0", "0"), ov("a_osc1_param1", "0.18"),
+                // Osc 2: Stretched kettle-drum membrane overtone (FM2 1:3 softened by filter)
+                ov("a_mute_o2", "0"), ov("a_level_o2", "0.42"),
+                ov("a_osc2_type", "6"), ov("a_osc2_param0", "0.26"), ov("a_osc2_param1", "3"),
+                ov("a_osc2_pitch", "7.02"), // classic timpani 5th mode!
+                // Brief felt mallet impact noise
+                ov("a_mute_noise", "0"), ov("a_level_noise", "0.18"), ov("a_noisecol", "-0.65"),
+                // Filter: warm booming LP 24 dB with fast mallet strike bloom
+                ov("a_filter1_type", "2"), ov("a_filter1_subtype", "1"),
+                ovm("a_filter1_cutoff", "-14.0", "$vel_flt_hi$eg2_flt_hi"),
+                ov("a_filter1_resonance", "0.12"), ov("a_filter1_keytrack", "0.70"),
+                // Quick authentic drumhead pitch drop on strike (env2 -> pitch +2.4 semitones!)
+                ovm("a_pitch", "0.0", "<modrouting source=\"16\" depth=\"2.4\" />"),
+                // Booming natural kettle decay
+                ov("a_env1_attack", "-7.8"), ov("a_env1_decay", "0.35"), ov("a_env1_sustain", "0.0"), ov("a_env1_release", "-0.2"),
+                // Fast mallet strike transient (55ms decay!)
+                ov("a_env2_attack", "-8.0"), ov("a_env2_decay", "-4.2"), ov("a_env2_sustain", "0.0"), ov("a_env2_release", "-4.0"),
+            ]
+            fx_slots: []
+        },
+    ]
+}
+
+// -----------------------------------------------------------------------------
+// PART 2: DEXED / YAMAHA DX7 (.syx) 32-VOICE FM CARTRIDGE FORGE
+// Exact Yamaha DX7 32-Voice Bulk Dump (4,104 bytes: 6B hdr + 32*128B + 2B csum/EOX)
+// -----------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Dx7Op {
+    pub r1: u8 = 99u8    // EG Rate 1 (attack: 99=instant, 55=slow)
+    pub r2: u8 = 80u8    // EG Rate 2 (decay 1)
+    pub r3: u8 = 60u8    // EG Rate 3 (decay 2)
+    pub r4: u8 = 65u8    // EG Rate 4 (release: 99=instant, 40=long)
+    pub l1: u8 = 99u8    // EG Level 1 (peak)
+    pub l2: u8 = 85u8    // EG Level 2
+    pub l3: u8 = 75u8    // EG Level 3 (sustain)
+    pub l4: u8 = 0u8     // EG Level 4 (release target)
+    pub out_lvl: u8 = 0u8 // Output level 0..99 (carrier volume or modulator index!)
+    pub vel_sens: u8 = 3u8 // Key velocity sensitivity 0..7
+    pub coarse: u8 = 1u8  // Freq coarse ratio (0=0.5, 1=1.0, 2=2.0, ..., 31)
+    pub fine: u8 = 0u8    // Freq fine 0..99 (ratio * (1 + fine/100))
+    pub detune: u8 = 7u8  // Detune 0..14 (7=center, 6=-1, 8=+1, 5=-2, 9=+2)
+    pub fixed: bool = false
+    pub rate_scale: u8 = 1u8
+    pub kls_bp: u8 = 39u8 // Key level scaling break point (39=C3)
+    pub kls_ld: u8 = 0u8
+    pub kls_rd: u8 = 12u8 // Gentle high-key rolloff so high notes never screech!
+}
+
+pub struct Dx7Voice {
+    pub name: str        // 10 ASCII chars
+    pub algo: u8         // 1..32 (stored as algo-1)
+    pub feedback: u8     // 0..7
+    pub transpose: u8    // 0..48 (24=C3 normal, 12=-1oct, 36=+1oct)
+    pub lfo_speed: u8    // 0..99
+    pub lfo_delay: u8    // 0..99
+    pub lfo_pmd: u8      // Pitch mod depth 0..99
+    pub pms: u8          // Pitch mod sensitivity 0..7
+    pub peg_r1: u8 = 99u8
+    pub peg_r2: u8 = 99u8
+    pub peg_r3: u8 = 99u8
+    pub peg_r4: u8 = 99u8
+    pub peg_l1: u8 = 50u8 // 50 = neutral pitch!
+    pub peg_l2: u8 = 50u8
+    pub peg_l3: u8 = 50u8
+    pub peg_l4: u8 = 50u8
+    // Operators in DX7 order: op[0]=OP6 .. op[5]=OP1!
+    pub ops: [Dx7Op; 6]
+}
+
+priv fn clamp7(v: u8, hi: u8) -> u8 {
+    if v > hi { hi } else { v }
+}
+
+/// Packs one `Dx7Voice` into the exact 128-byte Yamaha DX7 VMEM bulk-dump voice structure.
+priv fn pack_dx7_voice(mut out: std.bytes.Bytes, v: Dx7Voice) {
+    // 6 operators in VMEM order: OP6 (idx 0) down to OP1 (idx 5), 17 bytes each = 102 bytes
+    for oi in 0..6u64 {
+        let o = v.ops[oi]
+        out.push_byte(clamp7(o.r1, 99u8))
+        out.push_byte(clamp7(o.r2, 99u8))
+        out.push_byte(clamp7(o.r3, 99u8))
+        out.push_byte(clamp7(o.r4, 99u8))
+        out.push_byte(clamp7(o.l1, 99u8))
+        out.push_byte(clamp7(o.l2, 99u8))
+        out.push_byte(clamp7(o.l3, 99u8))
+        out.push_byte(clamp7(o.l4, 99u8))
+        out.push_byte(clamp7(o.kls_bp, 99u8))
+        out.push_byte(clamp7(o.kls_ld, 99u8))
+        out.push_byte(clamp7(o.kls_rd, 99u8))
+        out.push_byte(0u8) // L/R curve = -LIN
+        let det = clamp7(o.detune, 14u8)
+        let rs = clamp7(o.rate_scale, 7u8)
+        out.push_byte((det << 3u8) | rs)
+        let kvs = clamp7(o.vel_sens, 7u8)
+        out.push_byte(kvs << 2u8) // AMS=0, KVS in bits 2..4
+        out.push_byte(clamp7(o.out_lvl, 99u8))
+        let fc = clamp7(o.coarse, 31u8)
+        let mode: u8 = if o.fixed { 1u8 } else { 0u8 }
+        out.push_byte((fc << 1u8) | mode)
+        out.push_byte(clamp7(o.fine, 99u8))
+    }
+    // Pitch EG (bytes 102..109)
+    out.push_byte(clamp7(v.peg_r1, 99u8))
+    out.push_byte(clamp7(v.peg_r2, 99u8))
+    out.push_byte(clamp7(v.peg_r3, 99u8))
+    out.push_byte(clamp7(v.peg_r4, 99u8))
+    out.push_byte(clamp7(v.peg_l1, 99u8))
+    out.push_byte(clamp7(v.peg_l2, 99u8))
+    out.push_byte(clamp7(v.peg_l3, 99u8))
+    out.push_byte(clamp7(v.peg_l4, 99u8))
+    // Algorithm (byte 110: 0..31)
+    let alg = if v.algo >= 1u8 && v.algo <= 32u8 { v.algo - 1u8 } else { 4u8 }
+    out.push_byte(alg)
+    // Osc key sync (bit 3 = 1) + Feedback (bits 0..2) (byte 111)
+    out.push_byte(8u8 | clamp7(v.feedback, 7u8))
+    // LFO Speed, Delay, PMD, AMD (bytes 112..115)
+    out.push_byte(clamp7(v.lfo_speed, 99u8))
+    out.push_byte(clamp7(v.lfo_delay, 99u8))
+    out.push_byte(clamp7(v.lfo_pmd, 99u8))
+    out.push_byte(0u8)
+    // LFO Sync=0, Wave=0 (Triangle), PMS in bits 4..6 (byte 116)
+    out.push_byte(clamp7(v.pms, 7u8) << 4u8)
+    // Transpose (byte 117: 24=C3)
+    out.push_byte(clamp7(v.transpose, 48u8))
+    // 10-byte ASCII voice name padded with spaces (bytes 118..127)
+    let nb = std.bytes.of_str(v.name)
+    for i in 0..10u64 {
+        let ch: u8 = if i < nb.len() { nb[i] & 0x7Fu8 } else { 32u8 }
+        out.push_byte(if ch < 32u8 { 32u8 } else { ch })
+    }
+}
+
+/// Serializes 32 `Dx7Voice` entries into a valid 4,104-byte Yamaha DX7 `.syx` cartridge.
+pub fn encode_dx7_cartridge(voices: [Dx7Voice]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4104u64)
+    // Yamaha DX7 32-Voice Bulk Dump SysEx header
+    out.push_byte(0xF0u8)
+    out.push_byte(0x43u8) // Yamaha ID
+    out.push_byte(0x00u8) // Sub-status 0, Ch 1
+    out.push_byte(0x09u8) // Format 9 = 32-voice bulk dump
+    out.push_byte(0x20u8) // Byte count MSB (4096 = 0x2000 in 7-bit!)
+    out.push_byte(0x00u8) // Byte count LSB
+
+    let payload = std.bytes.Bytes.with_capacity(4096u64)
+    for i in 0..32u64 {
+        let idx = if i < voices.len() { i } else { voices.len() - 1u64 }
+        pack_dx7_voice(mut payload, voices[idx])
+    }
+    let pv = payload.view_of()
+    let sum: u32 = 0u32
+    for i in 0..pv.len() {
+        sum += pv[i].to_u32()
+    }
+    let csum = ((128u32 - (sum & 0x7Fu32)) & 0x7Fu32).to_u8()
+
+    out.push_bytes(pv)
+    out.push_byte(csum)
+    out.push_byte(0xF7u8) // EOX
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Helper: constructs a classic DX7 Algorithm 5 voice (3 parallel 2-op pairs: OP6->OP5, OP4->OP3, OP2->OP1!).
+/// Algorithm 5 is the workhorse of Yamaha DX7 sound design: 3 independent FM partials stacked cleanly!
+pub fn dx7_alg5(
+    name: str,
+    fb: u8,
+    tr: u8,
+    vib_spd: u8, vib_dly: u8, vib_pmd: u8, pms: u8,
+    op6: Dx7Op, op5: Dx7Op,
+    op4: Dx7Op, op3: Dx7Op,
+    op2: Dx7Op, op1: Dx7Op,
+) -> Dx7Voice {
+    Dx7Voice {
+        name: name.clone(), algo: 5u8, feedback: fb, transpose: tr,
+        lfo_speed: vib_spd, lfo_delay: vib_dly, lfo_pmd: vib_pmd, pms,
+        ops: [op6, op5, op4, op3, op2, op1],
+    }
+}
+
+/// Helper for quick 3-pair plucked/percussive FM voice (Algorithm 5).
+pub fn dx7_pluck(
+    name: str, fb: u8, tr: u8,
+    c1: u8, f1: u8, m1_c: u8, m1_f: u8, m1_lvl: u8, m1_dec: u8,
+    c2: u8, f2: u8, m2_c: u8, m2_f: u8, m2_lvl: u8, m2_dec: u8,
+    c3: u8, m3_c: u8, m3_lvl: u8,
+    atk: u8, dec: u8, rel: u8, sust: u8,
+) -> Dx7Voice {
+    dx7_alg5(
+        name, fb, tr, 35u8, 0u8, 0u8, 0u8,
+        // Pair 3 (OP6 -> OP5): shimmer/transient partial
+        Dx7Op { r1: 99u8, r2: m2_dec, r3: 45u8, r4: 75u8, l1: 99u8, l2: 20u8, l3: 0u8, out_lvl: m3_lvl, vel_sens: 5u8, coarse: m3_c, detune: 8u8, kls_rd: 18u8 },
+        Dx7Op { r1: atk,  r2: dec,    r3: 32u8, r4: rel,  l1: 99u8, l2: sust, l3: 0u8, out_lvl: 82u8,   vel_sens: 3u8, coarse: c3,   detune: 8u8, kls_rd: 12u8 },
+        // Pair 2 (OP4 -> OP3): harmonic body
+        Dx7Op { r1: 99u8, r2: m2_dec, r3: 40u8, r4: 68u8, l1: 99u8, l2: 35u8, l3: 0u8, out_lvl: m2_lvl, vel_sens: 4u8, coarse: m2_c, fine: m2_f, detune: 6u8, kls_rd: 16u8 },
+        Dx7Op { r1: atk,  r2: dec,    r3: 30u8, r4: rel,  l1: 99u8, l2: sust, l3: 0u8, out_lvl: 92u8,   vel_sens: 2u8, coarse: c2,   fine: f2,   detune: 6u8, kls_rd: 10u8 },
+        // Pair 1 (OP2 -> OP1): main fundamental core
+        Dx7Op { r1: 99u8, r2: m1_dec, r3: 38u8, r4: 65u8, l1: 99u8, l2: 30u8, l3: 0u8, out_lvl: m1_lvl, vel_sens: 4u8, coarse: m1_c, fine: m1_f, detune: 7u8, kls_rd: 14u8 },
+        Dx7Op { r1: atk,  r2: dec,    r3: 28u8, r4: rel,  l1: 99u8, l2: sust, l3: 0u8, out_lvl: 97u8,   vel_sens: 2u8, coarse: c1,   fine: f1,   detune: 7u8, kls_rd: 8u8 },
+    )
+}
+
+/// Helper for lush sustained FM voice (Strings, Brass, Winds, Choir, Pads — Algorithm 5).
+pub fn dx7_sustain(
+    name: str, fb: u8, tr: u8,
+    vib_spd: u8, vib_dly: u8, vib_pmd: u8, pms: u8,
+    c1: u8, m1_c: u8, m1_lvl: u8,
+    c2: u8, m2_c: u8, m2_lvl: u8,
+    c3: u8, m3_c: u8, m3_lvl: u8,
+    atk: u8, m_atk: u8, rel: u8, det_spread: u8,
+) -> Dx7Voice {
+    let d_lo = if 7u8 >= det_spread { 7u8 - det_spread } else { 0u8 }
+    let d_hi = clamp7(7u8 + det_spread, 14u8)
+    dx7_alg5(
+        name, fb, tr, vib_spd, vib_dly, vib_pmd, pms,
+        // Pair 3 (OP6 -> OP5): upper chorus/air layer
+        Dx7Op { r1: m_atk, r2: 65u8, r3: 50u8, r4: rel, l1: 99u8, l2: 88u8, l3: 82u8, out_lvl: m3_lvl, vel_sens: 4u8, coarse: m3_c, detune: d_hi, kls_rd: 18u8 },
+        Dx7Op { r1: atk,   r2: 75u8, r3: 65u8, r4: rel, l1: 99u8, l2: 94u8, l3: 90u8, out_lvl: 86u8,   vel_sens: 2u8, coarse: c3,   detune: d_hi, kls_rd: 12u8 },
+        // Pair 2 (OP4 -> OP3): detuned ensemble pair
+        Dx7Op { r1: m_atk, r2: 68u8, r3: 52u8, r4: rel, l1: 99u8, l2: 90u8, l3: 84u8, out_lvl: m2_lvl, vel_sens: 3u8, coarse: m2_c, detune: d_lo, kls_rd: 16u8 },
+        Dx7Op { r1: atk,   r2: 78u8, r3: 68u8, r4: rel, l1: 99u8, l2: 95u8, l3: 92u8, out_lvl: 92u8,   vel_sens: 2u8, coarse: c2,   detune: d_lo, kls_rd: 10u8 },
+        // Pair 1 (OP2 -> OP1): primary core
+        Dx7Op { r1: m_atk, r2: 70u8, r3: 55u8, r4: rel, l1: 99u8, l2: 92u8, l3: 86u8, out_lvl: m1_lvl, vel_sens: 3u8, coarse: m1_c, detune: 7u8, kls_rd: 14u8 },
+        Dx7Op { r1: atk,   r2: 80u8, r3: 70u8, r4: rel, l1: 99u8, l2: 96u8, l3: 94u8, out_lvl: 96u8,   vel_sens: 2u8, coarse: c1,   detune: 7u8, kls_rd: 8u8 },
+    )
+}
+
+/// Builds a full 32-voice Nobuo Uematsu JRPG FM Cartridge for Dexed!
+pub fn build_jrpg_dx7_voices() -> Vec<Dx7Voice> {
+    // Organ helper: Algorithm 32 (all 6 operators as pure additive drawbars!)
+    let kefka_organ = Dx7Voice {
+        name: "KEFKA ORGN", algo: 32u8, feedback: 4u8, transpose: 24u8,
+        lfo_speed: 30u8, lfo_delay: 0u8, lfo_pmd: 0u8, pms: 0u8,
+        ops: [
+            Dx7Op { r1: 86u8, r4: 66u8, l2: 99u8, l3: 99u8, out_lvl: 74u8, vel_sens: 1u8, coarse: 6u8, detune: 8u8, kls_rd: 22u8 }, // 2-2/3' Mixture
+            Dx7Op { r1: 88u8, r4: 66u8, l2: 99u8, l3: 99u8, out_lvl: 82u8, vel_sens: 1u8, coarse: 4u8, detune: 6u8, kls_rd: 18u8 }, // 4' Principal
+            Dx7Op { r1: 88u8, r4: 65u8, l2: 99u8, l3: 99u8, out_lvl: 84u8, vel_sens: 1u8, coarse: 3u8, detune: 7u8, kls_rd: 16u8 }, // 5-1/3' Quint
+            Dx7Op { r1: 86u8, r4: 64u8, l2: 99u8, l3: 99u8, out_lvl: 90u8, vel_sens: 1u8, coarse: 2u8, detune: 8u8, kls_rd: 12u8 }, // 8' Diapason
+            Dx7Op { r1: 85u8, r4: 64u8, l2: 99u8, l3: 99u8, out_lvl: 94u8, vel_sens: 1u8, coarse: 1u8, detune: 6u8, kls_rd: 8u8 },  // 16' Principal
+            Dx7Op { r1: 84u8, r4: 64u8, l2: 99u8, l3: 99u8, out_lvl: 90u8, vel_sens: 1u8, coarse: 0u8, detune: 7u8, kls_rd: 6u8 },  // 32' Sub Bourdon
+        ]
+    }
+    let prog_b3 = Dx7Voice {
+        name: "PROG B3   ", algo: 32u8, feedback: 6u8, transpose: 24u8,
+        lfo_speed: 44u8, lfo_delay: 0u8, lfo_pmd: 6u8, pms: 2u8,
+        ops: [
+            Dx7Op { r1: 99u8, r2: 82u8, r3: 78u8, r4: 82u8, l1: 99u8, l2: 0u8,  l3: 0u8,  out_lvl: 84u8, vel_sens: 2u8, coarse: 6u8, detune: 7u8, kls_rd: 14u8 }, // Key-click 3rd harmonic perc!
+            Dx7Op { r1: 98u8, r4: 82u8, l2: 99u8, l3: 99u8, out_lvl: 80u8, vel_sens: 1u8, coarse: 4u8, detune: 8u8, kls_rd: 16u8 }, // 4'
+            Dx7Op { r1: 98u8, r4: 82u8, l2: 99u8, l3: 99u8, out_lvl: 86u8, vel_sens: 1u8, coarse: 3u8, detune: 6u8, kls_rd: 14u8 }, // 2-2/3'
+            Dx7Op { r1: 98u8, r4: 82u8, l2: 99u8, l3: 99u8, out_lvl: 92u8, vel_sens: 1u8, coarse: 2u8, detune: 8u8, kls_rd: 10u8 }, // 8'
+            Dx7Op { r1: 98u8, r4: 82u8, l2: 99u8, l3: 99u8, out_lvl: 95u8, vel_sens: 1u8, coarse: 1u8, detune: 7u8, kls_rd: 6u8 },  // 16'
+            Dx7Op { r1: 98u8, r4: 82u8, l2: 99u8, l3: 99u8, out_lvl: 88u8, vel_sens: 1u8, coarse: 0u8, detune: 7u8, kls_rd: 6u8 },  // Sub drawbar
+        ]
+    }
+    // Deep pitched Timpani with real DX7 Pitch EG thump!
+    let timpani = Dx7Voice {
+        name: "TIMPANI   ", algo: 5u8, feedback: 5u8, transpose: 24u8,
+        lfo_speed: 20u8, lfo_delay: 0u8, lfo_pmd: 0u8, pms: 0u8,
+        peg_r1: 96u8, peg_r2: 72u8, peg_r3: 60u8, peg_r4: 60u8,
+        peg_l1: 58u8, peg_l2: 50u8, peg_l3: 50u8, peg_l4: 50u8, // crisp +pitch attack drop to root!
+        ops: [
+            Dx7Op { r1: 99u8, r2: 80u8, r3: 65u8, r4: 65u8, l1: 99u8, l2: 10u8, l3: 0u8, out_lvl: 72u8, vel_sens: 5u8, coarse: 3u8, fine: 41u8, detune: 7u8, kls_rd: 20u8 },
+            Dx7Op { r1: 98u8, r2: 46u8, r3: 32u8, r4: 48u8, l1: 99u8, l2: 10u8, l3: 0u8, out_lvl: 78u8, vel_sens: 4u8, coarse: 1u8, fine: 50u8, detune: 7u8, kls_rd: 14u8 },
+            Dx7Op { r1: 99u8, r2: 76u8, r3: 60u8, r4: 60u8, l1: 99u8, l2: 15u8, l3: 0u8, out_lvl: 66u8, vel_sens: 4u8, coarse: 2u8, fine: 0u8,  detune: 7u8, kls_rd: 16u8 },
+            Dx7Op { r1: 99u8, r2: 44u8, r3: 30u8, r4: 46u8, l1: 99u8, l2: 15u8, l3: 0u8, out_lvl: 94u8, vel_sens: 3u8, coarse: 1u8, fine: 0u8,  detune: 7u8, kls_rd: 10u8 },
+            Dx7Op { r1: 99u8, r2: 82u8, r3: 68u8, r4: 65u8, l1: 99u8, l2: 0u8,  l3: 0u8, out_lvl: 60u8, vel_sens: 5u8, coarse: 1u8, fine: 41u8, detune: 7u8, kls_rd: 18u8 },
+            Dx7Op { r1: 99u8, r2: 42u8, r3: 28u8, r4: 44u8, l1: 99u8, l2: 18u8, l3: 0u8, out_lvl: 98u8, vel_sens: 2u8, coarse: 1u8, fine: 0u8,  detune: 7u8, kls_rd: 8u8 },
+        ]
+    }
+    // Boss Guitar Crunch (Alg 1: 4-op stack OP6->OP5->OP4->OP3 + OP2->OP1 for hot harmonic saturation!)
+    let boss_gtr = Dx7Voice {
+        name: "BOSS GTR  ", algo: 1u8, feedback: 7u8, transpose: 24u8,
+        lfo_speed: 38u8, lfo_delay: 42u8, lfo_pmd: 14u8, pms: 3u8,
+        ops: [
+            Dx7Op { r1: 98u8, r2: 66u8, r3: 50u8, r4: 75u8, l1: 99u8, l2: 82u8, l3: 74u8, out_lvl: 82u8, vel_sens: 4u8, coarse: 2u8, detune: 8u8, kls_rd: 18u8 },
+            Dx7Op { r1: 98u8, r2: 64u8, r3: 48u8, r4: 75u8, l1: 99u8, l2: 80u8, l3: 70u8, out_lvl: 78u8, vel_sens: 3u8, coarse: 1u8, detune: 6u8, kls_rd: 16u8 },
+            Dx7Op { r1: 98u8, r2: 62u8, r3: 46u8, r4: 74u8, l1: 99u8, l2: 78u8, l3: 72u8, out_lvl: 74u8, vel_sens: 3u8, coarse: 3u8, detune: 7u8, kls_rd: 14u8 },
+            Dx7Op { r1: 96u8, r2: 56u8, r3: 40u8, r4: 72u8, l1: 99u8, l2: 88u8, l3: 82u8, out_lvl: 94u8, vel_sens: 2u8, coarse: 1u8, detune: 7u8, kls_rd: 10u8 },
+            Dx7Op { r1: 99u8, r2: 72u8, r3: 55u8, r4: 75u8, l1: 99u8, l2: 75u8, l3: 68u8, out_lvl: 76u8, vel_sens: 4u8, coarse: 2u8, detune: 7u8, kls_rd: 14u8 },
+            Dx7Op { r1: 96u8, r2: 58u8, r3: 42u8, r4: 72u8, l1: 99u8, l2: 90u8, l3: 84u8, out_lvl: 96u8, vel_sens: 2u8, coarse: 1u8, detune: 7u8, kls_rd: 8u8 },
+        ]
+    }
+
+    [
+        // 00: Prelude Crystal Harp (FF Prelude!)
+        dx7_pluck("PRELUDE HP", 2u8, 24u8, 1u8, 0u8, 2u8, 0u8, 68u8, 68u8, 1u8, 0u8, 3u8, 0u8, 60u8, 72u8, 2u8, 4u8, 52u8, 99u8, 36u8, 44u8, 12u8),
+        // 01: Aerith Grand Piano (Warm expressive FM grand!)
+        dx7_pluck("AERITH PNO", 4u8, 24u8, 1u8, 0u8, 1u8, 0u8, 72u8, 62u8, 1u8, 0u8, 2u8, 0u8, 64u8, 66u8, 1u8, 7u8, 46u8, 99u8, 34u8, 58u8, 10u8),
+        // 02: Tifa Electric Piano (Classic 1:14 tine bell EP!)
+        dx7_pluck("TIFA E.PNO", 3u8, 24u8, 1u8, 0u8, 1u8, 0u8, 66u8, 58u8, 1u8, 0u8, 14u8, 0u8, 62u8, 76u8, 1u8, 2u8, 56u8, 99u8, 34u8, 56u8, 18u8),
+        // 03: Terra Singing Strings (Lush bowed ensemble!)
+        dx7_sustain("TERRA STGS", 5u8, 24u8, 34u8, 44u8, 10u8, 2u8, 1u8, 1u8, 70u8, 1u8, 2u8, 62u8, 2u8, 2u8, 52u8, 54u8, 52u8, 52u8, 2u8),
+        // 04: Spiccato Battle Strings (Snappy short bow!)
+        dx7_pluck("SPICC STGS", 5u8, 24u8, 1u8, 0u8, 1u8, 0u8, 76u8, 62u8, 1u8, 0u8, 2u8, 0u8, 68u8, 64u8, 2u8, 2u8, 56u8, 86u8, 48u8, 66u8, 24u8),
+        // 05: Solo Singing Violin
+        dx7_sustain("SOLO VLN  ", 6u8, 24u8, 38u8, 36u8, 15u8, 3u8, 1u8, 1u8, 74u8, 1u8, 2u8, 66u8, 1u8, 3u8, 56u8, 68u8, 64u8, 64u8, 1u8),
+        // 06: Cello Ensemble
+        dx7_sustain("CELLO ENS ", 5u8, 12u8, 32u8, 46u8, 9u8,  2u8, 1u8, 1u8, 72u8, 1u8, 2u8, 64u8, 2u8, 1u8, 54u8, 58u8, 56u8, 54u8, 2u8),
+        // 07: Airship Heroic Brass
+        dx7_sustain("AIRSHIP BR", 6u8, 24u8, 32u8, 48u8, 8u8,  2u8, 1u8, 1u8, 80u8, 1u8, 2u8, 72u8, 2u8, 1u8, 64u8, 78u8, 66u8, 66u8, 2u8),
+        // 08: Castle French Horn
+        dx7_sustain("CASTLE HRN", 4u8, 24u8, 30u8, 50u8, 6u8,  2u8, 1u8, 1u8, 68u8, 1u8, 2u8, 58u8, 1u8, 1u8, 54u8, 68u8, 60u8, 60u8, 1u8),
+        // 09: Victory Trumpet
+        dx7_sustain("VICTORY TP", 6u8, 24u8, 38u8, 40u8, 10u8, 2u8, 1u8, 1u8, 82u8, 1u8, 2u8, 74u8, 1u8, 3u8, 64u8, 84u8, 72u8, 68u8, 1u8),
+        // 10: Low Brass (Trombone & Tuba)
+        dx7_sustain("LOW BRASS ", 5u8, 12u8, 28u8, 55u8, 5u8,  1u8, 1u8, 1u8, 76u8, 1u8, 2u8, 66u8, 0u8, 1u8, 52u8, 72u8, 64u8, 62u8, 1u8),
+        // 11: Town Village Flute
+        dx7_sustain("TOWN FLUTE", 2u8, 24u8, 36u8, 38u8, 12u8, 2u8, 1u8, 2u8, 48u8, 1u8, 1u8, 38u8, 2u8, 3u8, 32u8, 70u8, 72u8, 66u8, 0u8),
+        // 12: Meadow Oboe
+        dx7_sustain("MEADOW OBO", 5u8, 24u8, 37u8, 38u8, 12u8, 2u8, 1u8, 2u8, 72u8, 1u8, 3u8, 64u8, 1u8, 1u8, 58u8, 72u8, 70u8, 68u8, 0u8),
+        // 13: Wood Clarinet (classic odd-harmonic 1:3!)
+        dx7_sustain("WOOD CLAR ", 3u8, 24u8, 34u8, 44u8, 9u8,  2u8, 1u8, 3u8, 64u8, 1u8, 1u8, 48u8, 1u8, 5u8, 40u8, 74u8, 72u8, 68u8, 0u8),
+        // 14: Warm Bassoon
+        dx7_sustain("BASSOON   ", 4u8, 12u8, 32u8, 48u8, 7u8,  2u8, 1u8, 2u8, 70u8, 1u8, 3u8, 60u8, 1u8, 1u8, 56u8, 70u8, 68u8, 64u8, 0u8),
+        // 15: Town Nylon Guitar / Lute
+        dx7_pluck("TOWN LUTE ", 4u8, 24u8, 1u8, 0u8, 1u8, 0u8, 74u8, 70u8, 1u8, 0u8, 2u8, 0u8, 64u8, 74u8, 1u8, 3u8, 54u8, 99u8, 46u8, 62u8, 4u8),
+        // 16: Castle Harpsichord
+        dx7_pluck("HARPSICHOD", 6u8, 24u8, 1u8, 0u8, 2u8, 0u8, 82u8, 74u8, 1u8, 0u8, 3u8, 0u8, 76u8, 76u8, 2u8, 4u8, 68u8, 99u8, 48u8, 72u8, 4u8),
+        // 17: Chocobo Clavinet
+        dx7_pluck("CHOCOBO CL", 6u8, 24u8, 1u8, 0u8, 2u8, 0u8, 82u8, 68u8, 1u8, 0u8, 4u8, 0u8, 70u8, 70u8, 1u8, 1u8, 68u8, 99u8, 46u8, 72u8, 16u8),
+        // 18: Crystal Theme Celesta / Chimes (1:3 + 1:7!)
+        dx7_pluck("CRYSTAL CH", 1u8, 24u8, 1u8, 0u8, 3u8, 0u8, 70u8, 64u8, 1u8, 0u8, 7u8, 0u8, 64u8, 70u8, 2u8, 7u8, 54u8, 99u8, 34u8, 42u8, 6u8),
+        // 19: Nostalgic Music Box (1:4 + 1:9 delicate ping!)
+        dx7_pluck("MUSIC BOX ", 0u8, 36u8, 1u8, 0u8, 4u8, 0u8, 66u8, 66u8, 1u8, 0u8, 9u8, 0u8, 56u8, 72u8, 2u8, 4u8, 44u8, 99u8, 38u8, 46u8, 2u8),
+        // 20: Wooden RPG Marimba (1:4 woody decay!)
+        dx7_pluck("MARIMBA   ", 2u8, 24u8, 1u8, 0u8, 4u8, 0u8, 74u8, 74u8, 1u8, 0u8, 1u8, 0u8, 56u8, 68u8, 2u8, 4u8, 48u8, 99u8, 46u8, 58u8, 8u8),
+        // 21: Kefka Cathedral Pipe Organ (Alg 32!)
+        kefka_organ,
+        // 22: Prog Boss Fight Hammond B3 (Alg 32!)
+        prog_b3,
+        // 23: Symphonic Choir Aah
+        dx7_sustain("CHOIR AAH ", 3u8, 24u8, 33u8, 42u8, 9u8,  2u8, 1u8, 3u8, 64u8, 1u8, 2u8, 60u8, 2u8, 3u8, 48u8, 48u8, 46u8, 46u8, 2u8),
+        // 24: Dark Cathedral Choir Ooh
+        dx7_sustain("CHOIR OOH ", 2u8, 24u8, 31u8, 46u8, 8u8,  2u8, 1u8, 2u8, 54u8, 1u8, 1u8, 48u8, 2u8, 2u8, 40u8, 46u8, 44u8, 44u8, 2u8),
+        // 25: Dreamy World-Map Pad
+        dx7_sustain("WORLD PAD ", 4u8, 24u8, 28u8, 50u8, 7u8,  2u8, 1u8, 1u8, 62u8, 2u8, 2u8, 54u8, 1u8, 3u8, 48u8, 42u8, 40u8, 40u8, 3u8),
+        // 26: Soaring Airship Synth Lead
+        dx7_sustain("AIRSHIP LD", 6u8, 24u8, 40u8, 32u8, 14u8, 3u8, 1u8, 1u8, 82u8, 1u8, 2u8, 74u8, 2u8, 1u8, 62u8, 94u8, 86u8, 72u8, 2u8),
+        // 27: Overdriven Boss Battle Guitar (Alg 1!)
+        boss_gtr,
+        // 28: Punchy Picked JRPG Battle Bass
+        dx7_pluck("BATTLE BS ", 5u8, 12u8, 1u8, 0u8, 1u8, 0u8, 80u8, 72u8, 1u8, 0u8, 2u8, 0u8, 72u8, 76u8, 0u8, 1u8, 60u8, 99u8, 46u8, 72u8, 45u8),
+        // 29: Clean Orchestral Sub Bass
+        dx7_sustain("SUB ANCHOR", 2u8, 12u8, 20u8, 0u8,  0u8,  0u8, 1u8, 1u8, 46u8, 0u8, 1u8, 34u8, 1u8, 2u8, 32u8, 94u8, 88u8, 70u8, 0u8),
+        // 30: Orchestral Kettle Timpani (Pitch EG!)
+        timpani,
+        // 31: Cathedral Tubular Chime (classic 1:2.76 & 1:5.40 inharmonic bell ratios!)
+        dx7_pluck("TUB CHIME ", 2u8, 24u8, 1u8, 0u8, 2u8, 76u8, 76u8, 56u8, 1u8, 0u8, 5u8, 40u8, 68u8, 62u8, 2u8, 1u8, 56u8, 99u8, 28u8, 36u8, 4u8),
+    ]
+}
+
+/// Generates all 16 Surge XT `.fxp` patches and the 32-voice Dexed `.syx` cartridge, writing them
+/// BOTH into `out_dir` AND directly into user Surge XT / Dexed DAW folders!
+pub fn forge_jrpg_toolkit(out_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, PresetForgeError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let base_xml = load_surge_init_xml()?
+
+    let out_surge = "$out_dir/surge_xt"
+    let out_dexed = "$out_dir/dexed"
+    let daw_surge = "$home/Documents/Surge XT/Patches/Tympanic JRPG"
+    let daw_dexed = "$home/.var/app/fm.reaper.Reaper/data/DigitalSuburban/Dexed/Cartridges/Tympanic"
+    std.sys.Fs.make_dir_all(out_surge)?
+    std.sys.Fs.make_dir_all(out_dexed)?
+    std.sys.Fs.make_dir_all(daw_surge)?
+    std.sys.Fs.make_dir_all(daw_dexed)?
+
+    let recipes = build_jrpg_surge_recipes()
+    for ri in 0..recipes.len() {
+        let rec = recipes[ri]
+        let fxp = build_surge_fxp(base_xml, "Tympanic JRPG", rec)
+        std.sys.Fs.write("$out_surge/${rec.filename}", fxp)?
+        std.sys.Fs.write("$daw_surge/${rec.filename}", fxp)?
+    }
+
+    let voices = build_jrpg_dx7_voices()
+    let syx = encode_dx7_cartridge(voices.view_of())
+    std.sys.Fs.write("$out_dexed/Tympanic_JRPG_Uematsu.syx", syx)?
+    std.sys.Fs.write("$daw_dexed/Tympanic_JRPG_Uematsu.syx", syx)?
+
+    std.sys.Stdio.write_out("Forged Tympanic JRPG Uematsu Toolkit!\n")?
+    std.sys.Stdio.write_out("  -> ${recipes.len()} Surge XT presets written to:\n")?
+    std.sys.Stdio.write_out("       $out_surge/\n")?
+    std.sys.Stdio.write_out("       $daw_surge/\n")?
+    std.sys.Stdio.write_out("  -> 32-voice Dexed DX7 cartridge written to:\n")?
+    std.sys.Stdio.write_out("       $out_dexed/Tympanic_JRPG_Uematsu.syx\n")?
+    std.sys.Stdio.write_out("       $daw_dexed/Tympanic_JRPG_Uematsu.syx\n")?
+}
+
+test "encode_dx7_cartridge emits exact 4104-byte Yamaha DX7 bulk dump with valid 7-bit checksum" {
+    let voices = build_jrpg_dx7_voices()
+    assert voices.len() == 32
+    let syx = encode_dx7_cartridge(voices.view_of())
+    assert syx.len() == 4104
+    assert syx[0] == 0xF0u8
+    assert syx[1] == 0x43u8
+    assert syx[3] == 0x09u8
+    assert syx[4103] == 0xF7u8
+    // Verify Yamaha 7-bit checksum: (sum(payload) + csum) & 0x7F == 0
+    let sum: u32 = 0u32
+    for i in 6..4102u64 {
+        assert syx[i] <= 127u8
+        sum += syx[i].to_u32()
+    }
+    assert ((sum + syx[4102].to_u32()) & 0x7Fu32) == 0u32
+}
+
+test "wrap_surge_fxp produces valid CcnK FPCh cjs3 sub3 binary envelope" {
+    let xml = "<?xml version=\"1.0\"?><patch revision=\"22\"></patch>"
+    let fxp = wrap_surge_fxp("Prelude Harp", xml)
+    assert fxp.len() == 60u64 + 32u64 + xml.len()
+    assert fxp[0] == 67u8 && fxp[1] == 99u8 && fxp[2] == 110u8 && fxp[3] == 75u8 // "CcnK"
+    assert fxp[60] == 115u8 && fxp[61] == 117u8 && fxp[62] == 98u8 && fxp[63] == 51u8 // "sub3"
+}

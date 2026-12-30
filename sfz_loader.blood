@@ -1,0 +1,392 @@
+namespace tympanic.sfz
+
+@derive(Eq, Show)
+pub struct SfzLoadError {
+    pub detail: str
+}
+
+@derive(Copy)
+pub struct SfzTrackOptions {
+    pub gain_db: f32 = 0.0f32
+    pub pan: f32 = 0.0f32
+    pub reverb_send: f32 = 0.25f32
+    pub transpose: i32 = 0
+    pub max_voices: u64 = 48u64
+    pub seed: u64 = 0x5F20_0001u64
+    pub one_shot: bool = false
+}
+
+@derive(Copy)
+priv struct SfzEvent {
+    frame: u64
+    is_on: bool
+    key: u8
+    vel: u8
+}
+
+priv fn cmp_sfz_event(a: SfzEvent, b: SfzEvent) -> Ordering {
+    if a.frame < b.frame { return .Less }
+    if a.frame > b.frame { return .Greater }
+    // Note Off before Note On at identical sample frame so re-triggered notes don't choke themselves.
+    if !a.is_on && b.is_on { return .Less }
+    if a.is_on && !b.is_on { return .Greater }
+    if a.key < b.key { return .Less }
+    if a.key > b.key { return .Greater }
+    .Equal
+}
+
+priv fn is_flac_bytes(data: [u8]) -> bool {
+    // "fLaC" = 102, 76, 97, 67
+    data.len() >= 4 && data[0] == 102u8 && data[1] == 76u8 && data[2] == 97u8 && data[3] == 67u8
+}
+
+priv fn decode_pcm_sample_f32(pcm: [u8], off: u64, bps: u8) -> f32 {
+    if bps <= 8u8 {
+        let raw = pcm[off].to_i32()
+        let signed = if raw >= 128i32 { raw - 256i32 } else { raw }
+        signed.to_f32() * (1.0f32 / 128.0f32)
+    } else if bps <= 16u8 {
+        let lo = pcm[off].to_u32()
+        let hi = pcm[off + 1].to_u32()
+        let u = lo | (hi << 8u32)
+        let signed = if u >= 32768u32 { u.to_i32() - 65536i32 } else { u.to_i32() }
+        signed.to_f32() * (1.0f32 / 32768.0f32)
+    } else if bps <= 24u8 {
+        let b0 = pcm[off].to_u32()
+        let b1 = pcm[off + 1].to_u32()
+        let b2 = pcm[off + 2].to_u32()
+        let u = b0 | (b1 << 8u32) | (b2 << 16u32)
+        let signed = if u >= 8_388_608u32 { u.to_i32() - 16_777_216i32 } else { u.to_i32() }
+        signed.to_f32() * (1.0f32 / 8_388_608.0f32)
+    } else {
+        let b0 = pcm[off].to_u32()
+        let b1 = pcm[off + 1].to_u32()
+        let b2 = pcm[off + 2].to_u32()
+        let b3 = pcm[off + 3].to_u32()
+        let u = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        let s = if u >= 2_147_483_648u32 {
+            (u.to_f64() - 4_294_967_296.0)
+        } else {
+            u.to_f64()
+        }
+        (s / 2_147_483_648.0).to_f32()
+    }
+}
+
+priv fn decode_flac_to_buffer(data: [u8]) -> audio.Buffer fails { SfzLoadError } {
+    let decoded = flac.decode(data, 128_000_000u64) catch {
+        e => fail SfzLoadError { detail: "FLAC decode failed: ${std.text.show(e)}" }
+    }
+    let fmt = decoded.format
+    let ch = fmt.channels.to_u64()
+    if ch == 0 || fmt.sample_rate == 0u32 {
+        fail SfzLoadError { detail: "FLAC has zero channels or zero sample rate" }
+    }
+    let bytes_per_sample: u64 = ((fmt.bits_per_sample.to_u64() + 7) / 8)
+    let stride = ch * bytes_per_sample
+    let frames = if stride == 0 { 0u64 } else { decoded.pcm_le.len() / stride }
+    let pcm = decoded.pcm_le.view_of()
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+
+    for fi in 0..frames {
+        let base = fi * stride
+        let sl = decode_pcm_sample_f32(pcm, base, fmt.bits_per_sample)
+        let sr = if ch >= 2 {
+            decode_pcm_sample_f32(pcm, base + bytes_per_sample, fmt.bits_per_sample)
+        } else {
+            sl
+        }
+        out.push(sl)
+        out.push(sr)
+    }
+
+    audio.Buffer {
+        sample_rate: fmt.sample_rate
+        samples: out
+    }
+}
+
+/// Encodes `buf` as a deterministic 16-bit TPDF-dithered stereo WAV and writes it to `path`.
+pub fn write_wav_i16_file(path: str, buf: audio.Buffer) needs { std.sys.Fs } fails { std.sys.IoError, audio.Error } {
+    let bytes = audio.encode_wav_i16(buf)?
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Decodes a WAV or FLAC sample file on disk into an interleaved stereo `audio.Buffer`.
+pub fn load_sample_file(path: str) -> audio.Buffer needs { std.sys.Fs } fails { SfzLoadError } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail SfzLoadError { detail: "failed reading sample '$path': ${std.text.show(e)}" }
+    }
+    let view = raw.view_of()
+    if is_flac_bytes(view) || path.ends_with(".flac") || path.ends_with(".FLAC") {
+        return decode_flac_to_buffer(view)?
+    }
+    audio.decode_wav(view) catch {
+        audio.Error { detail } => {
+            // Many real-world 24-bit mono WAV files omit the trailing 1-byte RIFF pad at EOF,
+            // causing strict `riff_end` vs `chunk_sz + (chunk_sz & 1)` checks to fail by 1 byte.
+            if raw.len() >= 12 && (raw.len() & 1u64) == 1u64 {
+                let sz = raw[4].to_u32() |
+                    (raw[5].to_u32() << 8u32) |
+                    (raw[6].to_u32() << 16u32) |
+                    (raw[7].to_u32() << 24u32)
+                let next_sz = sz + 1u32
+                raw[4] = (next_sz & 0xFFu32).to_u8()
+                raw[5] = ((next_sz >> 8u32) & 0xFFu32).to_u8()
+                raw[6] = ((next_sz >> 16u32) & 0xFFu32).to_u8()
+                raw[7] = ((next_sz >> 24u32) & 0xFFu32).to_u8()
+                raw.push(0u8)
+                let padded = raw.view_of()
+                return audio.decode_wav(padded) catch {
+                    audio.Error { detail: d2 } => fail SfzLoadError { detail: "WAV decode failed for '$path': $d2" }
+                }
+            }
+            fail SfzLoadError { detail: "WAV decode failed for '$path': $detail" }
+        }
+    }
+}
+
+/// Strips `<group>` sections that declare `trigger=release` (e.g., key-off noises in accordion/piano SFZs)
+/// because Blood's `SfzPlayer` ignores `trigger=` and would otherwise fire release tails on Note On.
+/// Also expands simple `#include "file.sfz"` lines relative to `base_dir`.
+priv fn preprocess_sfz_text(text: str, base_dir: str, depth: u32) -> str needs { std.sys.Fs } fails { SfzLoadError } {
+    if depth > 8u32 {
+        fail SfzLoadError { detail: "SFZ #include nesting limit exceeded" }
+    }
+
+    // Pass 1: expand #include directives line by line
+    let expanded = std.bytes.Bytes.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.starts_with("#include") {
+            let q1 = trimmed.find("\"") catch { NotFound { .. } => 0u64 }
+            if q1 > 0 && q1 + 1 < trimmed.len() {
+                let q2 = trimmed.find_from("\"", q1 + 1) catch { NotFound { .. } => 0u64 }
+                if q2 > q1 + 1 {
+                    let inc_rel = trimmed[(q1 + 1)..q2].clone().replace("\\", "/")
+                    let inc_path = std.path.join(base_dir, inc_rel)
+                    let inc_text = std.sys.Fs.read_text(inc_path) catch {
+                        std.sys.IoError { .. } => fail SfzLoadError { detail: "failed reading #include '$inc_path'" }
+                        std.Malformed { .. } => fail SfzLoadError { detail: "invalid UTF-8 in #include '$inc_path'" }
+                    }
+                    let inc_dir = std.path.parent(inc_path) catch { NotFound { .. } => base_dir }
+                    let nested = preprocess_sfz_text(inc_text, inc_dir, depth + 1u32)?
+                    expanded.push_str(nested)
+                    expanded.push_byte('\n')
+                    continue
+                }
+            }
+        }
+        expanded.push_str(line)
+        expanded.push_byte('\n')
+    }
+    let full = std.bytes.Bytes.into_str_lossy(move expanded)
+
+    // Pass 2: drop `<group>` blocks whose body contains `trigger=release` (before the next `<group>`/`<global>`/`<master>`)
+    let out = std.bytes.Bytes.new()
+    let full_lines = full.lines()
+    let pending_group = std.bytes.Bytes.new()
+    let in_group = false
+    let skip_group = false
+
+    for i in 0..full_lines.len() {
+        let line = full_lines[i]
+        let trimmed = line.trim()
+        let starts_boundary = trimmed.starts_with("<group>") ||
+            trimmed.starts_with("<global>") ||
+            trimmed.starts_with("<master>") ||
+            trimmed.starts_with("<control>")
+
+        if starts_boundary {
+            if in_group && !skip_group {
+                out.push_bytes(pending_group.view_of())
+            }
+            pending_group.clear()
+            if trimmed.starts_with("<group>") {
+                in_group = true
+                skip_group = trimmed.contains("trigger=release") || trimmed.contains("trigger=release_key")
+                pending_group.push_str(line)
+                pending_group.push_byte('\n')
+            } else {
+                in_group = false
+                skip_group = false
+                out.push_str(line)
+                out.push_byte('\n')
+            }
+        } else if in_group {
+            if trimmed.contains("trigger=release") || trimmed.contains("trigger=release_key") {
+                skip_group = true
+            }
+            if !skip_group {
+                pending_group.push_str(line)
+                pending_group.push_byte('\n')
+            }
+        } else {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+    if in_group && !skip_group {
+        out.push_bytes(pending_group.view_of())
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Loads an SFZ file and all referenced WAV/FLAC samples from disk into a ready-to-play `audio.SfzBank`.
+pub fn load_sfz_bank(sfz_path: str) -> audio.SfzBank needs { std.sys.Fs } fails { SfzLoadError } {
+    let raw_text = std.sys.Fs.read_text(sfz_path) catch {
+        std.sys.IoError { .. } => fail SfzLoadError { detail: "failed reading SFZ '$sfz_path'" }
+        std.Malformed { .. } => fail SfzLoadError { detail: "invalid UTF-8 in SFZ '$sfz_path'" }
+    }
+    let base_dir = std.path.parent(sfz_path) catch { NotFound { .. } => "." }
+    let clean = preprocess_sfz_text(raw_text, base_dir, 0u32)?
+    let def = audio.parse_sfz(clean)
+    if def.regions.is_empty() {
+        fail SfzLoadError { detail: "SFZ '$sfz_path' parsed with zero playable regions" }
+    }
+
+    let samples: Vec<audio.Buffer> = Vec.with_capacity(def.sample_paths.len())
+    for i in 0..def.sample_paths.len() {
+        let rel = def.sample_paths[i].replace("\\", "/")
+        let full_path = std.path.join(base_dir, rel)
+        let buf = load_sample_file(full_path)?
+        samples.push(buf)
+    }
+
+    audio.SfzBank.new(move def, move samples)
+}
+
+/// Renders a list of MIDI notes through a loaded `audio.SfzBank` at 48 kHz stereo with sample-accurate
+/// Note On / Note Off scheduling. `total_frames` may exceed the loop length to capture natural ring-out tails.
+pub fn render_midi_notes_sfz(
+    bank: audio.SfzBank,
+    notes: [tympanic.midi.MidiNote],
+    ppqn: u16,
+    bpm: f64,
+    total_frames: u64,
+    opts: SfzTrackOptions,
+) -> audio.Buffer {
+    let sr = audio.SR
+    let out: Vec<f32> = Vec.filled(total_frames * 2, 0.0f32)
+    if total_frames == 0 || notes.is_empty() {
+        return audio.Buffer { sample_rate: sr, samples: out }
+    }
+
+    let events: Vec<SfzEvent> = Vec.with_capacity(notes.len() * 2)
+    for i in 0..notes.len() {
+        let n = notes[i]
+        let on_ns = tympanic.midi.ticks_to_ns(n.start_tick.to_u64(), ppqn, bpm)
+        let off_ns = tympanic.midi.ticks_to_ns((n.start_tick + n.dur_tick).to_u64(), ppqn, bpm)
+        let on_f = audio.ns_to_frame(on_ns, sr)
+        let off_f = audio.ns_to_frame(off_ns, sr)
+        if on_f >= total_frames { continue }
+        let shifted = n.note.to_i32() + opts.transpose
+        let key = if shifted < 0i32 { 0u8 } else if shifted > 127i32 { 127u8 } else { shifted.to_u8() }
+        events.push(SfzEvent { frame: on_f, is_on: true, key, vel: n.velocity })
+        if !opts.one_shot && off_f > on_f && off_f < total_frames {
+            events.push(SfzEvent { frame: off_f, is_on: false, key, vel: 0u8 })
+        }
+    }
+
+    events.sort_by { a, b => cmp_sfz_event(a, b) }
+
+    let player = audio.SfzPlayer.new(sr, opts.max_voices, opts.seed)
+    let cursor: u64 = 0u64
+    for ei in 0..events.len() {
+        let ev = events[ei]
+        if ev.frame > cursor {
+            player.render_stereo_add(bank, mut out, cursor, ev.frame - cursor)
+            cursor = ev.frame
+        }
+        if ev.is_on {
+            let _ = player.note_on(bank, audio.SfzNote {
+                key: ev.key
+                vel: ev.vel
+                gain_db: opts.gain_db
+                pan: opts.pan
+                cc1: 1.0f32
+                detune_cents: 0.0f32
+            })
+        } else {
+            player.note_off(ev.key)
+        }
+    }
+    if cursor < total_frames {
+        player.render_stereo_add(bank, mut out, cursor, total_frames - cursor)
+    }
+
+    audio.Buffer {
+        sample_rate: sr
+        samples: out
+    }
+}
+
+/// Folds a rendered buffer of length `loop_frames + tail_frames` into a click-free cyclic loop of `loop_frames`,
+/// applying a smooth C1 fade only to the very end of the folded ring-out tail.
+pub fn fold_cyclic_loop(raw: audio.Buffer, loop_frames: u64) -> audio.Buffer {
+    let total = raw.frames()
+    let folded = audio.Buffer.silent(raw.sample_rate, loop_frames)
+    if loop_frames == 0 || total == 0 {
+        return folded
+    }
+    let copy_n = std.num.min(loop_frames, total)
+    for i in 0..copy_n {
+        folded.samples[i * 2] = raw.samples[i * 2]
+        folded.samples[i * 2 + 1] = raw.samples[i * 2 + 1]
+    }
+    if total > loop_frames {
+        let tail = total - loop_frames
+        let fade = std.num.min(tail, (raw.sample_rate.to_f64() * 0.25).to_u64())
+        for ti in 0..tail {
+            let left = tail - ti
+            let g: f32 = if fade > 0 && left <= fade {
+                let u = (left - 1).to_f32() / fade.to_f32()
+                u * u * (3.0f32 - 2.0f32 * u)
+            } else {
+                1.0f32
+            }
+            let src = (loop_frames + ti) * 2
+            let dst = (ti % loop_frames) * 2
+            folded.samples[dst] = folded.samples[dst] + raw.samples[src] * g
+            folded.samples[dst + 1] = folded.samples[dst + 1] + raw.samples[src + 1] * g
+        }
+    }
+    folded
+}
+
+/// Runs a stereo reverb send buffer through Blood's `HouseholderFdnReverb` to create a cozy wooden tavern room tail.
+pub fn render_tavern_reverb(send_buf: audio.Buffer, t60_s: f32, predelay_ms: f32, damp: f32, size: f32) -> audio.Buffer {
+    let frames = send_buf.frames()
+    let out = audio.Buffer.silent(send_buf.sample_rate, frames)
+    let rev = audio.HouseholderFdnReverb.new(t60_s, predelay_ms, damp)
+    rev.set_size(size)
+    rev.set_early_level(0.32f32)
+    rev.set_input_hpf_hz(140.0f32)
+    for i in 0..frames {
+        let sl = send_buf.samples[i * 2]
+        let sr = send_buf.samples[i * 2 + 1]
+        let (wl, wr) = rev.step(sl, sr, false)
+        out.samples[i * 2] = wl
+        out.samples[i * 2 + 1] = wr
+    }
+    out
+}
+
+test "load_sfz_bank loads real CC0 FreePats FLAC button accordion and strips release group" {
+    provide { std.sys.Host } {
+        let bank = load_sfz_bank("assets/sfz/button-accordion-HN/PRESET Button Accordion HN tuned.sfz")?
+        // 17 sustained pitch regions, release group stripped!
+        assert bank.def.regions.len() == 17
+        assert bank.samples.len() == 17
+        let notes = [
+            tympanic.midi.MidiNote { start_tick: 0u32, dur_tick: 480u32, channel: 0u8, note: 62u8, velocity: 96u8 }
+        ]
+        let buf = render_midi_notes_sfz(bank, notes, 480u16, 120.0, 48000u64, SfzTrackOptions {})
+        assert buf.all_finite()
+        let qa = audio.analyze_qa(buf, -18.0, 30.0, -0.2)
+        assert qa.peak_dbfs > -40.0
+        assert qa.clipped_samples == 0
+    }
+}

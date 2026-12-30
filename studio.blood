@@ -1,0 +1,728 @@
+namespace tympanic.studio
+
+/// Studio mixing desk channel strip applied per instrument track before bus summing.
+@derive(Copy)
+pub struct ChannelStrip {
+    pub hpf_hz: f32 = 0.0f32
+    pub lpf_hz: f32 = 0.0f32
+    pub warm_db: f32 = 0.0f32
+    pub air_db: f32 = 0.0f32
+    pub punch: f32 = 0.0f32
+    pub tight: f32 = 0.0f32
+    pub tape_grit: f32 = 0.0f32
+    pub tape_warm: f32 = 0.0f32
+    pub chorus_mix: f32 = 0.0f32
+    pub chorus_deep: bool = false
+    pub gain_db: f32 = 0.0f32
+    pub pan: f32 = 0.0f32
+    pub width: f32 = 1.0f32
+}
+
+@derive(Copy)
+priv struct SynthEvent {
+    frame: u64
+    is_on: bool
+    key: u8
+    vel: u8
+}
+
+priv fn cmp_synth_event(a: SynthEvent, b: SynthEvent) -> Ordering {
+    if a.frame < b.frame { return .Less }
+    if a.frame > b.frame { return .Greater }
+    if !a.is_on && b.is_on { return .Less }
+    if a.is_on && !b.is_on { return .Greater }
+    if a.key < b.key { return .Less }
+    if a.key > b.key { return .Greater }
+    .Equal
+}
+
+priv fn notes_to_events(
+    notes: [tympanic.midi.MidiNote],
+    ppqn: u16,
+    bpm: f64,
+    total_frames: u64,
+    transpose: i32,
+    one_shot: bool,
+) -> Vec<SynthEvent> {
+    let sr = audio.SR
+    let evs: Vec<SynthEvent> = Vec.with_capacity(notes.len() * 2)
+    for i in 0..notes.len() {
+        let n = notes[i]
+        let on_ns = tympanic.midi.ticks_to_ns(n.start_tick.to_u64(), ppqn, bpm)
+        let off_ns = tympanic.midi.ticks_to_ns((n.start_tick + n.dur_tick).to_u64(), ppqn, bpm)
+        let on_f = audio.ns_to_frame(on_ns, sr)
+        let off_f = audio.ns_to_frame(off_ns, sr)
+        if on_f >= total_frames { continue }
+        let shifted = n.note.to_i32() + transpose
+        let key = if shifted < 0i32 { 0u8 } else if shifted > 127i32 { 127u8 } else { shifted.to_u8() }
+        evs.push(SynthEvent { frame: on_f, is_on: true, key, vel: n.velocity })
+        if !one_shot && off_f > on_f && off_f < total_frames {
+            evs.push(SynthEvent { frame: off_f, is_on: false, key, vel: 0u8 })
+        }
+    }
+    evs.sort_by { a, b => cmp_synth_event(a, b) }
+    evs
+}
+
+/// Applies analog-modeled studio EQ, transient shaping, tape warmth, stereo chorus, width, and pan.
+pub fn apply_channel_strip(mut buf: audio.Buffer, strip: ChannelStrip) {
+    let frames = buf.frames()
+    if frames == 0 { return }
+
+    let use_hpf = strip.hpf_hz > 15.0f32
+    let use_lpf = strip.lpf_hz > 200.0f32 && strip.lpf_hz < 19500.0f32
+    let use_warm = std.f32.abs(strip.warm_db) > 0.05f32
+    let use_air = std.f32.abs(strip.air_db) > 0.05f32
+    let use_ts = std.f32.abs(strip.punch) > 0.01f32 || std.f32.abs(strip.tight) > 0.01f32
+    let use_tape = strip.tape_grit > 0.01f32 || strip.tape_warm > 0.01f32
+
+    let hpf_l = audio.CytomicSvf.new(if use_hpf { strip.hpf_hz } else { 20.0f32 }, 0.707f32)
+    let hpf_r = audio.CytomicSvf.new(if use_hpf { strip.hpf_hz } else { 20.0f32 }, 0.707f32)
+    let lpf_l = audio.CytomicSvf.new(if use_lpf { strip.lpf_hz } else { 18000.0f32 }, 0.707f32)
+    let lpf_r = audio.CytomicSvf.new(if use_lpf { strip.lpf_hz } else { 18000.0f32 }, 0.707f32)
+    let warm_l = audio.CytomicSvf.new(260.0f32, 0.707f32)
+    let warm_r = audio.CytomicSvf.new(260.0f32, 0.707f32)
+    let air_l = audio.CytomicSvf.new(4200.0f32, 0.707f32)
+    let air_r = audio.CytomicSvf.new(4200.0f32, 0.707f32)
+
+    let warm_delta = audio.db_to_lin(strip.warm_db) - 1.0f32
+    let air_delta = audio.db_to_lin(strip.air_db) - 1.0f32
+    let ts = audio.TransientShaper.new()
+    let sat = audio.TapeSaturator.new()
+
+    for i in 0..frames {
+        let l = buf.samples[i * 2]
+        let r = buf.samples[i * 2 + 1]
+        if use_hpf {
+            l = hpf_l.step(audio.SvfMode.HighPass, l)
+            r = hpf_r.step(audio.SvfMode.HighPass, r)
+        }
+        if use_warm {
+            let (lo_l, _) = warm_l.step_lp_hp(l)
+            let (lo_r, _) = warm_r.step_lp_hp(r)
+            l = l + lo_l * warm_delta
+            r = r + lo_r * warm_delta
+        }
+        if use_air {
+            let (_, hi_l) = air_l.step_lp_hp(l)
+            let (_, hi_r) = air_r.step_lp_hp(r)
+            l = l + hi_l * air_delta
+            r = r + hi_r * air_delta
+        }
+        if use_lpf {
+            l = lpf_l.step(audio.SvfMode.LowPass, l)
+            r = lpf_r.step(audio.SvfMode.LowPass, r)
+        }
+        if use_ts {
+            let (tl, tr) = ts.step(l, r, strip.punch, strip.tight)
+            l = tl
+            r = tr
+        }
+        if use_tape {
+            let (sl, sr) = sat.step(l, r, strip.tape_grit, strip.tape_warm)
+            l = sl
+            r = sr
+        }
+        buf.samples[i * 2] = l
+        buf.samples[i * 2 + 1] = r
+    }
+
+    if strip.chorus_mix > 0.01f32 {
+        let mode = if strip.chorus_deep { audio.EnsembleMode.JunoII } else { audio.EnsembleMode.JunoI }
+        let ch = audio.EnsembleChorus.new(mode, strip.chorus_mix)
+        ch.process_buffer(mut buf)
+    }
+
+    let gain = audio.db_to_lin(strip.gain_db)
+    let (pl, pr) = audio.equal_power_pan(strip.pan)
+    let w = strip.width
+    for i in 0..frames {
+        let l0 = buf.samples[i * 2]
+        let r0 = buf.samples[i * 2 + 1]
+        let mid = 0.5f32 * (l0 + r0)
+        let side = 0.5f32 * (l0 - r0) * w
+        let l1 = (mid + side) * pl * gain
+        let r1 = (mid - side) * pr * gain
+        buf.samples[i * 2] = l1
+        buf.samples[i * 2 + 1] = r1
+    }
+}
+
+/// Adds `src * gain` into `dst`.
+pub fn add_scaled(mut dst: audio.Buffer, src: audio.Buffer, gain: f32) {
+    let n = std.num.min(dst.samples.len(), src.samples.len())
+    for i in 0..n {
+        dst.samples[i] = dst.samples[i] + src.samples[i] * gain
+    }
+}
+
+// =============================================================================
+// CURATED STUDIO ANALOG SYNTH PATCHES (2x Ladder2x Moog Filter + Unison + Drift)
+// =============================================================================
+
+/// Deep, velvety Moog sub-bass designed to reinforce Upright Contrabass or Finger Bass.
+pub fn patch_warm_sub() -> audio.AnalogPatch {
+    audio.AnalogPatch {
+        osc1_shape: audio.OscShape.Tri
+        osc1_level: 0.72f32
+        osc2_shape: audio.OscShape.Saw
+        osc2_level: 0.42f32
+        osc2_detune: 4.5f32
+        sub_oct: 1u8
+        sub_shape: audio.OscShape.Sine
+        sub_level: 0.75f32
+        unison: 1u8
+        lpf_cutoff_hz: 230.0f32
+        lpf_res: 0.22f32
+        lpf_drive: 1.65f32
+        lpf_keytrack: 0.35f32
+        lpf_vel_oct: 0.85f32
+        lpf_env_oct: 1.45f32
+        amp_attack_ms: 6.0f32
+        amp_decay_ms: 220.0f32
+        amp_sustain: 0.80f32
+        amp_release_ms: 140.0f32
+        mod_attack_ms: 4.0f32
+        mod_decay_ms: 190.0f32
+        mod_sustain: 0.22f32
+        mod_release_ms: 120.0f32
+        glide_ms: 14.0f32
+        drift: 0.18f32
+        drift_cents: 2.5f32
+        pan_spread: 0.04f32
+        vel_amp: 0.65f32
+        gain: 0.40f32
+    }
+}
+
+/// Lush warm analog tavern pad (CS-80 / Juno hybrid) that glues harmonies without harshness.
+pub fn patch_velvet_pad() -> audio.AnalogPatch {
+    audio.AnalogPatch {
+        osc1_shape: audio.OscShape.Pulse
+        osc1_level: 0.56f32
+        osc1_pw: 0.38f32
+        osc2_shape: audio.OscShape.Saw
+        osc2_level: 0.48f32
+        osc2_detune: -7.5f32
+        sub_oct: 1u8
+        sub_shape: audio.OscShape.Sine
+        sub_level: 0.24f32
+        noise_level: 0.015f32
+        noise_pink: 0.80f32
+        unison: 3u8
+        unison_detune: 11.0f32
+        unison_spread: 0.76f32
+        hpf_cutoff_hz: 150.0f32
+        hpf_res: 0.14f32
+        lpf_cutoff_hz: 680.0f32
+        lpf_res: 0.20f32
+        lpf_drive: 1.28f32
+        lpf_keytrack: 0.48f32
+        lpf_vel_oct: 0.90f32
+        lpf_env_oct: 1.55f32
+        amp_attack_ms: 130.0f32
+        amp_decay_ms: 520.0f32
+        amp_sustain: 0.80f32
+        amp_release_ms: 680.0f32
+        mod_attack_ms: 260.0f32
+        mod_decay_ms: 700.0f32
+        mod_sustain: 0.40f32
+        mod_release_ms: 520.0f32
+        lfo1_shape: audio.LfoShape.Tri
+        lfo1_rate_hz: 0.62f32
+        lfo1_pwm: 0.20f32
+        lfo1_cutoff_oct: 0.14f32
+        lfo2_shape: audio.LfoShape.Sine
+        lfo2_rate_hz: 4.9f32
+        lfo2_pitch_cents: 4.0f32
+        drift: 0.52f32
+        drift_cents: 5.5f32
+        pan_spread: 0.52f32
+        vel_amp: 0.62f32
+        gain: 0.28f32
+    }
+}
+
+/// Singing warm analog tavern lead with expressive ladder bloom, subtle portamento, and delayed vibrato.
+pub fn patch_tavern_lead() -> audio.AnalogPatch {
+    audio.AnalogPatch {
+        osc1_shape: audio.OscShape.Saw
+        osc1_level: 0.62f32
+        osc2_shape: audio.OscShape.Pulse
+        osc2_level: 0.52f32
+        osc2_pw: 0.44f32
+        osc2_detune: 6.0f32
+        sub_oct: 1u8
+        sub_shape: audio.OscShape.Tri
+        sub_level: 0.26f32
+        unison: 2u8
+        unison_detune: 8.0f32
+        unison_spread: 0.42f32
+        hpf_cutoff_hz: 120.0f32
+        lpf_cutoff_hz: 960.0f32
+        lpf_res: 0.30f32
+        lpf_drive: 1.65f32
+        lpf_keytrack: 0.62f32
+        lpf_vel_oct: 1.20f32
+        lpf_env_oct: 2.10f32
+        amp_attack_ms: 14.0f32
+        amp_decay_ms: 260.0f32
+        amp_sustain: 0.78f32
+        amp_release_ms: 220.0f32
+        mod_attack_ms: 16.0f32
+        mod_decay_ms: 340.0f32
+        mod_sustain: 0.38f32
+        mod_release_ms: 210.0f32
+        lfo1_shape: audio.LfoShape.Sine
+        lfo1_rate_hz: 5.4f32
+        lfo1_delay_ms: 210.0f32
+        lfo1_pitch_cents: 12.0f32
+        glide_ms: 22.0f32
+        drift: 0.36f32
+        drift_cents: 4.0f32
+        pan_spread: 0.26f32
+        vel_amp: 0.74f32
+        gain: 0.34f32
+    }
+}
+
+/// Aggressive unison analog brass/saw stabs for Boss Night punch and Victory heroics.
+pub fn patch_boss_brass() -> audio.AnalogPatch {
+    audio.AnalogPatch {
+        osc1_shape: audio.OscShape.Saw
+        osc1_level: 0.70f32
+        osc2_shape: audio.OscShape.Saw
+        osc2_level: 0.62f32
+        osc2_detune: -9.5f32
+        sub_oct: 1u8
+        sub_shape: audio.OscShape.Pulse
+        sub_level: 0.42f32
+        unison: 4u8
+        unison_detune: 14.0f32
+        unison_spread: 0.70f32
+        hpf_cutoff_hz: 95.0f32
+        lpf_cutoff_hz: 480.0f32
+        lpf_res: 0.32f32
+        lpf_drive: 2.25f32
+        lpf_keytrack: 0.55f32
+        lpf_vel_oct: 1.45f32
+        lpf_env_oct: 3.15f32
+        amp_attack_ms: 12.0f32
+        amp_decay_ms: 280.0f32
+        amp_sustain: 0.72f32
+        amp_release_ms: 240.0f32
+        mod_attack_ms: 18.0f32
+        mod_decay_ms: 320.0f32
+        mod_sustain: 0.26f32
+        mod_release_ms: 220.0f32
+        lfo1_shape: audio.LfoShape.Sine
+        lfo1_rate_hz: 5.0f32
+        lfo1_delay_ms: 280.0f32
+        lfo1_pitch_cents: 7.0f32
+        drift: 0.45f32
+        drift_cents: 5.0f32
+        pan_spread: 0.44f32
+        vel_amp: 0.78f32
+        gain: 0.34f32
+    }
+}
+
+/// Renders MIDI notes through Blood's 16-voice `AnalogPolySynth` with sample-accurate Note On/Off.
+pub fn render_analog_track(
+    notes: [tympanic.midi.MidiNote],
+    ppqn: u16,
+    bpm: f64,
+    total_frames: u64,
+    patch: audio.AnalogPatch,
+    transpose: i32,
+    seed: u64,
+) -> audio.Buffer {
+    let out = audio.Buffer.silent(audio.SR, total_frames)
+    if total_frames == 0 || notes.is_empty() { return out }
+    let evs = notes_to_events(notes, ppqn, bpm, total_frames, transpose, false)
+    let synth = audio.AnalogPolySynth.with_config(patch, 16u64, audio.SR_F32, seed)
+    let cursor: u64 = 0u64
+
+    for ei in 0..evs.len() {
+        let ev = evs[ei]
+        while cursor < ev.frame {
+            let (sl, sr) = synth.step_stereo()
+            out.samples[cursor * 2] = sl
+            out.samples[cursor * 2 + 1] = sr
+            cursor += 1u64
+        }
+        if ev.is_on {
+            let vel = (ev.vel.to_f32() / 127.0f32)
+            synth.note_on_midi(ev.key.to_f32(), vel)
+        } else {
+            synth.note_off_midi(ev.key.to_f32())
+        }
+    }
+    while cursor < total_frames {
+        let (sl, sr) = synth.step_stereo()
+        out.samples[cursor * 2] = sl
+        out.samples[cursor * 2 + 1] = sr
+        cursor += 1u64
+    }
+    out
+}
+
+// =============================================================================
+// CURATED 4-OPERATOR STUDIO FM SYNTH PATCHES (2x Oversampled SIMD FmVoice)
+// =============================================================================
+
+/// Warm vintage Rhodes / Wurlitzer parlor electric piano (tine sparkle + warm bell-sine body).
+pub fn fm_rhodes() -> audio.FmPatch {
+    audio.FmPatch {
+        algo: audio.FmAlgo.TwoTwo
+        ratios: [1.0f32, 1.0f32, 1.002f32, 14.0f32]
+        levels: [0.68f32, 0.22f32, 0.42f32, 0.09f32]
+        mod_index: 1.05f32
+        feedback: 0.05f32
+        envs: [
+            audio.FmOpEnv { attack_ms: 2.5f32, decay_ms: 1400.0f32, sustain: 0.22f32, release_ms: 240.0f32 }
+            audio.FmOpEnv { attack_ms: 1.5f32, decay_ms: 480.0f32, sustain: 0.08f32, release_ms: 140.0f32 }
+            audio.FmOpEnv { attack_ms: 3.0f32, decay_ms: 1100.0f32, sustain: 0.16f32, release_ms: 220.0f32 }
+            audio.FmOpEnv { attack_ms: 0.8f32, decay_ms: 95.0f32, sustain: 0.0f32, release_ms: 60.0f32 }
+        ]
+    }
+}
+
+/// Snappy funky Tavern Clavinet / Harpsichord pluck for nimble rhythmic bounce.
+pub fn fm_clav() -> audio.FmPatch {
+    audio.FmPatch {
+        algo: audio.FmAlgo.Stack4
+        ratios: [1.0f32, 2.0f32, 3.0f32, 1.0f32]
+        levels: [0.72f32, 0.34f32, 0.20f32, 0.14f32]
+        mod_index: 1.15f32
+        feedback: 0.14f32
+        envs: [
+            audio.FmOpEnv { attack_ms: 1.0f32, decay_ms: 340.0f32, sustain: 0.05f32, release_ms: 90.0f32 }
+            audio.FmOpEnv { attack_ms: 0.8f32, decay_ms: 210.0f32, sustain: 0.03f32, release_ms: 80.0f32 }
+            audio.FmOpEnv { attack_ms: 0.8f32, decay_ms: 140.0f32, sustain: 0.0f32, release_ms: 60.0f32 }
+            audio.FmOpEnv { attack_ms: 1.0f32, decay_ms: 160.0f32, sustain: 0.0f32, release_ms: 60.0f32 }
+        ]
+    }
+}
+
+/// Warm wooden marimba / glassy tavern chime for sparkly upper accents & fanfares.
+pub fn fm_marimba_chime() -> audio.FmPatch {
+    audio.FmPatch {
+        algo: audio.FmAlgo.ThreeToOne
+        ratios: [1.0f32, 4.0f32, 3.01f32, 7.0f32]
+        levels: [0.74f32, 0.18f32, 0.10f32, 0.06f32]
+        mod_index: 0.95f32
+        feedback: 0.02f32
+        envs: [
+            audio.FmOpEnv { attack_ms: 1.2f32, decay_ms: 560.0f32, sustain: 0.0f32, release_ms: 180.0f32 }
+            audio.FmOpEnv { attack_ms: 0.8f32, decay_ms: 110.0f32, sustain: 0.0f32, release_ms: 80.0f32 }
+            audio.FmOpEnv { attack_ms: 0.8f32, decay_ms: 240.0f32, sustain: 0.0f32, release_ms: 90.0f32 }
+            audio.FmOpEnv { attack_ms: 0.6f32, decay_ms: 65.0f32, sustain: 0.0f32, release_ms: 50.0f32 }
+        ]
+    }
+}
+
+/// Punchy FM Horn/Brass synth for Boss Night brass punch & heroics.
+pub fn fm_horn() -> audio.FmPatch {
+    audio.FmPatch {
+        algo: audio.FmAlgo.TwoTwo
+        ratios: [1.0f32, 1.0f32, 1.003f32, 2.0f32]
+        levels: [0.68f32, 0.34f32, 0.62f32, 0.24f32]
+        mod_index: 1.22f32
+        feedback: 0.16f32
+        envs: [
+            audio.FmOpEnv { attack_ms: 18.0f32, decay_ms: 420.0f32, sustain: 0.74f32, release_ms: 160.0f32 }
+            audio.FmOpEnv { attack_ms: 28.0f32, decay_ms: 360.0f32, sustain: 0.42f32, release_ms: 120.0f32 }
+            audio.FmOpEnv { attack_ms: 22.0f32, decay_ms: 440.0f32, sustain: 0.70f32, release_ms: 160.0f32 }
+            audio.FmOpEnv { attack_ms: 24.0f32, decay_ms: 290.0f32, sustain: 0.32f32, release_ms: 110.0f32 }
+        ]
+    }
+}
+
+/// Renders MIDI notes through a 16-voice 4-Op FM voice pool (`audio.FmVoice`).
+pub fn render_fm_track(
+    notes: [tympanic.midi.MidiNote],
+    ppqn: u16,
+    bpm: f64,
+    total_frames: u64,
+    patch: audio.FmPatch,
+    pan: f32,
+    transpose: i32,
+) -> audio.Buffer {
+    let out = audio.Buffer.silent(audio.SR, total_frames)
+    if total_frames == 0 || notes.is_empty() { return out }
+    let evs = notes_to_events(notes, ppqn, bpm, total_frames, transpose, false)
+
+    let pool: [audio.FmVoice; 16] = [audio.FmVoice.new(); 16]
+    let keys: [u8; 16] = [255u8; 16]
+    let cursor: u64 = 0u64
+
+    for ei in 0..evs.len() {
+        let ev = evs[ei]
+        while cursor < ev.frame {
+            let sl = 0.0f32
+            let sr = 0.0f32
+            for vi in 0..16u64 {
+                if pool[vi].is_active() {
+                    let (vl, vr) = pool[vi].step()
+                    sl = sl + vl
+                    sr = sr + vr
+                }
+            }
+            out.samples[cursor * 2] = sl
+            out.samples[cursor * 2 + 1] = sr
+            cursor += 1u64
+        }
+        if ev.is_on {
+            let slot = audio.pick_fm_voice(pool)
+            let vel = ev.vel.to_f32() / 127.0f32
+            let hz = audio.midi_to_hz(ev.key.to_f32())
+            pool[slot].trigger_custom(patch, hz, vel, pan)
+            keys[slot] = ev.key
+        } else {
+            for vi in 0..16u64 {
+                if pool[vi].is_active() && keys[vi] == ev.key {
+                    pool[vi].release()
+                    keys[vi] = 255u8
+                    break
+                }
+            }
+        }
+    }
+    while cursor < total_frames {
+        let sl = 0.0f32
+        let sr = 0.0f32
+        for vi in 0..16u64 {
+            if pool[vi].is_active() {
+                let (vl, vr) = pool[vi].step()
+                sl = sl + vl
+                sr = sr + vr
+            }
+        }
+        out.samples[cursor * 2] = sl
+        out.samples[cursor * 2 + 1] = sr
+        cursor += 1u64
+    }
+    out
+}
+
+/// Renders MIDI notes through a 12-voice Karplus-Strong `audio.PluckVoice` pool (mandolin / lute / cittern).
+pub fn render_pluck_track(
+    notes: [tympanic.midi.MidiNote],
+    ppqn: u16,
+    bpm: f64,
+    total_frames: u64,
+    damping: f32,
+    pick_pos: f32,
+    bright: f32,
+    pan: f32,
+    transpose: i32,
+    seed: u64,
+) -> audio.Buffer {
+    let out = audio.Buffer.silent(audio.SR, total_frames)
+    if total_frames == 0 || notes.is_empty() { return out }
+    let evs = notes_to_events(notes, ppqn, bpm, total_frames, transpose, true)
+
+    let pool = audio.new_pluck_pool(12u64)
+    let cursor: u64 = 0u64
+
+    for ei in 0..evs.len() {
+        let ev = evs[ei]
+        while cursor < ev.frame {
+            let sl = 0.0f32
+            let sr = 0.0f32
+            for vi in 0..pool.len() {
+                let (vl, vr) = pool[vi].step()
+                sl = sl + vl
+                sr = sr + vr
+            }
+            out.samples[cursor * 2] = sl
+            out.samples[cursor * 2 + 1] = sr
+            cursor += 1u64
+        }
+        if ev.is_on {
+            let slot = audio.pick_pluck_voice(pool.view_of())
+            let vel = ev.vel.to_f32() / 127.0f32
+            let hz = audio.midi_to_hz(ev.key.to_f32())
+            pool[slot].trigger(hz, vel, pan, damping, pick_pos, bright, 0.18f32, seed + ei * 37u64)
+        }
+    }
+    while cursor < total_frames {
+        let sl = 0.0f32
+        let sr = 0.0f32
+        for vi in 0..pool.len() {
+            let (vl, vr) = pool[vi].step()
+            sl = sl + vl
+            sr = sr + vr
+        }
+        out.samples[cursor * 2] = sl
+        out.samples[cursor * 2 + 1] = sr
+        cursor += 1u64
+    }
+    out
+}
+
+/// Renders punchy studio drums using Blood's `HybridDrumRack` + `CinemaDrum` war-kick/tom layer.
+/// GM drum notes: 35/36=Kick (+CinemaDrum), 37/38/40=Rim/Snare, 39=Clap, 42=ClosedHat, 46=OpenHat, 41/43/45/47=Low/Mid War Toms.
+pub fn render_hybrid_drums(
+    notes: [tympanic.midi.MidiNote],
+    ppqn: u16,
+    bpm: f64,
+    total_frames: u64,
+    tight: f32,
+    punch: f32,
+    bright: f32,
+    cinema_weight: f32,
+    seed: u64,
+) -> audio.Buffer {
+    let out = audio.Buffer.silent(audio.SR, total_frames)
+    if total_frames == 0 || notes.is_empty() { return out }
+    let evs = notes_to_events(notes, ppqn, bpm, total_frames, 0i32, true)
+
+    let rack = audio.HybridDrumRack.new()
+    let cdrum = audio.CinemaDrum.new()
+    let empty_clips: Vec<audio.Buffer> = []
+    let empty_onsets: Vec<u64> = []
+    let cursor: u64 = 0u64
+
+    for ei in 0..evs.len() {
+        let ev = evs[ei]
+        while cursor < ev.frame {
+            let (dl, dr, rl, rr, _, _) = rack.step(empty_clips.view_of(), false)
+            let (cl, cr, crl, crr) = cdrum.step(false)
+            out.samples[cursor * 2] = dl + rl * 0.25f32 + (cl + crl * 0.22f32) * cinema_weight
+            out.samples[cursor * 2 + 1] = dr + rr * 0.25f32 + (cr + crr * 0.22f32) * cinema_weight
+            cursor += 1u64
+        }
+        if ev.is_on {
+            let vel = ev.vel.to_f32() / 127.0f32
+            let s = seed + ei * 53u64
+            let k = ev.key
+            if k == 35u8 || k == 36u8 {
+                rack.trigger(audio.PadRole.Kick, empty_clips.view_of(), empty_onsets.view_of(), vel, 0.0f32, .None, tight, punch, bright, 0.15f32, s)
+                if cinema_weight > 0.05f32 {
+                    cdrum.trigger(55.0f32, vel * 0.85f32, 340.0f32, punch, 0.35f32, 0.20f32, s + 7u64, audio.SubPhaseLock {})
+                }
+            } else if k == 37u8 || k == 38u8 || k == 40u8 {
+                rack.trigger(audio.PadRole.Rim, empty_clips.view_of(), empty_onsets.view_of(), vel, if k == 38u8 { -2.0f32 } else { 0.0f32 }, .None, tight, punch, bright, 0.25f32, s)
+                if k == 38u8 || k == 40u8 {
+                    rack.trigger(audio.PadRole.Clap, empty_clips.view_of(), empty_onsets.view_of(), vel * 0.62f32, -1.5f32, .None, tight, punch, bright * 0.85f32, 0.22f32, s + 11u64)
+                }
+            } else if k == 39u8 {
+                rack.trigger(audio.PadRole.Clap, empty_clips.view_of(), empty_onsets.view_of(), vel, 0.0f32, .None, tight, punch, bright, 0.30f32, s)
+            } else if k == 42u8 || k == 44u8 {
+                rack.trigger(audio.PadRole.ClosedHat, empty_clips.view_of(), empty_onsets.view_of(), vel, 0.0f32, .None, tight, punch, bright, 0.12f32, s)
+            } else if k == 46u8 {
+                rack.trigger(audio.PadRole.OpenHat, empty_clips.view_of(), empty_onsets.view_of(), vel, 0.0f32, .None, tight, punch, bright, 0.22f32, s)
+            } else if k == 41u8 || k == 43u8 || k == 45u8 || k == 47u8 {
+                let tom_hz: f32 = if k == 41u8 { 68.0f32 } else if k == 43u8 { 82.0f32 } else if k == 45u8 { 98.0f32 } else { 116.0f32 }
+                cdrum.trigger(tom_hz, vel, 290.0f32, punch, 0.40f32, 0.28f32, s, audio.SubPhaseLock {})
+            }
+        }
+    }
+    while cursor < total_frames {
+        let (dl, dr, rl, rr, _, _) = rack.step(empty_clips.view_of(), false)
+        let (cl, cr, crl, crr) = cdrum.step(false)
+        out.samples[cursor * 2] = dl + rl * 0.25f32 + (cl + crl * 0.22f32) * cinema_weight
+        out.samples[cursor * 2 + 1] = dr + rr * 0.25f32 + (cr + crr * 0.22f32) * cinema_weight
+        cursor += 1u64
+    }
+    out
+}
+
+/// Applies shared tavern room reverb, optional ping-pong delay, warm analog master tape, and bus glue compression,
+/// then either folds seamlessly into a cyclic loop or masters a one-shot stinger cleanly.
+pub fn finish_master(
+    dry_mix: audio.Buffer,
+    rev_send: audio.Buffer,
+    dly_send: audio.Buffer,
+    loop_frames: u64,
+    is_loop: bool,
+    rev_t60: f32,
+    rev_level: f32,
+    dly_ms: f32,
+    dly_level: f32,
+    target_lufs: f32,
+) -> audio.Buffer {
+    let total = dry_mix.frames()
+    let bus = audio.Buffer.silent(audio.SR, total)
+    add_scaled(mut bus, dry_mix, 1.0f32)
+
+    if rev_level > 0.005f32 {
+        let rev = tympanic.sfz.render_tavern_reverb(rev_send, rev_t60, 14.0f32, 0.58f32, 0.78f32)
+        add_scaled(mut bus, rev, rev_level)
+    }
+    if dly_level > 0.005f32 && dly_ms > 20.0f32 {
+        let dly = audio.PingPongDelay.new(dly_ms, 0.28f32)
+        for i in 0..total {
+            let (dl, dr) = dly.step(dly_send.samples[i * 2], dly_send.samples[i * 2 + 1])
+            bus.samples[i * 2] = bus.samples[i * 2] + dl * dly_level
+            bus.samples[i * 2 + 1] = bus.samples[i * 2 + 1] + dr * dly_level
+        }
+    }
+
+    // Master bus analog warmth + gentle glue compression
+    let sat = audio.TapeSaturator.new()
+    let glue = audio.GlueCompressor.new(-13.5f32, 2.5f32, 1.8f32, 0.42f32)
+    for i in 0..total {
+        let (sl, sr) = sat.step(bus.samples[i * 2], bus.samples[i * 2 + 1], 0.14f32, 0.28f32)
+        let (gl, gr) = glue.step(sl, sr)
+        bus.samples[i * 2] = gl
+        bus.samples[i * 2 + 1] = gr
+    }
+
+    if is_loop {
+        let folded = tympanic.sfz.fold_cyclic_loop(bus, loop_frames)
+        audio.master_loop(folded, target_lufs, -1.5f32, 500.0f32)
+    } else {
+        // Gentle 60ms fade-out at the very end of one-shot fanfares so tail stops click-free
+        let fade = std.num.min(total, (audio.SR.to_f64() * 0.06).to_u64())
+        for k in 0..fade {
+            let idx = total - 1u64 - k
+            let u = k.to_f32() / fade.to_f32()
+            let g = u * u * (3.0f32 - 2.0f32 * u)
+            bus.samples[idx * 2] = bus.samples[idx * 2] * g
+            bus.samples[idx * 2 + 1] = bus.samples[idx * 2 + 1] * g
+        }
+        audio.master_buffer_lufs(bus, target_lufs, -1.5f32)
+    }
+}
+
+test "studio synths, channel strip, and VSCO-2 CC0 SFZ bank render cleanly" {
+    let notes = [
+        tympanic.midi.MidiNote { start_tick: 0u32, dur_tick: 480u32, channel: 0u8, note: 50u8, velocity: 100u8 }
+        tympanic.midi.MidiNote { start_tick: 480u32, dur_tick: 480u32, channel: 0u8, note: 57u8, velocity: 96u8 }
+    ]
+    let an = render_analog_track(notes, 480u16, 120.0, 48000u64, patch_warm_sub(), 0i32, 101u64)
+    apply_channel_strip(mut an, ChannelStrip { hpf_hz: 32.0f32, warm_db: 2.0f32, tape_warm: 0.25f32 })
+    assert an.all_finite()
+    assert audio.analyze_qa(an, -18.0, 30.0, -0.2).peak_dbfs > -36.0
+
+    let fm = render_fm_track(notes, 480u16, 120.0, 48000u64, fm_rhodes(), 0.0f32, 12i32)
+    apply_channel_strip(mut fm, ChannelStrip { hpf_hz: 110.0f32, chorus_mix: 0.25f32 })
+    assert fm.all_finite()
+    assert audio.analyze_qa(fm, -18.0, 30.0, -0.2).peak_dbfs > -36.0
+
+    let pl = render_pluck_track(notes, 480u16, 120.0, 48000u64, 0.35f32, 0.22f32, 0.65f32, 0.2f32, 12i32, 99u64)
+    assert pl.all_finite()
+    assert audio.analyze_qa(pl, -18.0, 30.0, -0.2).peak_dbfs > -40.0
+
+    let drm_notes = [
+        tympanic.midi.MidiNote { start_tick: 0u32, dur_tick: 120u32, channel: 9u8, note: 36u8, velocity: 110u8 }
+        tympanic.midi.MidiNote { start_tick: 240u32, dur_tick: 120u32, channel: 9u8, note: 38u8, velocity: 100u8 }
+    ]
+    let dr = render_hybrid_drums(drm_notes, 480u16, 120.0, 36000u64, 0.4f32, 0.7f32, 0.6f32, 0.65f32, 77u64)
+    assert dr.all_finite()
+    assert audio.analyze_qa(dr, -18.0, 30.0, -0.2).peak_dbfs > -30.0
+
+    provide { std.sys.Host } {
+        let vln = tympanic.sfz.load_sfz_bank("assets/sfz/vsco2/SViolinSpic.sfz")?
+        assert vln.def.regions.len() >= 30
+        let v_notes = [
+            tympanic.midi.MidiNote { start_tick: 0u32, dur_tick: 360u32, channel: 0u8, note: 62u8, velocity: 104u8 }
+        ]
+        let vbuf = tympanic.sfz.render_midi_notes_sfz(vln, v_notes, 480u16, 120.0, 48000u64, tympanic.sfz.SfzTrackOptions {})
+        assert vbuf.all_finite()
+        assert audio.analyze_qa(vbuf, -18.0, 30.0, -0.2).peak_dbfs > -40.0
+    }
+}
