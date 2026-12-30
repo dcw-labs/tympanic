@@ -274,6 +274,11 @@ priv fn build_01_saltwind_moor(pal: tympanic.ps1.Palette) -> tympanic.reaper.Rpp
     }
 }
 
+// Leave 0.8 dB for intersample peaks on the two mixes that hit the brickwall.
+priv fn master_with_headroom() -> Vec<tympanic.reaper.RppClapFx> {
+    tympanic.ps1.master_chain_with_levels(tympanic.reaper.MasterMeLevels { ceiling_dbfs: "-1.8" })
+}
+
 // =============================================================================
 // PIECE 2: 7/8 -> 4/4 -> 7/8 PROG BOSS — "Iron Pendulum" (Bb Minor / F Phrygian Dominant)
 // Mixed meter! 16 bars of jagged 2+2+3 (7/8, 1680 ticks/bar) -> 8 bars heavy 4/4 (1920 ticks/bar)
@@ -506,7 +511,7 @@ priv fn build_02_iron_pendulum(pal: tympanic.ps1.Palette) -> tympanic.reaper.Rpp
             tympanic.reaper.RppMarker { id: 3u32, time_sec: t16_sec,                             name: "III. 4/4 Cataclysm Shift", color_rgb: 0x8C57B8u32 }
             tympanic.reaper.RppMarker { id: 4u32, time_sec: t24_sec,                             name: "IV. 7/8 Overdrive Finale", color_rgb: 0xBF8326u32 }
         ]
-        tracks, master_fx: tympanic.ps1.master_chain("0")
+        tracks, master_fx: master_with_headroom()
     }
 }
 
@@ -745,7 +750,7 @@ priv fn build_03_skyward_clipper(pal: tympanic.ps1.Palette) -> tympanic.reaper.R
             tympanic.reaper.RppMarker { id: 3u32, time_sec: 20.0*bar_sec, name: "III. Above the Cloudbank",   color_rgb: 0x49A374u32 }
             tympanic.reaper.RppMarker { id: 4u32, time_sec: 28.0*bar_sec, name: "IV. Full-Sail Finale",       color_rgb: 0xBF8326u32 }
         ]
-        tracks, master_fx: tympanic.ps1.master_chain("0")
+        tracks, master_fx: master_with_headroom()
     }
 }
 
@@ -799,14 +804,23 @@ test "all 3 anti-cliche PS1 projects emit valid odd/mixed-meter REAPER sessions 
         assert s2.tracks[1].notes.contains(tympanic.midi.MidiNote {
             start_tick: return_tick + 1680, dur_tick: 240, note: 83, velocity: 118
         })
-        for song in [s1, s2, s3] {
+        let songs = [s1, s2, s3]
+        for i in 0..songs.len() {
+            let song = songs[i]
             assert song.ppqn == 480 && song.tracks.len() == 18
-            for i in 0..16 {
-                assert !song.tracks[i].notes.is_empty()
+            for j in 0..16 {
+                assert !song.tracks[j].notes.is_empty()
             }
             assert song.tracks[16].fx[0].clap_id == "michaelwillis.dragonfly.room"
             assert song.tracks[17].fx[0].clap_id == "michaelwillis.dragonfly.hall"
             assert !song.master_fx[0].bypassed
+            // DPF parameters are NUL-delimited text followed by a binary FE 00 trailer.
+            let state = song.master_fx[0].state_bytes
+            assert state.len() > 2
+            let params = std.text.from_utf8_slice(state[..state.len() - 2])?
+            let ceiling = if i == 0 { "-1" } else { "-1.8" }
+            assert params.contains("target\0-14\0") && params.contains("brickwall_bypass\00\0")
+            assert params.contains("brickwall_ceiling\0$ceiling\0")
         }
     }
 }
