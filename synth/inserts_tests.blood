@@ -12,9 +12,10 @@ priv struct InsertTestDoc {
 test "insert controls, defaults and nested session JSON agree on normalized four-knob configs" {
     let doc = InsertTestDoc { slots: [] }
     let kinds = insert_kinds()
-    let expected: [InsertKind; 18] = [
+    let expected: [InsertKind; 24] = [
         .Off, .Compressor, .Gate, .Transient, .Tape, .Chorus, .Flanger, .AutoPan, .Tremolo,
         .BeatDelay, .Filter, .Stereo, .Phaser, .AutoWah, .BitCrusher, .Amp, .DeEsser, .Plate,
+        .BellEQ, .TiltEQ, .Doubler, .Rotary, .Resonator, .RingMod,
     ]
     assert kinds.len() == expected.len()
     for i in 0..kinds.len() { assert kinds[i] == expected[i] }
@@ -448,8 +449,29 @@ pub fn bench_insert_devices(mut b: std.perf.Bencher) -> u64 {
     ])
 }
 
-priv fn bench_four_slots(mut b: std.perf.Bencher, initial: [InsertConfig; 4]) -> u64 {
-    let rack = InsertRack.new(48000.0)
+pub fn bench_insert_tone(mut b: std.perf.Bencher) -> u64 {
+    bench_four_slots(mut b, [
+        InsertKind.TiltEQ.defaults(), InsertKind.BellEQ.defaults(),
+        InsertKind.Doubler.defaults(), InsertKind.Rotary.defaults(),
+    ])
+}
+
+pub fn bench_insert_modulation(mut b: std.perf.Bencher) -> u64 {
+    bench_four_slots(mut b, [
+        InsertKind.RingMod.defaults(), InsertKind.Resonator.defaults(),
+        InsertKind.Doubler.defaults(), InsertKind.Rotary.defaults(),
+    ])
+}
+
+pub fn bench_insert_modulation_192k(mut b: std.perf.Bencher) -> u64 {
+    bench_four_slots(mut b, [
+        InsertKind.RingMod.defaults(), InsertKind.Resonator.defaults(),
+        InsertKind.Doubler.defaults(), InsertKind.Rotary.defaults(),
+    ], 192000.0)
+}
+
+priv fn bench_four_slots(mut b: std.perf.Bencher, initial: [InsertConfig; 4], sr: f32 = 48000.0) -> u64 {
+    let rack = InsertRack.new(sr)
     let l: [f32; 128] = [0.0; 128]
     let r: [f32; 128] = [0.0; 128]
     let signal: [f32; 128] = [0.0; 128]
