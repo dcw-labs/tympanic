@@ -329,13 +329,49 @@ def exercise(binary, work):
             plan = dict(expected_revision=info["revision"], title="Space", reason="Room for the response")
             reviewer.call("propose_edits", **plan, expect_error=True, edits=[
                 {"tool": "load_user_sound", "arguments": {"name": "Studio copper", "track_idx": 2}}])
-            pending = reviewer.call("propose_edits", **plan, edits=[
-                {"tool": "set_session", "arguments": {"bpm": 137}}])
+            batch = [{"tool": "set_session", "arguments": {"bpm": 137}},
+                     {"tool": "draw_automation", "arguments": {
+                         "track_idx": 3, "target": {"control": "expression"}, "start_tick": 0,
+                         "end_tick": 960, "form": "smooth", "from_value": 0.55, "to_value": 1.0}}]
+            pending = reviewer.call("propose_edits", **plan, edits=batch)
             for action in ("apply", "preview", "reject"):
                 refuse("review_edits", action=action, id=pending["id"])
             untouched = reviewer.resource("session")
             assert untouched["bpm"] == info["bpm"] and not untouched["modified"]
             assert untouched["proposal"]["id"] == pending["id"]
+
+            def click(x, y):
+                subprocess.run(["xdotool", "windowfocus", "--sync", str(wid), "mousemove",
+                                "--window", str(wid), str(x), str(y), "click", "1"],
+                               check=True, timeout=5)
+
+            # The client is restricted to suggestions. Only the native controls
+            # can audition and commit this tempo and expression pair.
+            def session():
+                return reviewer.resource("session")
+
+            def envelope():
+                return reviewer.call("get_automation", track_idx=3)["lanes"]
+
+            assert not envelope()
+            click(740, 67)  # Review
+            time.sleep(0.2)
+            click(798, 758)  # B
+            until(lambda: session()["bpm"] == 137, 5)
+            assert session()["proposal"]["previewing"] and envelope()
+            click(715, 758)  # A
+            until(lambda: session()["bpm"] == info["bpm"], 5)
+            assert not envelope() and not session()["modified"]
+            click(960, 758)  # Apply from the original
+            until(lambda: session()["modified"], 5)
+            assert session()["bpm"] == 137 and not session().get("proposal") and envelope()
+            subprocess.run(["xdotool", "key", "ctrl+z"], check=True, timeout=5)
+            until(lambda: not session()["modified"], 5)
+            assert session()["bpm"] == info["bpm"] and not envelope()
+            print("Verified review-only A/B, artist approval of two changes and one-step undo.")
+            # Retain the pending-proposal close-confirmation check.
+            plan["expected_revision"] = session()["revision"]
+            reviewer.call("propose_edits", **plan, edits=batch)
             request_close(wid)
             time.sleep(0.25)
             subprocess.run(["xdotool", "windowfocus", "--sync", str(wid), "mousemove", "--window",

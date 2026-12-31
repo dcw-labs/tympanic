@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Check mouse placement, zoom, drawing and history in a native Studio window."""
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+
+from check_live_studio import Client, process, request_close, run_isolated, studio_id, until
+
+
+def exercise(binary, work):
+    endpoint = work / "roll.sock"
+    with process(binary, "studio", "--mcp", endpoint) as gui:
+        wid = until(lambda: endpoint.exists() and studio_id())
+        with process(binary, "mcp", "--connect", endpoint) as link:
+            client = Client(link)
+
+            def send(*args):
+                subprocess.run(["xdotool", *map(str, args)], check=True, timeout=5)
+
+            def key(name):
+                send("key", name)
+                time.sleep(0.12)
+
+            def notes():
+                return client.call("list_notes", track_idx=3)["notes"]
+
+            def lanes():
+                return client.call("get_automation", track_idx=3)["lanes"]
+
+            def changed():
+                return client.call("session_info")["modified"]
+
+            def undo():
+                key("ctrl+z")
+                until(lambda: not changed(), 3)
+
+            # These are window-relative points read from the presented roll.
+            # A nonzero window origin distinguishes desktop and client space.
+            send("windowmove", wid, 64, 50, "windowfocus", "--sync", wid)
+            initial = notes()
+            assert not lanes() and not changed()
+            for width, height, top, bottom in [(1320, 820, 486, 583), (1024, 720, 400, 483)]:
+                send("windowsize", wid, width, height)
+                time.sleep(0.35)
+                for zoom, expected_tick in [("0", 0), ("ctrl+equal", 1920)]:
+                    key(zoom)
+                    send("mousemove", "--window", wid, 335, 163, "click", 1)
+                    until(changed, 3)
+                    events = notes()
+                    assert len(events) == len(initial) + 1
+                    note, = (n for n in events if n["selected"])
+                    assert (note["pitch"], note["start_tick"]) == (84, expected_tick), note
+                    undo()
+                    assert len(notes()) == len(initial)
+                    key("ctrl+shift+z")
+                    until(changed, 3)
+                    assert notes() == events
+                    undo()
+                key("0")
+                key("a")
+                key("b")
+                # Sweep 1/4, 1/2 and 3/4 of the visible time, bottom to top.
+                for i, x in enumerate((1, 2, 3)):
+                    px = round(332 + (width - 348) * x / 4)
+                    py = round(bottom + (top - bottom) * i / 2)
+                    send("mousemove", "--window", wid, px, py)
+                    if i == 0:
+                        send("mousedown", 1)
+                    time.sleep(0.12)
+                send("mouseup", 1)
+                until(changed, 3)
+                lane, = lanes()
+                assert lane["target"]["control"] == "volume", lane
+                values = {p["tick"]: p["value"] for p in lane["points"]}
+                for tick, value in [(1920, 0.0), (3840, 0.5), (5760, 1.0)]:
+                    assert tick in values and abs(values[tick] - value) < 0.025, values
+                undo()
+                assert not lanes()
+                key("b")
+                key("a")
+                print(f"Verified {width}x{height} roll hit, zoom, redo, pencil and gesture undo.")
+            request_close(wid)
+            assert gui.wait(timeout=8) == 0
+
+
+if __name__ == "__main__":
+    os.environ["TYMPANIC_NO_AUDIO"] = "1"
+    run_isolated(__file__, __doc__, exercise)
