@@ -1196,6 +1196,7 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .BpmDelta { .. } => ("tempo", .None)
         .CycleLoopBars | .LengthDelta { .. } | .ResetLoop => ("song range", .None)
         .CycleRoot | .CycleMode => ("key", .None)
+        .ToggleScaleFold | .CycleGrid => ("editor grid", .None)
         .ToggleMute { .. } | .ToggleSolo { .. } => ("mixer", .None)
         .SwapPreset { .. } | .SwapDawPreset { .. } | .StepPreset { .. } |
         .SwitchEngine { .. } | .ToggleDx7Bank => ("instrument", .None)
@@ -1210,6 +1211,10 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds
     needs { LiveAudio, std.sys.Fs }
 {
     let (label, phase) = ui_edit(msg)
+    if s.session.auditioning() && (!label.is_empty() || msg == .Undo || msg == .Redo) {
+        s.session.status_msg = "Apply or dismiss the preview before editing"
+        return
+    }
     if !label.is_empty() && (phase is .None || phase == .Some(.Start)) { s.session.begin_edit(label) }
     if phase == .Some(.Cancel) {
         s.session.cancel_edit()

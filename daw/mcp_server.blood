@@ -32,6 +32,7 @@ priv struct TrackInfo {
 @derive(std.Json)
 priv struct SessionInfo {
     priv revision: u64
+    priv proposal: Option<ProposalInfo>
     priv modified: bool
     priv can_undo: bool
     priv can_redo: bool
@@ -67,7 +68,7 @@ priv fn session_info(s: DawSession) -> str {
     let tracks: Vec<TrackInfo> = []
     for i in 0..s.tracks.len() { tracks.push(track_info(s.tracks[i], i)) }
     std.json.encode(SessionInfo {
-        revision: s.revision(), modified: s.modified(), can_undo: s.can_undo(), can_redo: s.can_redo(),
+        revision: s.revision(), proposal: s.proposal_info(), modified: s.modified(), can_undo: s.can_undo(), can_redo: s.can_redo(),
         playing: s.playing, playhead_tick: s.playhead_tick, selected_track: s.selected_track,
         loop_start_bar: s.loop_start_bar, loop_end_bar: s.loop_end_bar,
         title: s.title.clone(), bpm: s.bpm, root_pc: s.root_pc, root: tympanic.theory.pitch_name(s.root_pc),
@@ -559,7 +560,10 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
         }
         "load_session_json" => {
             let args: LoadArgs = std.json.decode(json)?
-            s = load_project(args.in_path)?
+            let loaded = load_project(args.in_path)?
+            loaded.history.revision = s.revision() + 1
+            loaded.proposal_seq = s.proposal_seq
+            s = move loaded
             session_info(s)
         }
         _ => fail StudioError { detail: "Unknown Tympanic tool $name" }
@@ -587,6 +591,16 @@ priv fn session_call(mut s: DawSession, name: str, json: str) -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
+    if name == "propose_edits" { return propose_edits(mut s, std.json.decode<ProposalArgs>(json)?)? }
+    if name == "review_edits" {
+        let args: ReviewArgs = std.json.decode(json)?
+        s.review(args.id, args.action)?
+        return session_info(s)
+    }
+    if s.auditioning() && (is_edit_command(name) || name == "history" || name == "load_session_json" ||
+        name == "save_session_json") {
+        fail StudioError { detail: "Finish the proposal preview first" }
+    }
     if !is_edit_command(name) { return dispatch_studio_tool(mut s, name, json)? }
     s.begin_edit(name)
     errdefer { s.cancel_edit() }
@@ -644,6 +658,8 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
     }"#)?
     let catalog = mcp.Catalog.new(tools: [
         studio_tool<NoArgs>("session_info", "Inspect tempo, key, loop, grid and zero-based instrument tracks.")?
+        propose_tool()?
+        studio_tool<ReviewArgs>("review_edits", "Preview or return to the original. Apply the pending proposal as one undo step or reject it.")?
         studio_tool<NoArgs>("list_library", "List the 98 synthesized presets with identifiers, insert kinds and MIDI effects.")?
         studio_tool<TrackEditArgs>("edit_track", "Add, select, duplicate, move, rename or remove a track. print_groove converts the starter beat to drum MIDI.")?
         studio_tool<MidiFxArgs>("apply_midi_fx", "Transform selected note IDs or an entire track with a deterministic MIDI effect. One undo restores the source.")?
@@ -723,6 +739,8 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
         let tools = std.json.Value.parse(lines[1])?.get("result")?.get("tools")?
         let expected: Vec<(str, Vec<str>, Vec<str>)> = [
             ("session_info", [], [])
+            ("propose_edits", ["title", "reason", "expected_revision", "edits"], [])
+            ("review_edits", ["id", "action"], [])
             ("list_library", [], [])
             ("edit_track", ["action"], ["track_idx", "position", "name", "preset_index"])
             ("apply_midi_fx", ["track_idx", "config"], ["ids"])

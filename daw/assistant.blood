@@ -1,0 +1,226 @@
+/// Reviewed edits operate on an isolated document until the user auditions or
+/// accepts them. No file access, nested proposals or transport changes in a batch.
+namespace tympanic.daw
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProposedEdit {
+    tool: str
+    arguments: std.json.Value
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProposalArgs {
+    title: str
+    reason: str
+    expected_revision: u64
+    edits: Vec<ProposedEdit>
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum ReviewAction { Preview, Original, Apply, Reject }
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ReviewArgs {
+    id: u64
+    action: ReviewAction
+}
+
+@derive(std.Json)
+pub struct ProposalInfo {
+    pub id: u64
+    pub base_revision: u64
+    pub title: str
+    pub reason: str
+    pub steps: Vec<str>
+    pub previewing: bool = false
+}
+
+priv struct StudioProposal {
+    info: ProposalInfo
+    original: StudioSessionDoc
+    proposed: StudioSessionDoc
+}
+
+pub fn DawSession.proposal_info(s: DawSession) -> Option<ProposalInfo> {
+    if s.proposal is .Some(p) { return .Some(p.info.clone()) }
+    .None
+}
+
+pub fn DawSession.auditioning(s: DawSession) -> bool {
+    s.proposal is .Some(p) && p.info.previewing
+}
+
+priv fn check_proposal(s: DawSession, revision: u64) fails { StudioError } {
+    if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
+    if revision != s.revision() { fail StudioError { detail: "The project changed. Refresh session_info first" } }
+    if s.proposal.is_some() { fail StudioError { detail: "Apply or reject the pending proposal first" } }
+}
+
+priv fn stage_proposal(mut s: DawSession, move title: str, move reason: str, move steps: Vec<str>,
+    move original: StudioSessionDoc, move proposed: StudioSessionDoc) -> ProposalInfo fails { StudioError }
+{
+    let _ = proposed.validate()?
+    if !content_changed(original, proposed.clone()) {
+        fail StudioError { detail: "This proposal makes no project changes" }
+    }
+    s.proposal_seq += 1
+    let info = ProposalInfo { id: s.proposal_seq, base_revision: s.revision(), title, reason, steps }
+    s.status_msg = "Review • ${info.title}"
+    s.proposal = .Some(StudioProposal { info: info.clone(), original, proposed })
+    info
+}
+
+priv fn propose_edits(mut s: DawSession, move args: ProposalArgs) -> str
+    needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
+{
+    check_proposal(s, args.expected_revision)?
+    check_name(args.title)?
+    if args.reason.trim().is_empty() || args.reason.len() > 512 || args.reason.contains("\0") {
+        fail StudioError { detail: "Provide a short reason up to 512 bytes" }
+    }
+    if args.edits.is_empty() || args.edits.len() > 32 {
+        fail StudioError { detail: "A proposal needs 1..32 edits" }
+    }
+    let original = StudioSessionDoc.from_session(s)
+    let trial = original.to_session()?
+    let steps: Vec<str> = []
+    for edit in args.edits {
+        if !is_edit_command(edit.tool) || !edit.arguments.is_object() {
+            fail StudioError { detail: "Expected an editable tool and arguments object, got ${edit.tool}" }
+        }
+        let arg = edit.arguments.encode()
+        let row = if edit.arguments.get_view("track_idx") is .Some(ix) && ix.as_u64() is .Some(i) && i < trial.tracks.len() {
+            "${i + 1}  ${trial.tracks[i].name}  /  ${edit.tool}"
+        } else { edit.tool.clone() }
+        let _ = dispatch_studio_tool(mut trial, edit.tool, arg)?
+        steps.push(row)
+    }
+    std.json.encode(stage_proposal(mut s, move args.title, move args.reason, move steps, move original,
+        StudioSessionDoc.from_session(trial))?)
+}
+
+/// During comparison the two snapshots are immutable. Keeping the original
+/// history outside the audition makes reject lossless even after repeated A/B.
+pub fn DawSession.review(mut s: DawSession, id: u64, action: ReviewAction) fails { StudioError } {
+    if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
+    let .Some(meta) = s.proposal_info() else { fail StudioError { detail: "No pending proposal" } }
+    if id != meta.id || meta.base_revision != s.revision() {
+        fail StudioError { detail: "Stale proposal. Refresh session_info first" }
+    }
+    let pending = std.mem.replace(mut s.proposal, .None)
+    let .Some(p) = move pending else { fail StudioError { detail: "No pending proposal" } }
+    let want_preview = action == .Preview || action == .Apply
+    if want_preview != p.info.previewing {
+        let doc = if want_preview { p.proposed } else { p.original }
+        recall_edit(mut s, doc) catch {
+            StudioError { detail } => {
+                s.proposal = .Some(move p)
+                fail StudioError { detail }
+            }
+        }
+        s.next_note_id = doc.next_note_id
+        p.info.previewing = want_preview
+    }
+    match action {
+        .Preview | .Original => {
+            s.status_msg = if want_preview { "B  •  ${p.info.title}" } else { "A  •  Original" }
+            s.proposal = .Some(move p)
+        }
+        .Reject => s.status_msg = "Dismissed ${p.info.title}"
+        .Apply => {
+            s.status_msg = "Applied ${p.info.title}"
+            let frame = EditFrame { label: p.info.title.clone(), version: s.history.version, doc: move p.original }
+            record_edit(mut s, move frame)
+        }
+    }
+}
+
+priv fn propose_tool() -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(r#"{
+        "type":"object","additionalProperties":false,
+        "required":["title","reason","expected_revision","edits"],
+        "properties":{
+            "title":{"type":"string","maxLength":128},
+            "reason":{"type":"string","maxLength":512},
+            "expected_revision":{"type":"integer","minimum":0},
+            "edits":{"type":"array","minItems":1,"maxItems":32,"items":{
+                "type":"object","additionalProperties":false,"required":["tool","arguments"],
+                "properties":{
+                    "tool":{"type":"string","enum":["edit_track","add_notes","delete_notes",
+                        "clear_track","edit_clip","set_session","set_track_mix","update_patch_json",
+                        "apply_midi_fx","set_automation","set_insert","set_knob","set_returns"]},
+                    "arguments":{"type":"object","description":"The named editing tool's complete arguments object."}
+                }
+            }}
+        }
+    }"#)?
+    mcp.Tool.new("propose_edits", "Validate a batch on a private copy. Use session_info.revision. Leave it pending for the musician to audition, accept or reject.", move schema)
+}
+
+priv const STAGED_IDEA: str = r#"{
+    "title":"Articulation study","reason":"Separate the two notes and open the room.",
+    "expected_revision":0,"edits":[
+        {"tool":"set_session","arguments":{"bpm":113}},
+        {"tool":"add_notes","arguments":{"track_idx":0,"notes":[{"start_tick":240,"dur_tick":240,"pitch":65,"velocity":76}]}},
+        {"tool":"set_automation","arguments":{"track_idx":0,"target":{"control":"send"},"points":[{"tick":0,"value":0},{"tick":960,"value":0.25}]}},
+        {"tool":"edit_track","arguments":{"action":"duplicate","track_idx":0}}
+    ]}"#
+
+test "MCP proposals allow repeated A/B, accept, undo, redo and lossless reject" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        let original = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        let info: ProposalInfo = std.json.decode(call_studio(mut studio, "propose_edits", STAGED_IDEA)?)?
+        assert info.id == 1 && info.steps.len() == 4 && info.base_revision == 0
+        assert !studio.session.modified() && !studio.session.can_undo()
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == original
+        for _ in 0..2 {
+            let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"preview"}"#)?
+            assert studio.session.auditioning() && studio.session.tracks.len() == 2 && studio.session.bpm == 113.0
+            assert studio.session.tracks[1].automation.len() == 1 && studio.session.tracks[1].notes.len() == 1
+            assert !studio.session.modified() && studio.session.revision() == 0
+            assert handle_mcp_tool(mut studio, "save_session_json", r#"{"out_path":"accidental.json"}"#) is .Err(_)
+            assert handle_mcp_tool(mut studio, "set_session", r#"{"bpm":167}"#) is .Err(_)
+            assert handle_mcp_tool(mut studio, "history", r#"{"action":"undo"}"#) is .Err(_)
+            let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"original"}"#)?
+            assert !studio.session.auditioning() && std.json.encode(StudioSessionDoc.from_session(studio.session)) == original
+        }
+        studio.session.review(1, .Preview)?
+        studio.session.review(1, .Reject)?
+        assert !studio.session.can_undo() && std.json.encode(StudioSessionDoc.from_session(studio.session)) == original
+        let _ = call_studio(mut studio, "propose_edits", STAGED_IDEA)?
+        assert handle_mcp_tool(mut studio, "review_edits", r#"{"id":1,"action":"apply"}"#) is .Err(_)
+        let _ = call_studio(mut studio, "review_edits", r#"{"id":2,"action":"apply"}"#)?
+        assert studio.session.modified() && studio.session.revision() == 1 && studio.session.proposal.is_none()
+        assert studio.session.history_step(false) && !studio.session.can_undo() && !studio.session.modified()
+        assert studio.session.tracks.len() == 1 && studio.session.bpm == 120.0
+        assert studio.session.history_step(true) && studio.session.tracks.len() == 2 && studio.session.bpm == 113.0
+        assert handle_mcp_tool(mut studio, "propose_edits", STAGED_IDEA) is .Err(_)
+    }
+}
+
+test "MCP proposal rejects partial edits, nested and filesystem actions, and stale revisions" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let orig = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        for bad in ["save_session_json", "render_preview_wav", "load_session_json", "review_edits", "propose_edits",
+            "transport", "history", "add_notes"] {
+            let json = r#"{"title":"Change","reason":"Test","expected_revision":0,"edits":[
+                {"tool":"set_session","arguments":{"bpm":163}},{"tool":""#
+            json.push(bad)
+            json.push(r#"","arguments":{"out_path":"forbidden"}}]}"#)
+            assert handle_mcp_tool(mut studio, "propose_edits", json) is .Err(_)
+            assert studio.session.proposal.is_none() && !studio.session.modified()
+            assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == orig
+        }
+        let _ = call_studio(mut studio, "propose_edits", STAGED_IDEA)?
+        assert handle_mcp_tool(mut studio, "propose_edits", STAGED_IDEA) is .Err(_)
+        let _ = call_studio(mut studio, "set_session", r#"{"bpm":155}"#)?
+        assert studio.session.proposal.is_none() && studio.session.bpm == 155.0
+        assert handle_mcp_tool(mut studio, "review_edits", r#"{"id":1,"action":"apply"}"#) is .Err(_)
+    }
+}
