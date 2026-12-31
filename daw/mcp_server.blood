@@ -577,7 +577,8 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             std.json.encode(s.tracks[i].parallel)
         }
         "set_rack" | "add_rack_chain" | "set_chain_zones" | "map_macro" |
-        "set_macro" | "save_macro_variation" | "recall_macro_variation" | "morph_variations" => rack_edit(mut s, name, json)?
+        "set_macro" | "save_macro_variation" | "recall_macro_variation" | "morph_variations" |
+        "set_macro_randomization" | "randomize_macros" => rack_edit(mut s, name, json)?
         "set_insert" => set_insert(mut s, std.json.decode<InsertArgs>(json)?)?
         "set_midi_mapping" => set_mapping(mut s, std.json.decode<MapArgs>(json)?)?
         "set_knob" => set_base_control(mut s, std.json.decode<SetKnobArgs>(json)?)?
@@ -689,11 +690,12 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
     handle_session_tool(mut studio.session, name, args_json)
 }
 
-priv const EDIT_COMMANDS: [str; 43] = [
+priv const EDIT_COMMANDS: [str; 45] = [
     "set_group_fold",
     "create_group_track", "set_track_group", "set_clip_follow_action", "comp_takes", "delete_take",
     "set_midi_fx", "print_midi_fx", "set_drum_pad", "capture_midi",
     "set_rack", "add_rack_chain", "set_chain_zones", "map_macro", "set_macro", "save_macro_variation", "recall_macro_variation", "morph_variations",
+    "set_macro_randomization", "randomize_macros",
     "edit_track", "edit_region", "edit_beats", "edit_chords", "set_arpeggiator", "print_arpeggiator", "add_notes", "delete_notes", "clear_track",
     "edit_clip", "set_session", "set_conductor", "set_track_mix", "update_patch_json", "load_user_sound", "apply_midi_fx", "apply_groove",
     "set_automation", "draw_automation", "set_midi_mapping", "set_insert", "set_knob", "set_returns", "set_master", "print_clips"
@@ -842,6 +844,8 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<MacroArgs>("set_macro", "Set rack macro 0..7 to a normalized value. Automate with rack_macro.")?
         studio_tool<VariationArgs>("save_macro_variation", "Save or overwrite a named snapshot of all eight rack macros, up to 16 per rack.")?
         studio_tool<VariationArgs>("recall_macro_variation", "Recall a named snapshot. Automate variation 0..1 from first to last, with hold for jumps.")?
+        studio_tool<MacroRandomModeArgs>("set_macro_randomization", "Set macro 0..7 to auto (protect chain gain), include or exclude. Only mapped controls can move. Preserve exclusions unless asked.")?
+        studio_tool<RandomizeMacrosArgs>("randomize_macros", "Vary eligible mapped rack macros using a repeatable seed. Amount above 0 through 1, default 1. Optionally save_as a new variation. Leaves existing snapshots and automation intact.")?
         studio_tool<MorphArgs>("morph_variations", "Interpolate macro values between named snapshots, amount 0..1.")?
         studio_tool<TrackArgs>("get_inserts", "Inspect insert order, parameters, gain reduction, sidechain source, sends and effects returns.")?
         studio_tool<InsertArgs>("set_insert", "Set up, adjust, bypass or exchange two serial insert devices. Moving a device moves its envelopes.")?
@@ -1013,6 +1017,8 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("set_macro", ["track_idx", "macro_idx", "value"], [])
             ("save_macro_variation", ["track_idx", "name"], [])
             ("recall_macro_variation", ["track_idx", "name"], [])
+            ("set_macro_randomization", ["track_idx", "macro_idx", "mode"], [])
+            ("randomize_macros", ["track_idx", "seed"], ["amount", "save_as"])
             ("morph_variations", ["track_idx", "from_name", "to_name", "amount"], [])
             ("get_inserts", ["track_idx"], [])
             ("set_insert", ["track_idx", "slot"], ["kind", "bypass", "params", "swap_with"])

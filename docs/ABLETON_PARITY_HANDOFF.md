@@ -6,7 +6,7 @@
 
 ## Implementation update · 2026-12-31
 
-Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See [Ask](LOCAL_MODEL.md), [MCP](MCP.md) and [Racks](RACKS.md). Commit `bf2983c` records the first two slices. [Slice 3](PERFORMANCE.md) adds custom drum pads, live Scale, Chord, Arp, Velocity, Pitch and Random devices, and Capture MIDI. Commit `be2739a` records Slice 3. [Slice 4](ARRANGEMENT.md) adds one-level groups, bus analysis, clip launch modes, Follow Actions and MIDI take comping. Commit `47748f8` records Slice 4. Commit `9dc00e1` records the [five-style generator](MATH_OF_MUSIC.md) for native Studio projects and reviewable full-song proposals. [Note Length and CC Control](PERFORMANCE.md#shape-note-length-and-controllers) extend the live chain, MIDI export, Review and Ask. Variation randomization and MCP notifications remain on the roadmap.
+Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See [Ask](LOCAL_MODEL.md), [MCP](MCP.md) and [Racks](RACKS.md). Commit `bf2983c` records the first two slices. [Slice 3](PERFORMANCE.md) adds custom drum pads, live Scale, Chord, Arp, Velocity, Pitch and Random devices, and Capture MIDI. Commit `be2739a` records Slice 3. [Slice 4](ARRANGEMENT.md) adds one-level groups, bus analysis, clip launch modes, Follow Actions and MIDI take comping. Commit `47748f8` records Slice 4. Commit `9dc00e1` records the [five-style generator](MATH_OF_MUSIC.md) for native Studio projects and reviewable full-song proposals. [Note Length and CC Control](PERFORMANCE.md#shape-note-length-and-controllers) extend the live chain, MIDI export, Review and Ask. [Macro randomization](RACKS.md#randomize-mapped-macros) adds per-knob exclusions, gain protection and seeded variations in Device, MCP and Ask. MCP notifications are next.
 
 ## 1. Original baseline (historical)
 
@@ -75,6 +75,7 @@ Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See
 4. **First-Class Rack, Macro & Variation MCP Tools:**
    - `get_rack` / `set_rack` / `add_rack_chain` / `set_chain_zones`
    - `map_macro` / `set_macro` / `save_macro_variation` / `recall_macro_variation` / `morph_variations`
+   - `set_macro_randomization` / `randomize_macros`
    - Imagine asking the co-producer: *"Layer a warm FM pluck over this pad, split below C3 to a mono sub, add a parallel shimmer chain, and save 3 Macro Variations for Verse / Chorus / Breakdown."* — staged as a single A/B-previewable, one-undo proposal!
 5. **First-Class MIDI Chain, Group & Take MCP Tools:**
    - `get_midi_fx` / `set_midi_fx` / `generate_midi` / `transform_midi`

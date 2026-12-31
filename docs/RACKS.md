@@ -10,6 +10,14 @@ Select a track and open **Sound → Device → Rack**. Try layering a quiet FM a
 
 The chain selector covers 0–127. Each chain plays inside its inclusive selector zone, with optional linear fades at either edge. Set opposite fades across the same overlap to crossfade two chains. MIDI layers also filter note-on by pitch (0–127) and velocity (1–127). Shared audio chains have already received the mixed notes and only use the selector.
 
+## Randomize mapped macros
+
+Map M1 to the layer's gain and M2 to its pan. The **Vary** row shows only mapped macros. Highlighted buttons move when you click **Randomize**. M2 starts on. M1 stays fixed because even one chain gain mapping protects the whole knob. Click M1 to opt in or M2 to exclude it. The project saves these choices. **Defaults** restores automatic protection for all eight slots.
+
+**Amount** cycles through 25%, 50%, 75% and 100%. At the initial 50%, each eligible knob moves halfway from its stored value toward a random target. Each click uses a new seed shown in the status line. Randomizing leaves existing snapshots untouched.
+
+Use **Randomize + save** to store the result as one undoable edit. Type a new variation name or leave the field empty for a free numbered name. A duplicate name or a full set of 16 variations leaves the rack unchanged. Adding a snapshot redistributes the positions along Morph. Existing automation points stay in place, and active automation can override the stored values during playback.
+
 ## Agent controls
 
 Read `get_rack` with a zero-based `track_idx`. The project stores up to four chains, eight macro values, 64 mappings and 16 variations per track. `set_rack` replaces the full configuration, so pass back any fields you want to keep. An empty rack passes the original sound through. For an instrument split with no original sound, specify only preset chains.
@@ -32,6 +40,19 @@ Use [review access](MCP.md) to look up each edit with `describe_edit` and includ
 - `set_chain_zones` replaces the zone. Supply `key_low`, `key_high`, `velocity_low`, `velocity_high`, `select_low`, `select_high`, `fade_in` and `fade_out` as needed. Omitted limits use the full range. The two fade lengths together must fit in the selector span.
 - `map_macro` accepts `gain` or `pan` at slot 0, `synth` slots 0–4 and `fx` slots 0–3 on instrument layers, or `insert` at slot 4 × insert index + knob index. Normalized min and max can be reversed. Mapped gain covers 0–1×, pan covers left to right. Curves are `linear`, `hold`, `smooth`, `ease_in` and `ease_out`. Set `remove` on the edit to unmap.
 - `morph_variations` sets the current values between any `from_name` and `to_name` with `amount` from 0 to 1. For playback, use the `variation`, `chain_selector` and `rack_macro` (slot 0–7) lane targets. The instrument's existing `macro` lanes remain separate.
+
+With M1 on gain and M2 on pan, the artist can ask to lock M1 even if its mapping changes later, then try a subtle change to M2. Propose the two edits together.
+
+```json
+[
+  {"tool":"set_macro_randomization","arguments":{"track_idx":3,"macro_idx":0,"mode":"exclude"}},
+  {"tool":"randomize_macros","arguments":{"track_idx":3,"seed":73,"amount":0.25,"save_as":"Bridge"}}
+]
+```
+
+The `randomization` field in `get_rack` lists modes in order from M1 to M8. Use `auto` for gain protection, `include` to opt in even with gain mappings or `exclude` to hold a knob fixed. Unmapped macros never move. Keep existing modes unless the artist asks to change them.
+
+`randomize_macros` requires an unsigned 32-bit seed. The same seed gives each slot the same target, independent of the other slots' modes. The optional `amount` must be greater than 0 and at most 1. It defaults to 1. Omit `save_as` to change only the current values. A/B and Apply use the same proposed values.
 
 ## Listen before proposing an edit
 

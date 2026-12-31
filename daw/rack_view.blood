@@ -7,6 +7,8 @@ priv enum RackOp {
     Pick { index: u64 }
     NextSlot, NextFx, NextMacro, Destination, Map, Invert, Curve
     Save, NextVariation, Recall, Rename
+    Randomize, RandomSave, RandomAmount, RandomDefaults
+    ToggleRandom { index: u64 }
 }
 
 @derive(Copy, Eq)
@@ -35,6 +37,16 @@ priv fn owns_map(r: ParallelRack, m: MacroMap) -> bool {
     false
 }
 
+// Renaming a variation can leave the next numbered name in use.
+priv fn next_variation_name(r: ParallelRack) -> str {
+    let number = r.variations.len() + 1
+    loop {
+        let candidate = "Variation $number"
+        if !(for v in r.variations { if v.name == candidate { break true } } else { false }) { return candidate }
+        number += 1
+    }
+}
+
 priv fn rack_action(mut s: StudioState, op: RackOp) fails { StudioError } {
     let ti = s.session.selected_track
     let r = s.session.tracks[ti].parallel.clone()
@@ -60,8 +72,32 @@ priv fn rack_action(mut s: StudioState, op: RackOp) fails { StudioError } {
         .NextMacro => e.macro_idx = (e.macro_idx + 1) % 8
         .Invert => e.inverted = !e.inverted
         .Curve => e.curve = e.curve.next()
+        .RandomAmount => {
+            s.device.random_amount = e.random_amount % 100 + 25
+            return
+        }
+        .RandomDefaults => {
+            for mode in mut r.randomization { mode = .Auto }
+            s.session.status_msg = "Auto protects chain gain"
+        }
+        .ToggleRandom { index } => {
+            if index >= 8 { fail StudioError { detail: "Choose M1 to M8" } }
+            let on = macro_randomizable(r, index)
+            r.randomization[index] = if on { .Exclude } else { .Include }
+            s.session.status_msg = "M${index + 1} randomization · ${random_mode_label(r.randomization[index])}"
+        }
+        .Randomize | .RandomSave => {
+            e.random_seed = e.random_seed % 999999 + 1
+            let args = RandomizeMacrosArgs { track_idx: ti, seed: e.random_seed, amount: e.random_amount.to_f32() / 100.0f32 }
+            if op == .RandomSave {
+                args.save_as = .Some(if s.variation_name.trim().is_empty() { next_variation_name(r) } else { s.variation_name.trim() })
+                e.variation = count
+            }
+            randomize_macros(mut r, args)?
+            s.session.status_msg = "Randomized ${e.random_amount}% · Seed ${e.random_seed}"
+        }
         .Save => {
-            let name = if s.variation_name.trim().is_empty() { "Variation ${count + 1}" } else { s.variation_name.trim() }
+            let name = if s.variation_name.trim().is_empty() { next_variation_name(r) } else { s.variation_name.trim() }
             store_variation(mut r, name)
             e.variation = find_variation(r, name)?
         }
@@ -108,7 +144,7 @@ priv fn rack_action(mut s: StudioState, op: RackOp) fails { StudioError } {
         }
     }
     validate_rack(r)?
-    if op == .Save || op == .Rename { s.variation_name = "" }
+    if op == .Save || op == .Rename || op == .RandomSave { s.variation_name = "" }
     s.device = move e
     install_rack(mut s.session.tracks[ti], move r)
 }
@@ -221,7 +257,12 @@ priv fn chain_card(mut v: ui.View<StudioMsg>, s: StudioState, slot: u64, g: Devi
             device_hint(mut v, "hint", "Serial before summing")
         }
     } else if slot == 2 {
-        device_title(mut v, "Rack macros  ·  Right-click for automation", g.color)
+        v.row("random", ui.Box { w: .Fill, gap: PANEL_GAP, align: .Center }) { mut v =>
+            device_title(mut v, "Rack macros", g.color)
+            rack_button(mut v, "amount", "Amount  ${e.random_amount}%  >", .RandomAmount)
+            rack_button(mut v, "roll", "Randomize", .Randomize)
+            rack_button(mut v, "store", "Randomize + save", .RandomSave)
+        }
         for j in 0..2u64 {
             v.row_ix(j, ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                 for k in (j*4)..(j*4+4) {
@@ -231,6 +272,18 @@ priv fn chain_card(mut v: ui.View<StudioMsg>, s: StudioState, slot: u64, g: Devi
                     for m in r.mappings { if m.macro_idx.to_u64() == k { count += 1 } }
                     param_dial(mut v,s,"m$k",id,"M${k+1}   ·   $count",audio.fmt_fixed(x*100.0,0),g.color,(g.width-24.0)*0.25)
                 }
+            }
+        }
+        v.row("vary", ui.Box { w: .Fill, gap: CONTROL_GAP, align: .Center }) { mut v =>
+            if r.mappings.is_empty() {
+                device_hint(mut v, "hint", "Map a macro to vary it. Gain stays fixed by default.")
+            } else {
+                device_hint(mut v, "label", "Vary")
+                for k in 0..8u64 {
+                    if !(for m in r.mappings { if m.macro_idx.to_u64() == k { break true } } else { false }) { continue }
+                    rack_button(mut v, "m$k", "M${k + 1}", .ToggleRandom { index: k }, macro_randomizable(r,k))
+                }
+                rack_button(mut v, "defaults", "Defaults", .RandomDefaults)
             }
         }
     } else {
@@ -258,7 +311,7 @@ priv fn chain_card(mut v: ui.View<StudioMsg>, s: StudioState, slot: u64, g: Devi
         device_hint(mut v, "snapshots", "Variations  ·  $count of 16    •    Save by name to overwrite")
         v.row("save", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
             v.col("field", ui.Box { w: ui.Sizing.fixed(half) }) { mut v =>
-                project_field(mut v,"name","Variation ${count + 1}",s.variation_name,.VariationName)
+                project_field(mut v,"name",next_variation_name(r),s.variation_name,.VariationName)
             }
             rack_button(mut v,"save","Save",.Save)
             if count > 0 { rack_button(mut v,"rename","Rename",.Rename) }

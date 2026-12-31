@@ -60,6 +60,10 @@ priv struct MacroMap {
 @std.Json(deny_unknown_fields)
 priv struct MacroVariation { name: str, values: Vec<f32> }
 
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum MacroRandomMode { Auto, Include, Exclude }
+
 @derive(Eq, std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
 priv struct ParallelRack {
@@ -69,6 +73,8 @@ priv struct ParallelRack {
     macros: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     mappings: Vec<MacroMap> = []
     variations: Vec<MacroVariation> = []
+    /// Per macro, M1 to M8. Auto protects any macro mapped to chain gain.
+    randomization: Vec<MacroRandomMode> = [.Auto, .Auto, .Auto, .Auto, .Auto, .Auto, .Auto, .Auto]
 }
 
 priv fn check_macros(values: [f32]) fails { StudioError } {
@@ -87,6 +93,7 @@ priv fn validate_rack(r: ParallelRack) fails { StudioError } {
         fail StudioError { detail: "Use up to four chains, 64 mappings, 16 variations and selector 0..1" }
     }
     check_macros(r.macros.view_of())?
+    if r.randomization.len() != 8 { fail StudioError { detail: "Expected eight macro randomization modes" } }
     for c in r.chains {
         check_name(c.name)?
         let z = c.zones
@@ -355,10 +362,17 @@ priv fn describe_rack(mut rows: Vec<ProjectChange>, num: u64, a: ParallelRack, b
         if x.inserts != y.inserts { edit_line(mut rows, "$item FX", std.json.encode(x.inserts), std.json.encode(y.inserts)) }
     }
     for i in 0..8u64 {
+        if a.randomization[i] != b.randomization[i] {
+            edit_line(mut rows, "$num  Randomize M${i + 1}", random_mode_label(a.randomization[i]), random_mode_label(b.randomization[i]))
+        }
         if a.macros[i] != b.macros[i] {
             edit_line(mut rows, "$num  Rack macro ${i + 1}", audio.fmt_fixed(a.macros[i], 3), audio.fmt_fixed(b.macros[i], 3))
         }
     }
     if a.mappings != b.mappings { edit_line(mut rows, "$num  Macro maps", "${a.mappings.len()}", "${b.mappings.len()} • edited") }
-    if a.variations != b.variations { edit_line(mut rows, "$num  Variations", "${a.variations.len()}", "${b.variations.len()} • edited") }
+    if a.variations != b.variations {
+        let count = b.variations.len()
+        let label = if count == a.variations.len() + 1 { "$count • ${b.variations[count - 1].name}" } else { "$count • edited" }
+        edit_line(mut rows, "$num  Variations", "${a.variations.len()}", label)
+    }
 }

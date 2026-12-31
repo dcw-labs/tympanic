@@ -304,7 +304,8 @@ def exercise(binary, work):
             for tool, field in (("capture_midi", "seconds"), ("set_midi_fx", "devices"),
                                 ("print_midi_fx", "track_idx"), ("set_drum_pad", "pad"),
                                 ("create_group_track", "members"), ("set_track_group", "group_idx"),
-                                ("set_group_fold", "folded"),
+                                ("set_group_fold", "folded"), ("set_macro_randomization", "mode"),
+                                ("randomize_macros", "seed"), ("randomize_macros", "save_as"),
                                 ("set_clip_follow_action", "rule"), ("comp_takes", "take_idx"), ("delete_take", "take_idx")):
                 assert tool in edits["tool"]["enum"] and tool not in catalog
                 assert field in reviewer.call("describe_edit", tool=tool)["properties"]
@@ -345,6 +346,8 @@ def exercise(binary, work):
             refuse("set_midi_fx", track_idx=3, devices=[])
             refuse("set_drum_pad", track_idx=5, pad={"pitch": 46})
             refuse("set_rack", track_idx=0, rack={})
+            refuse("set_macro_randomization", track_idx=3, macro_idx=0, mode="include")
+            refuse("randomize_macros", track_idx=3, seed=13)
             refuse("edit_chords", changes=[{"bar": 0, "symbol": "A7"}])
             refuse("record_midi", action="start")
             refuse("launch_clips", mix=launch)
@@ -360,7 +363,12 @@ def exercise(binary, work):
                          "track_idx": 3, "target": {"control": "expression"}, "start_tick": 0,
                          "end_tick": 960, "form": "smooth", "from_value": 0.55, "to_value": 1.0}}]
             bus = len(info["tracks"])
+            original_rack = reviewer.call("get_rack", track_idx=3)
             batch.extend([
+                {"tool": "set_rack", "arguments": {"track_idx": 3, "rack": {
+                    "chains": [{"name": "Dry"}], "mappings": [{"macro_idx": 0, "chain": 0, "target": "pan"}]}}},
+                {"tool": "set_macro_randomization", "arguments": {"track_idx": 3, "macro_idx": 0, "mode": "include"}},
+                {"tool": "randomize_macros", "arguments": {"track_idx": 3, "seed": 13, "amount": 0.25, "save_as": "Orbit"}},
                 {"tool": "create_group_track", "arguments": {"name": "Keys", "members": [1]}},
                 {"tool": "set_track_group", "arguments": {"track_idx": 3, "group_idx": bus}},
                 {"tool": "set_clip_follow_action",
@@ -372,6 +380,7 @@ def exercise(binary, work):
             untouched = reviewer.resource("session")
             assert untouched["bpm"] == info["bpm"] and not untouched["modified"]
             assert untouched["proposal"]["id"] == pending["id"]
+            assert reviewer.call("get_rack", track_idx=3) == original_rack
 
             def click(x, y):
                 subprocess.run(["xdotool", "windowfocus", "--sync", str(wid), "mousemove",
@@ -392,6 +401,9 @@ def exercise(binary, work):
             click(798, 758)  # B
             until(lambda: session()["bpm"] == 137, 5)
             assert session()["proposal"]["previewing"] and envelope()
+            rolled = reviewer.call("get_rack", track_idx=3)
+            assert rolled["randomization"][0] == "include" and 0 < rolled["macros"][0] <= 0.25
+            assert rolled["variations"] == [{"name": "Orbit", "values": rolled["macros"]}]
             assert session()["tracks"][3]["group"] == bus and session()["tracks"][bus]["bus"]
             assert reviewer.call("get_clips")["rules"][0]["rule"]["action"] == "next"
             group = reviewer.call("analyze_track_spectrum", track_idx=bus, bars=1)["tracks"][0]
@@ -399,13 +411,16 @@ def exercise(binary, work):
             click(715, 758)  # A
             until(lambda: session()["bpm"] == info["bpm"], 5)
             assert not envelope() and not session()["modified"] and len(session()["tracks"]) == bus
+            assert reviewer.call("get_rack", track_idx=3) == original_rack
             click(960, 758)  # Apply from the original
             until(lambda: session()["modified"], 5)
             assert session()["bpm"] == 137 and not session().get("proposal") and envelope()
+            assert reviewer.call("get_rack", track_idx=3) == rolled
             subprocess.run(["xdotool", "key", "ctrl+z"], check=True, timeout=5)
             until(lambda: not session()["modified"], 5)
             assert session()["bpm"] == info["bpm"] and not envelope()
-            print("Verified review-only A/B, artist approval of a bus, routing, follow, tempo and curve and one-step undo.")
+            assert reviewer.call("get_rack", track_idx=3) == original_rack
+            print("Verified review-only A/B, approval of a seeded variation, bus, routing, follow, tempo and curve, and one-step undo.")
             schema = catalog["suggest_game_music"]["inputSchema"]
             assert {"field", "town", "battle", "boss", "dungeon"} <= set(schema["properties"]["style"]["enum"])
             song = reviewer.call("suggest_game_music", style="boss", track_idx=3, bars=4,

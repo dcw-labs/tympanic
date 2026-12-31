@@ -147,3 +147,124 @@ test "Track spectrum resolves stereo power and frequency independent of channel 
     assert (acc.bands[4] / total - 0.2).abs() < 0.0001
     assert (acc.weighted / total - (0.8 * 937.5 + 0.2 * 4968.75)).abs() < 0.1
 }
+
+test "Rack randomization respects mapping ownership, gain protection, seed, amount and snapshot capacity" {
+    let r: ParallelRack = std.json.decode(r#"{"chains":[{"name":"Dry"},{"name":"Wet"}],"mappings":[
+      {"macro_idx":0,"target":"pan","chain":0},{"macro_idx":0,"target":"gain","chain":0},
+      {"macro_idx":1,"target":"pan","chain":1},{"macro_idx":2,"target":"gain","chain":1}]}"#)?
+    validate_rack(r)?
+    r.macros[0] = 0.7
+    r.macros[1] = 0.4
+    store_variation(mut r, "Original")
+    let renamed = r.clone()
+    renamed.variations[0].name = "Variation 2"
+    assert next_variation_name(renamed) == "Variation 3"
+    let args = RandomizeMacrosArgs { track_idx: 0, seed: 73 }
+    let full = r.clone()
+    randomize_macros(mut full, args)?
+    assert full.macros[0] == 0.7 && full.macros[1] != r.macros[1] && full.macros[2] == 0.0
+    assert full.variations == r.variations
+    let half = r.clone()
+    half.randomization[0] = .Include
+    half.randomization[7] = .Include
+    args.amount = 0.5
+    args.save_as = .Some("Half")
+    randomize_macros(mut half, args)?
+    assert half.macros[0] != 0.7 && half.macros[7] == 0.0
+    assert half.macros[1] == std.f32.lerp(r.macros[1],full.macros[1],0.5)
+    assert half.variations[1].values == half.macros && half.variations[0] == r.variations[0]
+    let saved = half.clone()
+    assert (try randomize_macros(mut half, args)).is_err() && half == saved
+    for j in 2..16 { store_variation(mut half,"Extra $j") }
+    let limit = half.clone()
+    args.save_as = .Some("Overflow")
+    assert (try randomize_macros(mut half,args)).is_err() && half == limit
+    r.randomization[1] = .Exclude
+    assert (try randomize_macros(mut r,args)).is_err() && r.variations.len() == 1
+}
+
+test "Rack randomization stages the same snapshot for MCP and Ask with lossless A/B, automation and undo" {
+    provide { std.sys.MemFs } {
+        let s = starter_session()
+        let before = std.json.encode(StudioSessionDoc.from_session(s))
+        let edits = r#"[
+            {"tool":"add_rack_chain","arguments":{"track_idx":3,"chain":{"name":"Dry"}}},
+            {"tool":"map_macro","arguments":{"track_idx":3,"mapping":{"macro_idx":0,"target":"gain","chain":0}}},
+            {"tool":"set_macro_randomization","arguments":{"track_idx":3,"macro_idx":0,"mode":"include"}},
+            {"tool":"randomize_macros","arguments":{"track_idx":3,"seed":49,"amount":0.75,"save_as":"Lift"}}]"#
+        let batch = r#"{"expected_revision":0,"title":"Variation","reason":"Lift","edits":EDITS}"#.replace("EDITS",edits)
+        for bad in [batch.replace("0.75","1.1"),batch.replace("0.75","0"),batch.replace("include","auto"),
+            batch.replace("include","unknown"),batch.replace("0,\"mode\"","8,\"mode\""),batch.replace("\"seed\":49,","")] {
+            assert bad != batch && handle_session_tool(mut s,"propose_edits",bad,true).is_err()
+            assert s.proposal.is_none() && !s.can_undo()
+        }
+        assert handle_session_tool(mut s,"randomize_macros",r#"{"track_idx":3,"seed":1}"#,true).is_err()
+        assert handle_session_tool(mut s,"set_rack",r#"{"track_idx":3,"rack":{"randomization":["auto"]}}"#).is_err()
+        assert handle_session_tool(mut s,"propose_edits",batch,true) is .Ok(_)
+        let .Some(info) = s.proposal_info() else { assert false; return }
+        assert std.json.encode(info.changes).contains("Randomize M1")
+        assert std.json.encode(StudioSessionDoc.from_session(s)) == before
+        s.review(info.id,.Preview)?
+        let proposed = s.tracks[3].parallel.clone()
+        assert proposed.macros[0] > 0.0 && proposed.macros[0] <= 0.75
+        assert proposed.variations[0].values == proposed.macros
+        s.review(info.id,.Original)?
+        assert std.json.encode(StudioSessionDoc.from_session(s)) == before
+        s.review(info.id,.Preview)?
+        assert proposed == s.tracks[3].parallel
+        s.review(info.id,.Reject)?
+        post_brief(mut s,"Randomize the gain and store Lift",MusicRange {})?
+        let response = mock_model(r#"{"reply":"Try Lift","racks":EDITS}"#.replace("EDITS",edits))
+        accept_model_reply(mut s,1,0,response.view_of())?
+        let .Some(model) = s.proposal_info() else { assert false; return }
+        s.review(model.id,.Apply)?
+        assert s.tracks[3].parallel == proposed
+        let copy = StudioSessionDoc.decode_json(std.json.encode(StudioSessionDoc.from_session(s)))?.to_session()?
+        assert copy.tracks[3].parallel == proposed
+        copy.tracks[3].replace_lane(AutomationLane { target: LaneId { control: .RackMacro }, points: [ControlPoint { tick: 0, value: 0.9 }] })?
+        copy.playing = true
+        let _ = playback_budget(mut copy)
+        assert rack_values(copy.tracks[3],0.0,true)[0] == 0.9 && copy.tracks[3].parallel == proposed
+        assert s.history_step(false) && std.json.encode(StudioSessionDoc.from_session(s)) == before
+        assert s.history_step(true) && s.tracks[3].parallel == proposed
+    }
+}
+
+test "Rack randomization controls fit both sizes and save an undoable variation without overwriting a name" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            device_fixture(mut p.state,"device-rack")
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let card = ui.Id.root().child("root").child("device").child("row1").child("card2")
+            let row = card.child("random")
+            let vary = card.child("vary")
+            let original = p.state.session.tracks[0].parallel.clone()
+            click_studio_control(mut scene,mut p,row.child("amount"),size)
+            assert p.state.device.random_amount == 75 && !p.state.session.can_undo()
+            click_studio_control(mut scene,mut p,vary.child("m1"),size)
+            click_studio_control(mut scene,mut p,row.child("roll"),size)
+            assert p.state.session.tracks[0].parallel.macros == original.macros
+            click_studio_control(mut scene,mut p,vary.child("defaults"),size)
+            p.state.variation_name = "Variation 1"
+            click_studio_control(mut scene,mut p,row.child("store"),size)
+            assert p.state.variation_name == "Variation 1" && p.state.session.tracks[0].parallel == original
+            p.state.variation_name = "Bridge"
+            click_studio_control(mut scene,mut p,row.child("store"),size)
+            let result = p.state.session.tracks[0].parallel.clone()
+            assert result.macros[0] == original.macros[0] && result.macros[1] != original.macros[1]
+            assert result.variations[2].name == "Bridge" && result.variations[2].values == result.macros
+            assert p.state.device.variation == 2 && p.state.variation_name.is_empty()
+            assert p.state.session.history_step(false) && p.state.session.tracks[0].parallel == original
+            assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+            for i in 2..8u8 {
+                p.state.session.tracks[0].parallel.mappings.push(MacroMap {
+                    macro_idx: i, chain: 1, target: if i < 7 { .Synth } else { .Fx }, slot: (i - 2) % 5
+                })
+            }
+            click_studio_control(mut scene,mut p,vary.child("m7"),size)
+            assert p.state.session.tracks[0].parallel.randomization[7] == .Exclude
+            assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+        }
+    }
+}

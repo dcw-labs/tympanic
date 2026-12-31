@@ -30,18 +30,29 @@ class Handler(BaseHTTPRequestHandler):
                     "message": {"role": "assistant", "content": json.dumps({
                         "title": "Make space", "reply": "Try a slightly wider voice.",
                         "mix": [{"track_idx": 3, "pan": 0.42}],
+                        "racks": [
+                            {"tool": "add_rack_chain", "arguments": {"track_idx": 3, "chain": {"name": "Dry"}}},
+                            {"tool": "map_macro", "arguments": {"track_idx": 3,
+                                "mapping": {"macro_idx": 0, "chain": 0, "target": "pan"}}},
+                            {"tool": "randomize_macros", "arguments": {
+                                "track_idx": 3, "seed": 42, "amount": 0.25, "save_as": "Space"}},
+                        ],
                         "inserts": [{"track_idx": 3, "slot": 2, "kind": "Doubler"}],
                         "tempos": [{"tick": 480, "bpm": 127.5}],
                         "automation": [{"track_idx": 3, "target": {"control": "insert", "slot": 11},
                                         "points": [{"tick": 0, "value": 0.2}, {"tick": 480, "value": 0.35}]}],
                     })}}]}
         context = json.loads(body["messages"][-2]["content"])
-        if "Dungeon" in context["request"]:
+        if context.get("read") == "get_rack":
+            pass  # The edit proposal above follows this completed rack read.
+        elif "Dungeon" in context["request"]:
             response["choices"][0]["message"]["content"] = json.dumps({
                 "reply": "Review the Dungeon arrangement.", "game_music": "dungeon"})
         elif context.get("mix_analysis"):
             response["choices"][0]["message"]["content"] = json.dumps({
                 "reply": "Try the measured expression lanes.", "use_measured_mix": True})
+        elif "randomize" in context["request"]:
+            response["choices"][0]["message"]["content"] = json.dumps({"read": "get_rack", "track_idx": 3})
         data = json.dumps(response).encode()
         try:
             self.send_response(200)
@@ -76,7 +87,9 @@ def exercise(binary, work):
                     before = client.call("session_info")
                     key("windowfocus", "--sync", str(wid), "key", "ctrl+k")
                     time.sleep(0.25)
-                    key("type", "--delay", "20", "Make room")
+                    original_rack = client.call("get_rack", track_idx=3)
+                    request = "Make room and randomize the mapped macros"
+                    key("type", "--delay", "10", request)
                     assert server.requests.empty() and not client.resource("brief").get("brief")
                     key("key", "ctrl+Return")
                     body, release = server.requests.get(timeout=5)
@@ -84,25 +97,39 @@ def exercise(binary, work):
                     assert body["response_format"]["type"] == "json_object"
                     assert str(work) not in json.dumps(body)
                     data = json.loads(body["messages"][-2]["content"])
-                    assert data["request"] == "Make room" and data["source"] == 3, data["request"]
+                    assert data["request"] == request and data["source"] == 3, data["request"]
                     assert 0 < len(data["source_notes"]) <= 6
                     assert len(data["channels"]) == len(before["tracks"])
                     assert "insert_catalog" not in data
                     assert len(data["channels"][3]["synth_knobs"]) == 5
-                    assert client.resource("brief")["brief"]["request"] == "Make room"
+                    assert client.resource("brief")["brief"]["request"] == request
                     assert client.call("session_info")["revision"] == 0  # no blocking while held
+                    release.set()
+                    followup, release = server.requests.get(timeout=5)
+                    turns = followup["messages"]
+                    assert json.loads(turns[-2]["content"])["read"] == "get_rack"
+                    read = turns[-1]["content"]
+                    assert read.startswith("Completed get_rack. Result: ")
+                    assert json.loads(read.split("Result: ", 1)[1].splitlines()[0]) == original_rack
+                    assert request in read and "randomize_macros" in read
+                    assert not client.call("session_info").get("proposal")
                     release.set()
                     pending = until(lambda: client.call("session_info").get("proposal"), 5)
                     assert pending["title"] == "Make space" and not pending["previewing"]
                     assert client.call("session_info")["tracks"][3]["pan"] == before["tracks"][3]["pan"]
                     assert client.resource("brief")["brief"]["reply"].startswith("Try")
+                    assert client.call("get_rack", track_idx=3) == original_rack
                     client.call("review_edits", id=pending["id"], action="preview")
                     assert abs(client.call("session_info")["tracks"][3]["pan"] - 0.42) < 0.001
                     assert client.call("get_inserts", track_idx=3)["inserts"][2]["config"]["kind"] == "Doubler"
                     assert client.call("get_conductor")["tempos"] == [{"tick": 480, "bpm": 127.5}]
+                    rolled = client.call("get_rack", track_idx=3)
+                    assert 0 < rolled["macros"][0] <= 0.25
+                    assert rolled["variations"] == [{"name": "Space", "values": rolled["macros"]}]
                     client.call("review_edits", id=pending["id"], action="reject")
                     assert client.call("get_inserts", track_idx=3)["inserts"][2]["config"]["kind"] == "Off"
                     assert not client.call("get_conductor")["tempos"]
+                    assert client.call("get_rack", track_idx=3) == original_rack
                     assert not client.call("session_info")["modified"]
                     key("key", "ctrl+shift+m")
                     time.sleep(0.25)
@@ -112,7 +139,7 @@ def exercise(binary, work):
                     time.sleep(0.25)
                     key("key", "ctrl+Return")
                     body, release = server.requests.get(timeout=5)
-                    assert len(body["messages"]) == 5 and body["messages"][1]["content"] == "Make room"
+                    assert len(body["messages"]) == 5 and body["messages"][1]["content"] == request
                     summary = json.loads(body["messages"][-2]["content"])["mix_analysis"]
                     assert summary["track_idx"] == 3 and any(row["included"] for row in summary["rows"])
                     assert all("cuts_by_bar" not in row for row in summary["rows"])
@@ -151,7 +178,7 @@ def exercise(binary, work):
                     assert gui.wait(timeout=5) == 0
                     release.set()
                     assert not endpoint.exists()
-                    print("Verified local chat opt-in, game music, measured mix, live context, fragmented reply, preview, "
+                    print("Verified local chat opt-in, seeded variation, game music, measured mix, live context, fragmented reply, preview, "
                           "reject, edit cancellation and shutdown with an in-flight request.")
         finally:
             server.shutdown()

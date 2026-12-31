@@ -77,10 +77,13 @@ Run `blood test -k "Studio shared"` to check the shared text contrast floor of 4
 
 Use a fresh starter session. Open Sound → Device → Rack and add an instrument. Check for Dry plus the new layer. Map M1 to gain, save a named variation, move M1 and save another variation. Check recall, undo and the right-click Morph lane during playback.
 
+Map M2 to pan. Under **Vary**, M2 should be highlighted and M1 should stay fixed. Set Amount to 25% and click **Randomize + save** with a fresh name. Check that only M2 moves and undo restores both the values and the snapshot list. Try an existing name and check that neither changes. Enable M1, then use **Defaults** to restore gain protection.
+
 For a real model check, run a trusted Ollama service with a local model such as `qwen2.5:3b`. Open Studio without flags and press Ctrl+K. Scan the service port and select the model. Enable MCP Review and check the copied client config against the running socket.
 
 - Ask for a loop from tick 240 through tick 1440 exclusive. Verify the staged edges and reject it. Turn on Advice only, ask for the previous ticks and verify that there is no proposal.
 - With Advice only off, ask the model to read `get_rack` for track index 3 and add a layer with preset 8 and gain 0.25. Inspect the actual chain changes before auditioning. Reject the proposal.
+- On a rack with M1 on gain and M2 on pan, ask for a `get_rack` read followed by macro randomization at 25% with seed 73 and a new variation called Bridge. In B, verify that M1 stays fixed and Bridge matches the current values. Reject the proposal and check that Bridge disappears.
 - Ask for a Rhythm group containing track indices 0 and 5. Preview, verify both outputs and reject. In the same conversation, request `set_clip_follow_action` for track 3, source bar 0, Next after two bars. Check the actual rule in `get_clips` during B. Watch for a repeated group proposal from the prior turn.
 - Record two different passes on track index 3. Ask for `list_takes` and a `comp_takes` proposal using take index 0. Compare the actual note timing and pitch with the first raw pass, then reject. The score should return to the last pass.
 - In a fresh session, ask the model to read `analyze_track_spectrum` on track index 3 and report `centroid_hz`. Compare its reply with a direct call for the same track and bar range. Model output can vary, so keep the measured values separate from the model's interpretation.

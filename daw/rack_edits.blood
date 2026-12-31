@@ -30,6 +30,62 @@ priv struct VariationArgs { track_idx: u64, name: str }
 @std.Json(deny_unknown_fields)
 priv struct MorphArgs { track_idx: u64, from_name: str, to_name: str, amount: f32 }
 
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MacroRandomModeArgs { track_idx: u64, macro_idx: u8, mode: MacroRandomMode }
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct RandomizeMacrosArgs {
+    track_idx: u64
+    /// Repeatable target values for all eight slots.
+    seed: u32
+    /// Fraction of the distance from the current value to its target, (0, 1].
+    amount: f32 = 1.0
+    /// Optional new variation name. Never replaces a saved variation.
+    save_as: Option<str> = .None
+}
+
+priv fn random_mode_label(mode: MacroRandomMode) -> str {
+    match mode { .Auto => "Auto", .Include => "Include", .Exclude => "Exclude" }
+}
+
+// A macro owns its whole set of destinations. Never move a gain indirectly
+// through another mapping on the same knob unless the artist opts in.
+priv fn macro_randomizable(r: ParallelRack, index: u64) -> bool {
+    let mode = r.randomization[index]
+    if mode == .Exclude { return false }
+    let mapped = false
+    for m in r.mappings {
+        if m.macro_idx.to_u64() != index { continue }
+        if mode == .Auto && m.target == .Gain { return false }
+        mapped = true
+    }
+    mapped
+}
+
+priv fn randomize_macros(mut r: ParallelRack, args: RandomizeMacrosArgs) fails { StudioError } {
+    if !(args.amount > 0.0 && args.amount <= 1.0) { fail StudioError { detail: "Use a random amount above 0 and up to 1" } }
+    if args.save_as is .Some(name) {
+        check_name(name)?
+        if r.variations.len() >= 16 { fail StudioError { detail: "The rack already has 16 variations" } }
+        for v in r.variations {
+            if v.name == name { fail StudioError { detail: "Choose a new variation name" } }
+        }
+    }
+    let rng = std.rand.seeded(args.seed.to_u64())
+    let eligible = false
+    for i in 0..8u64 {
+        // Advance even for a protected knob so excluding M1 never rerolls M2.
+        let target = rng.unit_f32()
+        if !macro_randomizable(r, i) { continue }
+        eligible = true
+        r.macros[i] = std.f32.lerp(r.macros[i], target, args.amount)
+    }
+    if !eligible { fail StudioError { detail: "Map a macro and enable it under Vary" } }
+    if args.save_as is .Some(name) { store_variation(mut r, name) }
+}
+
 priv fn find_variation(r: ParallelRack, name: str) -> u64 fails { StudioError } {
     for i in 0..r.variations.len() { if r.variations[i].name == name { return i } }
     fail StudioError { detail: "Unknown variation" }
@@ -82,6 +138,12 @@ priv fn rack_edit(mut s: DawSession, name: str, json: str) -> str fails { Studio
             if a.macro_idx >= 8 { fail StudioError { detail: "Use macro index 0..7" } }
             r.macros[a.macro_idx.to_u64()] = a.value
         }
+        "set_macro_randomization" => {
+            let a = std.json.decode<MacroRandomModeArgs>(json)?
+            if a.macro_idx >= 8 { fail StudioError { detail: "Use macro index 0..7" } }
+            r.randomization[a.macro_idx.to_u64()] = a.mode
+        }
+        "randomize_macros" => randomize_macros(mut r, std.json.decode<RandomizeMacrosArgs>(json)?)?
         "save_macro_variation" => store_variation(mut r, std.json.decode<VariationArgs>(json)?.name)
         "recall_macro_variation" => {
             let j = find_variation(r, std.json.decode<VariationArgs>(json)?.name)?

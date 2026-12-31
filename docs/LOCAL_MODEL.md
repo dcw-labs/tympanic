@@ -38,6 +38,8 @@ See [live performance edits](PERFORMANCE.md) for Capture MIDI, drum pads and liv
 
 The first request includes up to six source notes and eight bars of context. The model can ask for up to three read-only follow-ups per turn. It can inspect `list_notes` (up to 64), `get_inserts`, `get_rack`, `get_midi_fx`, `get_drum_rack`, `get_capture_midi`, `performance_help`, `list_library`, `analyze_track_spectrum`, `plan_help` or `rack_help`. For example, try “Read get_rack on track_idx 3 first. Then propose adding one FM layer there with preset 8 and gain 0.25 using racks.” The stream counter shows received chunks and reads. Studio validates the complete JSON before displaying a proposal.
 
+On a rack with a mapped pan or effect knob, try “Read get_rack on track_idx 3. Randomize the mapped macros by 25% using seed 73 and save a new variation called Bridge. Keep my exclusions.” Ask can propose [seeded variations](RACKS.md#randomize-mapped-macros) through `randomize_macros` and change participation through `set_macro_randomization` in the same ordered `racks` list. Audition B, compare A and apply or reject the whole proposal.
+
 ## Data boundary
 
 - Discovery uses `GET /v1/models` on 127.0.0.1. It sends no project context. **Ask model** sends requests to `/v1/chat/completions` on the selected loopback port. Studio uses no shell, proxy settings, redirects, model downloads or API key. Check that your service runs locally. A proxy or cloud-backed model could forward requests.

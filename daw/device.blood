@@ -65,6 +65,8 @@ priv struct DeviceEditor {
     destination: u64 = 0
     insert: u64 = 0
     variation: u64 = 0
+    random_amount: u32 = 50
+    random_seed: u32 = 0
     inverted: bool = false
     curve: Curve = .Linear
     tab: DeviceTab = .Voice
@@ -83,6 +85,9 @@ priv struct DeviceEditor {
 
 priv fn device_identity(action: DeviceAction) -> (str, Option<ui.DragKind>) {
     match action {
+        .Rack { op: .RandomAmount } => ("", .None)
+        .Rack { op: .RandomSave } => ("random macro variation", .None)
+        .Rack { op: .Randomize } => ("randomize macros", .None)
         .Rack { .. } => ("parallel rack", .None)
         .Adjust { ev, .. } => ("chain control", .Some(ev.kind))
         .Focus { .. } | .Play { .. } => ("", .None)
@@ -221,7 +226,7 @@ priv fn device_fixture(mut s: StudioState, page: str) {
     if preset is .Some(p) { s.session.tracks[0].swap_daw_preset(p, s.session.bpm); select_track(mut s, 0) }
     if page == "device-rack" {
         s.device.tab = .Chains
-        for op in [RackOp.AddAudio, .AddSynth, .NextFx, .Map, .Save] {
+        for op in [RackOp.AddAudio, .AddSynth, .NextFx, .Map, .NextMacro, .Destination, .Map, .Save] {
             rack_action(mut s, op) catch { StudioError { .. } => return }
         }
         s.session.tracks[0].parallel.macros[0] = 0.78

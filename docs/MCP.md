@@ -42,7 +42,7 @@ Use `tools/list` for current argument schemas. The four read-only resources are 
 - Measure a MIDI performance with [inspect_groove](MIDI_FX.md#groove-transfer), then stage `apply_groove` on target notes. A muted guide works.
 - Inspect `get_midi_fx`, `get_drum_rack` and `get_capture_midi` before proposing [live performance edits](PERFORMANCE.md).
 - For [Note Length and CC Control](PERFORMANCE.md#shape-note-length-and-controllers), read `get_midi_fx` first. Stage the complete ordered device list through `set_midi_fx`. Review exposes the same device fields through `describe_edit`. Use `get_automation` to check for an overriding lane.
-- Use `get_rack` and `analyze_track_spectrum` before proposing [chains, macro mappings or variations](RACKS.md). Both reads are available in Review.
+- Use `get_rack` and `analyze_track_spectrum` before proposing [chains, macro mappings or variations](RACKS.md). Both reads are available in Review. To [randomize mapped macros](RACKS.md#randomize-mapped-macros), propose `randomize_macros` with a seed and optional amount and new variation name (`save_as`). Only use `set_macro_randomization` when asked to change a knob's participation.
 - Inspect notes, lane targets and controls before editing. In review mode, `describe_edit` with `{"tool":"draw_automation"}` returns the schema of the nested edit without running it.
 - Reply with `reply_to_artist` using the brief's `id` and `expected_revision`. Stage up to 32 validated edits on a private copy with `propose_edits`. Include `brief_id` when answering a specific request. Only one proposal can be pending. Refresh on a changed revision.
 - Inspect MIDI cells and [launch or propose a clip mix](CLIPS.md) with `get_clips`, `launch_clips` and `print_clips`.
