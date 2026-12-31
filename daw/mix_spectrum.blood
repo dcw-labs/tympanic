@@ -1,0 +1,132 @@
+/// Offline, time-aligned measurements from the same post-insert, post-pan
+/// taps as stem export. Keep independent L/R spectra to respect stereo space.
+namespace tympanic.daw
+
+priv const MASK_FFT: u64 = 2048
+priv const MASK_HOP: u64 = 1024
+priv const MASK_STEP: u32 = 120
+// Bin boundaries at 48 kHz, from the first non-DC bin to about 16 kHz.
+priv const MASK_EDGES: [u64; 17] = [1, 3, 5, 7, 10, 14, 20, 28, 40, 56, 80, 112, 160, 224, 320, 448, 683]
+
+priv struct MaskTap {
+    ring: Vec<ScopePair> = Vec.filled(MASK_FFT, ScopePair {})
+    peak: f32 = 0.0
+    squares: f64 = 0.0
+    matched: Vec<f64>
+}
+
+priv struct MaskWindow {
+    taper: Vec<f32> = audio.hann_window(MASK_FFT)
+    re: Vec<f32> = Vec.filled(MASK_FFT, 0.0f32)
+    im: Vec<f32> = Vec.filled(MASK_FFT, 0.0f32)
+    written: u64 = 0
+    center: u64
+    counts: Vec<u64>
+    taps: Vec<MaskTap> = []
+}
+
+priv fn mask_taps(tracks: u64, cells: u64, offset: u64) -> MaskWindow {
+    let win = MaskWindow { center: offset, counts: Vec.filled(cells, 0u64) }
+    for _ in 0..tracks { win.taps.push(MaskTap { matched: Vec.filled(cells, 0.0) }) }
+    win
+}
+
+// Pack L+iR into one transform. The sum of Z[k] and conjugate(Z[-k])
+// reconstructs 2L[k], their difference 2iR[k]. Normalize each channel
+// by the Hann window power gain and fold the negative half of the FFT.
+priv fn mask_spectrum(mut win: MaskWindow, track: u64) -> [f64; 32] {
+    let bands = [0.0f64; 32]
+    let energy = 0.0f64
+    let first = win.written & (MASK_FFT - 1)
+    for j in 0..MASK_FFT {
+        let pair = win.taps[track].ring[(first + j) & (MASK_FFT - 1)]
+        let l = pair.l * win.taper[j]
+        let r = pair.r * win.taper[j]
+        win.re[j] = l
+        win.im[j] = r
+        energy += l.to_f64() * l.to_f64() + r.to_f64() * r.to_f64()
+    }
+    if energy < 1.0e-8 { return bands }
+    audio.fft_radix2_inplace(mut win.re, mut win.im, MASK_FFT)
+    let scale = 4.0 / (3.0 * (MASK_FFT * MASK_FFT).to_f64())
+    for band in 0..16 {
+        let left = 0.0
+        let right = 0.0
+        for k in MASK_EDGES[band]..MASK_EDGES[band + 1] {
+            let ar = win.re[k].to_f64()
+            let ai = win.im[k].to_f64()
+            let br = win.re[MASK_FFT - k].to_f64()
+            let bi = win.im[MASK_FFT - k].to_f64()
+            left += (ar + br) * (ar + br) + (ai - bi) * (ai - bi)
+            right += (ar - br) * (ar - br) + (ai + bi) * (ai + bi)
+        }
+        bands[band] = left * scale
+        bands[band + 16] = right * scale
+    }
+    bands
+}
+
+priv fn mask_match(lead: [f64; 32], other: [f64; 32]) -> f64 {
+    let total = 0.0
+    for i in 0..32 { total += std.num.min(lead[i], other[i]) }
+    total
+}
+
+priv fn mask_read(mut win: MaskWindow, focus: u64, map: Conductor, start: u32, end_frame: u64) {
+    let tick = map.next_tick(std.num.min(end_frame, win.center + 1)) - 1
+    let index = std.num.min((tick - std.num.min(start, tick)).to_u64() / MASK_STEP.to_u64(), win.counts.len() - 1)
+    win.counts[index] += 1
+    win.center += MASK_HOP
+    let lead = mask_spectrum(mut win, focus)
+    let total = mask_match(lead, lead)
+    if total < 1.0e-8 { return }
+    win.taps[focus].matched[index] += total
+    for ti in 0..win.taps.len() {
+        if ti == focus || win.taps[ti].peak == 0.0 { continue }
+        let other = mask_spectrum(mut win, ti)
+        win.taps[ti].matched[index] += mask_match(lead, other)
+    }
+}
+
+priv fn mask_feed(mut win: MaskWindow, taps: [f32], first: u64, n: u64) fails { StudioError } {
+    for ti in 0..win.taps.len() {
+        let offset = (FIRST_TRACK_TAP + ti) * DAW_BLOCK + first
+        let peak = win.taps[ti].peak
+        let power = win.taps[ti].squares
+        for j in 0..n {
+            let l = if taps.is_empty() { 0.0f32 } else { taps[2 * (offset + j)] }
+            let r = if taps.is_empty() { 0.0f32 } else { taps[2 * (offset + j) + 1] }
+            let idx = (win.written + j) & (MASK_FFT - 1)
+            win.taps[ti].ring[idx] = ScopePair { l, r }
+            peak = std.num.max(peak, std.num.max(l.abs(), r.abs()))
+            power += l.to_f64() * l.to_f64() + r.to_f64() * r.to_f64()
+        }
+        if !std.f64.is_finite(power) { fail StudioError { detail: "Non-finite signal in a channel strip" } }
+        win.taps[ti].peak = peak
+        win.taps[ti].squares = power
+    }
+    win.written += n
+}
+
+priv fn measure_overlap(mut s: DawSession, mut pass: MixPass, track: u64, first_tick: u32, cells: u64) -> MaskWindow fails { StudioError } {
+    let win = mask_taps(s.tracks.len(), cells, pass.offset)
+    s.aux.taps = Vec.filled(2 * DAW_BLOCK * (FIRST_TRACK_TAP + s.tracks.len()), 0.0f32)
+    while next_mix_block(mut s, mut pass)? is .Some(span) {
+        let (pos, n) = span
+        while pos < n {
+            let count = std.num.min(n - pos, MASK_HOP - win.written % MASK_HOP)
+            mask_feed(mut win, s.aux.taps.view_of(), pos, count)?
+            pos += count
+            if win.written % MASK_HOP == 0 { mask_read(mut win, track, s.conductor, first_tick, pass.end) }
+        }
+    }
+    // Close both edges with zero padding. A transient in the final sample
+    // must not disappear into the taper of the previous window.
+    let last = pass.offset + ((pass.end - pass.offset + MASK_HOP - 1) / MASK_HOP) * MASK_HOP
+    while win.center <= last {
+        let count = MASK_HOP - win.written % MASK_HOP
+        mask_feed(mut win, [], 0, count)?
+        mask_read(mut win, track, s.conductor, first_tick, pass.end)
+    }
+    win
+}

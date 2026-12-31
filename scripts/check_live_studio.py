@@ -141,6 +141,11 @@ def exercise(binary, work):
             producer.call("launch_clips", mix={"sources": []}, quantize="now")
             producer.call("transport", rewind=True, playing=False)
             assert not observer.call("session_info")["modified"] and observer.call("list_notes", track_idx=2) == before
+            measured = producer.call("analyze_mix", track_idx=3)
+            assert measured["rows"][3]["skip"] == "Focus" and len(measured["rows"]) == len(info["tracks"])
+            assert not measured.get("proposal") and not observer.resource("session").get("proposal")
+            producer.call("analyze_mix", track_idx=3, propose=True, expect_error=True)
+            assert "analyze_mix" in producer.send("prompts/get", {"name": "mix-check"})["messages"][0]["content"]["text"]
             assert not producer.call("list_user_sounds")["sounds"]
             saved = producer.call("save_user_sound", name="Studio copper", track_idx=1)
             assert saved["sounds"][0]["name"] == "Studio copper"
@@ -261,7 +266,7 @@ def exercise(binary, work):
         with process(binary, "mcp", "--connect", endpoint) as link:
             reviewer = Client(link)
             catalog = {t["name"]: t for t in reviewer.send("tools/list", {})["tools"]}
-            assert len(catalog) == 16 and {"analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
+            assert len(catalog) == 17 and {"analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
             assert not {"review_edits", "set_session", "load_user_sound", "save_session_json"} & catalog.keys()
             edits = catalog["propose_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]
             assert "load_user_sound" not in edits["tool"]["enum"]
@@ -269,6 +274,8 @@ def exercise(binary, work):
             reviewer.call("describe_edit", tool="load_user_sound", expect_error=True)
             info = reviewer.resource("session")
             assert info["status"] == "Review access"
+            scan = reviewer.call("analyze_mix", track_idx=0, bars=1)
+            assert scan["revision"] == info["revision"] and not scan.get("proposal")
             target = work / "blocked.json"
 
             def refuse(tool, **args):

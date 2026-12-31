@@ -578,6 +578,12 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
         "set_session" => set_session(mut s, std.json.decode<SessionArgs>(json)?)?
         "set_track_mix" => set_mix(mut s, std.json.decode<MixArgs>(json)?)?
         "update_patch_json" => update_patch(mut s, std.json.decode<PatchArgs>(json)?)?
+        "analyze_mix" => {
+            let args: FocusArgs = std.json.decode(json)?
+            check_focus(s, args)?
+            let scan = analyze_focus(StudioSessionDoc.from_session(s), s.revision(), args)?
+            focus_reply(mut s, move scan)?
+        }
         "get_master" => {
             let _ = std.json.decode<NoArgs>(json)?
             master_status(s)
@@ -773,6 +779,7 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         mcp.Tool.new("set_track_mix", "Set gain, pan, sends, compressor key, mute, solo or load a preset from list_library.", move mix)
         studio_tool<TrackArgs>("get_patch_json", "Read the complete editable instrument patch, including modulation, OTT and EQ.")?
         mcp.Tool.new("update_patch_json", "Replace a complete instrument preset, including its device FX rack.", move patch)
+        studio_tool<FocusArgs>("analyze_mix", "Measure stereo spectral overlap with track_idx using post-fader signals. Set propose and expected_revision to stage gentle expression cuts on up to four other tracks. Preserves existing expression lanes and MIDI mappings.")?
         studio_tool<NoArgs>("get_master", "Read the mastering chain, A/B monitor, limiter reduction, live LUFS and phase correlation.")?
         studio_tool<AnalyzeArgs>("analyze_master", "Measure a dry mix and audition a proposed chain offline. Inspect usable, before/after and reasons before applying report.config.")?
         studio_tool<MasterArgs>("set_master", "Replace the mastering chain. Use the complete config from analyze_master or get_master. Consider propose_edits for review.")?
@@ -916,6 +923,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("get_patch_json", ["track_idx"], [])
             ("update_patch_json", ["track_idx", "patch_json"], [])
             ("get_master", [], [])
+            ("analyze_mix", ["track_idx"], ["start_bar", "bars", "max_cut_db", "max_tracks", "propose", "expected_revision", "brief_id"])
             ("analyze_master", [], ["style", "target_lufs", "ceiling_dbtp", "strength", "start_bar", "bars"])
             ("set_master", ["config"], [])
             ("monitor_master", [], ["dry", "gain_match", "mono", "suggestion"])

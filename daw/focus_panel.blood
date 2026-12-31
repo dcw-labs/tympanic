@@ -1,0 +1,101 @@
+namespace tympanic.daw
+
+priv struct FocusDesk {
+    scan: Option<FocusScan> = .None
+    loop_only: bool = false
+    depth: f32 = 3.0
+    page: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum FocusAction {
+    Range
+    Depth { delta: i32 }
+    Measure
+    Include { index: u64 }
+    Page { index: u64 }
+    Seek { tick: u32 }
+    Propose
+}
+
+priv fn focus_target(s: StudioState) -> FocusArgs {
+    let start = if s.spotlight.loop_only { s.session.loop_start_bar } else { 0u32 }
+    let end = if s.spotlight.loop_only { s.session.loop_end_bar } else { s.session.song_bars }
+    FocusArgs { track_idx: s.session.selected_track, start_bar: start, bars: .Some(end - start),
+        max_cut_db: s.spotlight.depth, expected_revision: .Some(s.session.revision()) }
+}
+
+priv fn focus_current(s: StudioState, report: FocusReport) -> bool {
+    let target = focus_target(s)
+    !s.session.auditioning() && report.revision == s.session.revision() && report.track_idx == target.track_idx &&
+        report.start_bar == target.start_bar && target.bars == .Some(report.bars) && target.max_cut_db == report.max_cut_db
+}
+
+priv fn focus_count(report: FocusReport) -> u64 {
+    let count = 0u64
+    for row in report.rows { if row.included { count += 1 } }
+    count
+}
+
+priv fn focus_done(mut s: StudioState, move scan: FocusScan, remote: bool) -> LinkReply {
+    if remote {
+        let wants = scan.args.propose && focus_count(scan.report) != 0
+        let text = focus_reply(mut s.session, move scan) catch {
+            StudioError { detail } => { s.session.status_msg = detail.clone(); return LinkReply { ok: false, text: detail } }
+        }
+        if wants { s.co.change_page = 0 } else { s.session.status_msg = "Mix measurements sent to MCP" }
+        return LinkReply { ok: true, text }
+    }
+    if !focus_current(s, scan.report) {
+        s.session.status_msg = "Mix or focus changed. Analyze again."
+    } else {
+        s.session.status_msg = scan.report.message.clone()
+        s.spotlight.scan = .Some(move scan)
+        s.spotlight.page = 0
+    }
+    LinkReply { ok: true, text: "" }
+}
+
+priv fn focus_action(mut s: StudioState, action: FocusAction) needs { LiveAudio } fails { StudioError } {
+    match action {
+        .Range => s.spotlight.loop_only = !s.spotlight.loop_only
+        .Depth { delta } => s.spotlight.depth = audio.clamp_f32(s.spotlight.depth + delta.to_f32() * 0.5, 0.5, 6.0)
+        .Page { index } => s.spotlight.page = index
+        .Measure => {
+            let args = focus_target(s)
+            queue_offline(mut s, .Focus { args }, false)?
+        }
+        .Seek { tick } => {
+            let bar = s.session.bar_index(tick)
+            if bar >= s.session.song_bars { return }
+            let start = s.session.bar_start(bar)
+            s.session.seek(start)
+            if s.audio_live { LiveAudio.clear() }
+            s.session.status_msg = "Bar ${bar + 1}  •  Space to listen"
+        }
+        .Include { index } => {
+            if !(s.spotlight.scan is .Some(scan) && focus_current(s, scan.report)) {
+                fail StudioError { detail: "Analyze the current mix first" }
+            }
+            let prior = std.mem.replace(mut s.spotlight.scan, .None)
+            if move prior is .Some(scan) {
+                if index < scan.report.rows.len() && scan.report.rows[index].skip.is_empty() {
+                    let was = scan.report.rows[index].included
+                    if !was && focus_count(scan.report) >= 4 { s.session.status_msg = "Choose up to four tracks at a time" }
+                    else {
+                        scan.report.rows[index].included = !was
+                        s.session.status_msg = "Selected ${focus_count(scan.report)} tracks for review"
+                    }
+                }
+                s.spotlight.scan = .Some(move scan)
+            }
+        }
+        .Propose => {
+            let .Some(scan) = s.spotlight.scan else { fail StudioError { detail: "Analyze the mix first" } }
+            if !focus_current(s, scan.report) { fail StudioError { detail: "Mix or focus changed. Analyze again." } }
+            let _ = propose_focus(mut s.session, scan)?
+            s.co.change_page = 0
+            open_page(mut s, .Assistant)
+        }
+    }
+}

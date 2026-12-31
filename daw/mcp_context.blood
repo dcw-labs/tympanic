@@ -21,6 +21,7 @@ priv fn studio_prompts() -> mcp.Prompt.Source {
     .Static { items: [
         mcp.Prompt { name: "co-produce", description: .Some("Respond to the musician's current request and stage changes for review.") },
         mcp.Prompt { name: "arrangement-check", description: .Some("Check arrangement density, harmony, rests and note conflicts.") },
+        mcp.Prompt { name: "mix-check", description: .Some("Measure competition with the selected part and suggest expression rides.") },
         mcp.Prompt { name: "master-check", description: .Some("Measure the mix and compare a mastering suggestion.") }
     ] }
 }
@@ -29,6 +30,7 @@ priv fn prompt_text(name: str) -> str {
     let task = match name {
         "co-produce" => "Read get_brief. If there is no active brief, ask the musician what to change. Otherwise inspect the named track, selection and bars. Reply concisely with reply_to_artist. If the musician requested changes, include brief_id in one propose_edits call."
         "arrangement-check" => "Use inspect_arrangement with the loop from session_info. Check the notes on the busiest tracks. Explain up to three useful changes with one-based bar numbers. Preserve deliberate rests and chromatic notes. Offer at most one reversible proposal."
+        "mix-check" => "Use analyze_mix with selected_track as track_idx. Report the most overlapping unprotected part, its peak and suggested cut. Overlap alone does not prove masking. If the musician asks for a mix change, repeat with propose true and expected_revision. Include brief_id when responding to a posted brief."
         "master-check" => "Inspect get_master and analyze_master on the full mix. Report measured LUFS-I, dBTP and correlation before and after. Check usable and the reasons. Only if usable, offer the returned config through propose_edits with set_master."
         _ => ""
     }
@@ -58,7 +60,7 @@ test "MCP resources reflect actual edits and prompt templates keep the musician 
         let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
         assert lines.len() == 11
         assert std.json.Value.parse(lines[1])?.get("result")?.get("resources")?.len() == 4
-        assert std.json.Value.parse(lines[2])?.get("result")?.get("prompts")?.len() == 3
+        assert std.json.Value.parse(lines[2])?.get("result")?.get("prompts")?.len() == 4
         for i in 0..4u64 {
             let body = std.json.Value.parse(lines[i + 4])?.get("result")?.get("contents")?.at(0)?
             assert body.get("uri")?.as_str() == .Some(STUDIO_URIS[i].clone())

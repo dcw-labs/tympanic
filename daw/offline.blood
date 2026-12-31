@@ -5,6 +5,7 @@ namespace tympanic.daw
 
 priv enum OfflineAction {
     Analyze { args: AnalyzeArgs }
+    Focus { args: FocusArgs }
     Render { args: RenderArgs }
     Flac { args: RenderArgs }
     Stems { args: StemArgs }
@@ -18,6 +19,7 @@ priv struct OfflineJob {
 
 priv enum OfflineResult {
     Analysis { value: MasterAnalysis }
+    Focus { value: FocusScan }
     Bounce { value: PreviewInfo, format: StemFormat }
     Stems { value: StemReport }
     Failed { message: str }
@@ -34,6 +36,7 @@ priv struct OfflineQueue {
 }
 
 priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote: bool) fails { StudioError } {
+    if action is .Focus { args } { check_focus(state.session, args)? }
     if state.session.take.active { fail StudioError { detail: "Finish the recording before rendering" } }
     if state.offline.busy || state.offline.reply.is_some() {
         fail StudioError { detail: "Studio is already analyzing or rendering" }
@@ -41,6 +44,7 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
     if state.session.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
     state.session.status_msg = match action {
         .Analyze { .. } => "Analyzing mix…"
+        .Focus { .. } => "Measuring overlap between tracks…"
         .Render { .. } => "Rendering WAV…"
         .Flac { .. } => "Encoding FLAC…"
         .Stems { .. } => "Printing pre-master stems…"
@@ -57,6 +61,12 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
 // the UI and audio pump. Only compact measurements cross back to Studio.
 priv fn run_offline(move job: OfflineJob) -> OfflineResult needs { std.sys.Fs } {
     match job.action {
+        .Focus { args } => {
+            let value = analyze_focus(job.doc, job.revision, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Focus { value }
+        }
         .Analyze { args } => {
             let value = analyze_doc(job.doc, job.revision, args) catch {
                 StudioError { detail } => return .Failed { message: detail }
@@ -109,6 +119,7 @@ priv fn offline_done(mut state: StudioState, move result: OfflineResult) {
             state.offline.stems = .Some(move value)
             LinkReply { ok: true, text }
         }
+        .Focus { value } => focus_done(mut state, move value, remote)
         .Analysis { value } => {
             let text = if remote { std.json.encode(value) } else { "" }
             if remote && state.review_only {

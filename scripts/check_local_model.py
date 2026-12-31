@@ -35,6 +35,9 @@ class Handler(BaseHTTPRequestHandler):
                         "automation": [{"track_idx": 3, "target": {"control": "insert", "slot": 11},
                                         "points": [{"tick": 0, "value": 0.2}, {"tick": 480, "value": 0.35}]}],
                     })}}]}
+        if json.loads(body["messages"][1]["content"]).get("mix_analysis"):
+            response["choices"][0]["message"]["content"] = json.dumps({
+                "reply": "Try the measured expression lanes.", "use_measured_mix": True})
         data = json.dumps(response).encode()
         try:
             self.send_response(200)
@@ -97,6 +100,23 @@ def exercise(binary, work):
                     assert client.call("get_inserts", track_idx=3)["inserts"][2]["config"]["kind"] == "Off"
                     assert not client.call("get_conductor")["tempos"]
                     assert not client.call("session_info")["modified"]
+                    key("key", "ctrl+shift+m")
+                    time.sleep(0.25)
+                    key("mousemove", "--window", str(wid), "1260", "116", "click", "1")
+                    until(lambda: "expression curves" in client.call("session_info")["status"], 10)
+                    key("key", "ctrl+k")
+                    time.sleep(0.25)
+                    key("key", "ctrl+Return")
+                    body, release = server.requests.get(timeout=5)
+                    summary = json.loads(body["messages"][1]["content"])["mix_analysis"]
+                    assert summary["track_idx"] == 3 and any(row["included"] for row in summary["rows"])
+                    assert all("cuts_by_bar" not in row for row in summary["rows"])
+                    release.set()
+                    measured = until(lambda: client.call("session_info").get("proposal"), 5)
+                    assert measured["title"].startswith("Make space for")
+                    assert all(change["item"].endswith("Automation") for change in measured["changes"])
+                    client.call("review_edits", id=measured["id"], action="reject")
+                    assert not client.call("session_info")["modified"]
                     key("key", "ctrl+Return")
                     _, release = server.requests.get(timeout=5)
                     client.call("set_session", bpm=129)
@@ -112,7 +132,7 @@ def exercise(binary, work):
                     assert gui.wait(timeout=5) == 0
                     release.set()
                     assert not endpoint.exists()
-                    print("Verified local chat opt-in, live context, fragmented reply, preview, "
+                    print("Verified local chat opt-in, measured mix, live context, fragmented reply, preview, "
                           "reject, edit cancellation and shutdown with an in-flight request.")
         finally:
             server.shutdown()

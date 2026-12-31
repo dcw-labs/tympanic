@@ -66,6 +66,7 @@ pub enum StudioMsg {
     Tempo { action: TempoAction }
     Beat { action: BeatAction }
     Mixer { action: MixerAction }
+    Focus { action: FocusAction }
     Master { action: MasterAction }
     Scope { action: ScopeAction }
     Assist { action: AssistAction }
@@ -132,6 +133,7 @@ pub struct StudioState {
     priv launcher: ClipPanel = ClipPanel {}
     priv tempo: TempoPanel = TempoPanel {}
     priv beats: BeatPanel = BeatPanel {}
+    priv spotlight: FocusDesk = FocusDesk {}
     priv insert_slot: u64 = 0
     priv desk: MasterForm = MasterForm {}
     priv co: AssistPanel = AssistPanel {}
@@ -824,6 +826,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'k' }, mods, .Assist { action: .Tab { tab: .Ask } })
         v.key(.Char { ch: 'g' }, mods, .Page { page: .Arrange })
         v.key(.Char { ch: 'g' }, shifted, .Page { page: .Clips })
+        v.key(.Char { ch: 'm' }, shifted, .Page { page: .Focus })
         v.key(.Char { ch: 't' }, mods, .Page { page: .Tempo })
         v.key(.Char { ch: 'b' }, mods, .Page { page: .Beats })
     }
@@ -868,7 +871,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     v.key(.Char { ch: 'r' }, plain, .Perform { action: .Record })
     v.key(.Home, plain, .Rewind)
     if s.page != .Roll {
-        v.key(.Escape, plain, .Page { page: if s.page == .Clips { .Arrange } else { .Roll } })
+        v.key(.Escape, plain, .Page { page: if s.page == .Clips { .Arrange } else if s.page == .Focus { .Mixer } else { .Roll } })
         for mods in primary {
             v.key(.Char { ch: 'z' }, mods, .Undo)
             v.key(.Char { ch: 'y' }, mods, .Redo)
@@ -1034,6 +1037,10 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         }
         if s.page == .Device {
             draw_device(mut v, s, vw, vh)
+            return
+        }
+        if s.page == .Focus {
+            draw_focus(mut v, s, vw, vh)
             return
         }
         if s.page == .Mixer {
@@ -1502,6 +1509,9 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .Device { action } => {
             device_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
         }
+        .Focus { action } => {
+            focus_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
+        }
         .Mixer { action } => mixer_action(mut s, action)
         .Scope { action } => scope_action(mut s, action)
         .Assist { action } => {
@@ -1771,6 +1781,7 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         if page == "beats" { state.session.print_groove() catch { StudioError { .. } => return false } }
         open_page(mut state, .Beats)
     }
+    if page == "focus" { focus_fixture_view(mut state) catch { StudioError { .. } => return false } }
     if page == "mixer" { mixer_fixture(mut state) }
     if page == "scope" { scope_fixture(mut state) }
     if page.starts_with("device") { device_fixture(mut state, page) }

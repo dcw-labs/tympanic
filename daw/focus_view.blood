@@ -1,0 +1,182 @@
+/// Mixer analysis stays separate from the live strip controls. A user can
+/// compare individual suggested rides before staging the combined edit.
+namespace tympanic.daw
+
+priv fn focus_btn(mut v: ui.View<StudioMsg>, key: str, label: str, command: FocusAction, active: bool = false, color: u32 = ACCENT_CYAN) {
+    pill_btn(mut v, key, label, active, color, .Focus { action: command })
+}
+
+priv fn focus_cell(mut v: ui.View<StudioMsg>, key: str, label: str, width: f32, style: ui.StyleId) {
+    v.row(key, ui.Box { w: ui.Sizing.fixed(width), align: .Center }) { mut v =>
+        v.text("text", label, style)
+    }
+}
+
+priv fn focus_controls(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let focus = s.session.selected_track
+    let track = s.session.tracks[focus]
+    let n = s.session.tracks.len()
+    let name = studio_text(mut v, 12.5, track.color_rgb)
+    let label = studio_text(mut v, 11.0, INK_MUTED)
+    let title = studio_text(mut v, 14.0, INK_TEXT)
+    let num = studio_text(mut v, 11.0, ACCENT_GOLD, true)
+    v.row("tools", ui.Box { w: .Fill, h: ui.Sizing.fixed(42.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("source", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+            pill_btn(mut v, "back", "‹  Mixer", false, BORDER_HI, .Page { page: .Mixer })
+            v.text("title", "Make space", title)
+            pill_btn(mut v, "prev", "‹", false, BORDER_HI, .SelectTrack { idx: (focus + n - 1) % n })
+            v.text("track", "${focus + 1}   ${short_text(track.name, 22)}", name)
+            pill_btn(mut v, "next", "›", false, BORDER_HI, .SelectTrack { idx: (focus + 1) % n })
+        }
+        v.row("measure", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("label", "Max cut", label)
+            focus_btn(mut v, "minus", "−", .Depth { delta: -1 })
+            v.text("amount", "${audio.fmt_fixed(s.spotlight.depth, 1)} dB", num)
+            focus_btn(mut v, "plus", "+", .Depth { delta: 1 })
+            focus_btn(mut v, "range", if s.spotlight.loop_only { "Loop" } else { "Whole song" }, .Range)
+            focus_btn(mut v, "run", if s.offline.busy { "Working…" } else { "Analyze mix" }, .Measure, !s.offline.busy, ACCENT_VIOLET)
+        }
+    }
+}
+
+priv fn focus_timeline(mut c: ui.canvas.Ctx, s: StudioState, ti: u64, w: f32, h: f32) {
+    let args = focus_target(s)
+    let bars = args.bars ?? 1
+    let a = s.session.bar_start(args.start_bar)
+    let b = s.session.bar_start(args.start_bar + bars)
+    let px = w / (b - a).to_f32()
+    canvas_rect(mut c, 0.0, 0.0, w, h, ui.Color.from_rgb(BG_GRID_OUT, 1.0))
+    let tr = s.session.tracks[ti]
+    let ink = ui.Color.from_rgb(tr.color_rgb, 0.78)
+    for j in 1..bars.to_u64() {
+        let x = (s.session.bar_start(args.start_bar + j.to_u32()) - a).to_f32() * px
+        stroke_line(mut c, x, 0.0, x, h, 1.0, ui.Color.from_rgb(BORDER_HI, 0.5))
+    }
+    let draw_notes = true
+    if s.spotlight.scan is .Some(scan) && focus_current(s, scan.report) && scan.report.rows[ti].skip.is_empty() {
+        let row = scan.report.rows[ti]
+        let lane = scan.curves[ti]
+        let range = 1.0 - audio.db_to_lin(-scan.report.max_cut_db)
+        let color = if row.included { ink } else { ui.Color.from_rgb(INK_MUTED, 0.45) }
+        let points = std.num.min(w.to_u64(), 220u64)
+        let prior = 5.0f32
+        for j in 1..=points {
+            let tick = a.to_f32() + (b - a).to_f32() * j.to_f32() / points.to_f32()
+            let y = 5.0 + (1.0 - lane.curve_at(tick)) * (h - 10.0) / range
+            let x = w * (j - 1).to_f32() / points.to_f32()
+            let x2 = w * j.to_f32() / points.to_f32()
+            canvas_rect(mut c, x, 5.0, x2 - x, y - 5.0, color.with_alpha(if row.included { 0.19 } else { 0.075 }))
+            stroke_line(mut c, x, prior, x2, y, 1.6, color)
+            prior = y
+        }
+        draw_notes = false
+    }
+    if draw_notes { clip_note_preview(mut c, tr, a, b, w, h, false) }
+    let tick = s.session.playhead_tick
+    if tick >= a.to_f32() && tick < b.to_f32() {
+        let x = (tick - a.to_f32()) * px
+        stroke_line(mut c, x, 0.0, x, h, 1.5, ui.Color.from_rgb(INK_TEXT, 0.8))
+    }
+}
+
+priv fn focus_strip(mut v: ui.View<StudioMsg>, s: StudioState, ti: u64, plot: f32, h: f32) {
+    let tr = s.session.tracks[ti]
+    let selected = ti == s.session.selected_track
+    let name = studio_text(mut v, 12.0, tr.color_rgb)
+    let value = studio_text(mut v, 11.5, INK_TEXT, true)
+    let weak = studio_text(mut v, 11.0, INK_MUTED)
+    let violet = studio_text(mut v, 11.5, ACCENT_VIOLET, true)
+    let label = if selected { "Focus" } else { "–" }
+    let rms = "–"
+    let peak = "–"
+    let overlap = "–"
+    let cut = "–"
+    let include = false
+    if s.spotlight.scan is .Some(scan) && focus_current(s, scan.report) {
+        let row = scan.report.rows[ti]
+        label = row.skip.clone()
+        rms = meter_text(row.rms_dbfs)
+        peak = meter_text(row.peak_dbfs)
+        if !selected { overlap = "${audio.fmt_fixed(100.0 * row.overlap, 1)}%" }
+        if row.max_cut_db > 0.0 { cut = "−${audio.fmt_fixed(row.max_cut_db, 1)}" }
+        include = row.included
+    }
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(if selected { BG_CARD_HI } else { BG_PANEL }, 1.0)),
+        border: .Some(ui.Color.from_rgb(if include { ACCENT_PLAY } else if selected { tr.color_rgb } else { BORDER_DIM }, if include { 0.55 } else { 1.0 })),
+        radius: 5.0, border_w: 1.0, pad: ui.Insets.xy(10.0, 4.0)
+    })
+    v.row_ix(ti, ui.Box { w: .Fill, h: ui.Sizing.fixed(h), gap: 10.0, align: .Center, style }) { mut v =>
+        focus_cell(mut v, "track", "${ti + 1}    ${short_text(tr.name, 21)}", 192.0, name)
+        v.on_click(.SelectTrack { idx: ti })
+        focus_cell(mut v, "rms", rms, 60.0, value)
+        focus_cell(mut v, "peak", peak, 60.0, value)
+        focus_cell(mut v, "overlap", overlap, 78.0, value)
+        let height = h - 14.0
+        v.canvas_static("curve", ui.Size.new(plot, height)) { mut c =>
+            focus_timeline(mut c, s, ti, plot, height)
+        }
+        let args = focus_target(s)
+        let a = s.session.bar_start(args.start_bar)
+        let b = s.session.bar_start(args.start_bar + (args.bars ?? 1))
+        v.on_drag { ev =>
+            let d = local_drag(ev)
+            let t = audio.clamp_f32(d.x / std.num.max(1.0f32, d.rect.w), 0.0, 1.0)
+            let at = a + std.num.min(b - a - 1, (t * (b - a).to_f32()).to_u32())
+            .Some(StudioMsg.Focus { action: .Seek { tick: at } })
+        }
+        focus_cell(mut v, "cut", cut, 62.0, violet)
+        if label.is_empty() {
+            focus_btn(mut v, "toggle", if include { "Included" } else { "Include" }, .Include { index: ti }, include, ACCENT_PLAY)
+        } else { v.text("skip", label, if selected { name } else { weak }) }
+    }
+}
+
+priv fn draw_focus(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
+    let plot = std.num.max(110.0f32, w - 708.0)
+    let available = std.num.max(70.0f32, h - NAV_H - 48.0 - 20.0 - 42.0 - 29.0 - 28.0 - 36.0 - 32.0)
+    let shown = std.num.clamp(((available + 6.0) / 63.0).to_u64(), 1u64, 16u64)
+    let n = s.session.tracks.len()
+    let pages = (n + shown - 1) / shown
+    let page = std.num.min(pages - 1, s.spotlight.page)
+    let start = page * shown
+    let row_h = std.num.min(87.0f32, (available + 6.0) / std.num.min(n, shown).to_f32() - 6.0)
+    let caption = studio_text(mut v, 10.5, INK_MUTED, true)
+    let text = studio_text(mut v, 11.5, INK_TEXT)
+    let gold = studio_text(mut v, 11.0, ACCENT_GOLD)
+    let active = 0u64
+    if s.spotlight.scan is .Some(scan) && focus_current(s, scan.report) { active = focus_count(scan.report) }
+    let args = focus_target(s)
+    let range = "BARS  ${args.start_bar + 1}–${args.start_bar + (args.bars ?? 1)}"
+    v.col("focus", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+        focus_controls(mut v, s)
+        v.row("intro", ui.Box { w: .Fill, h: ui.Sizing.fixed(29.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("hint", "Choose a focus track. Analyze where other parts overlap it, then review new expression lanes. Click a graph to seek.", text)
+            if pages > 1 { focus_btn(mut v, "page", "More   ${page + 1} / $pages", .Page { index: (page + 1) % pages }) }
+        }
+        v.row("titles", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), gap: 10.0, pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
+            focus_cell(mut v, "track", "TRACK", 192.0, caption)
+            focus_cell(mut v, "rms", "RMS dB", 60.0, caption)
+            focus_cell(mut v, "peak", "PK dB", 60.0, caption)
+            focus_cell(mut v, "overlap", "OVERLAP", 78.0, caption)
+            focus_cell(mut v, "activity", "NOTES / PROPOSED CUTS     $range", plot, caption)
+            focus_cell(mut v, "cut", "CUT dB", 62.0, caption)
+            v.text("state", "REVIEW", caption)
+        }
+        v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            for i in start..std.num.min(start + shown, n) { focus_strip(mut v, s, i, plot, row_h) }
+        }
+        v.row("review", ui.Box { w: .Fill, h: ui.Sizing.fixed(36.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("status", short_text(s.session.status_msg, if w < 1150.0 { 70u64 } else { 96u64 }), gold)
+            focus_btn(mut v, "stage", if active == 1 { "Review 1 track" } else { "Review $active tracks" }, .Propose, active > 0, ACCENT_PLAY)
+        }
+    }
+}
+
+priv fn focus_fixture_view(mut s: StudioState) fails { StudioError } {
+    open_page(mut s, .Focus)
+    let idx = s.session.selected_track
+    let args = FocusArgs { track_idx: idx, max_cut_db: 3.0 }
+    let scan = analyze_focus(StudioSessionDoc.from_session(s.session), s.session.revision(), args)?
+    let _ = focus_done(mut s, move scan, false)
+}
