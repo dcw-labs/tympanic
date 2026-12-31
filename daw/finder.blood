@@ -1,0 +1,218 @@
+/// Search is local. Results navigate to editors and audition sounds. Even
+/// the Ask action only hands text to the composer for review before sending.
+namespace tympanic.daw
+
+priv const FIND_PAGE: u64 = 8
+
+@derive(Copy, Eq)
+pub enum FindAction { Toggle, Close, Shift { delta: i32 }, Page { back: bool }, Pick { row: u64 }, Open, Ask }
+
+@derive(Copy, Eq)
+priv enum Destination {
+    Page { page: StudioPage }
+    Assist { tab: AssistTab }
+    Midi { kind: MidiFxKind }
+    Track { index: u64 }
+    Sound { index: u64 }
+    Lane { target: LaneId }
+    Bar { bar: u32 }
+    Cue { tick: u32 }
+}
+
+priv struct FindRow {
+    dest: Destination
+    name: str
+    kind: str
+    hint: str
+    keys: str
+    rank: u32
+}
+
+priv struct StudioFinder {
+    visible: bool = false
+    query: str = ""
+    hits: Vec<FindRow> = []
+    cursor: u64 = 0
+    revision: u64 = 0
+    track: u64 = 0
+    preview: bool = false
+}
+
+priv fn find_add(mut out: Vec<FindRow>, query: str, kind: str, dest: Destination, name: str, hint: str, keys: str = "") {
+    let rank = 0u32
+    let exact_bar = dest is .Bar { bar } && query == "${bar + 1}"
+    if !query.is_empty() && !exact_bar {
+        let title = std.text.ascii_lower_str(name)
+        if title == query { rank = 0 }
+        else if title.starts_with(query) { rank = 1 }
+        else if title.contains(query) { rank = 2 }
+        else {
+            let text = std.text.ascii_lower_str("$kind $name $hint $keys")
+            for word in query.split(" ") { if !word.is_empty() && !text.contains(word) { return } }
+            rank = 3
+        }
+    }
+    out.push(FindRow { dest, name: name.clone(), kind: kind.clone(), hint: hint.clone(), keys: keys.clone(), rank })
+}
+
+priv fn find_pages(mut hits: Vec<FindRow>, q: str) {
+    find_add(mut hits, q, "Editor", .Page { page: .Roll }, "Piano Roll", "Notes, velocity, pitch, zoom and automation")
+    find_add(mut hits, q, "Editor", .Page { page: .Arrange }, "Arrange", "Move regions, set the loop and edit markers", "Ctrl G")
+    find_add(mut hits, q, "Performance", .Page { page: .Clips }, "Launch clips", "Try MIDI scenes and print a section", "Ctrl Shift G")
+    find_add(mut hits, q, "Editor", .Page { page: .Tempo }, "Tempo and meter", "Draw BPM changes and time signatures", "Ctrl T")
+    find_add(mut hits, q, "Editor", .Page { page: .Beats }, "Beat grid", "Drum kit steps, fills, velocity and swing", "Ctrl B")
+    find_add(mut hits, q, "Performance", .Page { page: .Perform }, "Perform and record", "Keyboard, MIDI input, metronome and arpeggiator", "Ctrl M")
+    find_add(mut hits, q, "Sounds", .Page { page: .Library }, "Instrument browser", "Audition presets, favorites and your sound bank")
+    find_add(mut hits, q, "Sound design", .Page { page: .Device }, "Device", "Synth engine, modulation, macros and EQ")
+    find_add(mut hits, q, "Mix", .Page { page: .Mixer }, "Mixer", "Insert FX, sends, sidechain, Touch and Latch")
+    find_add(mut hits, q, "Mix", .Page { page: .Focus }, "Make space", "Measure masking and propose expression rides", "Ctrl Shift M")
+    find_add(mut hits, q, "Mix", .Page { page: .Master }, "Mastering assistant", "Auto, loudness, true peak, limiter and mono checks")
+    find_add(mut hits, q, "Meters", .Page { page: .Scope }, "Scope", "Spectrum, phase, stereo image and loudness")
+    find_add(mut hits, q, "Co-producer", .Assist { tab: .Ideas }, "Local ideas", "Inspect a part, stage an answer, bass or voicings")
+    find_add(mut hits, q, "Co-producer", .Assist { tab: .Chords }, "Chord chart", "Audition and pin chords, slash basses and rests", "Ctrl H")
+    find_add(mut hits, q, "Co-producer", .Assist { tab: .Groove }, "Groove transfer", "Extract timing and accents from a MIDI guide", "Ctrl Shift H")
+    find_add(mut hits, q, "Co-producer", .Assist { tab: .MidiFx }, "MIDI effects", "Review transformations on a track, loop or selection")
+    find_add(mut hits, q, "Co-producer", .Assist { tab: .Ask }, "Ask an assistant", "Draft a request for a local model or MCP client", "Ctrl K")
+    find_add(mut hits, q, "Project", .Page { page: .Project }, "Open, save and export", "Recovery, MIDI import, WAV, FLAC and stems", "Ctrl O")
+}
+
+priv fn search_studio(mut s: StudioState, query: str) {
+    let input = short_text(query, 160)
+    let q = std.text.ascii_lower_str(input.trim())
+    let hits: Vec<FindRow> = []
+    let ti = s.session.selected_track
+    let track = s.session.tracks[ti]
+    if s.session.proposal.is_some() {
+        find_add(mut hits, q, "Co-producer", .Page { page: .Assistant }, "Review pending changes", "Compare the proposal with the original")
+    }
+    find_pages(mut hits, q)
+    for i in 0..s.session.tracks.len() {
+        let tr = s.session.tracks[i]
+        find_add(mut hits, q, "Track ${i + 1}", .Track { index: i }, tr.name, "Open in Roll   /   ${tr.notes.len()} notes   /   ${tr.inst.bank_label()}")
+    }
+    for cue in s.session.markers {
+        if cue.tick >= s.session.song_ticks() { continue }
+        find_add(mut hits, q, "Marker", .Cue { tick: cue.tick }, cue.name, "Jump to bar ${s.session.bar_index(cue.tick) + 1} in Arrange")
+    }
+    for id in track.lane_targets() {
+        let present = track.lane_index(id).is_some()
+        let what = if present { "Edit automation" } else { "Open automation" }
+        find_add(mut hits, q, "Lane", .Lane { target: id }, track.lane_label(id), "$what   /   ${short_text(track.name, 24)}")
+    }
+    for kind in midi_fx_kinds() {
+        find_add(mut hits, q, "MIDI FX", .Midi { kind }, kind.label(), fx_hint(kind))
+    }
+    // Named bars also work with just a number. Put the exact match first
+    // even if a preset happens to contain the same digits.
+    for bar in 0..s.session.song_bars {
+        let m = s.session.conductor.meter_at(bar)
+        find_add(mut hits, q, "Go to", .Bar { bar }, "Bar ${bar + 1}", "Seek in Roll   /   ${m.num}/${m.den}")
+    }
+    for i in 0..s.browser.entries.len() {
+        let e = s.browser.entries[i]
+        find_add(mut hits, q, "Sound", .Sound { index: i }, e.name, "${e.bank}   /   Select in instrument browser")
+    }
+    if !q.is_empty() { hits.sort_by_key { row => row.rank } }
+    s.finder = StudioFinder { visible: true, query: move input, hits: move hits, revision: s.session.revision(),
+        track: ti, preview: s.session.auditioning() }
+}
+
+priv fn show_find_result(mut s: StudioState, dest: Destination, mut cmds: ui.Cmds<StudioMsg>)
+    needs { LiveAudio, std.sys.Fs } fails { StudioError }
+{
+    s.finder.visible = false
+    match dest {
+        .Page { page } => {
+            open_page(mut s, page)
+            if page == .Perform { focus_keys(mut cmds) }
+        }
+        .Track { index } => {
+            if index < s.session.tracks.len() { select_track(mut s, index) }
+            open_page(mut s, .Roll)
+        }
+        .Lane { target } => {
+            open_page(mut s, .Roll)
+            choose_lane(mut s, .Some(target))
+        }
+        .Bar { bar } => {
+            open_page(mut s, .Roll)
+            let tick = s.session.bar_start(bar)
+            s.session.seek(tick)
+            set_view(mut s, tick.to_f32(), s.view_span_ticks)
+            if s.audio_live { LiveAudio.clear() }
+        }
+        .Cue { tick } => {
+            open_page(mut s, .Arrange)
+            arrange_action(mut s, .Cue { tick })?
+        }
+        .Sound { index } => {
+            open_page(mut s, .Library)
+            if index < s.browser.entries.len() {
+                s.browser.bank = 0
+                s.browser.query = ""
+                s.browser.selected = index
+                filter_library(mut s.browser)
+                browse(mut s, .Select { index })?
+            }
+        }
+        .Midi { kind } => {
+            open_page(mut s, .Assistant)
+            do_assist(mut s, .Tab { tab: .MidiFx })?
+            do_assist(mut s, .Effect { kind })?
+        }
+        .Assist { tab } => {
+            open_page(mut s, .Assistant)
+            do_assist(mut s, .Tab { tab })?
+            if tab == .Ask {
+                cmds.focus(ui.Id.root().child("root").child("assistant").child("body").child("local").child("request").child("brief"))
+            }
+        }
+    }
+}
+
+priv fn find_action(mut s: StudioState, action: FindAction, mut cmds: ui.Cmds<StudioMsg>)
+    needs { LiveAudio, std.sys.Fs } fails { StudioError }
+{
+    if action == .Toggle || action == .Close {
+        if s.finder.visible {
+            s.finder.visible = false
+            if s.page == .Perform { focus_keys(mut cmds) }
+        } else if action == .Toggle && !s.session.in_gesture() && !s.session.take.active {
+            if s.page == .Perform { stop_computer_keys(mut s) }
+            s.keys.learn = .None
+            refresh_bank(mut s)
+            search_studio(mut s, "")
+            cmds.focus(ui.Id.root().child("root").child("finder").child("query"))
+        }
+        return
+    }
+    if !s.finder.visible { return }
+    if action == .Ask {
+        if s.co.request.trim().is_empty() { s.co.request = s.finder.query.trim().clone() }
+        show_find_result(mut s, .Assist { tab: .Ask }, mut cmds)?
+        return
+    }
+    if s.session.revision() != s.finder.revision || s.session.selected_track != s.finder.track ||
+        s.session.auditioning() != s.finder.preview {
+        let q = s.finder.query.clone()
+        search_studio(mut s, q)
+        return
+    }
+    let count = s.finder.hits.len()
+    if count == 0 { return }
+    if action is .Page { back } {
+        let pages = (count + FIND_PAGE - 1) / FIND_PAGE
+        let page = s.finder.cursor / FIND_PAGE
+        s.finder.cursor = ((page + if back { pages - 1 } else { 1u64 }) % pages) * FIND_PAGE
+        return
+    }
+    if action is .Shift { delta } {
+        s.finder.cursor = (s.finder.cursor.to_i32() + count.to_i32() + delta % count.to_i32()).to_u64() % count
+        return
+    }
+    let i = if action is .Pick { row } { row } else { s.finder.cursor }
+    if i < count {
+        let dest = s.finder.hits[i].dest
+        show_find_result(mut s, dest, mut cmds)?
+    }
+}

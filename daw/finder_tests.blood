@@ -1,0 +1,89 @@
+namespace tympanic.daw
+
+test "Quick Find navigates changing meters, track controls, markers, MIDI effects and sounds without editing" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        s.session = mixed_take()?
+        let _ = s.session.add_track(.Wt { kind: .NeuroGrowlBass }, "Voice of Rain")?
+        s.session.markers = [tympanic.midi.MidiMarker { name: "First snow", tick: 1785 }]
+        let cmds = ui.Cmds.new<StudioMsg>()
+        for q in ["3", "BAR 3"] {
+            search_studio(mut s, q)
+            find_action(mut s, .Open, mut cmds)?
+            assert s.session.playhead_tick == 3120.0 && s.page == .Roll
+        }
+        search_studio(mut s, "snow marker")
+        find_action(mut s, .Open, mut cmds)?
+        assert s.session.playhead_tick == 1785.0 && s.page == .Arrange && s.arrange.start == 1
+        search_studio(mut s, "track felt")
+        find_action(mut s, .Open, mut cmds)?
+        assert s.session.selected_track == 0 && s.page == .Roll
+        search_studio(mut s, "automation expression")
+        find_action(mut s, .Open, mut cmds)?
+        assert s.lane.target == .Some(LaneId { control: .Expression })
+        search_studio(mut s, "midi fx strum")
+        find_action(mut s, .Open, mut cmds)?
+        assert s.page == .Assistant && s.co.tab == .MidiFx && s.co.fx.kind == .StrumUp
+        search_studio(mut s, "rose marimba")
+        find_action(mut s, .Open, mut cmds)?
+        assert s.page == .Library && s.session.preview.is_some()
+        assert s.browser.entries[s.browser.selected].name == "Rose Marimba"
+        assert s.session.tracks[0].name == "Felt Piano" && !s.session.modified()
+    }
+}
+
+test "Quick Find refreshes stale results and keeps an existing artist draft private" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        search_studio(mut s, "track neuro growl")
+        assert s.finder.hits.len() == 1
+        s.session.begin_edit("Rename")
+        s.session.tracks[0].name = "Round Bass"
+        assert s.session.finish_edit()
+        find_action(mut s, .Open, mut cmds)?
+        assert s.finder.visible && s.finder.hits.is_empty() && s.session.selected_track == 3
+        search_studio(mut s, "Soften these notes")
+        find_action(mut s, .Ask, mut cmds)?
+        assert s.co.request == "Soften these notes" && s.session.brief.is_none() && !s.model.busy
+        search_studio(mut s, "Move the bass")
+        find_action(mut s, .Ask, mut cmds)?
+        assert s.co.request == "Soften these notes" && s.session.brief.is_none()
+        search_studio(mut s, "Loudness")
+        update_studio(mut s, .File { action: .Quit }, mut cmds)
+        assert !s.finder.visible && s.page == .Project && s.files.confirm == .Some(.Quit)
+        search_studio(mut s, "")
+        let _ = remote_record(mut s, r#"{"action":"start","settings":{"count_in":false}}"#)?
+        assert !s.finder.visible && s.session.take.active
+        let _ = remote_record(mut s, r#"{"action":"discard"}"#)?
+    }
+}
+
+test "Quick Find controls fit both sizes, wrap by page and open a lane by pointer" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root")
+            click_studio_control(mut scene, mut p, root.child("nav").child("identity").child("find"), size)
+            assert p.state.finder.visible && p.state.finder.hits.len() > 150
+            let finder = root.child("finder")
+            let step = finder.child("foot").child("steps")
+            click_studio_control(mut scene, mut p, step.child("prev"), size)
+            assert p.state.finder.cursor + FIND_PAGE >= p.state.finder.hits.len()
+            click_studio_control(mut scene, mut p, step.child("next"), size)
+            assert p.state.finder.cursor == 0
+            search_studio(mut p.state, "automation")
+            scene.invalidate()
+            let i = for j in 0..p.state.finder.hits.len() {
+                if p.state.finder.hits[j].name == "Pitch bend" { break j }
+            } else { assert false; return }
+            assert i < FIND_PAGE
+            click_studio_control(mut scene, mut p, finder.child("results").index(i), size)
+            assert !p.state.finder.visible && p.state.lane.target == .Some(LaneId { control: .PitchBend })
+            assert !p.state.session.modified()
+        }
+    }
+}

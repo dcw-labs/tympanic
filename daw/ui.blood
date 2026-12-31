@@ -58,6 +58,8 @@ priv struct NoteGrip {
 @derive(Eq)
 pub enum StudioMsg {
     Page { page: StudioPage }
+    Find { action: FindAction }
+    FindQuery { value: str }
     Browse { action: BrowseAction }
     Device { action: DeviceAction }
     Perform { action: PerformAction }
@@ -127,6 +129,7 @@ pub struct StudioState {
     pub session: DawSession
     pub page: StudioPage = .Roll
     priv files: ProjectForm = ProjectForm {}
+    priv finder: StudioFinder = StudioFinder {}
     priv browser: InstrumentBrowser = instrument_browser()
     priv device: DeviceEditor = DeviceEditor {}
     priv keys: PerformPanel = PerformPanel {}
@@ -805,6 +808,13 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     let plain = ui.Mods {}
     let shift = ui.Mods { shift: true }
     v.key(.F { n: 12 }, plain, .Perform { action: .Panic })
+    if !s.session.take.active {
+        v.key(.F { n: 1 }, plain, .Find { action: .Toggle })
+        for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+            v.key(.Char { ch: 'p' }, mods, .Find { action: .Toggle })
+        }
+    }
+    if s.finder.visible { find_keys(mut v); return }
     v.key(.F { n: 4 }, plain, .Page { page: .Perform })
     for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
         v.key(.Char { ch: 'm' }, mods, .Page { page: .Perform })
@@ -977,6 +987,12 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
     // No open container means window-wide bindings, including after clicking a control.
     studio_keys(mut v, s)
 
+    if s.finder.visible {
+        v.col("root", ui.Box { w: .Fill, h: .Fill, style: st_root, align: .Center }) { mut v =>
+            draw_finder(mut v, s, vw, vh)
+        }
+        return
+    }
     let sel_ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
     let sel_tr = s.session.tracks[sel_ti]
     let sel_accent = ui.Color.from_rgb(sel_tr.color_rgb, 1.0f32)
@@ -1499,6 +1515,8 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             s.session.status_msg = "Grid snap: ${grid_label(s.session.grid_ticks)}"
         }
         .SelectTrack { idx } => select_track(mut s, idx)
+        .Find { action } => find_action(mut s, action, mut cmds) catch { StudioError { detail } => s.session.status_msg = detail }
+        .FindQuery { value } => if s.finder.visible { search_studio(mut s, value) }
         .Page { page } => {
             if s.page == .Perform && page != .Perform { stop_computer_keys(mut s) }
             open_page(mut s, page)
@@ -1821,6 +1839,7 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     }
     if page == "clips" { clip_fixture_view(mut state) catch { StudioError { .. } => return false } }
     if page == "arrange" { arrangement_fixture(mut state) catch { StudioError { .. } => return false } }
+    if page == "find" { search_studio(mut state, "automation") }
     if page == "groove" {
         for i in 0..6u64 {
             state.session.tracks[1].notes[i].start_tick = [0u32, 387u32, 700u32, 965u32, 1340u32, 1666u32][i]

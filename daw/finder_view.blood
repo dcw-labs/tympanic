@@ -1,0 +1,93 @@
+namespace tympanic.daw
+
+priv fn find_keys(mut v: ui.View<StudioMsg>) {
+    let plain = ui.Mods {}
+    v.key(.Escape, plain, .Find { action: .Close })
+    v.key(.Enter, plain, .Find { action: .Open })
+    v.key(.Up, plain, .Find { action: .Shift { delta: -1 } })
+    v.key(.Down, plain, .Find { action: .Shift { delta: 1 } })
+    for mods in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] {
+        v.key(.Char { ch: 'k' }, mods, .Find { action: .Ask })
+        v.key(.Char { ch: 'n' }, mods, .Find { action: .Shift { delta: 1 } })
+        v.key(.Char { ch: 'j' }, mods, .Find { action: .Shift { delta: -1 } })
+    }
+}
+
+priv fn find_color(dest: Destination) -> u32 {
+    match dest {
+        .Track { .. } | .Midi { .. } => ACCENT_PLAY
+        .Lane { .. } | .Page { .. } => ACCENT_CYAN
+        .Assist { .. } | .Sound { .. } => ACCENT_VIOLET
+        .Bar { .. } | .Cue { .. } => ACCENT_GOLD
+    }
+}
+
+priv fn find_line(mut v: ui.View<StudioMsg>, item: FindRow, i: u64, current: bool, width: f32, h: f32) {
+    let color = find_color(item.dest)
+    let label = studio_text(mut v, 11.0, color)
+    let title = studio_text(mut v, 13.0, INK_TEXT)
+    let small = studio_text(mut v, 11.5, if current { INK_TEXT } else { INK_MUTED })
+    let row = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(if current { BG_CARD_HI } else { BG_PANEL }, 1.0)),
+        border: .Some(ui.Color.from_rgb(if current { color } else { BORDER_DIM }, if current { 0.86 } else { 0.72 })),
+        hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)), border_w: 1.0, radius: 5.0
+    })
+    v.row_ix(i, ui.Box { w: .Fill, h: ui.Sizing.fixed(h), align: .Center, pad: ui.Insets.xy(14.0, 4.0), gap: 12.0, style: row }) { mut v =>
+        v.col("kind", ui.Box { w: ui.Sizing.fixed(102.0) }) { mut v => v.text("label", item.kind, label) }
+        v.col("item", ui.Box { w: ui.Sizing.fixed(228.0) }) { mut v => v.text("name", short_text(item.name, 28), title) }
+        v.col("help", ui.Box { w: .Fill }) { mut v =>
+            v.text("hint", short_text(item.hint, ((width - 505.0) / 7.0).to_u64()), small)
+        }
+        if !item.keys.is_empty() { v.text("keys", item.keys, label) }
+        else if current { v.text("enter", "Enter   ↵", label) }
+    }
+    v.on_click(.Find { action: .Pick { row: i } })
+}
+
+priv fn draw_finder(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
+    let body = std.num.clamp(w - 92.0f32, 700.0f32, 1040.0f32)
+    let row = std.num.clamp((h - 285.0f32) / FIND_PAGE.to_f32(), 38.0f32, 66.0f32)
+    let brand = studio_text(mut v, 13.5, ACCENT_GOLD)
+    let note = studio_text(mut v, 11.5, INK_MUTED)
+    let bright = studio_text(mut v, 12.0, INK_TEXT)
+    let active = studio_text(mut v, 12.0, ACCENT_CYAN)
+    let count = s.finder.hits.len()
+    let first = s.finder.cursor / FIND_PAGE * FIND_PAGE
+    let stop = std.num.min(first + FIND_PAGE, count)
+    let tr = s.session.tracks[s.session.selected_track]
+    v.col("finder", ui.Box { w: ui.Sizing.fixed(body), h: .Fill, pad: ui.Insets.xy(0.0, 28.0), gap: 14.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "TYMPANIC    /    QUICK FIND", brand)
+            v.text("track", "Track ${s.session.selected_track + 1}   /   ${short_text(tr.name, 30)}", bright)
+            pill_btn(mut v, "close", "Esc    Close", false, BORDER_HI, .Find { action: .Close })
+        }
+        let spec = text_field_style(mut v)
+        spec.h = ui.Sizing.fixed(42.0)
+        v.field("query", "Search tools, sounds, tracks, lanes, markers or a bar number", s.finder.query, spec) { move text =>
+            .FindQuery { value: move text }
+        }
+        v.row("count", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("count", if count == 0 { "No results" } else { "${first + 1}–$stop   of   $count" }, active)
+            v.text("hint", "↑  ↓   Choose      Enter   Open      Ctrl K   Draft a request", note)
+        }
+        v.col("results", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            if count == 0 {
+                v.text("empty", "Try a sound name, “expression”, “groove”, “stems” or “bar 2”.", bright)
+            }
+            for i in first..stop { find_line(mut v, s.finder.hits[i], i, i == s.finder.cursor, body, row) }
+        }
+        v.row("foot", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("steps", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                if count > FIND_PAGE {
+                    pill_btn(mut v, "prev", "‹   Previous", false, BORDER_HI, .Find { action: .Page { back: true } })
+                    pill_btn(mut v, "next", "Next   ›", false, BORDER_HI, .Find { action: .Page { back: false } })
+                }
+            }
+            if s.finder.query.trim().is_empty() {
+                v.text("local", "Search stays on this device", note)
+            }
+            let ask = if s.co.request.trim().is_empty() { "Draft in Co-producer" } else { "Resume existing draft" }
+            pill_btn(mut v, "ask", ask, false, ACCENT_VIOLET, .Find { action: .Ask })
+        }
+    }
+}
