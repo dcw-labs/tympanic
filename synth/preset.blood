@@ -852,6 +852,91 @@ pub fn export_wt_showcase(out_dir: str) needs { std.sys.Fs, std.sys.Stdio } fail
     let s_path = "$out_dir/02_aether_breaker_pure_blood.wav"
     let s_snap = master_and_save_wav(s_path, ml.view_of(), mr.view_of())?
     std.sys.Stdio.write_out("Wrote $s_path\n  ${s_snap.summary()}\n")?
+
+    // 3) 3-Synth Pure-Blood Suite Trio: TympWT + TympFM (6-op matrix FM) + TympVA (Analog Subtractive)
+    let trio_bars = 8u64
+    let trio_bpm = 118.0
+    let trio_frames = (((trio_bars.to_f64() * 4.0 * 60.0 / trio_bpm) + 2.5) * audio.SR_F64).to_u64()
+    let tl: Vec<f32> = Vec.filled(trio_frames, 0.0f32)
+    let tr: Vec<f32> = Vec.filled(trio_frames, 0.0f32)
+
+    // Eb Lydian lush JRPG x Synthwave 8-bar progression: Ebmaj7 | F/Eb | Dm7 | Gm9 | Abmaj7 | Bb6 | Cm9 | F9
+    let t_roots: [u8; 8] = [39u8, 39u8, 38u8, 43u8, 44u8, 46u8, 36u8, 41u8]
+    let t_chords: [[u8; 4]; 8] = [
+        [62u8, 63u8, 67u8, 70u8] // Ebmaj7
+        [60u8, 63u8, 65u8, 69u8] // F/Eb (Lydian #4 A!)
+        [60u8, 62u8, 65u8, 69u8] // Dm7
+        [62u8, 65u8, 67u8, 70u8] // Gm7
+        [60u8, 63u8, 67u8, 68u8] // Abmaj7
+        [62u8, 65u8, 67u8, 70u8] // Bb6
+        [60u8, 62u8, 63u8, 67u8] // Cm9
+        [60u8, 63u8, 65u8, 69u8] // F9
+    ]
+    let n_fm_bass: Vec<tympanic.midi.MidiNote> = []
+    let n_fm_ep: Vec<tympanic.midi.MidiNote> = []
+    let n_va_pad: Vec<tympanic.midi.MidiNote> = []
+    let n_va_brass: Vec<tympanic.midi.MidiNote> = []
+    let n_wt_arp: Vec<tympanic.midi.MidiNote> = []
+    let n_fm_lead: Vec<tympanic.midi.MidiNote> = []
+
+    for bar in 0..trio_bars {
+        let bt = (bar * 1920u64).to_u32()
+        let r = t_roots[bar]
+        let ch = t_chords[bar]
+        // TympFM Slap FM Bass
+        n_fm_bass.push(tympanic.midi.MidiNote { start_tick: bt, dur_tick: 420u32, note: r, velocity: 112u8 })
+        n_fm_bass.push(tympanic.midi.MidiNote { start_tick: bt + 720u32, dur_tick: 320u32, note: r + 12u8, velocity: 102u8 })
+        n_fm_bass.push(tympanic.midi.MidiNote { start_tick: bt + 1200u32, dur_tick: 360u32, note: r + 7u8, velocity: 108u8 })
+        // TympFM Crystal EP comping chords
+        for k in 0..4u64 {
+            n_fm_ep.push(tympanic.midi.MidiNote { start_tick: bt + 240u32, dur_tick: 640u32, note: ch[k], velocity: 88u8 })
+            n_fm_ep.push(tympanic.midi.MidiNote { start_tick: bt + 1200u32, dur_tick: 600u32, note: ch[k], velocity: 82u8 })
+        }
+        // TympVA Juno Warm Pad
+        for k in 0..4u64 {
+            n_va_pad.push(tympanic.midi.MidiNote { start_tick: bt, dur_tick: 1880u32, note: ch[k], velocity: 86u8 })
+        }
+        // TympVA CS-80 Brass Swell on bars 4-7
+        if bar >= 4u64 {
+            n_va_brass.push(tympanic.midi.MidiNote { start_tick: bt, dur_tick: 1440u32, note: ch[2], velocity: 96u8 })
+            n_va_brass.push(tympanic.midi.MidiNote { start_tick: bt, dur_tick: 1440u32, note: ch[3], velocity: 98u8 })
+        }
+        // TympWT Quantum Arp sparkle
+        for j in 0..6u64 {
+            n_wt_arp.push(tympanic.midi.MidiNote {
+                start_tick: bt + (j * 240u64).to_u32(), dur_tick: 160u32, note: ch[j % 4u64] + 12u8, velocity: 84u8
+            })
+        }
+    }
+    // TympFM Prog Lead soaring Lydian motif
+    let fmel: [(u32, u32, u8); 12] = [
+        (480u32, 360u32, 74u8), (960u32, 480u32, 79u8), (1440u32, 720u32, 81u8),
+        (2400u32, 360u32, 82u8), (2880u32, 480u32, 79u8), (3360u32, 960u32, 77u8),
+        (8160u32, 360u32, 79u8), (8640u32, 480u32, 82u8), (9120u32, 720u32, 84u8),
+        (10080u32, 480u32, 86u8), (10800u32, 480u32, 81u8), (11520u32, 1680u32, 79u8),
+    ]
+    for (st, du, nt) in fmel {
+        n_fm_lead.push(tympanic.midi.MidiNote { start_tick: st, dur_tick: du, note: nt, velocity: 108u8 })
+    }
+
+    let (fbl, fbr) = render_fm_track(factory_fm_patch(.SlapFmBass), n_fm_bass.view_of(), ppqn, trio_bpm, trio_frames, 4u64)
+    let (fel, fer) = render_fm_track(factory_fm_patch(.CrystalEp), n_fm_ep.view_of(), ppqn, trio_bpm, trio_frames, 8u64)
+    let (fll, flr) = render_fm_track(factory_fm_patch(.ProgLeadFm), n_fm_lead.view_of(), ppqn, trio_bpm, trio_frames, 4u64)
+    let (vpl, vpr) = render_va_track(factory_va_patch(.JunoWarmPad), n_va_pad.view_of(), ppqn, trio_bpm, trio_frames, 8u64)
+    let (vbl, vbr) = render_va_track(factory_va_patch(.Cs80BrassSwell), n_va_brass.view_of(), ppqn, trio_bpm, trio_frames, 6u64)
+    let (wal, war) = render_wt_track(factory_patch(.QuantumArpBell), n_wt_arp.view_of(), ppqn, trio_bpm, trio_frames, 8u64)
+
+    mix_into(mut tl, mut tr, fbl.view_of(), fbr.view_of(), 0.72f32)
+    mix_into(mut tl, mut tr, fel.view_of(), fer.view_of(), 0.56f32)
+    mix_into(mut tl, mut tr, fll.view_of(), flr.view_of(), 0.68f32)
+    mix_into(mut tl, mut tr, vpl.view_of(), vpr.view_of(), 0.58f32)
+    mix_into(mut tl, mut tr, vbl.view_of(), vbr.view_of(), 0.48f32)
+    mix_into(mut tl, mut tr, wal.view_of(), war.view_of(), 0.34f32)
+    add_synth_drums(mut tl, mut tr, trio_bpm, trio_bars, 99u64, 99u64)
+
+    let t_path = "$out_dir/03_synth_suite_trio_pure_blood.wav"
+    let t_snap = master_and_save_wav(t_path, tl.view_of(), tr.view_of())?
+    std.sys.Stdio.write_out("Wrote $t_path\n  ${t_snap.summary()}\n")?
 }
 
 /// Run a real-time throughput stress benchmark on `TympWT` + `StudioFxRack` and print exact stats.

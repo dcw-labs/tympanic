@@ -13,7 +13,9 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  ps1-pack   [out_dir]            Export 5 PS1 16-track .RPP + .mid projects (+ -14 LUFS master_me)\n")?
     std.sys.Stdio.write_out("  ps1-v2     [out_dir]            Export 3 odd/mixed-meter (6/8, 7/8->4/4, E Mixolydian) PS1 projects\n")?
     std.sys.Stdio.write_out("  orchestra-rpp [out_dir]         Export 'Crown of the Horizon' 11-track orchestral .RPP\n\n")?
-    std.sys.Stdio.write_out("Pure-Blood Native Synth Suite (TympWT — Zero External Plugins):\n")?
+    std.sys.Stdio.write_out("Pure-Blood Native DAW & Synth Suite (Zero External Plugins):\n")?
+    std.sys.Stdio.write_out("  studio                          Launch native GPU Tympanic Studio (Ableton-style Piano Roll + live TympWT)\n")?
+    std.sys.Stdio.write_out("  studio-shot [out.png]           Render an offscreen GPU PNG screenshot of Tympanic Studio\n")?
     std.sys.Stdio.write_out("  wt-demo    [out_dir]            Render 100%-pure-Blood TympWT patch parade, hybrid track & JSON presets\n")?
     std.sys.Stdio.write_out("  wt-bench                        Run zero-alloc TympWT + OTT + Visual EQ real-time throughput benchmark\n\n")?
     std.sys.Stdio.write_out("Utilities & Two-Way REAPER Workflow:\n")?
@@ -183,6 +185,29 @@ pub fn main()
     if cmd == "ps1-v2" {
         let out_dir = if args.len() >= 2 { args[1] } else { "out/ps1_v2" }
         tympanic.ps1_v2.export_ps1_v2(out_dir)?
+        return
+    }
+    if cmd == "studio" {
+        let rc = provide { ui.WindowHost, tympanic.daw.LiveAudio } {
+            tympanic.daw.run_studio_app()
+        }
+        if rc != 0u8 {
+            std.sys.Stdio.eprintln("studio: could not open native GPU window (build with BLOOD_CC=\"$$PWD/scripts/wgpu-clang\")")
+        }
+        return
+    }
+    if cmd == "studio-shot" {
+        let out_png = if args.len() >= 2 { args[1] } else { "out/studio_preview.png" }
+        let parent = std.path.parent(out_png) ?? ""
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        let ok = provide { ui.WindowHost } {
+            tympanic.daw.capture_studio_screenshot(out_png)
+        }
+        if ok {
+            std.sys.Stdio.write_out("Wrote GPU studio screenshot to $out_png\n")?
+        } else {
+            std.sys.Stdio.eprintln("studio-shot: offscreen GPU surface unavailable (build with BLOOD_CC=\"$$PWD/scripts/wgpu-clang\")")
+        }
         return
     }
     if cmd == "wt-demo" {
