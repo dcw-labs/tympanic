@@ -1,0 +1,188 @@
+namespace tympanic.daw
+
+priv fn tick_for_test(mut s: DawSession, tick: u32) {
+    s.playhead_frames = s.frame_at(tick.to_f64())
+    s.playhead_tick = tick.to_f32()
+}
+
+test "Recording one pass keeps exact release times and velocities with a single undo and redo" {
+    let s = DawSession.new_project()
+    s.set_loop(1, 3)
+    let original = s.tracks[0].notes.clone()
+    begin_recording(mut s, TakeSettings { count_in: false })?
+    assert s.take.active && s.playing && s.modified() && s.playhead_tick == 1920.0
+    live_key(mut s, 0, 63, 93)
+    tick_for_test(mut s, 2037)
+    live_key(mut s, 0, 65, 121)
+    tick_for_test(mut s, 2125)
+    live_key(mut s, 0, 63, 0)
+    tick_for_test(mut s, 2300)
+    live_key(mut s, 0, 65, 0)
+    assert s.tracks[0].notes.is_empty() && !s.can_undo() && s.take.notes.len() == 2
+    finish_recording(mut s, false)?
+    let notes = s.tracks[0].notes.clone()
+    assert notes.len() == 2 && notes[0].start_tick == 1920 && notes[0].dur_tick == 205 && notes[0].velocity == 93
+    assert notes[1].start_tick == 2037 && notes[1].dur_tick == 263 && notes[1].velocity == 121
+    assert notes[0].id != notes[1].id && s.revision() == 1 && s.modified() && !s.take.active && !s.playing
+    assert s.history_step(false) && s.tracks[0].notes == original && !s.can_undo() && !s.modified()
+    assert s.history_step(true) && s.tracks[0].notes == notes
+}
+
+test "Recording MIDI monitors held keys from separate channels and captures filtered controller gestures" {
+    let s = DawSession.new_project()
+    begin_recording(mut s, TakeSettings { count_in: false })?
+    midi_event(mut s, 0x643C92, 2)
+    assert s.tracks[0].live.held[60] == 0
+    midi_event(mut s, 0x643C91, 2)
+    midi_event(mut s, 0x643C90)
+    midi_event(mut s, 0x003C81)
+    assert s.tracks[0].live.held[60] == 1
+    midi_event(mut s, 0x7F40B0)
+    midi_event(mut s, 0x0044D0)
+    midi_event(mut s, 0x7F7FE0)
+    midi_event(mut s, 0x7F0BB0)
+    midi_event(mut s, 0x2201B0)
+    midi_event(mut s, 0x3301B0)
+    midi_event(mut s, 0x7F0AB0)
+    midi_event(mut s, 0x4007B0)
+    assert s.tracks[0].live.pedal == .Some(true) && s.tracks[0].live.pan == .Some(1.0)
+    assert s.take.lanes.len() == 7
+    tick_for_test(mut s, 120)
+    midi_event(mut s, 0x003C90)
+    assert s.tracks[0].live.held[60] == 0
+    tick_for_test(mut s, 300)
+    release_controller(mut s)
+    tick_for_test(mut s, 480)
+    finish_recording(mut s, false)?
+    let tr = s.tracks[0]
+    assert !tr.live.dirty && tr.automation.len() == 7
+    assert tr.control_at(LaneId { control: .Sustain }, 299.0, 0.0) == 1.0
+    assert tr.control_at(LaneId { control: .Sustain }, 300.0, 0.0) == 0.0
+    assert tr.control_at(LaneId { control: .PitchBend }, 120.0, 0.0) == 16383.0f32 / 16384.0f32
+    assert tr.control_at(LaneId { control: .ModWheel }, 30.0, 0.0) == 51.0f32 / 127.0f32
+    assert tr.control_at(LaneId { control: .Pan }, 480.0, 0.0) == 0.5
+    let recalled = StudioSessionDoc.from_session(s).to_session()?
+    assert recalled.tracks[0].automation == tr.automation && !recalled.take.active
+    assert s.history_step(false) && s.tracks[0].notes.is_empty() && s.tracks[0].automation.is_empty()
+}
+
+test "Recording sample clock splits count-in and punch boundaries, protects held notes and keeps click off the mix" {
+    let s = DawSession.new_project()
+    s.set_loop(2, 3)
+    s.set_bpm(127.0)
+    begin_recording(mut s, TakeSettings {})?
+    let count = s.take.count_left
+    let start_frame = s.playhead_frames
+    let guide = 0.0f32
+    for sample in s.render_block_interleaved() { guide += sample * sample }
+    assert guide > 0.1 && s.master_peak_l < 1.0e-12 && s.playhead_frames == start_frame
+    live_key(mut s, 0, 60, 100)
+    live_key(mut s, 0, 60, 0)
+    live_key(mut s, 0, 64, 98)
+    let frames = DAW_BLOCK
+    while s.take.count_left > 0 { let _ = playback_budget(mut s); frames += DAW_BLOCK }
+    assert s.playhead_frames == start_frame + frames - count && s.take.notes.is_empty()
+    assert s.take.velocity[64] == 98 && s.take.velocity[60] == 0
+    let tail = s.frame_at(5760.0)
+    s.playhead_frames = tail - 19
+    let _ = playback_budget(mut s)
+    assert s.take.done && !s.playing && s.playhead_frames == tail && s.tracks[0].notes.is_empty()
+    finish_recording(mut s, false)?
+    assert s.tracks[0].notes.len() == 1 && s.tracks[0].notes[0].start_tick == 3840 && s.tracks[0].notes[0].dur_tick == 1920
+    assert s.playhead_tick == 3840.0 && !s.tracks[0].live.dirty
+}
+
+test "Recording punch replaces only attacks inside the pass and discards without revision changes" {
+    let s = DawSession.new_project()
+    for tick in [0u32, 1920, 2880, 3840] { let _ = s.add_note(0, tick, 180, 55, 92) }
+    s.set_loop(1, 2)
+    let before = s.tracks[0].notes.clone()
+    let settings = TakeSettings { mode: .Replace, count_in: false, quantize: true, controllers: false }
+    begin_recording(mut s, settings)?
+    live_key(mut s, 16, 70, 95)
+    tick_for_test(mut s, 2400)
+    finish_recording(mut s, true)?
+    assert s.tracks[0].notes == before && s.revision() == 0 && !s.modified()
+    begin_recording(mut s, settings)?
+    tick_for_test(mut s, 1992)
+    live_key(mut s, 16, 67, 108)
+    live_control(mut s, .Pan, 1.0, 0)
+    tick_for_test(mut s, 2220)
+    finish_recording(mut s, false)?
+    let after = s.tracks[0].notes
+    assert after.len() == 4 && after[1].start_tick == 2040 && after[1].pitch == 67
+    assert after[1].start_tick + after[1].dur_tick == 2220
+    assert after[2].start_tick == 2880 && after[3].start_tick == 3840 && s.tracks[0].automation.is_empty()
+    assert s.history_step(false) && s.tracks[0].notes == before
+}
+
+test "Recording from a rolling playhead compensates queue latency and never crosses punch boundaries" {
+    let s = DawSession.new_project()
+    s.playing = true
+    s.seek(480)
+    begin_recording(mut s, TakeSettings {})?
+    assert s.take.count_left == 0 && s.take.first == 480
+    tick_for_test(mut s, 600)
+    live_key(mut s, 0, 61, 111, 500)
+    tick_for_test(mut s, 720)
+    live_key(mut s, 0, 61, 0, 500)
+    tick_for_test(mut s, 780)
+    finish_recording(mut s, false, 500)?
+    assert s.tracks[0].notes[0].start_tick == 590 && s.tracks[0].notes[0].dur_tick == 120
+    assert s.playhead_tick == 480.0
+}
+
+test "Recording retry recovers the original unquantized take without overriding a disabled lane" {
+    let s = DawSession.new_project()
+    let target = LaneId { control: .Expression }
+    s.tracks[0].replace_lane(AutomationLane { target, enabled: false, points: [ControlPoint { tick: 10, value: 0.2 }] })?
+    let snapshot = std.json.encode(StudioSessionDoc.from_session(s))
+    begin_recording(mut s, TakeSettings { count_in: false, quantize: true })?
+    tick_for_test(mut s, 133)
+    live_key(mut s, 0, 63, 111)
+    live_control(mut s, .Expression, 0.25, 0)
+    tick_for_test(mut s, 250)
+    assert (try finish_recording(mut s, false)).is_err()
+    assert s.last_take.is_some() && std.json.encode(StudioSessionDoc.from_session(s)) == snapshot
+    reuse_take(mut s, TakeSettings { controllers: false })?
+    assert s.tracks[0].notes[0].start_tick == 133 && !s.tracks[0].automation[0].enabled
+    assert s.history_step(false) && s.tracks[0].notes.is_empty()
+    let ti = s.add_track(.Modal { kind: .FeltPiano }, "Layer")?
+    reuse_take(mut s, TakeSettings { quantize: true })?
+    assert s.tracks[ti].notes[0].start_tick == 120 && s.tracks[ti].automation[0].enabled
+    assert s.tracks[ti].control_at(target, 132.0, 1.0) == 1.0 && s.tracks[ti].control_at(target, 133.0, 1.0) == 0.25
+    assert s.tracks[ti].control_at(target, 250.0, 1.0) == 1.0
+}
+
+test "Recording virtual keyboard uses its actual black and white geometry at both sizes and releases typing gates" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root")
+            studio_input(mut scene, mut p, .Activate { id: root.child("nav").child("pages").child("perform") })
+            assert p.state.page == .Perform
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(rect) = scene.rect_of(root.child("perform").child("keyboard")) else { assert false; return }
+            assert rect.x >= 0.0 && rect.x + rect.w <= size.w && rect.y + rect.h <= size.h
+            let key = rect.w / 15.0
+            assert key_under_pointer(key, rect.h * 0.6, rect.w, rect.h, 60) == .Some(61)
+            assert key_under_pointer(key, rect.h * 0.8, rect.w, rect.h, 60) == .Some(62)
+            assert key_under_pointer(3.0 * key + 0.1, 0.0, rect.w, rect.h, 60) == .Some(65)
+            assert key_under_pointer(rect.w, 0.0, rect.w, rect.h, 60).is_none()
+            p.state.keys.now = 12_000
+            perform_action(mut p.state, .Computer { offset: 0, down: true })?
+            perform_action(mut p.state, .Computer { offset: 4, down: true })?
+            let ti = p.state.session.selected_track
+            assert p.state.session.tracks[ti].live.held[60] != 0 && p.state.session.tracks[ti].live.held[64] != 0
+            live_key(mut p.state.session, 1, 60, 67)
+            p.state.keys.now += 1_000_000_000
+            release_typing(mut p.state)
+            assert p.state.session.tracks[ti].live.held[60] == 2 && p.state.session.tracks[ti].live.held[64] == 0
+            perform_action(mut p.state, .Panic)?
+            assert !p.state.session.tracks[ti].live.dirty && !p.state.session.modified()
+        }
+    }
+}

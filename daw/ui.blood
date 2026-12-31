@@ -60,6 +60,7 @@ pub enum StudioMsg {
     Page { page: StudioPage }
     Browse { action: BrowseAction }
     Device { action: DeviceAction }
+    Perform { action: PerformAction }
     Mixer { action: MixerAction }
     Master { action: MasterAction }
     Assist { action: AssistAction }
@@ -120,6 +121,7 @@ pub struct StudioState {
     priv files: ProjectForm = ProjectForm {}
     priv browser: InstrumentBrowser = instrument_browser()
     priv device: DeviceEditor = DeviceEditor {}
+    priv keys: PerformPanel = PerformPanel {}
     priv insert_slot: u64 = 0
     priv desk: MasterForm = MasterForm {}
     priv co: AssistPanel = AssistPanel {}
@@ -696,6 +698,7 @@ priv fn paint_eq(mut c: ui.canvas.Ctx, w: f32, cfg: tympanic.synth.VisualEqConfi
 }
 
 priv fn grid_label(ticks: u32) -> str {
+    if ticks >= 960u32 { return "1/2" }
     if ticks >= 480u32 { return "1/4" }
     if ticks >= 240u32 { return "1/8" }
     if ticks >= 120u32 { return "1/16" }
@@ -871,6 +874,18 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
 priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     let plain = ui.Mods {}
     let shift = ui.Mods { shift: true }
+    v.key(.F { n: 12 }, plain, .Perform { action: .Panic })
+    v.key(.F { n: 4 }, plain, .Page { page: .Perform })
+    for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+        v.key(.Char { ch: 'm' }, mods, .Page { page: .Perform })
+        v.key(.Char { ch: '.' }, mods, .Perform { action: .Panic })
+    }
+    if s.session.take.active {
+        v.key(.Escape, plain, .Perform { action: .Discard })
+        v.key(.Space, plain, .Perform { action: .Record })
+        v.key(.Char { ch: 'r' }, plain, .Perform { action: .Record })
+        return
+    }
     let primary: [ui.Mods; 2] = [ui.Mods { cmd: true }, ui.Mods { ctrl: true }]
     for mods in primary {
         v.key(.Char { ch: 's' }, mods, .File { action: .QuickSave })
@@ -888,6 +903,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         return
     }
     v.key(.Space, plain, .TogglePlay)
+    v.key(.Char { ch: 'r' }, plain, .Perform { action: .Record })
     v.key(.Home, plain, .Rewind)
     if s.page != .Roll {
         v.key(.Escape, plain, .Page { page: .Roll })
@@ -994,6 +1010,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
             }
 
             v.row("transport_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
+                pill_btn(mut v, "rec", if s.session.take.active { "KEEP" } else { "REC" }, s.session.take.active, ACCENT_MUTE, .Perform { action: .Record })
                 pill_btn(mut v, "play", if s.session.playing { "STOP" } else { "PLAY" }, s.session.playing, ACCENT_PLAY, .TogglePlay)
                 pill_btn(mut v, "rew", "|<", false, BORDER_HI, .Rewind)
                 let beat_i = (s.session.playhead_tick / 480.0f32).to_u32()
@@ -1006,7 +1023,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 pill_btn(mut v, "shorter", "-4", false, BORDER_HI, .LengthDelta { bars: -4i32 })
                 pill_btn(mut v, "bars", "${s.session.song_bars} BARS", false, ACCENT_CYAN, .CycleLoopBars)
                 pill_btn(mut v, "longer", "+4", false, BORDER_HI, .LengthDelta { bars: 4i32 })
-                pill_btn(mut v, "drums", if s.session.drums_on { "DRUMS ON" } else { "DRUMS OFF" }, s.session.drums_on, ACCENT_GOLD, .ToggleDrums)
+                pill_btn(mut v, "drums", if vw < 1190.0 { "BEAT" } else if s.session.drums_on { "DRUMS ON" } else { "DRUMS OFF" }, s.session.drums_on, ACCENT_GOLD, .ToggleDrums)
             }
 
             v.row("scale_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
@@ -1016,7 +1033,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 pill_btn(mut v, "grid", grid_label(s.session.grid_ticks), false, ACCENT_GOLD, .CycleGrid)
                 pill_btn(mut v, "undo", "UNDO", false, BORDER_HI, .Undo)
                 pill_btn(mut v, "redo", "REDO", false, BORDER_HI, .Redo)
-                pill_btn(mut v, "exp", "EXPORT", false, ACCENT_GOLD, .Page { page: .Project })
+                if vw >= 1190.0 { pill_btn(mut v, "exp", "EXPORT", false, ACCENT_GOLD, .Page { page: .Project }) }
             }
         }
 
@@ -1028,6 +1045,10 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         }
         if s.page == .Library {
             draw_library(mut v, s, vw)
+            return
+        }
+        if s.page == .Perform {
+            draw_perform(mut v, s, vw, vh)
             return
         }
         if s.page == .Device {
@@ -1297,6 +1318,16 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
 pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>)
     needs { LiveAudio, std.sys.Fs }
 {
+    if s.session.take.active {
+        match msg {
+            .AudioTick | .Perform { .. } | .Page { page: .Perform } | .Page { page: .Roll } => ()
+            .TogglePlay | .File { action: .Quit } => {
+                record_toggle(mut s, false) catch { StudioError { detail } => { s.session.status_msg = detail; return } }
+                if msg == .TogglePlay { return }
+            }
+            _ => { s.session.status_msg = "Finish recording with Space or cancel with Esc"; return }
+        }
+    }
     let (label, phase) = ui_edit(msg)
     if s.session.auditioning() && (!label.is_empty() || msg == .Undo || msg == .Redo ||
             msg == .ToggleScaleFold || msg == .CycleGrid) {
@@ -1327,12 +1358,13 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
     match move msg {
         .AudioTick => {
             if s.audio_live && LiveAudio.is_open() != 0i32 {
-                let target = if s.session.playing { 2560u32 } else { 1024u32 }
+                let target = if s.session.take.active || s.keys.want_port || s.page == .Perform { 1024u32 }
+                    else if s.session.playing { 2560u32 } else { 1024u32 }
                 let pumped = 0u64
                 while LiveAudio.queued_frames() < target && pumped < 6u64 {
                     let blk = s.session.render_block_interleaved()
                     let written = LiveAudio.write(blk)
-                    if written == 0u32 { break }
+                    if written == 0u32 || s.session.take.done { break }
                     pumped += 1u64
                 }
             }
@@ -1442,7 +1474,15 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             s.session.status_msg = "Grid snap: ${grid_label(s.session.grid_ticks)}"
         }
         .SelectTrack { idx } => select_track(mut s, idx)
-        .Page { page } => open_page(mut s, page)
+        .Page { page } => {
+            if s.page == .Perform && page != .Perform { stop_computer_keys(mut s) }
+            open_page(mut s, page)
+            if page == .Perform { focus_keys(mut cmds) }
+        }
+        .Perform { action } => {
+            perform_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
+            if s.page == .Perform && action != .Blur { focus_keys(mut cmds) }
+        }
         .Device { action } => {
             device_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
         }
@@ -1619,7 +1659,7 @@ priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
 
 /// Launch the interactive Vulkan/Metal/D3D12 `Tympanic Studio` desktop window with live PipeWire audio.
 pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}) -> u8
-    needs { ui.WindowHost, LiveAudio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads, std.sys.Process }
+    needs { ui.WindowHost, LiveAudio, MidiPort, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads, std.sys.Process }
     fails { std.sys.IoError }
 {
     let socket_path = opts.socket
@@ -1630,6 +1670,8 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}) -> u8
 
     let state = StudioState.new(audio_live)
     launch_project(mut state, opts.open)?
+    state.keys.want_port = opts.midi
+    defer MidiPort.close()
     state.model = ModelPanel { name: opts.model.clone(), port: opts.port }
     let call: Option<ModelCall> = .None
     defer close_model(move call)
@@ -1653,7 +1695,7 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}) -> u8
             if s.session.playing { sh.frame() }
         },
         |_wid, s, mut v| draw_studio(s, mut v),
-        |mut s, move msg, mut cmds| update_studio(mut s, move msg, mut cmds),
+        |mut s, move msg, mut cmds| live_update(mut s, move msg, mut cmds),
     ) {
         if state.mcp_live { pump_link(mut link, mut state) }
         if state.offline.busy { pump_offline(mut state, mut worker) }
@@ -1673,6 +1715,7 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     if page == "project" { open_page(mut state, .Project) }
     if page == "mixer" { mixer_fixture(mut state) }
     if page.starts_with("device") { device_fixture(mut state, page) }
+    if page == "perform" { performance_fixture(mut state) }
     if page == "assistant" || page == "midi-fx" || page == "review" || page == "brief" {
         open_page(mut state, .Assistant)
         if page == "midi-fx" { state.co.tab = .MidiFx }

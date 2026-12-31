@@ -38,6 +38,7 @@ priv struct SessionInfo {
     priv can_undo: bool
     priv can_redo: bool
     priv playing: bool
+    priv recording: bool
     priv playhead_tick: f32
     priv selected_track: u64
     priv title: str
@@ -71,7 +72,7 @@ priv fn session_info(s: DawSession) -> str {
     std.json.encode(SessionInfo {
         status: s.status_msg.clone(),
         revision: s.revision(), proposal: s.proposal_info(), modified: s.modified(), can_undo: s.can_undo(), can_redo: s.can_redo(),
-        playing: s.playing, playhead_tick: s.playhead_tick, selected_track: s.selected_track,
+        playing: s.playing, recording: s.take.active, playhead_tick: s.playhead_tick, selected_track: s.selected_track,
         loop_start_bar: s.loop_start_bar, loop_end_bar: s.loop_end_bar,
         title: s.title.clone(), bpm: s.bpm, root_pc: s.root_pc, root: tympanic.theory.pitch_name(s.root_pc),
         mode: studio_mode(s.mode), scale_fold: s.scale_fold, loop_bars: s.song_bars,
@@ -474,6 +475,13 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             std.json.encode(cfg)
         }
         "transport" => move_transport(mut s, std.json.decode<TransportArgs>(json)?)?
+        "record_midi" => {
+            let args: RecordingArgs = std.json.decode(json)?
+            if args.action != .Status || args.settings.is_some() || args.click.is_some() {
+                fail StudioError { detail: "Connect to a live Studio window to control recording" }
+            }
+            recording_status(s, PerformPanel {}, false)
+        }
         "history" => {
             let args: HistoryArgs = std.json.decode(json)?
             if !s.history_step(args.action == .Redo) { fail StudioError { detail: "Nothing to undo or redo" } }
@@ -570,6 +578,10 @@ priv fn session_call(mut s: DawSession, name: str, json: str) -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
+    if s.take.active && name != "session_info" && name != "record_midi" && name != "transport" &&
+        !name.starts_with("get_") && !name.starts_with("list_") && name != "inspect_arrangement" {
+        fail StudioError { detail: "Finish recording before editing or replacing the session" }
+    }
     if name == "propose_edits" { return propose_edits(mut s, std.json.decode<ProposalArgs>(json)?)? }
     if name == "suggest_part" { return std.json.encode(s.suggest_part(std.json.decode<PartRequest>(json)?)?) }
     if name == "review_edits" {
@@ -655,6 +667,7 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<InsertArgs>("set_insert", "Set up, adjust, bypass or exchange two serial insert devices. Moving a device moves its envelopes.")?
         studio_tool<ReturnSettings>("set_returns", "Replace room and echo return settings. Omitted values use defaults.")?
         studio_tool<TransportArgs>("transport", "Seek, play, stop or rewind. Audio output is available in a linked Studio window.")?
+        studio_tool<RecordingArgs>("record_midi", "Check status, start a one-pass MIDI recording on the selected track, keep, discard or panic. Recording needs a linked Studio window. Hardware input is opt-in at the desktop.")?
         studio_tool<HistoryArgs>("history", "Undo or redo the most recent project edit across all tracks.")?
         studio_tool<TrackArgs>("list_notes", "Read every note including ID, tick timing, pitch, velocity and selection.")?
         studio_tool<AddArgs>("add_notes", "Add notes in one undo step and return their IDs in order. Up to 4096 notes per track.")?
@@ -768,6 +781,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("set_insert", ["track_idx", "slot"], ["kind", "bypass", "params", "swap_with"])
             ("set_returns", [], ["room_level", "decay_s", "predelay_ms", "damping", "echo_level", "division", "feedback", "crossfeed"])
             ("transport", [], ["seek_tick", "playing", "rewind"])
+            ("record_midi", ["action"], ["settings", "click"])
             ("history", ["action"], [])
             ("list_notes", ["track_idx"], [])
             ("add_notes", ["track_idx", "notes"], [])

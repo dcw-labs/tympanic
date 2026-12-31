@@ -1,0 +1,243 @@
+/// Native performance controls. Hardware I/O stays on the desktop UI thread.
+/// Headless clients can inspect recording state but cannot open an ALSA port.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum PerformAction {
+    Record, Discard, LastTake, Panic, Metronome
+    CountIn, Quantize, Mode, Controllers
+    Port, Channel { up: bool }
+    Octave { up: bool }
+    Velocity { up: bool }, Gate
+    Computer { offset: u8, down: bool }
+    Point { pitch: Option<u8>, velocity: u8, start: bool }
+    Lift, Blur, Pedal
+}
+
+priv struct PerformPanel {
+    settings: TakeSettings = TakeSettings {}
+    want_port: bool = false
+    port_id: i32 = -1
+    channel: u8 = 0
+    octave: u8 = 4
+    velocity: u8 = 100
+    gate_ticks: u32 = 480
+    now: u64 = 0
+    typing_until: [u64; 17] = [0; 17]
+    pointer: Option<u8> = .None
+    pointing: bool = false
+    received: u64 = 0
+    last: i32 = 0
+    silent_clock: u64 = 0
+    silent_budget: u64 = 0
+}
+
+priv fn input_latency(s: StudioState) -> u64 needs { LiveAudio } {
+    if !s.audio_live { return 0 }
+    let extra = if s.session.master.enabled { s.session.master_chain.latency_frames() } else { 0u64 }
+    LiveAudio.queued_frames().to_u64() + extra
+}
+
+priv fn notes_base(s: StudioState) -> u8 {
+    if s.session.tracks[s.session.selected_track].inst.kind == .Drums { 36u8 } else { (s.keys.octave + 1) * 12 }
+}
+
+priv fn stop_computer_keys(mut s: StudioState) needs { LiveAudio } {
+    let latency = input_latency(s)
+    let ti = if s.session.take.active { s.session.take.track } else { s.session.selected_track }
+    for i in 24..109 {
+        if s.session.tracks[ti].live.held[i] & 0x30000u32 != 0 {
+            live_key(mut s.session, 16, i.to_u8(), 0, latency)
+            live_key(mut s.session, 17, i.to_u8(), 0, latency)
+        }
+    }
+    s.keys.pointing = false
+    s.keys.pointer = .None
+    s.keys.typing_until = [0; 17]
+}
+
+// The Blood 0.0.28 Linux host forwards printable text but omits release
+// events on X11 and Wayland. A musical typing gate also bounds a lost
+// release after a focus change. Hardware and pointer holds are independent.
+priv fn release_typing(mut s: StudioState) needs { LiveAudio } {
+    let base = notes_base(s)
+    for i in 0..17 {
+        let at = s.keys.typing_until[i]
+        if at == 0 || at > s.keys.now { continue }
+        s.keys.typing_until[i] = 0
+        let latency = input_latency(s)
+        live_key(mut s.session, 16, base + i.to_u8(), 0, latency)
+    }
+}
+
+priv fn record_toggle(mut s: StudioState, discard: bool) needs { LiveAudio } fails { StudioError } {
+    if s.session.take.active {
+        let latency = input_latency(s)
+        finish_recording(mut s.session, discard, latency)?
+        s.keys.pointer = .None
+        s.keys.pointing = false
+        if s.audio_live { LiveAudio.clear() }
+    } else if !discard {
+        let from_stop = !s.session.playing
+        begin_recording(mut s.session, s.keys.settings)?
+        if from_stop && s.audio_live { LiveAudio.clear() }
+    }
+}
+
+priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAudio } fails { StudioError } {
+    let latency = input_latency(s)
+    if s.session.take.active {
+        match action {
+            .CountIn | .Quantize | .Mode | .Controllers | .Channel { .. } | .Port =>
+                fail StudioError { detail: "Finish the take before changing input settings" }
+            _ => ()
+        }
+    }
+    match action {
+        .Record => record_toggle(mut s, false)?
+        .LastTake => reuse_take(mut s.session, s.keys.settings)?
+        .Discard => record_toggle(mut s, true)?
+        .Panic => {
+            release_controller(mut s.session, latency)
+            s.keys.pointer = .None
+            s.keys.pointing = false
+            for tr in mut s.session.tracks {
+                tr.inst.all_notes_off()
+                tr.preview_rem_frames = 0
+                tr.preview_pitch = .None
+            }
+            s.session.preview = .None
+            if s.audio_live { LiveAudio.clear() }
+            s.session.status_msg = "All notes off"
+        }
+        .Metronome => s.session.click = !s.session.click
+        .CountIn => s.keys.settings.count_in = !s.keys.settings.count_in
+        .Controllers => s.keys.settings.controllers = !s.keys.settings.controllers
+        .Quantize => s.keys.settings.quantize = !s.keys.settings.quantize
+        .Mode => s.keys.settings.mode = if s.keys.settings.mode == .Overdub { .Replace } else { .Overdub }
+        .Port => s.keys.want_port = !s.keys.want_port
+        .Channel { up } => {
+            release_controller(mut s.session, latency)
+            s.keys.channel = (s.keys.channel + (if up { 1u8 } else { 16u8 })) % 17
+        }
+        .Octave { up } => {
+            stop_computer_keys(mut s)
+            if up { s.keys.octave = std.num.min(6u8, s.keys.octave + 1) }
+            else { s.keys.octave = std.num.max(1u8, s.keys.octave - 1) }
+        }
+        .Velocity { up } => {
+            let next = s.keys.velocity.to_i32() + (if up { 8i32 } else { -8i32 })
+            s.keys.velocity = std.num.clamp(next, 1, 127).to_u8()
+        }
+        .Gate => s.keys.gate_ticks = match s.keys.gate_ticks {
+            120 => 240
+            240 => 480
+            480 => 960
+            _ => 120
+        }
+        .Computer { offset, down } => {
+            if offset >= 17 { return }
+            let p = notes_base(s) + offset
+            let ti = if s.session.take.active { s.session.take.track } else { s.session.selected_track }
+            let held = (s.session.tracks[ti].live.held[p.to_u64()] & 0x10000u32) != 0
+            if held != down {
+                let duration = s.session.frame_at(s.keys.gate_ticks.to_f64()) * 1_000_000_000 / audio.SR.to_u64()
+                s.keys.typing_until[offset.to_u64()] = if down { s.keys.now + duration } else { 0u64 }
+                live_key(mut s.session, 16, p, if down { s.keys.velocity } else { 0u8 }, latency)
+            }
+        }
+        .Point { pitch, velocity, start } => {
+            if start { s.keys.pointing = true }
+            if !s.keys.pointing || s.keys.pointer == pitch { return }
+            if s.keys.pointer is .Some(p) { live_key(mut s.session, 17, p, 0, latency) }
+            s.keys.pointer = pitch
+            if pitch is .Some(p) { live_key(mut s.session, 17, p, velocity, latency) }
+        }
+        .Lift => {
+            if s.keys.pointer is .Some(p) { live_key(mut s.session, 17, p, 0, latency) }
+            s.keys.pointer = .None
+            s.keys.pointing = false
+        }
+        .Blur => stop_computer_keys(mut s)
+        .Pedal => {
+            let down = s.session.tracks[s.session.selected_track].live.pedal == .Some(true)
+            live_control(mut s.session, .Sustain, if down { 0.0 } else { 1.0 }, latency)
+        }
+    }
+}
+
+priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
+    if !s.keys.want_port {
+        if s.keys.port_id >= 0 {
+            release_controller(mut s.session)
+            MidiPort.close()
+            s.keys.port_id = -1
+            s.session.status_msg = "MIDI input closed"
+        }
+        return
+    }
+    if s.keys.port_id < 0 {
+        s.keys.port_id = MidiPort.open()
+        if s.keys.port_id < 0 {
+            s.keys.want_port = false
+            s.session.status_msg = "MIDI input unavailable (${s.keys.port_id})  •  Check /dev/snd/seq"
+            return
+        }
+        s.session.status_msg = "Connect a MIDI controller to Tympanic Studio  •  ${s.keys.port_id}:0"
+    }
+    let latency = input_latency(s)
+    for _ in 0..256 {
+        let event = MidiPort.read_event()
+        if event == 0 { break }
+        if event < 0 {
+            release_controller(mut s.session, latency)
+            if event == -107 || event == -28 {
+                s.session.status_msg = if event == -107 { "MIDI disconnected  •  Held notes released" } else { "MIDI overrun  •  Held notes released" }
+            } else {
+                MidiPort.close()
+                s.keys.want_port = false
+                s.keys.port_id = -1
+                s.session.status_msg = "MIDI input stopped ($event)"
+            }
+            break
+        }
+        s.keys.received += 1
+        s.keys.last = event
+        midi_event(mut s.session, event, s.keys.channel, latency)
+    }
+}
+
+// A silent desktop still needs a running transport for editing and external
+// MIDI capture. Limit catch-up after a suspended or stalled window.
+priv fn pump_silent(mut s: StudioState, now: u64) {
+    let old = s.keys.silent_clock
+    s.keys.silent_clock = now
+    if old == 0 || now <= old || !s.session.playing { s.keys.silent_budget = 0; return }
+    s.keys.silent_budget += std.num.min(now - old, 100_000_000u64) * audio.SR.to_u64()
+    let block = 1_000_000_000u64 * DAW_BLOCK
+    while s.keys.silent_budget >= block && s.session.playing {
+        s.keys.silent_budget -= block
+        let _ = s.session.render_block_interleaved()
+    }
+}
+
+priv fn live_update(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>)
+    needs { LiveAudio, MidiPort, std.sys.Fs, std.sys.Clock }
+{
+    s.keys.now = std.sys.Clock.now()
+    if msg == .AudioTick {
+        pump_midi(mut s)
+        if !s.audio_live { pump_silent(mut s, s.keys.now) }
+        release_typing(mut s)
+    }
+    update_studio(mut s, move msg, mut cmds)
+    if s.session.take.done {
+        finish_recording(mut s.session, false) catch { StudioError { detail } => s.session.status_msg = detail }
+        s.keys.pointing = false
+        s.keys.pointer = .None
+    }
+}
+
+priv fn focus_keys(mut cmds: ui.Cmds<StudioMsg>) {
+    cmds.focus(ui.Id.root().child("root").child("perform").child("keyboard"))
+}

@@ -1,5 +1,24 @@
 # Studio MIDI input on Linux
 
+Press **Ctrl+M** for **Perform**. Choose a track, open **ALSA** or start with `tympanic studio --midi`. The port starts closed by default. Select all channels or a single input channel. A connected input plays the selected instrument through the track and master chain.
+
+## Recording a take
+
+- **R** starts recording. From stop it records the loop, with an optional one-bar count-in. During playback it punches in at the current position inside the loop. At the loop end the take closes automatically.
+- **Space** or **R** keeps the take early. **Esc** discards it. **Ctrl+Z** undoes a kept take in one step. **Ctrl+.** releases stuck notes.
+- **Overdub** layers notes. **Replace** removes previous note attacks between punch-in and punch-out when the pass contains notes. **Snap** moves attacks to the roll grid and clips releases at the end of the take.
+- **CC** captures wheel, volume, pan, expression, sustain, pressure and 14-bit pitch bend. A performed control takes over from its first recorded point to punch-out and then returns to the authored value. Bypassed lanes are protected.
+- **Paste last take** uses the last nonempty performance at its original time on the currently selected track. Choose different Snap, CC and overdub settings to recover or layer a take. This temporary copy is cleared when a project is opened or closed.
+- **Click** is for monitoring only. It is excluded from bounces, analysis and bus meters. A silent clock keeps the transport running when audio is unavailable.
+
+Click or drag on the keyboard to play. Lower positions on each key play louder. The **A W S E D F T G Y H U J K O L P ;** row triggers chromatic notes from the current octave. **Typing** sets the gate length because the Blood 0.0.28 Linux host omits printable key-release events. For precise held lengths, use the mouse or a MIDI controller.
+
+The input poll uses the current sample clock and compensates for frames waiting in Studio's output ring and the active mastering delay. The controller, OS and interface can add further latency. Simultaneous channels share a single target instrument. This is channel MIDI, without per-note MPE.
+
+An attached MCP client can call `record_midi` with `status`, `start`, `keep`, `discard` or `panic`. The client cannot open the hardware port. Only a linked desktop can start a pass. Project edits, renders and file replacements wait until the active recording finishes.
+
+## External connection
+
 When enabled, Studio publishes one ALSA Sequencer destination named **Tympanic Studio → MIDI In**. In your MIDI patchbay, connect the output of a controller or software sequencer to that destination. The address is the client ID returned by Studio and port 0, for example `128:0`. The client ID can change between runs.
 
 The service opens no devices until requested. It never selects a source, subscribes to other ports, sends MIDI or starts a thread. Closing the client removes its destination and associated subscriptions. Linux builds use the kernel header `sound/asequencer.h`. At runtime the user needs read access to `/dev/snd/seq`. An unavailable sequencer produces a negative error on open.
@@ -26,6 +45,8 @@ Pitch bend spans 0–16383 with center 8192. The kernel filter excludes unrelate
 On any negative read, release held notes and clear pedal state because a release may have been lost. A disconnected source (`-ENOTCONN`) or input overrun (`-ENOSPC`) leaves the destination open for the next poll. Malformed values return `-EPROTO`. A closed port returns `-ENODEV`. For a persistent device error, close the port and report the failure.
 
 ## Verification
+
+Run `python3 -B scripts/check_recording.py out/tympanic-studio` for an isolated Xvfb check of the keyboard, mouse, recording, undo and cancel. Prefix it with `TYMPANIC_TEST_MIDI=1` to inject events from a temporary ALSA source addressed only to the test window, including a disconnect with a sustained key.
 
 Run `python3 -B scripts/check_midi_port.py` for the device-free event tests. The Blood test also leaves ALSA closed.
 

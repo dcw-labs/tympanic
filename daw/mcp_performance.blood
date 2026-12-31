@@ -1,0 +1,98 @@
+/// Transport control acts on the open desktop. MCP never opens an external
+/// port or changes the connection that the musician selected.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum RecordingAction { Status, Start, Keep, Discard, Panic }
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct RecordingArgs {
+    action: RecordingAction
+    /// Optional one-pass recording settings. Valid only with start.
+    settings: Option<TakeSettings> = .None
+    click: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct RecordingStatus {
+    desktop: bool
+    active: bool
+    revision: u64
+    port_id: Option<u32>
+    channel: u8
+    received: u64
+    track_idx: u64
+    start_tick: u32
+    end_tick: u32
+    count_in_frames: u64
+    recorded_notes: u64
+    lanes: u64
+    held: Vec<u8>
+    click: bool
+    settings: TakeSettings
+}
+
+priv fn recording_status(s: DawSession, keys: PerformPanel, desktop: bool) -> str {
+    let ti = if s.take.active { s.take.track } else { s.selected_track }
+    let held: Vec<u8> = []
+    for i in 24..109 { if s.tracks[ti].live.held[i] != 0 { held.push(i.to_u8()) } }
+    std.json.encode(RecordingStatus { desktop, active: s.take.active, revision: s.revision(),
+        port_id: if keys.port_id >= 0 { .Some(keys.port_id.to_u32()) } else { .None }, channel: keys.channel,
+        received: keys.received, track_idx: ti,
+        start_tick: if s.take.active { s.take.first } else { s.loop_start_bar * BAR_TICKS },
+        end_tick: s.loop_end_bar * BAR_TICKS, count_in_frames: s.take.count_left, recorded_notes: s.take.notes.len(),
+        lanes: s.take.lanes.len(), held, click: s.click, settings: if s.take.active { s.take.settings } else { keys.settings } })
+}
+
+priv fn remote_record(mut s: StudioState, json: str) -> str needs { LiveAudio } fails { StudioError, std.json.Bad } {
+    let args: RecordingArgs = std.json.decode(json)?
+    if args.action != .Start && (args.settings.is_some() || args.click.is_some()) {
+        fail StudioError { detail: "Settings and click are only available with start" }
+    }
+    match args.action {
+        .Status => ()
+        .Start => {
+            if s.session.take.active { fail StudioError { detail: "Already recording" } }
+            let settings = args.settings ?? s.keys.settings
+            let from_stop = !s.session.playing
+            begin_recording(mut s.session, settings)?
+            s.keys.settings = settings
+            s.session.click = args.click ?? s.session.click
+            if from_stop && s.audio_live { LiveAudio.clear() }
+        }
+        .Keep | .Discard => {
+            if !s.session.take.active { fail StudioError { detail: "No active take" } }
+            record_toggle(mut s, args.action == .Discard)?
+        }
+        .Panic => perform_action(mut s, .Panic)?
+    }
+    recording_status(s.session, s.keys, true)
+}
+
+test "Live MCP recording controls protect an active take while allowing inspection and visible stop" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        s.session = DawSession.new_project()
+        let json = r#"{"action":"start","settings":{"count_in":false},"click":true}"#
+        assert handle_session_tool(mut s.session, "record_midi", json) is .Err(_)
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(std.json.encode(LinkCall { tool: "record_midi", arguments: json }))
+        let .Some(response) = link_result(mut s, raw) else { assert false; return }
+        assert response.ok && s.session.take.active && s.session.click
+        assert link_result(mut s, raw) is .Some(again) && !again.ok && s.session.take.active
+        let status: RecordingStatus = std.json.decode(response.text)?
+        assert status.count_in_frames == 0 && status.desktop && status.track_idx == 0 && status.port_id.is_none()
+        assert handle_session_tool(mut s.session, "session_info", "{}") is .Ok(_)
+        assert handle_session_tool(mut s.session, "set_session", r#"{"bpm":90}"#) is .Err(_)
+        assert handle_session_tool(mut s.session, "save_session_json", r#"{"out_path":"pending.json"}"#) is .Err(_)
+        assert handle_session_tool(mut s.session, "transport", r#"{"seek_tick":120}"#) is .Err(_)
+        live_key(mut s.session, 0, 59, 86)
+        pump_silent(mut s, 1000)
+        pump_silent(mut s, 80_001_000)
+        assert handle_session_tool(mut s.session, "transport", r#"{"playing":false}"#) is .Ok(_)
+        assert !s.session.take.active && s.session.tracks[0].notes.len() == 1 && s.session.tracks[0].notes[0].dur_tick > 60
+        assert s.session.history_step(false) && !s.session.modified()
+    }
+}

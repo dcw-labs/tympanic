@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Verify native typing, mouse, silent-clock and optional ALSA loopback recording.
+
+Set TYMPANIC_TEST_MIDI=1 to include a private pair of ALSA sequencer ports.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+
+from check_live_studio import Client, process, request_close, run_isolated, studio_id, until
+
+
+SOURCE = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <fcntl.h>
+#include <sound/asequencer.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    int dest = atoi(argv[1]);
+    int fd = open("/dev/snd/seq", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(fd >= 0 && dest > 0 && dest < SNDRV_SEQ_ADDRESS_UNKNOWN);
+    int src;
+    assert(ioctl(fd, SNDRV_SEQ_IOCTL_CLIENT_ID, &src) == 0 && src != dest);
+    struct snd_seq_port_info input = { .addr.client = dest, .addr.port = 0 };
+    assert(ioctl(fd, SNDRV_SEQ_IOCTL_GET_PORT_INFO, &input) == 0);
+    assert(!strcmp(input.name, "MIDI In"));
+    struct snd_seq_client_info target = { .client = dest };
+    assert(ioctl(fd, SNDRV_SEQ_IOCTL_GET_CLIENT_INFO, &target) == 0);
+    assert(!strcmp(target.name, "Tympanic Studio"));
+    struct snd_seq_port_info output = {
+        .addr.client = src, .name = "Tympanic private recorder check",
+        .capability = SNDRV_SEQ_PORT_CAP_READ | SNDRV_SEQ_PORT_CAP_SUBS_READ | SNDRV_SEQ_PORT_CAP_NO_EXPORT,
+        .type = SNDRV_SEQ_PORT_TYPE_APPLICATION,
+    };
+    assert(ioctl(fd, SNDRV_SEQ_IOCTL_CREATE_PORT, &output) == 0);
+    struct snd_seq_port_subscribe sub = { .sender = output.addr, .dest = input.addr };
+    assert(ioctl(fd, SNDRV_SEQ_IOCTL_SUBSCRIBE_PORT, &sub) == 0);
+    struct snd_seq_event events[] = {
+        { .type = SNDRV_SEQ_EVENT_NOTEON, .data.note = { .channel = 2, .note = 68, .velocity = 107 } },
+        { .type = SNDRV_SEQ_EVENT_PITCHBEND, .data.control = { .channel = 2, .value = 4096 } },
+        { .type = SNDRV_SEQ_EVENT_CONTROLLER, .data.control = { .channel = 2, .param = 1, .value = 101 } },
+        { .type = SNDRV_SEQ_EVENT_CONTROLLER, .data.control = { .channel = 2, .param = 64, .value = 127 } },
+        { .type = SNDRV_SEQ_EVENT_CHANPRESS, .data.control = { .channel = 2, .value = 60 } },
+    };
+    for (unsigned i = 0; i < sizeof(events) / sizeof(*events); ++i) {
+        events[i].source = output.addr;
+        events[i].dest = input.addr;
+        events[i].queue = SNDRV_SEQ_QUEUE_DIRECT;
+        assert(write(fd, &events[i], sizeof(events[i])) == sizeof(events[i]));
+    }
+    /* Leave the key and pedal held. Closing the source must release both. */
+    struct timespec wait = { .tv_nsec = 240000000L };
+    nanosleep(&wait, NULL);
+    assert(close(fd) == 0);
+    return 0;
+}
+"""
+
+
+def send(*args):
+    subprocess.run(["xdotool", *map(str, args)], check=True)
+
+
+def exercise(binary, work):
+    endpoint = work / "recording.sock"
+    loopback = os.environ.get("TYMPANIC_TEST_MIDI") == "1"
+    source = work / "source"
+    if loopback:
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        "-x", "c", "-", "-o", source], input=SOURCE, text=True, check=True)
+    with process(binary, "studio", "--mcp", endpoint, *(["--midi"] if loopback else [])) as gui:
+        wid = until(lambda: endpoint.exists() and studio_id())
+        with process(binary, "mcp", "--connect", endpoint) as link:
+            client = Client(link)
+            call = client.call
+
+            def status():
+                return call("record_midi", action="status")
+
+            def record():
+                info = call("record_midi", action="start", settings={"count_in": False})
+                assert info["active"] and info["track_idx"] == 3
+                assert until(lambda: call("session_info")["playhead_tick"] > 0)
+
+            def selected():
+                return [n for n in call("list_notes", track_idx=3)["notes"] if n["selected"]]
+
+            def undo():
+                assert not call("history", action="undo")["modified"]
+
+            info = status()
+            send("windowfocus", "--sync", wid, "key", "ctrl+m")
+            time.sleep(0.18)
+            assert info["desktop"] and not info["active"] and bool(info.get("port_id")) == loopback
+            record()
+            send("keydown", "a", "keydown", "d")
+            until(lambda: status()["held"] == [60, 64], 3)
+            time.sleep(0.1)
+            send("keyup", "d", "keyup", "a")
+            until(lambda: not status()["held"], 3)
+            send("key", "space")
+            until(lambda: not status()["active"], 3)
+            chord = selected()
+            assert len(chord) == 2 and all(n["dur_tick"] > 20 for n in chord), chord
+            undo()
+            record()
+            send("mousemove", "--window", wid, 38, 755, "mousedown", 1)
+            until(lambda: status()["held"] == [60], 3)
+            send("mousemove", "--window", wid, 102, 650)
+            until(lambda: status()["held"] == [61], 3)
+            send("mouseup", 1)
+            until(lambda: not status()["held"], 3)
+            assert call("record_midi", action="keep")["revision"] > 1
+            assert {n["pitch"] for n in selected()} == {60, 61}
+            undo()
+            send("key", "r")
+            until(lambda: status()["active"], 3)
+            call("set_session", bpm=145, expect_error=True)
+            send("key", "Escape")
+            until(lambda: not status()["active"], 3)
+            assert not call("session_info")["modified"]
+            print("Verified typing chords, white and black key glissando, cancellation and undo.")
+            if loopback:
+                record()
+                subprocess.run([source, str(info["port_id"])], check=True, timeout=3)
+                until(lambda: status()["recorded_notes"] == 1 and not status()["held"], 4)
+                assert not call("record_midi", action="keep")["active"]
+                note, = selected()
+                assert note["pitch"] == 68 and note["velocity"] == 107 and note["dur_tick"] > 60, note
+                lanes = {lane["target"]["control"]: lane["points"]
+                         for lane in call("get_automation", track_idx=3)["lanes"]}
+                assert lanes["pitch_bend"][-1]["value"] == 0.5
+                assert any(p["value"] == 0.75 for p in lanes["pitch_bend"])
+                assert lanes["sustain"][-1]["value"] == 0
+                assert any(p["value"] == 1 for p in lanes["sustain"])
+                assert all(k in lanes for k in ("mod_wheel", "pressure"))
+                undo()
+                assert not call("get_automation", track_idx=3)["lanes"]
+                print("Verified private ALSA input, pedal, wheel, pressure, bend and disconnect.")
+            request_close(wid)
+            assert gui.wait(timeout=8) == 0
+
+
+if __name__ == "__main__":
+    os.environ["TYMPANIC_NO_AUDIO"] = "1"
+    run_isolated(__file__, __doc__, exercise)

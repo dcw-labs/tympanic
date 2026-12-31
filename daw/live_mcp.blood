@@ -86,6 +86,13 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
     let call: LinkCall = std.json.decode_bytes(bytes.view_of()) catch {
         std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid Studio request" })
     }
+    if call.tool == "record_midi" {
+        let text = remote_record(mut state, call.arguments) catch {
+            StudioError { detail } => return .Some(LinkReply { ok: false, text: detail })
+            std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid recording arguments" })
+        }
+        return .Some(LinkReply { ok: true, text })
+    }
     if call.tool == "analyze_master" || call.tool == "render_preview_wav" {
         let action: OfflineAction = try {
             if call.tool == "analyze_master" { .Analyze { args: std.json.decode<AnalyzeArgs>(call.arguments)? } }
@@ -126,6 +133,7 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
                 state.files.track = state.session.tracks[state.session.selected_track].name.clone()
                 state.files.title = state.session.title.clone()
             }
+            if selected != state.session.selected_track { clear_input(mut state.session) }
             if revision != state.session.revision() || selected != state.session.selected_track ||
                 call.tool == "review_edits" || call.tool == "transport" {
                 state.grip = .None

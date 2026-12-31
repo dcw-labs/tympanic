@@ -1,0 +1,126 @@
+/// Live MIDI and on-screen keys share the same monitor. A bit per source
+/// channel prevents a release on one channel cutting a key held on another.
+namespace tympanic.daw
+
+priv struct LiveNotes {
+    held: [u32; 128] = [0; 128]
+    velocity: [u8; 128] = [0; 128]
+    volume: Option<f32> = .None
+    pan: Option<f32> = .None
+    expression: Option<f32> = .None
+    wheel: Option<f32> = .None
+    pressure: Option<f32> = .None
+    bend: Option<f32> = .None
+    pedal: Option<bool> = .None
+    dirty: bool = false
+}
+
+priv fn release_input(mut tr: DawTrack) {
+    if !tr.live.dirty { return }
+    set_performance(mut tr.inst, Performance {})
+    for i in 0..128 {
+        if tr.live.held[i] != 0 { tr.inst.note_off(i.to_u8()) }
+    }
+    tr.live = LiveNotes {}
+}
+
+priv fn clear_input(mut s: DawSession) {
+    for tr in mut s.tracks { release_input(mut tr) }
+}
+
+priv fn release_controller(mut s: DawSession, latency: u64 = 0) {
+    if s.take.active && !s.take.done && s.take.count_left == 0 {
+        let at = capture_tick(s, latency)
+        for i in 0..128 { capture_off(mut s.take, i.to_u8(), at) }
+        let ti = s.take.track
+        if s.tracks[ti].live.pedal == .Some(true) { capture_cc(mut s.take, LaneId { control: .Sustain }, 0.0, at) }
+        if s.tracks[ti].live.bend.is_some() { capture_cc(mut s.take, LaneId { control: .PitchBend }, 0.5, at) }
+    }
+    clear_input(mut s)
+}
+
+priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latency: u64 = 0) {
+    if channel > 17 || pitch < 24 || pitch > 108 || velocity > 127 { return }
+    let i = pitch.to_u64()
+    let ti = if s.take.active { s.take.track } else { s.selected_track }
+    if ti >= s.tracks.len() { return }
+    let mask = 1u32 << channel.to_u32()
+    let old = s.tracks[ti].live.held[i]
+    let record = s.take.active && !s.take.done && s.take.count_left == 0
+    if velocity > 0 {
+        if s.tracks[ti].muted { return }
+        if s.tracks[ti].inst.kind == .Drums && (pitch < 35 || pitch > 81) { return }
+        s.tracks[ti].live.dirty = true
+        s.tracks[ti].live.held[i] = old | mask
+        s.tracks[ti].live.velocity[i] = velocity
+        if old != 0 { s.tracks[ti].inst.note_off(pitch) }
+        if s.tracks[ti].preview_pitch == .Some(pitch) {
+            s.tracks[ti].preview_pitch = .None
+            s.tracks[ti].preview_rem_frames = 0
+        }
+        s.tracks[ti].inst.note_on(pitch, velocity.to_f32() / 127.0f32)
+        if record {
+            let tick = capture_tick(s, latency)
+            capture_on(mut s.take, pitch, velocity, tick)
+        }
+    } else if (old & mask) != 0 {
+        let remaining = old & ~mask
+        s.tracks[ti].live.held[i] = remaining
+        if remaining != 0 { return }
+        s.tracks[ti].live.velocity[i] = 0
+        s.tracks[ti].inst.note_off(pitch)
+        if record {
+            let tick = capture_tick(s, latency)
+            capture_off(mut s.take, pitch, tick)
+        }
+    }
+}
+
+priv fn live_control(mut s: DawSession, control: Control, value: f32, latency: u64) {
+    let ti = if s.take.active { s.take.track } else { s.selected_track }
+    if ti >= s.tracks.len() || !(value >= 0.0 && value <= 1.0) { return }
+    match control {
+        .Volume => s.tracks[ti].live.volume = .Some(value * 1.25)
+        .Pan => s.tracks[ti].live.pan = .Some(value * 2.0 - 1.0)
+        .Expression => s.tracks[ti].live.expression = .Some(value)
+        .PitchBend => s.tracks[ti].live.bend = .Some(value * 2.0 - 1.0)
+        .ModWheel => s.tracks[ti].live.wheel = .Some(value)
+        .Pressure => s.tracks[ti].live.pressure = .Some(value)
+        .Sustain => s.tracks[ti].live.pedal = .Some(value >= 0.5)
+        _ => return
+    }
+    s.tracks[ti].live.dirty = true
+    let base = s.tracks[ti].inst.snapshot_knobs()
+    perform_at(mut s.tracks[ti], s.playhead_tick, s.playing)
+    s.tracks[ti].inst.restore_knobs(base)
+    if s.take.active && !s.take.done && s.take.count_left == 0 {
+        let tick = capture_tick(s, latency)
+        capture_cc(mut s.take, LaneId { control }, value, tick)
+    }
+}
+
+priv fn midi_event(mut s: DawSession, packed: i32, filter: u8 = 0, latency: u64 = 0) {
+    if packed <= 0 { return }
+    let status = (packed & 0xF0).to_u8()
+    let channel = (packed & 15).to_u8()
+    if filter > 0 && channel + 1 != filter { return }
+    let a = ((packed >> 8) & 127).to_u8()
+    let b = ((packed >> 16) & 127).to_u8()
+    let value = b.to_f32() / 127.0f32
+    match status {
+        0x80 => live_key(mut s, channel, a, 0, latency)
+        0x90 => live_key(mut s, channel, a, b, latency)
+        0xB0 => match a {
+            1 => live_control(mut s, .ModWheel, value, latency)
+            7 => live_control(mut s, .Volume, value, latency)
+            10 => live_control(mut s, .Pan, if b == 64 { 0.5 } else { value }, latency)
+            11 => live_control(mut s, .Expression, value, latency)
+            64 => live_control(mut s, .Sustain, if b >= 64 { 1.0 } else { 0.0 }, latency)
+            120 | 121 | 123 => release_controller(mut s, latency)
+            _ => ()
+        }
+        0xD0 => live_control(mut s, .Pressure, a.to_f32() / 127.0f32, latency)
+        0xE0 => live_control(mut s, .PitchBend, (a.to_f32() + b.to_f32() * 128.0) / 16384.0f32, latency)
+        _ => ()
+    }
+}
