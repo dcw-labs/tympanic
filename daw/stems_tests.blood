@@ -33,6 +33,27 @@ test "Stem destination checks use pinned parent directories on the host" {
         std.sys.Fs.symlink("$root/real", "$root/link")?
         assert (try check_export_destination("$root/link/take")).is_err()
         assert !std.sys.Fs.exists("$root/real/take")?
+
+        // Replace an ancestor *after* obtaining its descriptor. A write
+        // remains anchored to the original and final verification refuses
+        // to publish a report for the newly linked path.
+        let path = "$root/real/take"
+        let parent = delivery_parent(path)?
+        defer std.sys.Fs.close_quiet(move parent)
+        std.sys.Fs.create_dir("$root/unrelated")?
+        std.sys.Fs.rename("$root/real", "$root/moved")?
+        std.sys.Fs.symlink("$root/unrelated", "$root/real")?
+        let dest = pinned_destination(parent, path)?
+        std.sys.Fs.create_dir_mode(dest, 0o700)?
+        let entry = delivery_entry(dest, std.sys.Fs.stat(dest)?, .Dir)?
+        assert std.sys.Fs.exists("$root/moved/take")? && !std.sys.Fs.exists("$root/unrelated/take")?
+        let rejected = false
+        verify_destination(entry, path) catch {
+            StudioError { .. } => rejected = true
+            std.sys.IoError { .. } => rejected = true
+        }
+        assert rejected && discard_delivery(entry)
+        assert !std.sys.Fs.exists("$root/moved/take")?
     }
 }
 
@@ -229,6 +250,8 @@ test "Stem schema, default range, file names and validity limits are determinist
     assert names[2].path == "test/03-track.flac"
     assert names[3].path == "test/return-room.flac" && names[4].path == "test/return-echo.flac"
     assert names[5].path == "test/starter-beat.flac"
+    let long_name = "12345678901234567890123456789012345678901234567/89"
+    assert track_stem_name(9, long_name) == "10-12345678901234567890123456789012345678901234567"
     doc.drums_on = false
     assert stem_files(doc, args).len() == 5
     provide { std.sys.MemFs } {
@@ -317,11 +340,11 @@ test "Stem taps preserve the live callback allocation budget and use the exact p
 }
 
 @derive(Copy, Eq)
-priv enum DeliveryFault { Write, Header, Sync, Close }
+priv enum DeliveryFault { Write, Header, ShortHeader, Sync, Close, Cleanup }
 
 priv layer FailingDelivery(fault: DeliveryFault): std.sys.Fs needs { std.sys.Fs } {
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        if fault == .Write && bytes.len() > 44 {
+        if (fault == .Write || fault == .Cleanup) && bytes.len() > 44 {
             std.sys.Fs.write_all(fd, bytes[0..19])?
             fail std.sys.io_of(std.os.ENOSPC, "short write")
         }
@@ -329,7 +352,12 @@ priv layer FailingDelivery(fault: DeliveryFault): std.sys.Fs needs { std.sys.Fs 
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         if fault == .Header { fail std.sys.io_of(std.os.EIO, "header rewrite") }
+        if fault == .ShortHeader { return std.sys.Fs.write_at(fd, at, bytes[0..16])? }
         std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if fault == .Cleanup { fail std.sys.io_of(std.os.EACCES, "cleanup") }
+        std.sys.Fs.remove_os(path)?
     }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
         if fault == .Sync { fail std.sys.io_of(std.os.EIO, "sync") }
@@ -351,23 +379,30 @@ test "Stem I/O failures roll back only the files created during this export" {
         let doc = StudioSessionDoc.from_session(s)
         std.sys.Fs.create_dir("album")?
         std.sys.Fs.write("album/art", [32, 72])?
-        for fault in [DeliveryFault.Write, .Header, .Sync, .Close] {
-            let fmt: StemFormat = if fault == .Header { .Flac } else { .Wav }
+        for fault in [DeliveryFault.Write, .Header, .ShortHeader, .Sync, .Close] {
+            let fmt: StemFormat = if fault == .Header || fault == .ShortHeader { .Flac } else { .Wav }
             provide { FailingDelivery(fault) } {
                 assert (try export_stems(doc, StemArgs { out_dir: "album/session", format: fmt })).is_err()
-                if fault != .Header {
+                if fmt == .Wav {
                     assert (try render_flac_doc(doc, RenderArgs { out_path: "album/song.flac", mode: .Mix })).is_err()
                 }
             }
             assert !std.sys.Fs.exists("album/session")? && !std.sys.Fs.exists("album/song.flac")?
             assert std.sys.Fs.read("album/art")? == [32u8, 72u8]
         }
+        provide { FailingDelivery(.Cleanup) } {
+            let .Err(stems) = try export_stems(doc, StemArgs { out_dir: "album/session" }) else { assert false; return }
+            assert stems.detail.contains("Cleanup incomplete") && std.sys.Fs.exists("album/session")?
+            let args = RenderArgs { out_path: "album/song.flac", mode: .Mix }
+            let .Err(mix) = try render_flac_doc(doc, args) else { assert false; return }
+            assert mix.detail.contains("Cleanup incomplete") && std.sys.Fs.exists(args.out_path)?
+        }
         let entries: Vec<DeliveryEntry> = []
         let fd = create_delivery_file("album/owned", mut entries)?
         std.sys.Fs.close(move fd)?
         std.sys.Fs.rename("album/owned", "album/moved")?
         std.sys.Fs.write("album/owned", [64, 81])?
-        discard_entries(entries)
+        assert !discard_entries(entries)
         assert std.sys.Fs.read("album/owned")? == [64u8, 81u8]
     }
 }

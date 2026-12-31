@@ -30,13 +30,13 @@ priv fn check_flac_path(path: str) fails { StudioError } {
     }
 }
 
-priv fn delivery_error(err: std.sys.IoError, path: str) -> StudioError {
-    let detail = match err.kind {
+priv fn delivery_error(kind: std.sys.IoKind, path: str) -> StudioError {
+    let detail = match kind {
         .Exists => "Export destination already exists. Choose a new name for $path"
         .NotFound => "Export parent folder does not exist for $path"
         .NotDir | .Invalid => "Use existing folders without symbolic links for $path"
         .Denied | .NotPermitted => "Permission denied while exporting $path"
-        _ => "Cannot write $path ($err)"
+        _ => "Cannot write export (${std.sys.IoError { kind, path: path.clone() }})"
     }
     StudioError { detail }
 }
@@ -97,7 +97,7 @@ pub fn check_export_destination(path: str) needs { std.sys.Fs } fails { StudioEr
         let dest = pinned_destination(dir, path)?
         if std.sys.Fs.exists(dest)? { fail std.sys.IoError { kind: .Exists, path: path.clone() } }
     } catch {
-        std.sys.IoError { kind, path: failed } => fail delivery_error(std.sys.IoError { kind, path: failed }, path)
+        std.sys.IoError { kind, .. } => fail delivery_error(kind, path)
         _ => ?
     }
 }
@@ -105,27 +105,46 @@ pub fn check_export_destination(path: str) needs { std.sys.Fs } fails { StudioEr
 priv struct DeliveryEntry {
     path: str
     id: std.sys.FileId
+    kind: std.sys.FileKind
 }
 
-priv fn delivery_entry(path: str, st: std.sys.Stat) -> DeliveryEntry fails { StudioError } {
+priv fn delivery_entry(path: str, st: std.sys.Stat, expected: std.sys.FileKind) -> DeliveryEntry fails { StudioError } {
+    if st.kind != expected { fail StudioError { detail: "Export destination changed during creation. Check the destination" } }
     let .Some(id) = st.file_id() else {
-        fail StudioError { detail: "Export destination has no verifiable file identity" }
+        fail StudioError { detail: "Cannot verify the new export entry. Check the destination for partial output" }
     }
-    DeliveryEntry { path: path.clone(), id }
+    DeliveryEntry { path: path.clone(), id, kind: expected }
 }
 
 priv fn verify_delivery(entry: DeliveryEntry, path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
-    if std.sys.Fs.stat(path)?.file_id() != .Some(entry.id) {
+    let now = std.sys.Fs.stat(path)?
+    if now.kind != entry.kind || now.file_id() != .Some(entry.id) {
         fail StudioError { detail: "Export destination changed during the render" }
     }
 }
 
+// A parent might have moved while the job ran. Confirm that the user-facing
+// path still reaches the pinned output without traversing any new links.
+priv fn verify_destination(entry: DeliveryEntry, path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    let parent = delivery_parent(path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    verify_delivery(entry, pinned_destination(parent, path)?)?
+}
+
 // Never recursively delete a destination. Only remove the specific entries
 // created by this attempt, provided each name still identifies the same file.
-priv fn discard_delivery(entry: DeliveryEntry) needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(entry.path) catch { std.sys.IoError { .. } => return }
-    if st.file_id() != .Some(entry.id) { return }
-    std.sys.Fs.remove_os(std.path.OsPath.from_str(entry.path)) catch { std.sys.IoError { .. } => return }
+priv fn discard_delivery(entry: DeliveryEntry) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(entry.path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != entry.kind || st.file_id() != .Some(entry.id) { return false }
+    (try std.sys.Fs.remove_os(std.path.OsPath.from_str(entry.path))).is_ok()
+}
+
+priv fn cleanup_result(move err: StudioError, clean: bool, path: str) -> StudioError {
+    if clean { return move err }
+    StudioError { detail: "${err.detail}. Cleanup incomplete. Check $path for partial files" }
 }
 
 priv fn create_delivery_file(path: str, mut entries: Vec<DeliveryEntry>) -> std.os.Fd
@@ -133,7 +152,10 @@ priv fn create_delivery_file(path: str, mut entries: Vec<DeliveryEntry>) -> std.
 {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
     errdefer std.sys.Fs.close_quiet(move fd)
-    entries.push(delivery_entry(path, std.sys.Fs.stat_fd(fd)?)?)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => fail StudioError { detail: "Cannot verify the new file. Check the destination for partial output" }
+    }
+    entries.push(delivery_entry(path, st, .File)?)
     move fd
 }
 
@@ -145,6 +167,10 @@ priv fn close_delivery_files(move files: Vec<std.os.Fd>) needs { std.sys.Fs } fa
     if move failure is .Some(err) { fail err }
 }
 
-priv fn discard_entries(entries: Vec<DeliveryEntry>) needs { std.sys.Fs } {
-    for entry in entries { discard_delivery(entry) }
+priv fn discard_entries(entries: Vec<DeliveryEntry>) -> bool needs { std.sys.Fs } {
+    let clean = true
+    for entry in entries {
+        if !discard_delivery(entry) { clean = false }
+    }
+    clean
 }

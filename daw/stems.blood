@@ -84,7 +84,7 @@ priv fn next_mix_block(mut s: DawSession, mut pass: MixPass) -> Option<(u64, u64
         if pass.frame == pass.end { s.toggle_play() }
         let until = if pass.frame < pass.end { pass.end } else { pass.length }
         let n = std.num.min(DAW_BLOCK, until - pass.frame)
-        let skip = std.num.min(n, pass.offset - std.num.min(pass.offset, pass.frame))
+        let skip = if pass.frame < pass.offset { std.num.min(n, pass.offset - pass.frame) } else { 0u64 }
         // Silent tracks, disabled sends and stopped drums may skip their taps.
         if skip < n { std.slice.fill(mut s.aux.taps.view_of_mut(), 0.0f32) }
         render_mix_block(mut s, n)
@@ -110,10 +110,11 @@ priv fn track_stem_name(i: u64, label: str) -> str {
     for k in 0..label.len() {
         let b = label.byte(k)
         if std.text.is_ascii_alnum(b) {
+            let added = if separator { 2u64 } else { 1u64 }
+            if slug.len() + added > 48 { break }
             if separator { slug.push("-") }
             slug.push(label[k..k + 1])
             separator = false
-            if slug.len() >= 48 { break }
         } else { separator = !slug.is_empty() }
     }
     if slug.is_empty() { slug = "track" }
@@ -174,6 +175,21 @@ priv fn print_stems(mut s: DawSession, mut pass: MixPass, mut report: StemReport
     }
 }
 
+priv fn fill_stem_folder(mut s: DawSession, mut pass: MixPass, mut report: StemReport, folder: DeliveryEntry)
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    let dir = open_delivery_dir(folder.path)?
+    defer std.sys.Fs.close_quiet(move dir)
+    if std.sys.Fs.stat_fd(dir)?.file_id() != .Some(folder.id) {
+        fail StudioError { detail: "Export folder changed before rendering" }
+    }
+    let entries: Vec<DeliveryEntry> = []
+    errdefer { let _ = discard_entries(entries) }
+    print_stems(mut s, mut pass, mut report, dir, mut entries)?
+    for entry in entries { verify_delivery(entry, entry.path)? }
+    verify_destination(folder, report.out_dir)?
+}
+
 priv fn deliver_stems(mut s: DawSession, mut pass: MixPass, mut report: StemReport)
     needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
 {
@@ -181,18 +197,14 @@ priv fn deliver_stems(mut s: DawSession, mut pass: MixPass, mut report: StemRepo
     defer std.sys.Fs.close_quiet(move parent)
     let dest = pinned_destination(parent, report.out_dir)?
     std.sys.Fs.create_dir_mode(dest, 0o700)?
-    let folder = delivery_entry(dest, std.sys.Fs.stat(dest)?)?
-    errdefer discard_delivery(folder)
-    let dir = open_delivery_dir(dest)?
-    defer std.sys.Fs.close_quiet(move dir)
-    if std.sys.Fs.stat_fd(dir)?.file_id() != .Some(folder.id) {
-        fail StudioError { detail: "Export folder changed before rendering" }
+    let st = std.sys.Fs.stat(dest) catch {
+        std.sys.IoError { .. } => fail StudioError { detail: "Cannot verify new folder. Check ${report.out_dir} before retrying" }
     }
-    let entries: Vec<DeliveryEntry> = []
-    errdefer discard_entries(entries)
-    print_stems(mut s, mut pass, mut report, dir, mut entries)?
-    for entry in entries { verify_delivery(entry, entry.path)? }
-    verify_delivery(folder, report.out_dir)?
+    let folder = delivery_entry(dest, st, .Dir)?
+    fill_stem_folder(mut s, mut pass, mut report, folder) catch {
+        std.sys.IoError { kind, .. } => fail cleanup_result(delivery_error(kind, report.out_dir), discard_delivery(folder), report.out_dir)
+        StudioError { detail } => fail cleanup_result(StudioError { detail }, discard_delivery(folder), report.out_dir)
+    }
 }
 
 /// Export every track plus the two wet returns and, when enabled, the starter
@@ -206,7 +218,7 @@ pub fn export_stems(doc: StudioSessionDoc, args: StemArgs) -> StemReport needs {
         start_bar: args.start_bar, bars, tail_seconds: args.tail_seconds, files: stem_files(doc, args)
     }
     deliver_stems(mut s, mut pass, mut report) catch {
-        std.sys.IoError { kind, path } => fail delivery_error(std.sys.IoError { kind, path }, args.out_dir)
+        std.sys.IoError { kind, .. } => fail delivery_error(kind, args.out_dir)
         _ => ?
     }
     report

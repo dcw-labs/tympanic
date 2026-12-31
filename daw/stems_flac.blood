@@ -30,7 +30,10 @@ priv fn encode_stereo_flac(mut buf: audio.Buffer, path: str) -> Vec<u8> fails { 
     let block = 2 * enc.block_size()
     let pcm: Vec<u8> = Vec.with_capacity(3 * block)
     let packet: Vec<u8> = Vec.with_capacity(enc.max_encoded_frame_bytes())
-    let out: Vec<u8> = Vec.with_capacity(42 + 3 * buf.samples.len())
+    // Budget for frame headers too, avoiding a final buffer doubling on
+    // incompressible material that slightly exceeds the raw PCM byte count.
+    let blocks = (buf.samples.len() + block - 1) / block
+    let out: Vec<u8> = Vec.with_capacity(42 + blocks * enc.max_encoded_frame_bytes())
     out.push_bytes(enc.stream_header())
     let start = 0u64
     while start < buf.samples.len() {
@@ -74,9 +77,13 @@ priv fn publish_flac(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Studio
     defer std.sys.Fs.close_quiet(move parent)
     let dest = pinned_destination(parent, path)?
     let entries: Vec<DeliveryEntry> = []
-    errdefer discard_entries(entries)
-    write_flac_file(dest, bytes, mut entries)?
-    verify_delivery(entries[0], path)?
+    try {
+        write_flac_file(dest, bytes, mut entries)?
+        verify_destination(entries[0], path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cleanup_result(delivery_error(kind, path), discard_entries(entries), path)
+        StudioError { detail } => fail cleanup_result(StudioError { detail }, discard_entries(entries), path)
+    }
 }
 
 priv fn render_flac_doc(doc: StudioSessionDoc, args: RenderArgs) -> PreviewInfo
@@ -86,7 +93,7 @@ priv fn render_flac_doc(doc: StudioSessionDoc, args: RenderArgs) -> PreviewInfo
     check_export_destination(args.out_path)?
     let (info, bytes) = render_flac(doc, args)?
     publish_flac(args.out_path, bytes.view_of()) catch {
-        std.sys.IoError { kind, path } => fail delivery_error(std.sys.IoError { kind, path }, args.out_path)
+        std.sys.IoError { kind, .. } => fail delivery_error(kind, args.out_path)
         _ => ?
     }
     info
