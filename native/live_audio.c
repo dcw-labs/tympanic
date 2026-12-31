@@ -1,0 +1,184 @@
+/* Tympanic lock-free real-time stereo audio output bridge (Linux PipeWire / PulseAudio).
+ *
+ * Dynamically loads `libpulse-simple.so.0` at runtime via `dlopen` so builds require zero
+ * external audio `-dev` header packages and degrade gracefully on headless machines.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define TYMP_RING_FRAMES 16384u
+#define TYMP_RING_MASK   (TYMP_RING_FRAMES - 1u)
+#define TYMP_CHUNK       256u
+
+/* Frozen ABI structs from PulseAudio <pulse/sample.h> and <pulse/def.h> (emulated by PipeWire). */
+typedef struct {
+    int      format;   /* PA_SAMPLE_FLOAT32LE = 5 */
+    uint32_t rate;
+    uint8_t  channels;
+} tymp_pa_sample_spec;
+
+typedef struct {
+    uint32_t maxlength;
+    uint32_t tlength;
+    uint32_t prebuf;
+    uint32_t minreq;
+    uint32_t fragsize;
+} tymp_pa_buffer_attr;
+
+typedef void *(*fn_pa_simple_new)(
+    const char *server, const char *name, int dir, const char *dev,
+    const char *stream_name, const tymp_pa_sample_spec *ss,
+    const void *map, const tymp_pa_buffer_attr *attr, int *error);
+typedef int  (*fn_pa_simple_write)(void *s, const void *data, size_t bytes, int *error);
+typedef void (*fn_pa_simple_free)(void *s);
+
+static float             g_ring[TYMP_RING_FRAMES * 2u];
+static _Atomic uint32_t  g_rpos = 0u;
+static _Atomic uint32_t  g_wpos = 0u;
+static _Atomic uint32_t  g_running = 0u;
+static _Atomic uint32_t  g_clear_req = 0u;
+static pthread_t         g_thread;
+static void             *g_dl = NULL;
+static void             *g_pa = NULL;
+static fn_pa_simple_new  g_pa_new = NULL;
+static fn_pa_simple_write g_pa_write = NULL;
+static fn_pa_simple_free g_pa_free = NULL;
+
+static inline float tymp_clip(float x) {
+    if (x > 0.98f) return 0.98f;
+    if (x < -0.98f) return -0.98f;
+    return x;
+}
+
+static void *tymp_audio_thread(void *arg) {
+    (void)arg;
+    float block[TYMP_CHUNK * 2u];
+    while (atomic_load_explicit(&g_running, memory_order_acquire)) {
+        if (atomic_exchange_explicit(&g_clear_req, 0u, memory_order_acq_rel)) {
+            uint32_t w = atomic_load_explicit(&g_wpos, memory_order_acquire);
+            atomic_store_explicit(&g_rpos, w, memory_order_release);
+        }
+        uint32_t r = atomic_load_explicit(&g_rpos, memory_order_relaxed);
+        uint32_t w = atomic_load_explicit(&g_wpos, memory_order_acquire);
+        uint32_t avail = w - r;
+        uint32_t take = avail < TYMP_CHUNK ? avail : TYMP_CHUNK;
+        for (uint32_t i = 0u; i < take; ++i) {
+            uint32_t idx = ((r + i) & TYMP_RING_MASK) * 2u;
+            block[i * 2u]      = tymp_clip(g_ring[idx]);
+            block[i * 2u + 1u] = tymp_clip(g_ring[idx + 1u]);
+        }
+        for (uint32_t i = take; i < TYMP_CHUNK; ++i) {
+            block[i * 2u]      = 0.0f;
+            block[i * 2u + 1u] = 0.0f;
+        }
+        if (take > 0u) {
+            atomic_store_explicit(&g_rpos, r + take, memory_order_release);
+        }
+        int err = 0;
+        if (g_pa_write(g_pa, block, sizeof(block), &err) < 0) {
+            struct timespec ts = { 0, 5000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    return NULL;
+}
+
+int32_t tymp_audio_open(uint32_t sample_rate) {
+    if (atomic_load_explicit(&g_running, memory_order_acquire)) {
+        return 1;
+    }
+    const char *no_audio = getenv("TYMPANIC_NO_AUDIO");
+    if (no_audio && no_audio[0] != '\0' && no_audio[0] != '0') {
+        return 0;
+    }
+    if (!g_dl) {
+        g_dl = dlopen("libpulse-simple.so.0", RTLD_LAZY | RTLD_LOCAL);
+        if (!g_dl) g_dl = dlopen("libpulse-simple.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!g_dl) return 0;
+        g_pa_new   = (fn_pa_simple_new)dlsym(g_dl, "pa_simple_new");
+        g_pa_write = (fn_pa_simple_write)dlsym(g_dl, "pa_simple_write");
+        g_pa_free  = (fn_pa_simple_free)dlsym(g_dl, "pa_simple_free");
+        if (!g_pa_new || !g_pa_write || !g_pa_free) return 0;
+    }
+    tymp_pa_sample_spec ss;
+    ss.format   = 5; /* PA_SAMPLE_FLOAT32LE */
+    ss.rate     = sample_rate ? sample_rate : 48000u;
+    ss.channels = 2u;
+
+    /* ~21 ms target PipeWire/PulseAudio playback buffer (1024 stereo f32 frames = 8192 bytes). */
+    tymp_pa_buffer_attr attr;
+    attr.maxlength = (uint32_t)-1;
+    attr.tlength   = 1024u * 8u;
+    attr.prebuf    = (uint32_t)-1;
+    attr.minreq    = 256u * 8u;
+    attr.fragsize  = (uint32_t)-1;
+
+    int err = 0;
+    g_pa = g_pa_new(NULL, "Tympanic Studio", 1 /* PA_STREAM_PLAYBACK */, NULL,
+                    "Live Synth Output", &ss, NULL, &attr, &err);
+    if (!g_pa) return 0;
+
+    memset(g_ring, 0, sizeof(g_ring));
+    atomic_store_explicit(&g_rpos, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_wpos, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_clear_req, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_running, 1u, memory_order_release);
+    if (pthread_create(&g_thread, NULL, tymp_audio_thread, NULL) != 0) {
+        atomic_store_explicit(&g_running, 0u, memory_order_release);
+        g_pa_free(g_pa);
+        g_pa = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+void tymp_audio_close(void) {
+    if (!atomic_exchange_explicit(&g_running, 0u, memory_order_acq_rel)) {
+        return;
+    }
+    pthread_join(g_thread, NULL);
+    if (g_pa && g_pa_free) {
+        g_pa_free(g_pa);
+        g_pa = NULL;
+    }
+}
+
+int32_t tymp_audio_is_open(void) {
+    return atomic_load_explicit(&g_running, memory_order_acquire) ? 1 : 0;
+}
+
+uint32_t tymp_audio_queued_frames(void) {
+    if (!atomic_load_explicit(&g_running, memory_order_acquire)) return 0u;
+    uint32_t r = atomic_load_explicit(&g_rpos, memory_order_acquire);
+    uint32_t w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
+    return w - r;
+}
+
+void tymp_audio_clear(void) {
+    atomic_store_explicit(&g_clear_req, 1u, memory_order_release);
+}
+
+uint32_t tymp_audio_write(const float *interleaved_lr, size_t float_count) {
+    if (!interleaved_lr || float_count < 2u) return 0u;
+    if (!atomic_load_explicit(&g_running, memory_order_acquire)) return 0u;
+    uint32_t frames = (uint32_t)(float_count / 2u);
+    uint32_t r = atomic_load_explicit(&g_rpos, memory_order_acquire);
+    uint32_t w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
+    uint32_t free_frames = TYMP_RING_FRAMES - (w - r);
+    uint32_t put = frames < free_frames ? frames : free_frames;
+    for (uint32_t i = 0u; i < put; ++i) {
+        uint32_t idx = ((w + i) & TYMP_RING_MASK) * 2u;
+        g_ring[idx]      = interleaved_lr[i * 2u];
+        g_ring[idx + 1u] = interleaved_lr[i * 2u + 1u];
+    }
+    if (put > 0u) {
+        atomic_store_explicit(&g_wpos, w + put, memory_order_release);
+    }
+    return put;
+}
