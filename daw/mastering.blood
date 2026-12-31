@@ -120,31 +120,14 @@ priv fn range_bars(doc: StudioSessionDoc, start: u32, bars: Option<u32>) -> u32 
 /// Preroll from the song origin, respecting sustained notes and feedback paths.
 /// Render a partial final block to avoid retriggering the beginning in the tail.
 priv fn raw_mix(doc: StudioSessionDoc, start: u32, bars: u32, tail_seconds: f32) -> audio.Buffer fails { StudioError } {
-    if !(tail_seconds >= 0.0 && tail_seconds <= 12.0) { fail StudioError { detail: "Tail must be 0..12 seconds" } }
-    let s = doc.to_session()?
-    s.set_loop(0, s.song_bars)
-    s.rewind()
-    s.playing = true
-    let per_bar = 240.0 * audio.SR_F64 / s.bpm.to_f64()
-    let offset = std.f64.round(start.to_f64() * per_bar).to_u64()
-    let end = std.f64.round((start + bars).to_f64() * per_bar).to_u64()
-    let length = end + std.f64.round(tail_seconds.to_f64() * audio.SR_F64).to_u64()
-    let samples: Vec<f32> = Vec.with_capacity(2 * (length - offset))
-    let frame = 0u64
-    while frame < length {
-        if frame == end { s.toggle_play() }
-        let boundary = if frame < end { end } else { length }
-        let n = std.num.min(DAW_BLOCK, boundary - frame)
-        render_mix_block(mut s, n)
-        for i in 0..n {
-            if frame + i < offset { continue }
-            if !std.f32.is_finite(s.mix_l[i]) || !std.f32.is_finite(s.mix_r[i]) {
-                fail StudioError { detail: "Non-finite sample in the mix" }
-            }
+    let (s, pass) = begin_mix_pass(doc, start, bars, tail_seconds)?
+    let samples: Vec<f32> = Vec.with_capacity(2 * (pass.length - pass.offset))
+    while next_mix_block(mut s, mut pass)? is .Some(span) {
+        let (skip, n) = span
+        for i in skip..n {
             samples.push(s.mix_l[i])
             samples.push(s.mix_r[i])
         }
-        frame += n
     }
     audio.Buffer { sample_rate: audio.SR, samples }
 }
@@ -171,21 +154,9 @@ priv fn render_wav(doc: StudioSessionDoc, args: RenderArgs) -> (PreviewInfo, Vec
     fails { StudioError, audio.Error }
 {
     check_path(args.out_path)?
-    let bars = range_bars(doc, args.start_bar, args.bars)?
-    let raw = raw_mix(doc, args.start_bar, bars, args.tail_seconds)?
-    let mastered = if args.mode == .Mix { move raw }
-        else if doc.master.enabled { tympanic.synth.process_master(raw, doc.master) }
-        else if args.mode == .Preview { audio.master_buffer_lufs(raw, -14.0, -1.2) }
-        else { move raw }
-    let snap = tympanic.synth.analyze_interleaved(mastered.samples.view_of(), audio.SR)
+    let mastered = stereo_print_buffer(doc, args)?
+    let info = stereo_print_info(args.out_path, mastered)
     let wav = audio.encode_wav_f32(mastered)?
-    let info = PreviewInfo {
-        out_path: args.out_path.clone(), sample_rate: audio.SR, frames: mastered.frames(),
-        lufs_i: snap.lufs_i, true_peak_dbtp: snap.true_peak_dbtp, rms_db: snap.rms_db,
-        crest_db: snap.crest_db, correlation: snap.correlation,
-        band_names: tympanic.synth.METER_BAND_NAMES[0..6].to_vec(),
-        bands_db: snap.bands_db[0..6].to_vec(), spectrum_64: snap.spectrum_64,
-    }
     (info, wav)
 }
 

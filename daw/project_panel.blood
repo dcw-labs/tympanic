@@ -5,17 +5,22 @@ namespace tympanic.daw
 @derive(Copy, Eq)
 pub enum FileAction {
     New, Example, Open, Save, QuickSave, ImportMidi, ExportMidi, Render, Quit, Rename,
-    Confirm, Cancel, CycleMode, CycleTail
+    Confirm, Cancel, CycleMode, CycleTail, ToggleFormat, ToggleStems, ToggleRange
 }
 
 @derive(Copy, Eq)
-pub enum StudioField { Title, Track, Path, MidiPath, WavPath, Search, Request }
+pub enum StudioField { Title, Track, Path, MidiPath, WavPath, FlacPath, StemFolder, Search, Request }
 
 priv struct ProjectForm {
     saved_path: str = ""
     path: str = "out/song.tympanic.json"
     midi: str = "out/song.mid"
     wav: str = "out/song.wav"
+    flac: str = "out/song.flac"
+    folder: str = "out/stems"
+    stems: bool = false
+    format: StemFormat = .Wav
+    loop_only: bool = false
     title: str = ""
     track: str = ""
     render_mode: RenderMode = .Project
@@ -39,6 +44,8 @@ priv fn edit_field(mut s: StudioState, field: StudioField, move value: str) {
         .Track => s.files.track = move value
         .MidiPath => s.files.midi = move value
         .WavPath => s.files.wav = move value
+        .FlacPath => s.files.flac = move value
+        .StemFolder => s.files.folder = move value
     }
 }
 
@@ -73,6 +80,7 @@ priv fn project_opened(mut s: StudioState, path: str, imported: bool = false) ne
     s.model.busy = false
     s.desk = MasterForm { args: AnalyzeArgs { target_lufs: s.session.master.target_lufs, ceiling_dbtp: s.session.master.ceiling_dbtp } }
     s.offline.bounce = .None
+    s.offline.stems = .None
     s.page = .Roll
     let message = if imported { s.session.status_msg.clone() } else { s.session.title.clone() }
     let selected = s.session.selected_track
@@ -103,9 +111,33 @@ priv fn needs_confirm(s: StudioState, action: FileAction) -> bool needs { std.sy
         .New | .Example | .Open | .ImportMidi | .Quit => s.session.modified() || s.session.proposal.is_some()
         .Save => s.files.path != s.files.saved_path && std.sys.Fs.exists(s.files.path)?
         .ExportMidi => std.sys.Fs.exists(s.files.midi)?
-        .Render => std.sys.Fs.exists(s.files.wav)?
+        .Render => !s.files.stems && s.files.format == .Wav && std.sys.Fs.exists(s.files.wav)?
         _ => false
     }
+}
+
+priv fn queue_export(mut s: StudioState) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    let start = if s.files.loop_only { s.session.loop_start_bar } else { 0u32 }
+    let end = if s.files.loop_only { s.session.loop_end_bar } else { s.session.song_bars }
+    let range = Option<u32>.Some(end - start)
+    let tail = s.files.tail_seconds
+    if s.files.stems {
+        check_delivery_path(s.files.folder)?
+        output_parent(s.files.folder)?
+        check_export_destination(s.files.folder)?
+        let args = StemArgs { out_dir: s.files.folder.clone(), format: s.files.format, start_bar: start, bars: range, tail_seconds: tail }
+        queue_offline(mut s, .Stems { args }, false)?
+        return
+    }
+    let flac = s.files.format == .Flac
+    let path = if flac { s.files.flac.clone() } else { s.files.wav.clone() }
+    if flac { check_flac_path(path)? }
+    else if !std.text.ascii_lower_str(path).ends_with(".wav") { fail StudioError { detail: "Choose a file ending in .wav" } }
+    output_parent(path)?
+    if flac { check_export_destination(path)? }
+    let args = RenderArgs { out_path: path, mode: s.files.render_mode, start_bar: start, bars: range, tail_seconds: tail }
+    if flac { queue_offline(mut s, .Flac { args }, false)? }
+    else { queue_offline(mut s, .Render { args }, false)? }
 }
 
 priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds<StudioMsg>)
@@ -163,11 +195,10 @@ priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds
             write_studio_midi(s.session, s.files.midi)?
             s.session.status_msg = "Exported ${s.files.midi}"
         }
-        .Render => {
-            output_parent(s.files.wav)?
-            let args = RenderArgs { out_path: s.files.wav.clone(), mode: s.files.render_mode, tail_seconds: s.files.tail_seconds }
-            queue_offline(mut s, .Render { args }, false)?
-        }
+        .Render => queue_export(mut s)?
+        .ToggleStems => s.files.stems = !s.files.stems
+        .ToggleFormat => s.files.format = if s.files.format == .Wav { .Flac } else { .Wav }
+        .ToggleRange => s.files.loop_only = !s.files.loop_only
         .Rename => {
             check_name(s.files.title)?
             s.session.title = s.files.title.trim().clone()
@@ -252,7 +283,7 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                     }
                 }
             }
-            v.col("export", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: panel }) { mut v =>
+            v.col("export", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: panel }) { mut v =>
                 v.text("title", "MIDI and audio", title)
                 v.text("midi_hdr", "STANDARD MIDI    /    480 PPQN", caption)
                 project_field(mut v, "midi_path", "MIDI file path", s.files.midi, .MidiPath)
@@ -262,19 +293,31 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                     let count = s.session.tracks.len() + (if s.session.drums_on { 1u64 } else { 0u64 })
                     v.text("length", "$count tracks   •   ${s.session.song_bars} bars", note)
                 }
-                v.text("audio_hdr", "STEREO WAV    /    48 kHz    /    32-BIT FLOAT", caption)
-                project_field(mut v, "wav_path", "WAV file path", s.files.wav, .WavPath)
+                let stems = s.files.stems
+                let lossless = s.files.format == .Flac
+                let format = if lossless { "FLAC" } else { "WAV" }
+                v.row("audio_hdr", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    pill_btn(mut v, "type", if stems { "Stems" } else { "Stereo" }, stems, ACCENT_CYAN, .File { action: .ToggleStems })
+                    pill_btn(mut v, "codec", format, false, BORDER_HI, .File { action: .ToggleFormat })
+                    v.text("depth", if lossless { "48 kHz    /    24-bit PCM" } else { "48 kHz    /    32-bit float" }, caption)
+                }
+                if stems { project_field(mut v, "folder", "New folder", s.files.folder, .StemFolder) }
+                else if lossless { project_field(mut v, "flac_path", "New FLAC file", s.files.flac, .FlacPath) }
+                else { project_field(mut v, "wav_path", "WAV file path", s.files.wav, .WavPath) }
                 let mode = match s.files.render_mode { .Project => "Project", .Mix => "Pre-master", .Preview => "Preview" }
                 v.row("wav_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    pill_btn(mut v, "mode", mode, false, BORDER_HI, .File { action: .CycleMode })
+                    if !stems { pill_btn(mut v, "mode", mode, false, BORDER_HI, .File { action: .CycleMode }) }
+                    pill_btn(mut v, "range", if s.files.loop_only { "Loop" } else { "Full song" }, s.files.loop_only, ACCENT_GOLD, .File { action: .ToggleRange })
                     pill_btn(mut v, "tail", "Tail  ${s.files.tail_seconds.to_u32()}s", false, BORDER_HI, .File { action: .CycleTail })
-                    pill_btn(mut v, "render", if s.offline.busy { "Working…" } else { "Render WAV" }, true, ACCENT_PLAY, .File { action: .Render })
+                    let render = if stems { "Print stems" } else { "Render $format" }
+                    pill_btn(mut v, "render", if s.offline.busy { "Working…" } else { render }, true, ACCENT_PLAY, .File { action: .Render })
                 }
-                v.text("print_rules", match s.files.render_mode {
+                v.text("print_rules", if stems { "New folder with pre-master tracks and separate wet returns." }
+                else { match s.files.render_mode {
                     .Project => if s.session.master.enabled { "Print the saved master chain." } else { "Master off. Export the unprocessed mix." }
                     .Mix => "Skip mastering and preserve mix headroom."
                     .Preview => "Use the master chain or normalize to -14 LUFS."
-                }, note)
+                } }, note)
                 if s.offline.bounce is .Some(info) {
                     v.col("result", ui.Box { w: .Fill, gap: 8.0, style: group }) { mut v =>
                         v.text("header", "LAST RENDER", caption)
@@ -282,6 +325,12 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                         let lufs = audio.fmt_fixed(info.lufs_i, 2)
                         let peak = audio.fmt_fixed(info.true_peak_dbtp, 2)
                         v.text("metrics", "$lufs LUFS-I   •   $peak dBTP   •   ${info.frames} frames", good)
+                    }
+                } else if s.offline.stems is .Some(report) {
+                    v.col("result", ui.Box { w: .Fill, gap: 8.0, style: group }) { mut v =>
+                        v.text("header", "LAST STEM EXPORT", caption)
+                        v.text("path", short_text(report.out_dir, 48), note)
+                        v.text("metrics", "${report.files.len()} stems   •   ${report.bars} bars   •   ${report.frames} frames", good)
                     }
                 }
             }
@@ -368,5 +417,51 @@ test "Studio navigation and track controls route at compact and desktop sizes" {
             studio_input(mut scene, mut p, .Activate { id: sidebar.child("tracks").child("controls").child("next") })
             assert p.state.session.selected_track == 0
         }
+    }
+}
+
+test "Studio loop exports use captured paths and never overwrite existing FLAC or stem names" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        p.state.session.set_bpm(120.0)
+        p.state.session.set_loop(1, 2)
+        open_page(mut p.state, .Project)
+        let scene = ui.Scene.open<StudioMsg>(1024, 1024.0, 720.0)
+        let shell = ui.FakeShell {}
+        let root = ui.Id.root().child("root").child("project").child("body").child("export")
+        let cmds = ui.Cmds.new<StudioMsg>()
+        for (group, key) in [("audio_hdr", "codec"), ("wav_actions", "range"), ("wav_actions", "tail"), ("wav_actions", "render")] {
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(ctrl) = scene.rect_of(root.child(group).child(key)) else { assert false; return }
+            assert ctrl.x + ctrl.w < 1024.0 && ctrl.y + ctrl.h < 720.0
+            studio_input(mut scene, mut p, .Down { x: ctrl.x + 7.0, y: ctrl.y + 7.0 })
+            studio_input(mut scene, mut p, .Up { x: ctrl.x + 7.0, y: ctrl.y + 7.0 })
+        }
+        assert p.state.files.format == .Flac && p.state.files.loop_only && p.state.files.tail_seconds == 1.0
+        assert p.state.offline.busy
+        let .Some(job) = std.mem.replace(mut p.state.offline.pending, .None) else { assert false; return }
+        update_studio(mut p.state, .Input { field: .FlacPath, value: "out/next.flac" }, mut cmds)
+        p.state.session.set_loop(0, 4)
+        offline_done(mut p.state, run_offline(move job))
+        assert p.state.offline.bounce is .Some(info) && info.frames == 144000 && info.out_path == "out/song.flac"
+        assert p.state.offline.bounce is .Some(info) && info.true_peak_dbtp < -3.0
+        assert std.sys.Fs.exists("out/song.flac")? && !std.sys.Fs.exists("out/next.flac")?
+        update_studio(mut p.state, .Input { field: .FlacPath, value: "out/song.flac" }, mut cmds)
+        update_studio(mut p.state, .File { action: .Render }, mut cmds)
+        assert !p.state.offline.busy && !p.state.files.error.is_empty()
+        p.state.session.set_loop(2, 3)
+        update_studio(mut p.state, .File { action: .ToggleStems }, mut cmds)
+        update_studio(mut p.state, .File { action: .ToggleFormat }, mut cmds)
+        update_studio(mut p.state, .File { action: .Render }, mut cmds)
+        let .Some(stems) = std.mem.replace(mut p.state.offline.pending, .None) else { assert false; return }
+        offline_done(mut p.state, run_offline(move stems))
+        assert p.state.offline.bounce.is_none()
+        assert p.state.offline.stems is .Some(report) && report.format == .Wav && report.files.len() == 8 &&
+            report.frames == 144000 && report.start_bar == 2 && report.bars == 1
+        update_studio(mut p.state, .File { action: .Render }, mut cmds)
+        assert !p.state.offline.busy && !p.state.files.error.is_empty()
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let .Some(done) = scene.rect_of(root.child("result")) else { assert false; return }
+        assert done.y + done.h < 680.0
     }
 }

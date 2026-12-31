@@ -552,6 +552,8 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             reply
         }
         "render_preview_wav" => std.json.encode(render_doc(StudioSessionDoc.from_session(s), std.json.decode<RenderArgs>(json)?)?)
+        "export_flac" => std.json.encode(render_flac_doc(StudioSessionDoc.from_session(s), std.json.decode<RenderArgs>(json)?)?)
+        "export_stems" => std.json.encode(export_stems(StudioSessionDoc.from_session(s), std.json.decode<StemArgs>(json)?)?)
         "export_midi" | "save_session_json" => {
             let args: OutputArgs = std.json.decode(json)?
             check_path(args.out_path)?
@@ -701,6 +703,8 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<MasterArgs>("set_master", "Replace the mastering chain. Use the complete config from analyze_master or get_master. Consider propose_edits for review.")?
         studio_tool<MasterMonitor>("monitor_master", "Set temporary dry, gain-matched, mono or suggestion listening. Omitted switches default off. Exports ignore them.")?
         studio_tool<RenderArgs>("render_preview_wav", "Write a stereo 48 kHz float WAV with measured LUFS-I and dBTP. Preview uses the project master, or -14 LUFS and -1.2 dBTP normalization when disabled.")?
+        studio_tool<RenderArgs>("export_flac", "Write a new stereo 48 kHz 24-bit FLAC with loudness and true peak. Choose a new .flac filename in an existing folder. An overload fails safely.")?
+        studio_tool<StemArgs>("export_stems", "Print aligned pre-master tracks with effects, separate wet returns and any starter beat as WAV or FLAC. Choose a new folder in an existing directory.")?
         studio_tool<LoadArgs>("import_midi", "Open a Type 0 or 1 MIDI file as an unsaved project with native instruments and automation. Constant tempo, 4/4. Check status for skipped events.")?
         studio_tool<OutputArgs>("export_midi", "Write all tracks, enabled starter drums, GM programs and performance controls as Standard MIDI.")?
         studio_tool<OutputArgs>("save_session_json", "Save the editable session, including custom patches, as tympanic.studio.v1 JSON.")?
@@ -817,6 +821,8 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("set_master", ["config"], [])
             ("monitor_master", [], ["dry", "gain_match", "mono", "suggestion"])
             ("render_preview_wav", ["out_path"], ["bars", "start_bar", "tail_seconds", "mode"])
+            ("export_flac", ["out_path"], ["bars", "start_bar", "tail_seconds", "mode"])
+            ("export_stems", ["out_dir"], ["bars", "start_bar", "tail_seconds", "format"])
             ("export_midi", ["out_path"], [])
             ("import_midi", ["in_path"], [])
             ("save_session_json", ["out_path"], [])

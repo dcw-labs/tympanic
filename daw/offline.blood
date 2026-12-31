@@ -1,4 +1,4 @@
-/// Native-window analysis and WAV bounces run on a worker. A bounded, single
+/// Native-window analysis and audio exports run on a worker. A bounded, single
 /// pending request owns a project snapshot. The GUI never lends the worker
 /// live DSP buffers. Stale measurements can be returned but cannot be applied.
 namespace tympanic.daw
@@ -6,6 +6,8 @@ namespace tympanic.daw
 priv enum OfflineAction {
     Analyze { args: AnalyzeArgs }
     Render { args: RenderArgs }
+    Flac { args: RenderArgs }
+    Stems { args: StemArgs }
 }
 
 priv struct OfflineJob {
@@ -16,7 +18,8 @@ priv struct OfflineJob {
 
 priv enum OfflineResult {
     Analysis { value: MasterAnalysis }
-    Bounce { value: PreviewInfo, wav: Vec<u8> }
+    Bounce { value: PreviewInfo, format: StemFormat }
+    Stems { value: StemReport }
     Failed { message: str }
 }
 
@@ -27,6 +30,7 @@ priv struct OfflineQueue {
     from_preview: bool = false
     reply: Option<LinkReply> = .None
     bounce: Option<PreviewInfo> = .None
+    stems: Option<StemReport> = .None
 }
 
 priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote: bool) fails { StudioError } {
@@ -35,7 +39,12 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
         fail StudioError { detail: "Studio is already analyzing or rendering" }
     }
     if state.session.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
-    state.session.status_msg = if action is .Analyze { .. } { "Analyzing mix…" } else { "Rendering WAV…" }
+    state.session.status_msg = match action {
+        .Analyze { .. } => "Analyzing mix…"
+        .Render { .. } => "Rendering WAV…"
+        .Flac { .. } => "Encoding FLAC…"
+        .Stems { .. } => "Printing pre-master stems…"
+    }
     state.offline.busy = true
     state.offline.remote = remote
     state.offline.from_preview = state.session.auditioning()
@@ -44,7 +53,9 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
     })
 }
 
-priv fn run_offline(move job: OfflineJob) -> OfflineResult {
+// Filesystem capability follows the job. Long writes and encoders stay off
+// the UI and audio pump. Only compact measurements cross back to Studio.
+priv fn run_offline(move job: OfflineJob) -> OfflineResult needs { std.sys.Fs } {
     match job.action {
         .Analyze { args } => {
             let value = analyze_doc(job.doc, job.revision, args) catch {
@@ -53,16 +64,29 @@ priv fn run_offline(move job: OfflineJob) -> OfflineResult {
             .Analysis { value }
         }
         .Render { args } => {
-            let (value, wav) = render_wav(job.doc, args) catch {
+            let value = render_doc(job.doc, args) catch {
                 StudioError { detail } => return .Failed { message: detail }
                 audio.Error { detail } => return .Failed { message: detail }
+                err => return .Failed { message: "Cannot write WAV: $err" }
             }
-            .Bounce { value, wav }
+            .Bounce { value, format: .Wav }
+        }
+        .Flac { args } => {
+            let value = render_flac_doc(job.doc, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Bounce { value, format: .Flac }
+        }
+        .Stems { args } => {
+            let value = export_stems(job.doc, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Stems { value }
         }
     }
 }
 
-priv fn offline_done(mut state: StudioState, move result: OfflineResult) needs { std.sys.Fs } {
+priv fn offline_done(mut state: StudioState, move result: OfflineResult) {
     state.offline.busy = false
     let remote = state.offline.remote
     let reply = match move result {
@@ -70,20 +94,19 @@ priv fn offline_done(mut state: StudioState, move result: OfflineResult) needs {
             state.session.status_msg = message.clone()
             LinkReply { ok: false, text: message }
         }
-        .Bounce { value, wav } => {
-            // The worker can only return owned data. Publish atomically through
-            // the host filesystem capability once rendering and encoding finish.
-            std.sys.Fs.write_atomic(value.out_path, wav.view_of()) catch {
-                err => {
-                    let text = "Cannot write WAV: $err"
-                    state.session.status_msg = text.clone()
-                    if remote { state.offline.reply = .Some(LinkReply { ok: false, text }) }
-                    return
-                }
-            }
+        .Bounce { value, format } => {
             let text = if remote { std.json.encode(value) } else { "" }
-            state.session.status_msg = "WAV  •  ${audio.fmt_fixed(value.lufs_i, 1)} LUFS   ${audio.fmt_fixed(value.true_peak_dbtp, 2)} dBTP"
+            let name = if format == .Wav { "WAV" } else { "FLAC" }
+            state.session.status_msg = "$name  •  ${audio.fmt_fixed(value.lufs_i, 1)} LUFS   ${audio.fmt_fixed(value.true_peak_dbtp, 2)} dBTP"
             state.offline.bounce = .Some(move value)
+            state.offline.stems = .None
+            LinkReply { ok: true, text }
+        }
+        .Stems { value } => {
+            let text = if remote { std.json.encode(value) } else { "" }
+            state.session.status_msg = "Exported ${value.files.len()} stems to ${value.out_dir}"
+            state.offline.bounce = .None
+            state.offline.stems = .Some(move value)
             LinkReply { ok: true, text }
         }
         .Analysis { value } => {

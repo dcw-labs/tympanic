@@ -174,6 +174,19 @@ def exercise(binary, work):
             mix = observer.call("render_preview_wav", out_path=str(wav), mode="project", bars=2)
             assert wav.stat().st_size > 44 and mix["lufs_i"] == analysis["report"]["after"]["lufs_i"]
             assert mix["true_peak_dbtp"] <= -1.2
+            flac = work / "mix.flac"
+            encoded = producer.call("export_flac", out_path=str(flac), mode="project", bars=2)
+            original = flac.read_bytes()
+            assert original[:4] == b"fLaC" and encoded["frames"] == mix["frames"]
+            assert abs(encoded["lufs_i"] - mix["lufs_i"]) < 0.001
+            observer.call("export_flac", out_path=str(flac), bars=1, expect_error=True)
+            assert flac.read_bytes() == original
+            folder = work / "Stem delivery"
+            stems = observer.call("export_stems", out_dir=str(folder), start_bar=1, bars=1, format="wav")
+            assert {item["role"] for item in stems["files"]} >= {"track", "room", "echo"}
+            assert all(Path(item["path"]).is_file() for item in stems["files"])
+            producer.call("export_stems", out_dir=str(folder), bars=1, expect_error=True)
+            assert len(list(folder.iterdir())) == len(stems["files"])
             producer.call("render_preview_wav", out_path=str(work / "missing" / "file.wav"),
                           bars=1, expect_error=True)
             assert observer.call("get_master")["config"]["enabled"]
@@ -204,7 +217,7 @@ def exercise(binary, work):
             assert not endpoint.exists()
             producer.call("session_info", expect_error=True)
             print(f"Verified {len(tools)} tools, two clients, partial frames, A/B, undo, "
-                  f"worker, master ({mix['lufs_i']:.2f} LUFS, {mix['true_peak_dbtp']:.2f} dBTP), "
+                  f"worker, FLAC, {len(stems['files'])} stems, master ({mix['lufs_i']:.2f} LUFS, {mix['true_peak_dbtp']:.2f} dBTP), "
                   "save, MIDI import/export, cleanup and disconnect.")
     with process(binary, "studio", "--open", midi, "--mcp", endpoint) as gui:
         wid = until(lambda: endpoint.exists() and studio_id())
