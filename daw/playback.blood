@@ -92,6 +92,11 @@ priv fn set_performance(mut d: DawInstrument, p: Performance) {
         d.va[0].synth.set_mod_wheel(p.wheel)
         d.va[0].synth.aftertouch = p.pressure
         if d.va[0].synth.sustain_pedal != p.sustain { d.va[0].synth.set_sustain(p.sustain) }
+    } else if !d.modal.is_empty() {
+        d.modal[0].synth.set_pitch_bend(p.bend)
+        d.modal[0].synth.set_mod_wheel(p.wheel)
+        d.modal[0].synth.set_pressure(p.pressure)
+        d.modal[0].synth.set_sustain(p.sustain)
     }
 }
 
@@ -388,4 +393,25 @@ test "DawSession schedules an off-grid one-tick note entirely inside a block" {
     assert peak > 1.0e-6
     for _ in 0..300u64 { let _ = playback_budget(mut s) }
     assert s.tracks[4].inst.active_voices() == 0
+}
+
+test "Modal orchestral tracks follow four performance lanes without writing into the patch" {
+    let s = DawSession.new_project()
+    s.tracks[0].swap_daw_preset(.Modal { kind: .SoloViolin }, s.bpm)
+    let saved = s.tracks[0].inst.to_compact_preset_json()
+    let _ = s.add_note(0, 0, 120, 72, 98)
+    for control in [Control.Pressure, .ModWheel, .PitchBend, .Sustain] {
+        s.tracks[0].replace_lane(AutomationLane {
+            target: LaneId { control }
+            points: [ControlPoint { tick: 0, value: 1.0, curve: .Hold }, ControlPoint { tick: 480, value: 0.0 }]
+        })?
+    }
+    s.playing = true
+    let energy = 0.0f32
+    for _ in 0..60 { energy += playback_budget(mut s) }
+    assert energy > 0.01 && s.tracks[0].inst.modal[0].synth.sustain_pedal
+    assert s.tracks[0].inst.active_voices() == 1
+    for _ in 0..50 { let _ = playback_budget(mut s) }
+    assert !s.tracks[0].inst.modal[0].synth.sustain_pedal
+    assert s.tracks[0].inst.to_compact_preset_json() == saved
 }

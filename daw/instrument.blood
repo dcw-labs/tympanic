@@ -41,7 +41,7 @@ pub fn Dx7CartKind.label(c: Dx7CartKind) -> str {
     }
 }
 
-/// Unified preset selector covering all 34 curated factory patches + all 64 forged JRPG DX7 voices.
+/// Unified preset selector covering all 40 curated factory patches and 64 forged DX7 voices.
 @derive(Copy, Eq, Show, std.Json)
 pub enum DawPresetId {
     Wt { kind: tympanic.synth.WtFactoryPatch }
@@ -671,11 +671,20 @@ pub fn va_factory_list() -> [tympanic.synth.VaFactoryPatch; 6] {
     [.MoogSubBass, .JunoWarmPad, .Cs80BrassSwell, .ProphetPolyStab, .VelvetSoloLead, .DreamyTapeKeys]
 }
 
-pub fn modal_factory_list() -> [tympanic.synth.ModalFactoryPatch; 10] {
+priv fn initial_model_bank() -> [tympanic.synth.ModalFactoryPatch; 10] {
     [
         .FeltPiano, .TineKeys, .SilkStrings, .ConcertHarp, .NylonGuitar,
         .RoseMarimba, .GlassVibes, .Tonewheel, .UprightBass, .HammerDulcimer,
     ]
+}
+
+pub fn modal_factory_list() -> [tympanic.synth.ModalFactoryPatch; 16] {
+    let bank = [tympanic.synth.ModalFactoryPatch.FeltPiano; 16]
+    let original = initial_model_bank()
+    let winds_and_strings = tympanic.synth.orchestral_factory_list()
+    for i in 0..original.len() { bank[i] = original[i] }
+    for i in 0..winds_and_strings.len() { bank[i + original.len()] = winds_and_strings[i] }
+    bank
 }
 
 pub fn drum_factory_list() -> [tympanic.synth.DrumFactoryPatch; 4] {
@@ -708,8 +717,8 @@ pub fn step_preset_in_bank(cur: DawPresetId, delta: i64) -> DawPresetId {
         }
         .Modal { kind } => {
             let list = modal_factory_list()
-            let pos = for i in 0..10u64 { if list[i] == kind { break i } } else { 0u64 }
-            .Modal { kind: list[wrap_index(pos.to_i64() + delta % 10, 10)] }
+            let pos = for i in 0..list.len() { if list[i] == kind { break i } } else { 0u64 }
+            .Modal { kind: list[wrap_index(pos.to_i64() + delta % list.len().to_i64(), list.len())] }
         }
         .Drums { kind } => {
             let list = drum_factory_list()

@@ -76,7 +76,7 @@ class Client:
         assert reply["id"] == self.serial and "result" in reply, reply
         return reply["result"]
 
-    def call(self, name, expect_error=False, **args):
+    def call(self, name, /, expect_error=False, **args):
         result = self.send("tools/call", {"name": name, "arguments": args})
         if expect_error:
             assert result.get("isError"), result

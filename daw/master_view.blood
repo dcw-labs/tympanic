@@ -12,6 +12,7 @@ priv struct MasterForm {
 @derive(Copy, Eq)
 pub enum MasterKnob {
     Trim, Ceiling, Low, Body, Presence, Air, Glue, Excite, Width, MonoBass
+    ControlLow, ControlMid, ControlHigh
 }
 
 @derive(Copy, Eq)
@@ -90,7 +91,7 @@ priv fn master_action(mut s: StudioState, action: MasterAction) fails { StudioEr
             if !selected_master(s) { fail StudioError { detail: "Analyze the current mix before applying a master" } }
             if s.session.analysis is .Some(a) {
                 if !a.report.usable { fail StudioError { detail: "Check the analysis warnings and adjust the target" } }
-                s.session.master = a.report.config
+                s.session.master = a.report.config.clone()
                 s.session.monitor = MasterMonitor {}
                 s.session.status_msg = "${a.style.label()} master applied  •  Undo to revert"
             }
@@ -110,6 +111,9 @@ priv fn master_value(c: tympanic.synth.MasterConfig, knob: MasterKnob) -> f32 {
         .Excite => c.excite
         .Width => c.width / 1.5
         .MonoBass => c.mono_bass_hz / 200.0
+        .ControlLow => c.control_low
+        .ControlMid => c.control_mid
+        .ControlHigh => c.control_high
     }
 }
 
@@ -130,6 +134,9 @@ priv fn set_master_value(mut s: StudioState, knob: MasterKnob, value: f32) {
         .Excite => s.session.master.excite = value
         .Width => s.session.master.width = std.f32.round(value * 150.0) / 100.0
         .MonoBass => s.session.master.mono_bass_hz = std.f32.round(value * 200.0)
+        .ControlLow => s.session.master.control_low = value
+        .ControlMid => s.session.master.control_mid = value
+        .ControlHigh => s.session.master.control_high = value
     }
 }
 
@@ -146,6 +153,9 @@ priv fn master_dial(mut v: ui.View<StudioMsg>, s: StudioState, knob: MasterKnob,
         .Excite => ("excite", "Exciter", "${audio.fmt_fixed(c.excite * 100.0, 0)}%")
         .Width => ("width", "Width", "${audio.fmt_fixed(c.width * 100.0, 0)}%")
         .MonoBass => ("mono_bass", "Mono bass", if c.mono_bass_hz == 0.0 { "Off" } else { "${audio.fmt_fixed(c.mono_bass_hz, 0)} Hz" })
+        .ControlLow => ("lo", "Below 250 Hz", "${audio.fmt_fixed(c.control_low * 100.0, 0)}%")
+        .ControlMid => ("mid", "250 Hz – 4 kHz", "${audio.fmt_fixed(c.control_mid * 100.0, 0)}%")
+        .ControlHigh => ("hi", "Above 4 kHz", "${audio.fmt_fixed(c.control_high * 100.0, 0)}%")
     }
     param_dial(mut v, s, key, .Master { knob }, label, text, color, width)
 }
@@ -229,7 +239,18 @@ priv fn rack_row(mut v: ui.View<StudioMsg>, s: StudioState, key: str, label: str
         v.text("label", label, title)
         v.row("knobs", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
             for k in knobs { master_dial(mut v, s, k, color, dial_w) }
-            if knobs.len() == 2 {
+            if knobs.len() == 3 {
+                let data = studio_text(mut v, 10.5, INK_TEXT, true)
+                let label_st = studio_text(mut v, 10.5, INK_MUTED)
+                v.col("reduction", ui.Box { w: .Fill, gap: 5.0, align: .Center }) { mut v =>
+                    v.text("label", "GAIN CUT", label_st)
+                    for i in 0..3u64 {
+                        let db = s.session.master_chain.band_reduction_db(i)
+                        let band = ["L", "M", "H"][i]
+                        v.text("gr$i", "$band   ${audio.fmt_fixed(db, 2)} dB", data)
+                    }
+                }
+            } else if knobs.len() == 2 {
                 let text = studio_text(mut v, 11.0, INK_MUTED)
                 let value = studio_text(mut v, 15.0, INK_TEXT, true)
                 let c = s.session.monitor_config()
@@ -256,6 +277,8 @@ priv fn draw_chain(mut v: ui.View<StudioMsg>, s: StudioState, width: f32) {
         }
         rack_row(mut v, s, "tone", "TONE    /    LOW SHELF     •     BODY     •     PRESENCE     •     AIR", ACCENT_CYAN,
             [MasterKnob.Low, .Body, .Presence, .Air], inner)
+        rack_row(mut v, s, "dynamic", "DYNAMIC EQ    /    UP TO 3 dB CUT", ACCENT_PLAY,
+            [MasterKnob.ControlLow, .ControlMid, .ControlHigh], inner)
         rack_row(mut v, s, "color", "DYNAMICS    /    COLOR    /    STEREO IMAGE", ACCENT_VIOLET,
             [MasterKnob.Glue, .Excite, .Width, .MonoBass], inner)
         rack_row(mut v, s, "output", "GAIN    /    PEAK LIMITER", ACCENT_GOLD, [MasterKnob.Trim, .Ceiling], inner)

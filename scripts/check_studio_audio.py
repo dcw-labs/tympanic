@@ -31,11 +31,35 @@ def scenario(client, case):
     banks = {patch["name"]: patch["preset"] for patch in library}
     if case == "starter":
         return
-    client.call("edit_track", action="print_groove")
+    if case == "orchestra":
+        instruments = ["Arco Cello", "Solo Clarinet", "French Horn", "Solo Violin",
+                       "Concert Flute", "Solo Trumpet"]
+        client.call("set_session", bpm=108, drums_on=False)
+        client.call("edit_track", action="duplicate", track_idx=3)
+        client.call("edit_clip", action="transpose", track_idx=3, semitones=-12)
+        client.call("edit_clip", action="transpose", track_idx=2, semitones=-12)
+        client.call("add_notes", track_idx=5, notes=[
+            {"start_tick": bar * 1920 + 60, "dur_tick": 360, "pitch": pitch, "velocity": 80}
+            for bar, pitch in enumerate((66, 63, 62, 61))])
+        for i, pan in enumerate((-0.2, 0.25, -0.12, -0.32, 0.3, 0.17)):
+            client.call("set_track_mix", track_idx=i, pan=pan)
+            client.call("set_automation", track_idx=i, target={"control": "mod_wheel"},
+                        points=[{"tick": 0, "value": 0.01, "curve": "smooth"},
+                                {"tick": 5640, "value": 0.51}, {"tick": 7600, "value": 0.12}])
+    else:
+        client.call("edit_track", action="print_groove")
     if case == "chamber":
         instruments = ["Upright Bass", "Concert Harp", "Silk Strings", "Felt Piano", "Glass Vibes", "Dust Room"]
         client.call("set_session", bpm=112)
-    else:
+    elif case == "devices":
+        instruments = ["Moog Sub Bass", "Crystal EP", "Juno Warm Pad", "Nylon Guitar",
+                       "Cyber Bell Pluck", "Prism Kit"]
+        client.call("set_session", bpm=132)
+        for track, chain in [(0, ["AutoWah"]), (1, ["Phaser", "Plate"]),
+                             (3, ["Amp", "DeEsser"]), (5, ["BitCrusher"])]:
+            for slot, kind in enumerate(chain):
+                client.call("set_insert", track_idx=track, slot=slot, kind=kind)
+    elif case == "synth":
         instruments = ["Moog Sub Bass", "Crystal EP", "Juno Warm Pad", "Prog Lead FM", "Cyber Bell Pluck", "Neon Drive"]
         client.call("set_session", bpm=160)
         for slot, kind in enumerate(["Tape", "Compressor", "Stereo", "BeatDelay"]):
@@ -46,6 +70,7 @@ def scenario(client, case):
         client.call("set_automation", track_idx=1, target={"control": "pan"},
                     points=[{"tick": 0, "value": 0.15, "curve": "smooth"}, {"tick": 7500, "value": 0.85}])
     for i, patch in enumerate(instruments):
+        client.call("edit_track", action="rename", track_idx=i, name=patch)
         client.call("set_track_mix", track_idx=i, daw_preset=banks[patch],
                     send_room=0.18 if i in (1, 2, 3) else 0.0, send_echo=0.12 if i == 1 else 0.0)
 
@@ -57,6 +82,8 @@ def verify(binary, out):
         ("starter", "Balanced", -14, -1.2),
         ("chamber", "Open", -16, -1.5),
         ("synth", "Punch", -14, -1.2),
+        ("orchestra", "Warm", -16, -1.5),
+        ("devices", "Balanced", -14, -1.2),
     ]:
         with process(binary, "mcp") as proc:
             client = Client(proc)
