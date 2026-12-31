@@ -1,0 +1,78 @@
+namespace tympanic.daw
+
+// Scene.input_with defaults to a left press. Use the same pointer metadata
+// as the native shell for context actions on a presented control.
+priv fn studio_right(mut scene: ui.Scene<StudioMsg>, mut state: StudioState, x: f32, y: f32)
+    needs { LiveAudio, std.sys.Fs }
+{
+    let meta = ui.engine.InputMeta { button: .Right }
+    let (driver, pending) = ui.engine.InputDriver.begin_input_with_meta(mut scene, .Down { x, y }, 1, meta)
+    loop {
+        match move pending {
+            .Done => break
+            .Draw => {
+                draw_studio(state, mut scene.draft)
+                pending = driver.after_draw(mut scene)
+            }
+            .On { msg } => {
+                let cmds = ui.Cmds.new<StudioMsg>()
+                update_studio(mut state, move msg, mut cmds)
+                pending = driver.after_on(mut scene)
+            }
+        }
+    }
+    scene.invalidate()
+}
+
+test "Mixer surface routes faders, sends, insert movements and automation at both window sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            mixer_fixture(mut p.state)
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root").child("mixer")
+            let strips = root.child("console").child("strips")
+            let i = p.state.session.selected_track
+            let strip = strips.index(i)
+            let .Some(f) = scene.rect_of(strip.child("fader")) else { assert false; return }
+            let x = f.x + 0.37f32 * f.w
+            let y = f.y + 0.5f32 * f.h
+            studio_input(mut scene, mut p, .Down { x, y: y - 20.0 })
+            studio_input(mut scene, mut p, .Move { x, y })
+            studio_input(mut scene, mut p, .Up { x, y })
+            assert (p.state.session.tracks[i].volume - 0.625f32).abs() < 0.001
+            assert p.state.session.revision() == 1
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(r) = scene.rect_of(strip.child("mix1").child("slider")) else { assert false; return }
+            let sx = r.x + r.w * 0.71f32
+            let sy = r.y + r.h * 0.5f32
+            studio_input(mut scene, mut p, .Down { x: sx, y: sy })
+            studio_input(mut scene, mut p, .Up { x: sx, y: sy })
+            assert (p.state.session.tracks[i].send_room - 0.71f32).abs() < 0.01
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let rack = root.child("inserts")
+            let chain = rack.child("chain")
+            let controls = rack.child("parameters")
+            studio_input(mut scene, mut p, .Activate { id: controls.child("key") })
+            assert p.state.session.tracks[i].sidechain == .Some(1)
+            studio_input(mut scene, mut p, .Activate { id: chain.index(0).child("bypass") })
+            assert p.state.session.tracks[i].inserts[0].bypass
+            studio_input(mut scene, mut p, .Activate { id: chain.child("move").child("down") })
+            assert p.state.session.tracks[i].inserts[1].kind == .Compressor && p.state.insert_slot == 1
+            assert p.state.session.tracks[i].inserts[1].bypass
+            let target = LaneId { control: .Insert, slot: 4 }
+            assert p.state.session.tracks[i].lane_index(target).is_some()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(knob) = scene.rect_of(controls.child("dials").child("p0")) else { assert false; return }
+            assert knob.y + knob.h < size.h && knob.x + knob.w < size.w
+            studio_right(mut scene, mut p.state, knob.x + 12.0, knob.y + 20.0)
+            assert p.state.page == .Roll && p.state.lane.target == .Some(target)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+            assert p.state.session.tracks[i].inserts[0].kind == .Compressor
+            assert p.state.session.tracks[i].lane_index(LaneId { control: .Insert }).is_some()
+        }
+    }
+}

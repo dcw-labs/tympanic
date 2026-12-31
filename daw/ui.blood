@@ -59,6 +59,9 @@ priv struct NoteGrip {
 pub enum StudioMsg {
     Page { page: StudioPage }
     Browse { action: BrowseAction }
+    Mixer { action: MixerAction }
+    Param { id: StudioParam, axis: SliderAxis, ev: ui.DragEvent }
+    OpenLane { index: u64, target: LaneId }
     Track { action: TrackAction }
     File { action: FileAction }
     Input { field: StudioField, value: str }
@@ -113,6 +116,7 @@ pub struct StudioState {
     pub page: StudioPage = .Roll
     priv files: ProjectForm = ProjectForm {}
     priv browser: InstrumentBrowser = instrument_browser()
+    priv insert_slot: u64 = 0
     pub audio_live: bool = false
     pub mcp_live: bool = false
     priv offline: OfflineQueue = OfflineQueue {}
@@ -712,7 +716,7 @@ priv fn pct_str(v: f32) -> str {
 // INTERACTIVE WIDGET HELPERS
 // =============================================================================
 
-priv fn draw_knob(mut v: ui.View<StudioMsg>, key: str, label: str, param: KnobParam, val: f32, val_txt: str, accent: ui.Color) {
+priv fn dial_face(mut v: ui.View<StudioMsg>, key: str, label: str, val: f32, val_txt: str, accent: ui.Color, width: f32) {
     let f_lbl = ui.Font { size_pt: 9.5f32, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
     let f_val = ui.Font { size_pt: 9.5f32, face: ui.FACE_TABULAR_MONO, explicit_face: true, align: .Center }
     let st_lbl = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_MUTED, 1.0f32)), font: f_lbl })
@@ -723,7 +727,7 @@ priv fn draw_knob(mut v: ui.View<StudioMsg>, key: str, label: str, param: KnobPa
         border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0f32))
         border_w: 1.0f32, radius: 6.0f32, pad: ui.Insets.xy(4.0f32, 5.0f32),
     })
-    v.col(key, ui.Box { w: ui.Sizing.fixed(56.0f32), h: ui.Sizing.fixed(82.0f32), align: .Center, justify: .SpaceBetween, style: st_box }) { mut v =>
+    v.col(key, ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(82.0f32), align: .Center, justify: .SpaceBetween, style: st_box }) { mut v =>
         v.text("lbl", label, st_lbl)
         v.canvas_static("dial", ui.Size.new(40.0f32, 40.0f32)) { mut c =>
             let ctr = ui.canvas.Pt.new(20.0f32, 20.0f32)
@@ -738,6 +742,10 @@ priv fn draw_knob(mut v: ui.View<StudioMsg>, key: str, label: str, param: KnobPa
         }
         v.text("val", val_txt, st_val)
     }
+}
+
+priv fn draw_knob(mut v: ui.View<StudioMsg>, key: str, label: str, param: KnobParam, val: f32, val_txt: str, accent: ui.Color) {
+    dial_face(mut v, key, label, val, val_txt, accent, 56.0)
     v.on_input { move ev =>
         if ev.kind is .Down { button: .Right, .. } {
             ui.Reply<StudioMsg>.Send(.Lane { action: .Choose { target: .Some(knob_target(param)) } })
@@ -869,6 +877,15 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     }
     v.key(.Space, plain, .TogglePlay)
     v.key(.Home, plain, .Rewind)
+    if s.page != .Roll {
+        v.key(.Escape, plain, .Page { page: .Roll })
+        for mods in primary {
+            v.key(.Char { ch: 'z' }, mods, .Undo)
+            v.key(.Char { ch: 'y' }, mods, .Redo)
+            v.key(.Char { ch: 'z' }, ui.Mods { cmd: mods.cmd, ctrl: mods.ctrl, shift: true }, .Redo)
+        }
+        return
+    }
     v.key(.Char { ch: 'a' }, plain, .Lane { action: .Toggle })
     v.key(.Char { ch: 'b' }, plain, .Lane { action: .Pencil })
     if s.lane.target.is_some() {
@@ -999,6 +1016,10 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         }
         if s.page == .Library {
             draw_library(mut v, s, vw)
+            return
+        }
+        if s.page == .Mixer {
+            draw_mixer(mut v, s, vw, vh)
             return
         }
         // 2. TRACKS AND PIANO ROLL
@@ -1222,6 +1243,9 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
     match msg {
         .Browse { action: .Load } | .Browse { action: .Add } => ("load instrument", .None)
         .Track { .. } => ("track", .None)
+        .Mixer { action: .SelectSlot { .. } } => ("", .None)
+        .Mixer { .. } => ("mixer", .None)
+        .Param { ev, .. } => ("parameter", .Some(ev.kind))
         .File { action: .Rename } => ("project name", .None)
         .Lane { action } => lane_identity(action)
         .RollDrag { ev } => ("note", .Some(ev.kind))
@@ -1393,6 +1417,14 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         }
         .SelectTrack { idx } => select_track(mut s, idx)
         .Page { page } => open_page(mut s, page)
+        .Mixer { action } => mixer_action(mut s, action)
+        .Param { id, axis, ev } => param_drag(mut s, id, axis, ev)
+        .OpenLane { index, target } => {
+            if index >= s.session.tracks.len() || !target.valid() { return }
+            select_track(mut s, index)
+            open_page(mut s, .Roll)
+            choose_lane(mut s, .Some(target))
+        }
         .Browse { action } => {
             browse(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
         }
@@ -1593,6 +1625,7 @@ impl ui.App<StudioMsg> for StudioState {
 pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool needs { ui.WindowHost } {
     let state = StudioState.new(true)
     if page == "project" { open_page(mut state, .Project) }
+    if page == "mixer" { mixer_fixture(mut state) }
     if page == "library" || page == "kits" {
         open_page(mut state, .Library)
         if page == "kits" {
