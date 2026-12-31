@@ -30,6 +30,10 @@ class Handler(BaseHTTPRequestHandler):
                     "message": {"role": "assistant", "content": json.dumps({
                         "title": "Make space", "reply": "Try a slightly wider voice.",
                         "mix": [{"track_idx": 3, "pan": 0.42}],
+                        "inserts": [{"track_idx": 3, "slot": 2, "kind": "Doubler"}],
+                        "tempos": [{"tick": 480, "bpm": 127.5}],
+                        "automation": [{"track_idx": 3, "target": {"control": "insert", "slot": 11},
+                                        "points": [{"tick": 0, "value": 0.2}, {"tick": 480, "value": 0.35}]}],
                     })}}]}
         data = json.dumps(response).encode()
         try:
@@ -76,6 +80,8 @@ def exercise(binary, work):
                     assert data["request"] == "Make room" and data["source"] == 3, data["request"]
                     assert 0 < len(data["source_notes"]) <= 64
                     assert len(data["channels"]) == len(before["tracks"])
+                    assert any(fx["kind"] == "Doubler" for fx in data["insert_catalog"])
+                    assert len(data["channels"][3]["synth_knobs"]) == 5
                     assert client.resource("brief")["brief"]["request"] == "Make room"
                     assert client.call("session_info")["revision"] == 0  # no blocking while held
                     release.set()
@@ -85,7 +91,11 @@ def exercise(binary, work):
                     assert client.resource("brief")["brief"]["reply"].startswith("Try")
                     client.call("review_edits", id=pending["id"], action="preview")
                     assert abs(client.call("session_info")["tracks"][3]["pan"] - 0.42) < 0.001
+                    assert client.call("get_inserts", track_idx=3)["inserts"][2]["config"]["kind"] == "Doubler"
+                    assert client.call("get_conductor")["tempos"] == [{"tick": 480, "bpm": 127.5}]
                     client.call("review_edits", id=pending["id"], action="reject")
+                    assert client.call("get_inserts", track_idx=3)["inserts"][2]["config"]["kind"] == "Off"
+                    assert not client.call("get_conductor")["tempos"]
                     assert not client.call("session_info")["modified"]
                     key("key", "ctrl+Return")
                     _, release = server.requests.get(timeout=5)

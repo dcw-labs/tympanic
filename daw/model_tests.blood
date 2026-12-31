@@ -113,3 +113,109 @@ test "Local model receives only revision-matched mastering measurements" {
         assert s.finish_edit()
     }
 }
+
+test "Local model places kit rows, inserts, automation and tempo in a mixed-meter loop as one reversible proposal" {
+    let s = starter_session()
+    let kit = s.add_track(.Drums { kind: .DustRoom }, "Kit")?
+    assert kit == 5
+    s.edit_conductor(ConductorEdit {
+        tempos: .Some([TempoPoint { tick: 960, bpm: 118.0 }, TempoPoint { tick: 4700, bpm: 137.0 }]),
+        meters: .Some([MeterPoint { bar: 1, num: 7, den: 8 }]) })?
+    let range = MusicRange { start_bar: 1, bars: .Some(1) }
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    post_brief(mut s, "A stuttering snare and spinning keys with a little push", range)?
+    let body: ModelRequest = std.json.decode(model_request(s, "stub", range)?)?
+    let ctx: ModelInput = std.json.decode(body.messages[1].content)?
+    assert ctx.insert_catalog.len() == 23 && ctx.channels[5].percussion && ctx.tempo_points.is_empty()
+    assert ctx.timeline[0].bar == 1 && ctx.start_tick == 1920 && ctx.end_tick == 3600
+    let reply = mock_model(r#"{"reply":"Accent three and seven.","beats":[{"track_idx":5,"pitch":38,"bar":1,"hits":[{"step":4,"velocity":90},{"step":12,"velocity":88,"repeat":3}]}],"tempos":[{"tick":1920,"bpm":121}],"inserts":[{"track_idx":3,"slot":3,"kind":"Rotary"}],"automation":[{"track_idx":3,"target":{"control":"insert","slot":15},"points":[{"tick":1920,"value":0.1},{"tick":2400,"value":0.4}]}]}"#)
+    accept_model_reply(mut s, 1, 0, reply.view_of())?
+    assert s.proposal_info() is .Some(p) && p.steps.len() == 4
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == before && !s.modified()
+    s.review(1, .Preview)?
+    assert s.tracks[5].notes.len() == 4 && s.tracks[5].notes[0].start_tick == 2400
+    assert s.tracks[3].inserts[3].kind == .Rotary
+    let base = s.tracks[3].inserts[3].params[3]
+    let lane = s.tracks[3].automation[0]
+    assert lane.curve_at(1919.0) == base && lane.curve_at(1920.0) == 0.1
+    assert lane.curve_at(3599.0) == 0.4 && lane.curve_at(3600.0) == base
+    assert s.conductor.tempo_at(1919) == 118.0 && s.conductor.tempo_at(1920) == 121.0
+    assert s.conductor.tempo_at(3599) == 121.0 && s.conductor.tempo_at(3600) == 118.0 && s.conductor.tempo_at(4700) == 137.0
+    s.review(1, .Original)?
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == before
+    s.review(1, .Apply)?
+    assert s.history_step(false) && !s.modified() && s.tracks[5].notes.is_empty()
+    assert s.history_step(true) && s.tracks[5].notes.len() == 4 && s.tracks[3].inserts[3].kind == .Rotary
+}
+
+test "Local model rejects unscoped rows, invalid slot reuse and out-of-range curves without partial edits" {
+    let s = starter_session()
+    let _ = s.add_track(.Drums { kind: .DeepCircuit }, "Kit")?
+    s.tracks[3].inserts[1] = tympanic.synth.InsertKind.RingMod.defaults()
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    post_brief(mut s, "Vary the hook", MusicRange { bars: .Some(1) })?
+    let invalid: Vec<str> = [
+        r#"{"reply":"Outside","tempos":[{"tick":0,"bpm":128}],"beats":[{"track_idx":5,"bar":1,"pitch":42,"hits":[]}]}"#,
+        r#"{"reply":"Piano","beats":[{"track_idx":3,"bar":0,"pitch":42,"hits":[]}]}"#,
+        r#"{"reply":"Steal slot","inserts":[{"track_idx":3,"slot":1,"kind":"Tape"}]}"#,
+        r#"{"reply":"Swap","inserts":[{"track_idx":3,"slot":1,"swap_with":2}]}"#,
+        r#"{"reply":"Bad params","inserts":[{"track_idx":3,"slot":1,"params":[0,1,2,0]}]}"#,
+        r#"{"reply":"No effect","automation":[{"track_idx":3,"target":{"control":"insert","slot":2},"points":[{"tick":0,"value":0.2}]}]}"#,
+        r#"{"reply":"Bad order","tempos":[{"tick":1,"bpm":130},{"tick":0,"bpm":133}]}"#,
+        r#"{"reply":"Outside","tempos":[{"tick":1920,"bpm":133}]}"#,
+        r#"{"reply":"Fast","tempos":[{"tick":0,"bpm":333}]}"#,
+        r#"{"reply":"Fast","tempos":[{"tick":0,"bpm":0}]}"#,
+        r#"{"reply":"Unauthorized","use_measured_master":true}"#
+    ]
+    for example in invalid {
+        let bytes = mock_model(example)
+        assert (try accept_model_reply(mut s, 1, 0, bytes.view_of())).is_err()
+        assert s.proposal.is_none() && !s.modified() && std.json.encode(StudioSessionDoc.from_session(s)) == before
+    }
+    let ok = mock_model(r#"{"reply":"Faster","tempos":[{"tick":0,"bpm":133}],"inserts":[{"track_idx":3,"slot":1,"bypass":true}]}"#)
+    accept_model_reply(mut s, 1, 0, ok.view_of())?
+    let initial = s.bpm
+    s.review(1, .Preview)?
+    assert s.bpm == 133.0 && s.conductor.tempo_at(1920) == initial && s.tracks[3].inserts[1].bypass
+    s.review(1, .Reject)?
+    post_brief(mut s, "Tempo", MusicRange {})?
+    let full = mock_model(r#"{"reply":"Less hurry","tempos":[{"tick":0,"bpm":95}]}"#)
+    accept_model_reply(mut s, 2, 0, full.view_of())?
+    s.review(2, .Apply)?
+    assert s.bpm == 95.0 && s.conductor.tempo_points().is_empty()
+}
+
+test "Local model can stage only the current measured whole-song chain and cannot author master parameters" {
+    let ui = StudioState.new(false)
+    ui.model.name = "local"
+    ui.co.request = "Let me compare the measured master"
+    let a = analyze_doc(StudioSessionDoc.from_session(ui.session), 0, AnalyzeArgs {})?
+    assert a.report.usable
+    let chain = a.report.config.clone()
+    ui.session.analysis = .Some(move a)
+    assert measured_master(ui.session, MusicRange { bars: .Some(1) }).is_none()
+    ask_model(mut ui)?
+    let .Some(json) = ui.model.pending else { assert false; return }
+    let body: ModelRequest = std.json.decode(json)?
+    let ctx: ModelInput = std.json.decode(body.messages[1].content)?
+    assert ctx.master_analysis is .Some(m) && m.can_propose
+    assert ui.model.measured == .Some(chain.clone())
+    let ok = mock_model(r#"{"reply":"Compare the measured pass.","use_measured_master":true}"#)
+    let untrusted = mock_model(r#"{"reply":"Push","master":{"enabled":true,"trim_db":20}}"#)
+    let mixed = mock_model(r#"{"reply":"Also mix","mix":[{"track_idx":0,"volume":0.4}],"use_measured_master":true}"#)
+    assert (try accept_model_reply(mut ui.session, 1, 0, ok.view_of())).is_err()
+    assert (try accept_model_reply(mut ui.session, 1, 0, untrusted.view_of(), ui.model.measured)).is_err()
+    assert (try accept_model_reply(mut ui.session, 1, 0, mixed.view_of(), ui.model.measured)).is_err()
+    let other = chain.clone()
+    other.width = 0.47
+    assert (try accept_model_reply(mut ui.session, 1, 0, ok.view_of(), .Some(move other))).is_err()
+    assert !ui.session.master.enabled && !ui.session.modified() && ui.session.proposal.is_none()
+    accept_model_reply(mut ui.session, 1, 0, ok.view_of(), ui.model.measured)?
+    assert !ui.session.master.enabled && ui.session.proposal.is_some()
+    ui.session.review(1, .Preview)?
+    assert ui.session.master == chain
+    ui.session.review(1, .Original)?
+    assert !ui.session.master.enabled
+    ui.session.review(1, .Apply)?
+    assert ui.session.master == chain && ui.session.history_step(false) && !ui.session.master.enabled
+}
