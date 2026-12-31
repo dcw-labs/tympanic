@@ -1,0 +1,143 @@
+/// A chord pin is a direction to the arranger, not a second stream of notes.
+/// Pin either metrical half of a bar, let the analyzer infer it, or mark a rest.
+namespace tympanic.daw
+
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChordPin {
+    pub bar: u32
+    pub half: u8
+    pub symbol: str
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ChordEdit {
+    /// Absolute zero-based bar.
+    pub bar: u32
+    /// 0 is the first part, 1 the second. Omit to set both.
+    pub half: Option<u8> = .None
+    /// Chord symbol with optional slash bass, "rest" or "auto" to clear.
+    pub symbol: str
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ChordEdits { changes: Vec<ChordEdit> }
+
+@derive(std.Json)
+priv struct PinnedChords { pins: Vec<ChordPin> }
+
+priv fn chord_symbol(text: str) -> str fails { StudioError } {
+    if text.len() > 24 { fail StudioError { detail: "Use a short chord symbol with optional slash bass" } }
+    let simple = std.text.ascii_lower_str(text.trim().clone())
+    if simple == "rest" || simple == "auto" { return simple }
+    let .Some(chord) = tympanic.theory.parse_chord(text) else {
+        fail StudioError { detail: "Use a chord like Ebmaj7, Gm/Bb, rest or auto" }
+    }
+    // Keep the musician's root and bass letters. Canonicalize quality and
+    // accidental glyphs, never respell a borrowed chord in the project key.
+    let normalized = text.trim().replace("♭", "b").replace("♯", "#")
+    let parts = normalized.split("/")
+    let head = parts[0].trim()
+    let end = 1u64
+    while end < head.len() && (head.byte(end) == 35u8 || head.byte(end) == 98u8) { end += 1 }
+    let name = normalize_letter(head[0..end])?
+    let value = "$name${chord.quality()}"
+    if parts.len() == 2 && chord.root % 12 != chord.bass % 12 {
+        let bass = normalize_letter(parts[1].trim())?
+        return "$value/$bass"
+    }
+    value
+}
+
+priv fn normalize_letter(note: str) -> str fails { StudioError } {
+    if note.is_empty() || note.len() > 3 || note.byte(0) > 127 ||
+        (note.len() == 3 && note.byte(1) != note.byte(2)) {
+        fail StudioError { detail: "Use a pitch letter and up to two matching accidentals" }
+    }
+    let first = std.text.ascii_upper_str(note[0..1].clone())
+    "$first${note[1..note.len()]}"
+}
+
+priv fn pin_slot(bar: u32, half: u8) -> u64 { 2 * bar.to_u64() + half.to_u64() }
+
+priv fn check_chord_pins(pins: [ChordPin]) fails { StudioError } {
+    if pins.len() > 128 { fail StudioError { detail: "At most two chord pins per bar" } }
+    let next = 0u64
+    for pin in pins {
+        let slot = pin_slot(pin.bar, pin.half)
+        if pin.bar >= STUDIO_MAX_BARS || pin.half > 1 || slot < next || pin.symbol == "auto" ||
+            chord_symbol(pin.symbol)? != pin.symbol {
+            fail StudioError { detail: "Keep canonical chord pins in bar and half order with no duplicates" }
+        }
+        next = slot + 1
+    }
+}
+
+priv fn pin_at(pins: [ChordPin], bar: u32, half: u8) -> Option<str> {
+    let key = pin_slot(bar, half)
+    let i = pins.partition_point { p => pin_slot(p.bar, p.half) < key }
+    if i < pins.len() && pins[i].bar == bar && pins[i].half == half { return .Some(pins[i].symbol.clone()) }
+    .None
+}
+
+pub fn DawSession.edit_chords(mut s: DawSession, changes: [ChordEdit], protect: bool = false) fails { StudioError } {
+    if changes.is_empty() || changes.len() > 128 { fail StudioError { detail: "Supply 1–128 chord changes" } }
+    let used: [bool; 128] = [false; 128]
+    let fresh: Vec<ChordPin> = []
+    for edit in changes {
+        if edit.bar >= s.song_bars || (edit.half ?? 0) > 1 {
+            fail StudioError { detail: "Choose a bar inside the song and half 0 or 1" }
+        }
+        let symbol = chord_symbol(edit.symbol)?
+        for half in [0u8, 1u8] {
+            if (edit.half ?? half) != half { continue }
+            let i = pin_slot(edit.bar, half)
+            if used[i] { fail StudioError { detail: "Use only one change per chord cell" } }
+            if protect && (symbol == "auto" || pin_at(s.chords.view_of(), edit.bar, half).is_some()) {
+                fail StudioError { detail: "A model can fill only unpinned chord cells" }
+            }
+            used[i] = true
+            if symbol != "auto" { fresh.push(ChordPin { bar: edit.bar, half, symbol: symbol.clone() }) }
+        }
+    }
+    for pin in s.chords { if !used[pin_slot(pin.bar, pin.half)] { fresh.push(pin.clone()) } }
+    fresh.sort_by_key { p => pin_slot(p.bar, p.half) }
+    check_chord_pins(fresh.view_of())?
+    s.chords = move fresh
+}
+
+// Whole-arrangement edits carry pins by bar number. A meter edit alone
+// keeps the musical bar and recalculates the second cell's tick position.
+priv fn region_chords(s: DawSession, e: RegionEdit, updated: Conductor) -> Vec<ChordPin> fails { StudioError } {
+    if s.chords.is_empty() || e.action == .Mark || e.action == .RemoveMarker { return s.chords.clone() }
+    let fresh: Vec<ChordPin> = []
+    for piece in region_pieces(s, e, 0, updated) {
+        let from = s.bar_index(piece.a)
+        let to = updated.bar_index(piece.dst)
+        for pin in s.chords {
+            let tick = s.bar_start(pin.bar)
+            if tick < piece.a || tick >= piece.b { continue }
+            let bar = to + (pin.bar - from)
+            if bar >= STUDIO_MAX_BARS { fail StudioError { detail: "This edit would shift a chord beyond bar 64" } }
+            fresh.push(ChordPin { bar, half: pin.half, symbol: pin.symbol.clone() })
+        }
+    }
+    check_chord_pins(fresh.view_of())?
+    fresh
+}
+
+priv fn chord_change_text(pins: [ChordPin], bar: u32) -> str {
+    let first = pin_at(pins, bar, 0) ?? "auto"
+    let second = pin_at(pins, bar, 1) ?? "auto"
+    if first == second { first } else { "$first · $second" }
+}
+
+priv fn describe_chord_changes(mut rows: Vec<ProjectChange>, a: [ChordPin], b: [ChordPin]) {
+    for i in 0..STUDIO_MAX_BARS {
+        let from = chord_change_text(a, i)
+        let to = chord_change_text(b, i)
+        if from != to { edit_line(mut rows, "Chords • bar ${i + 1}", move from, move to) }
+    }
+}

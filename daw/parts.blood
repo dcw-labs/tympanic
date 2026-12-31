@@ -188,9 +188,15 @@ priv fn groove_reply(s: DawSession, ctx: MusicContext, source: u64, mut rng: std
         for j in 0..count {
             let t = start + j * 240
             let slot = harmony_slot(ctx.slots.view_of(), t)
+            if ctx.forced_rest[slot] { continue }
             let fresh = reply_pitch(model, scale.view_of(), ctx.chart[slot], pitch, last, j + 1 == count, mut rng)
             let vel = std.num.clamp(n.velocity.to_i32() * 3 / 4 - j.to_i32() * 5, 38i32, 90i32).to_u8()
             let dur = std.num.min(stop - t - 24, if j + 1 == count { 355u32 } else { 212u32 })
+            let k = slot + 1
+            while k < ctx.forced_rest.len() && ctx.slots[k] < t + dur {
+                if ctx.forced_rest[k] { dur = ctx.slots[k] - t; break }
+                k += 1
+            }
             answer.note(t, dur, fresh, vel)
             last = interval_bin(pitch, fresh)
             pitch = fresh
@@ -251,7 +257,8 @@ pub fn DawSession.suggest_part(mut s: DawSession, args: PartRequest) -> Proposal
     if s.tracks.len() + n > STUDIO_MAX_TRACKS { fail StudioError { detail: "Need $n free instrument tracks" } }
     let source = checked_track(s, args.track_idx ?? s.selected_track)?
     let ctx = read_music(s, MusicRange { start_bar: args.start_bar, bars: args.bars })?
-    if ctx.chart.is_empty() { fail StudioError { detail: "Choose bars with audible pitched notes" } }
+    let sound = for active in ctx.sounding { if active { break true } } else { false }
+    if ctx.chart.is_empty() || !sound { fail StudioError { detail: "Choose bars with pitched notes or pin a chord first" } }
     let original = StudioSessionDoc.from_session(s)
     let proposed = original.clone()
     let rng = std.rand.seeded(args.seed.to_u64())
@@ -268,7 +275,7 @@ pub fn DawSession.suggest_part(mut s: DawSession, args: PartRequest) -> Proposal
     }
     let span = "Bars ${args.start_bar + 1}–${args.start_bar + ctx.report.bars} in ${ctx.report.key}"
     let reason = match args.kind {
-        .Bass => "$span. Follow the estimated chord bass and leave space for pickups."
+        .Bass => "$span. Follow the chord bass and leave space for pickups."
         .Voicings => "$span. Move between nearby inversions and thin the chords in busy bars."
         .Answer => "$span. Use the melodic intervals on track ${source + 1} to answer in its rests."
         .Ensemble => "$span. Add bass and voice-led keys to the detected harmony. Empty bars stay silent."

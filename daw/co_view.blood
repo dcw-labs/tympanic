@@ -31,7 +31,7 @@ priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     }
     v.col("chart", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
         v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-            v.text("name", "ESTIMATED CHORDS   /   MIDI ATTACKS", label)
+            v.text("name", if s.co.tab == .Chords { "CHORDS    /    FIRST & SECOND" } else { "CHORDS   /   MIDI ATTACKS" }, label)
             if n > 8 { co_button(mut v, "next", "Next bars", false, ACCENT_CYAN, .NextBars) }
         }
         let highest = 1u64
@@ -47,9 +47,13 @@ priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                             v.text("bar", "${bar.bar + 1}   ${bar.meter}", label)
                             v.text("notes", "${bar.attacks}", label)
                         }
-                        let names = bar.harmony.split(" · ")
-                        v.text("chord", if bar.harmony.is_empty() { "–" } else { names[0] }, chord)
-                        v.text("second", if names.len() > 1 { names[1] } else { " " }, chord)
+                        if s.co.tab == .Chords { chord_cells(mut v, s, bar, line) }
+                        else {
+                            v.text("chord", if bar.first_chord.is_empty() { "–" } else { bar.first_chord }, if bar.first_pinned { readout } else { chord })
+                            let name = if bar.second_chord == bar.first_chord && bar.first_pinned == bar.second_pinned { " " }
+                                else if bar.second_chord.is_empty() { "–" } else { bar.second_chord }
+                            v.text("second", name, if bar.second_pinned { readout } else { chord })
+                        }
                         v.canvas_static("activity", ui.Size.new(line, 6.0)) { mut c =>
                             canvas_rect(mut c, 0.0, 0.0, line, 5.0, ui.Color.from_rgb(BG_ROOT, 1.0))
                             if bar.attacks > 0 {
@@ -161,7 +165,7 @@ priv fn co_ideas(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
         co_button(mut v, "seed", "Variation    ${s.co.fx.seed}", false, ACCENT_VIOLET, .Variation)
         v.text("hint", "Each idea opens for review.", note)
     }
-    studio_lines(mut v, "scope", "Uses the audible MIDI parts and your project key.", note, w)
+    studio_lines(mut v, "scope", "Uses your chord chart, audible MIDI parts and project key.", note, w)
 }
 
 priv fn co_midi_fx(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
@@ -387,6 +391,7 @@ priv fn draw_assistant(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32
             track_buttons(mut v, s)
             v.row("tabs", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
                 co_button(mut v, "ideas", "Local ideas", tab == .Ideas, ACCENT_VIOLET, .Tab { tab: .Ideas })
+                co_button(mut v, "chords", "Chords", tab == .Chords, ACCENT_GOLD, .Tab { tab: .Chords })
                 co_button(mut v, "midi", "MIDI FX", tab == .MidiFx, ACCENT_VIOLET, .Tab { tab: .MidiFx })
                 co_button(mut v, "ask", "Ask", tab == .Ask, ACCENT_VIOLET, .Tab { tab: .Ask })
             }
@@ -401,6 +406,7 @@ priv fn draw_assistant(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32
             v.col("local", ui.Box { w: ui.Sizing.fixed(width), h: .Fill, style: shell, justify: .SpaceBetween }) { mut v =>
                 match tab {
                     .Ideas => co_ideas(mut v, s, inner, h)
+                    .Chords => chord_composer(mut v, s, inner)
                     .MidiFx => co_midi_fx(mut v, s, inner)
                     .Ask => co_ask(mut v, s, inner)
                 }

@@ -147,9 +147,14 @@ pub fn parse_pitch_class(raw: str) -> Option<u8> {
     .Some((((base % 12) + 12) % 12).to_u8())
 }
 
-pub fn Chord.label(ch: Chord) -> str {
-    let root_s = pitch_name(ch.root)
-    let qual = if ch.third == 3 && ch.fifth == 6 && ch.sev == 9 {
+pub fn Chord.quality(ch: Chord) -> str {
+    if ch.third == 3 && ch.fifth == 6 && ch.sev == 12 {
+        "dim"
+    } else if ch.third == 3 && ch.fifth == 7 && ch.sev == 11 {
+        "mMaj7"
+    } else if ch.third == 4 && ch.fifth == 8 && ch.sev == 11 {
+        "augMaj7"
+    } else if ch.third == 3 && ch.fifth == 6 && ch.sev == 9 {
         "dim7"
     } else if ch.third == 3 && ch.fifth == 6 && ch.sev == 10 {
         "m7b5"
@@ -176,7 +181,10 @@ pub fn Chord.label(ch: Chord) -> str {
     } else {
         ""
     }
-    let out = "$root_s$qual"
+}
+
+pub fn Chord.label(ch: Chord) -> str {
+    let out = "${pitch_name(ch.root)}${ch.quality()}"
     if (ch.bass % 12) != (ch.root % 12) {
         let bass_s = pitch_name(ch.bass)
         return "$out/$bass_s"
@@ -184,20 +192,53 @@ pub fn Chord.label(ch: Chord) -> str {
     out
 }
 
+/// Preserve one letter per degree even in modes with a raised leading
+/// tone. Chromatic notes use the accidental direction of the parent scale.
+pub fn key_names(root_pc: u8, mode: Mode) -> [str; 12] {
+    let root = root_pc % 12
+    let degrees = scale(root, mode)
+    let letters = ["C", "D", "E", "F", "G", "A", "B"]
+    let natural = [0i32, 2, 4, 5, 7, 9, 11]
+    let first = [0u64, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6][root.to_u64()]
+    let spelling: [str; 12] = ["", "", "", "", "", "", "", "", "", "", "", ""]
+    let balance = 0i32
+    for i in 0..7u64 {
+        let letter = (i + first) % 7
+        let pc = degrees[i] % 12
+        let diff = (pc.to_i32() + 18 - natural[letter]) % 12 - 6
+        let acc = match diff { -2 => "bb", -1 => "b", 1 => "#", 2 => "##", _ => "" }
+        spelling[pc.to_u64()] = "${letters[letter]}$acc"
+        balance += diff
+    }
+    let extra = if balance < 0 { ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"] }
+        else { ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"] }
+    for i in 0..12u64 { if spelling[i].is_empty() { spelling[i] = extra[i].clone() } }
+    spelling
+}
+
+pub fn Chord.spelled(ch: Chord, names: [str; 12]) -> str {
+    let label = "${names[(ch.root % 12).to_u64()]}${ch.quality()}"
+    if ch.bass % 12 == ch.root % 12 { label } else { "$label/${names[(ch.bass % 12).to_u64()]}" }
+}
+
 /// Parse chord symbols like `Ebmaj7`, `F/Eb`, `Cm7`, `Bbm7b5`, `Gsus4`, `D7`, `F#dim7`.
 pub fn parse_chord(raw: str) -> Option<Chord> {
-    let s = raw.trim()
+    let s = raw.trim().replace("♭", "b").replace("♯", "#")
     if s.is_empty() { return .None }
     let parts = s.split("/")
     if parts.len() > 2 { return .None }
     let head = parts[0].trim()
-    if head.is_empty() { return .None }
+    if head.is_empty() || head.byte(0) > 127 { return .None }
     let root_len = 1u64
-    if head.len() >= 2 && (head.byte(1) == 35u8 || head.byte(1) == 98u8) {
-        root_len = 2
+    while root_len < head.len() && root_len < 3 && (head.byte(root_len) == 35u8 || head.byte(root_len) == 98u8) {
+        root_len += 1
     }
     let .Some(root_pc) = parse_pitch_class(head[0..root_len].clone()) else { return .None }
-    let qual = std.text.ascii_lower_str(head[root_len..head.len()].clone())
+    let suffix = head[root_len..head.len()].clone()
+    let qual = if suffix == "M" { "maj" } else if suffix == "M7" || suffix == "Δ7" { "maj7" }
+        else if suffix == "mM7" { "mmaj7" } else if suffix == "+M7" { "augmaj7" }
+        else if suffix == "ø7" { "m7b5" } else if suffix == "°" { "dim" } else if suffix == "°7" { "dim7" }
+        else { std.text.ascii_lower_str(suffix) }
     let bass_pc = root_pc
     if parts.len() == 2 {
         let .Some(bp) = parse_pitch_class(parts[1]) else { return .None }
@@ -215,7 +256,10 @@ pub fn parse_chord(raw: str) -> Option<Chord> {
     if qual == "sus2" { return .Some(sus2(bass, root)) }
     if qual == "sus4" || qual == "sus" { return .Some(sus4(bass, root)) }
     if qual == "7sus4" || qual == "7sus" { return .Some(dom7sus4(bass, root)) }
-    if qual == "dim7" || qual == "dim" || qual == "o7" { return .Some(dim7(bass, root)) }
+    if qual == "dim" || qual == "o" { return .Some(Chord { bass, root, third: 3, fifth: 6 }) }
+    if qual == "mmaj7" { return .Some(Chord { bass, root, third: 3, sev: 11 }) }
+    if qual == "augmaj7" { return .Some(Chord { bass, root, third: 4, fifth: 8, sev: 11 }) }
+    if qual == "dim7" || qual == "o7" { return .Some(dim7(bass, root)) }
     if qual == "m7b5" || qual == "halfdim" { return .Some(m7b5(bass, root)) }
     if qual == "aug" || qual == "+" { return .Some(aug(bass, root)) }
     .None

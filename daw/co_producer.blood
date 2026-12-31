@@ -3,7 +3,7 @@
 namespace tympanic.daw
 
 @derive(Copy, Eq)
-pub enum AssistTab { Ideas, MidiFx, Ask }
+pub enum AssistTab { Ideas, Chords, MidiFx, Ask }
 
 @derive(Copy, Eq)
 pub enum NoteRange { Track, Selected, Loop }
@@ -11,6 +11,7 @@ pub enum NoteRange { Track, Selected, Loop }
 @derive(Copy, Eq)
 pub enum AssistAction {
     Tab { tab: AssistTab }
+    Chord { act: ChordAction }
     Range, Inspect, NextFinding, NextBars
     Part { idea: PartIdea }
     Effect { kind: MidiFxKind }
@@ -23,6 +24,7 @@ pub enum AssistAction {
 
 priv struct AssistPanel {
     tab: AssistTab = .Ideas
+    pad: ChordEditor = ChordEditor {}
     report: Option<MusicReading> = .None
     loop_only: bool = false
     finding: u64 = 0
@@ -47,6 +49,7 @@ priv fn refresh_report(mut s: StudioState) {
         StudioError { detail } => { s.session.status_msg = detail; return }
     }
     s.co.report = .Some(move ctx.report)
+    if s.co.tab == .Chords { show_chord_bar(mut s) }
 }
 
 priv fn assist_notes(s: DawSession, scope: NoteRange) -> Option<Vec<u64>> {
@@ -114,7 +117,15 @@ priv fn division_text(step: u32) -> str {
 
 priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } fails { StudioError } {
     match action {
-        .Tab { tab } => s.co.tab = tab
+        .Chord { act } => chord_action(mut s, act)?
+        .Tab { tab } => {
+            if s.co.tab == .Chords { s.session.preview = .None }
+            s.co.tab = tab
+            if tab == .Chords {
+                focus_chord(mut s)
+                refresh_report(mut s)
+            }
+        }
         .Range => {
             s.co.loop_only = !s.co.loop_only
             refresh_report(mut s)
@@ -123,6 +134,7 @@ priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } 
         .NextFinding => s.co.finding += 1
         .NextBars => s.co.bar_page += 1
         .Part { idea } => {
+            if s.co.tab == .Chords { s.session.preview = .None }
             let span = assist_range(s)
             let req = PartRequest { kind: idea, expected_revision: s.session.revision(), start_bar: span.start_bar,
                 bars: span.bars, seed: s.co.fx.seed }

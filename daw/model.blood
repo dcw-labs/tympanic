@@ -126,6 +126,7 @@ priv struct ModelPlan {
     automation: Vec<ModelCurve> = []
     notes: Vec<NoteInput> = []
     beats: Vec<BeatRow> = []
+    chords: Vec<ChordEdit> = []
     shapes: Vec<DrawEnvelope> = []
     arpeggiators: Vec<ArpArgs> = []
     inserts: Vec<InsertArgs> = []
@@ -145,6 +146,7 @@ For requested changes include reply and title plus the relevant optional fields 
 - "shapes":[{"track_idx":0,"target":{"control":"expression"},"start_tick":0,"end_tick":1920,"form":"sine","from_value":0.4,"to_value":0.9,"cycles":2}] replaces a half-open range with a line, smooth, sine, triangle, saw, pulse or stairs shape. Cycles 1..64.
 - "inserts":[{"track_idx":0,"slot":1,"kind":"Chorus"}] adds an effect with defaults. Use free slots 0..3, matching the exact insert_catalog kind. Optional params are four 0..1 values in listed order, last is wet. To edit an existing device, omit kind and send params or bypass boolean.
 - "beats":[{"track_idx":0,"bar":0,"pitch":36,"step_ticks":120,"swing":55,"hits":[{"step":0,"velocity":99},{"step":4,"velocity":80,"repeat":2}]}] edits GM notes 35..81 on percussion tracks only. Bar and step zero-based. Steps restart at each bar. Swing 50..75. Repeat 1..4. Velocity 0 erases a step. Omitted steps stay unless replace is true.
+- "chords":[{"bar":0,"half":0,"symbol":"Dm7"}] pins harmony for future accompaniment. Omit half for both halves. Use zero-based bars, half 0 or 1, a chord symbol with optional slash bass or rest. Skip first_pinned and second_pinned cells. This guidance alone makes no sound.
 - "tempos":[{"tick":0,"bpm":110}] merges ascending absolute changes in range, 50..220 BPM. Max 32.
 - "arpeggiators":[{"track_idx":0,"config":{"enabled":true,"order":"up_down","step_ticks":120,"octaves":2,"gate":65,"swing":54}}] sets a live track effect without rewriting the chords. Order up, down, up_down, outside_in, random. Gate 5..100, swing 50..75, octaves 1..4.
 - "fx":{"kind":"humanize","amount":0.32,"step_ticks":120} processes selected notes or the source in range. Kind humanize, swing, harmonize, chord, arp_up, arp_down, arp_up_down, arp_random, repeat, velocity, reverse, scale, strum_up, strum_down. Amount 0..1.
@@ -291,7 +293,7 @@ priv fn model_curve_edit(mut trial: DawSession, b: TickRange, curve: ModelCurve)
 }
 
 priv fn model_edit_count(plan: ModelPlan) -> u64 {
-    plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
+    plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.chords.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
         (if plan.tempos.is_empty() { 0u64 } else { 1u64 }) + (if plan.fx.is_some() { 1u64 } else { 0u64 }) +
         (if plan.notes.is_empty() { 0u64 } else { 1u64 })
 }
@@ -342,8 +344,17 @@ priv fn prepare_model_batch(move original: StudioSessionDoc, brief: ArtistBrief,
 {
     if model_edit_count(plan) > 16 || plan.notes.len() > 64 { fail StudioError { detail: "Request a smaller model edit" } }
     check_name(plan.title)?
+    for chord in plan.chords {
+        if chord.bar < brief.start_bar || chord.bar >= brief.start_bar + brief.bars {
+            fail StudioError { detail: "Model chord outside the chosen bars" }
+        }
+    }
     let trial = original.to_session()?
     let steps: Vec<str> = []
+    if !plan.chords.is_empty() {
+        trial.edit_chords(plan.chords.view_of(), true)?
+        steps.push("Pin harmony for future accompaniment")
+    }
     if !plan.tempos.is_empty() {
         model_tempo_edit(mut trial, b, plan.tempos.view_of())?
         steps.push("Merge ${plan.tempos.len()} tempo changes")

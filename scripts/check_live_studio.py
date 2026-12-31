@@ -161,6 +161,18 @@ def exercise(binary, work):
             assert observer.resource("brief").get("brief") is None
             assert len(observer.resource("arrangement")["timeline"]) == info["loop_bars"]
             assert "get_brief" in producer.send("prompts/get", {"name": "co-produce"})["messages"][0]["content"]["text"]
+            chart = producer.call("propose_edits", expected_revision=0, title="Chord guidance",
+                                  reason="Check a borrowed chord and a protected rest.", edits=[
+                                      {"tool": "edit_chords", "arguments": {"changes": [
+                                          {"bar": 0, "half": 0, "symbol": "Ebmaj7/G"},
+                                          {"bar": 0, "half": 1, "symbol": "rest"}]}}])
+            assert chart["changes"][0]["after"] == "Ebmaj7/G · rest"
+            producer.call("review_edits", id=chart["id"], action="preview")
+            first = observer.call("inspect_arrangement", bars=1)["timeline"][0]
+            assert first["first_pinned"] and first["first_chord"] == "Ebmaj7/G"
+            assert first["second_pinned"] and first["second_chord"] == "rest"
+            producer.call("review_edits", id=chart["id"], action="reject")
+            assert not observer.resource("arrangement")["timeline"][0]["first_pinned"]
             part = producer.call("suggest_part", kind="answer", expected_revision=0)
             assert part["changes"][0]["item"].endswith("New track")
             producer.call("review_edits", id=part["id"], action="preview")
@@ -277,6 +289,7 @@ def exercise(binary, work):
             edits = catalog["propose_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]
             assert "load_user_sound" not in edits["tool"]["enum"]
             assert "bpm" in reviewer.call("describe_edit", tool="set_session")["properties"]
+            assert "changes" in reviewer.call("describe_edit", tool="edit_chords")["properties"]
             reviewer.call("describe_edit", tool="load_user_sound", expect_error=True)
             info = reviewer.resource("session")
             assert info["status"] == "Review access"
@@ -296,6 +309,7 @@ def exercise(binary, work):
                     assert not reply["ok"] and "Review access" in reply["text"]
 
             refuse("set_session", bpm=205)
+            refuse("edit_chords", changes=[{"bar": 0, "symbol": "A7"}])
             refuse("record_midi", action="start")
             refuse("launch_clips", mix=launch)
             refuse("transport", action="play")

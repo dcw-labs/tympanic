@@ -50,7 +50,12 @@ pub struct BarReading {
     pub meter: str
     /// Quarter notes per minute at the downbeat.
     pub bpm: f32
-    /// Blank for an unpitched or empty bar.
+    pub split_tick: u32
+    pub first_chord: str = ""
+    pub second_chord: str = ""
+    pub first_pinned: bool = false
+    pub second_pinned: bool = false
+    /// The effective chart, including explicit rests, in song order.
     pub harmony: str = ""
     pub attacks: u64 = 0
     pub active_tracks: u64 = 0
@@ -74,6 +79,7 @@ priv struct MusicContext {
     bounds: TickRange
     chart: Vec<tympanic.theory.Chord> = []
     sounding: Vec<bool>
+    forced_rest: Vec<bool>
     slots: Vec<u32>
 }
 
@@ -193,13 +199,14 @@ priv fn read_music(s: DawSession, args: MusicRange) -> MusicContext fails { Stud
         let bar = i + args.start_bar
         let start_tick = s.bar_start(bar)
         let m = s.conductor.meter_at(bar)
-        report.timeline.push(BarReading { bar, start_tick, end_tick: s.bar_start(bar + 1),
+        let split_tick = start_tick + harmony_split(m)
+        report.timeline.push(BarReading { bar, start_tick, split_tick, end_tick: s.bar_start(bar + 1),
             meter: "${m.num}/${m.den}", bpm: s.conductor.tempo_at(start_tick) })
         slots.push(start_tick)
-        slots.push(start_tick + harmony_split(m))
+        slots.push(split_tick)
     }
     slots.push(bounds.end)
-    let ctx = MusicContext { report, bounds, slots, sounding: Vec.filled(2 * bars.to_u64(), false) }
+    let ctx = MusicContext { report, bounds, slots, sounding: Vec.filled(2 * bars.to_u64(), false), forced_rest: Vec.filled(2 * bars.to_u64(), false) }
     let solo = for tr in s.tracks { if tr.soloed { break true } } else { false }
     let pitched: Vec<tympanic.midi.MidiNote> = []
     for i in 0..s.tracks.len() {
@@ -209,17 +216,48 @@ priv fn read_music(s: DawSession, args: MusicRange) -> MusicContext fails { Stud
     if s.drums_on && !solo { ctx.report.findings.push("The starter beat is outside the MIDI tracks. Print drums to include it.") }
     if pitched.is_empty() {
         ctx.report.findings.push("No audible pitched MIDI in this range.")
-        return ctx
+        let guided = for pin in s.chords {
+            if pin.bar >= args.start_bar && pin.bar < args.start_bar + bars { break true }
+        } else { false }
+        if !guided { return ctx }
+        ctx.chart = Vec.filled(2 * bars.to_u64(), tympanic.theory.maj(36, 48))
+    } else {
+        let (root, mode, chart) = tympanic.seed.read_harmony_slots(move pitched, ctx.slots.view_of(),
+            s.conductor.tempo_at(bounds.start), s.root_pc, s.mode)
+        ctx.report.estimated_key = .Some("${tympanic.theory.pitch_name(root)} ${studio_mode(mode)}")
+        ctx.chart = move chart
     }
-    let (root, mode, chart) = tympanic.seed.read_harmony_slots(move pitched, ctx.slots.view_of(),
-        s.conductor.tempo_at(bounds.start), s.root_pc, s.mode)
-    ctx.report.estimated_key = .Some("${tympanic.theory.pitch_name(root)} ${studio_mode(mode)}")
-    ctx.chart = move chart
+    for pin in s.chords {
+        if pin.bar < args.start_bar || pin.bar >= args.start_bar + bars { continue }
+        let local = pin.bar - args.start_bar
+        let slot = pin_slot(local, pin.half)
+        let rest = pin.symbol == "rest"
+        ctx.sounding[slot] = !rest
+        ctx.forced_rest[slot] = rest
+        if pin.half == 0 {
+            ctx.report.timeline[local.to_u64()].first_pinned = true
+            ctx.report.timeline[local.to_u64()].first_chord = pin.symbol.clone()
+        } else {
+            ctx.report.timeline[local.to_u64()].second_pinned = true
+            ctx.report.timeline[local.to_u64()].second_chord = pin.symbol.clone()
+        }
+        if !rest {
+            let .Some(chord) = tympanic.theory.parse_chord(pin.symbol) else { fail StudioError { detail: "Invalid pinned chord" } }
+            ctx.chart[slot] = chord
+        }
+    }
+    let names = tympanic.theory.key_names(s.root_pc, s.mode)
     let busy = 0u32
     for i in 0..bars.to_u64() {
         let slot = 2 * i
-        let left = if ctx.sounding[slot] { ctx.chart[slot].label() } else { "" }
-        let right = if ctx.sounding[slot + 1] { ctx.chart[slot + 1].label() } else { "" }
+        if !ctx.report.timeline[i].first_pinned && ctx.sounding[slot] {
+            ctx.report.timeline[i].first_chord = ctx.chart[slot].spelled(names)
+        }
+        if !ctx.report.timeline[i].second_pinned && ctx.sounding[slot + 1] {
+            ctx.report.timeline[i].second_chord = ctx.chart[slot + 1].spelled(names)
+        }
+        let left = ctx.report.timeline[i].first_chord.clone()
+        let right = ctx.report.timeline[i].second_chord.clone()
         ctx.report.timeline[i].harmony = if left == right || right.is_empty() { left }
             else if left.is_empty() { right } else { "$left · $right" }
         if ctx.report.timeline[i].bass_tracks > 1 { busy += 1 }

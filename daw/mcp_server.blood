@@ -463,6 +463,11 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             brief_status(s)
         }
         "reply_to_artist" => reply_to_artist(mut s, std.json.decode<ReplyArgs>(json)?)?
+        "edit_chords" => {
+            let args: ChordEdits = std.json.decode(json)?
+            s.edit_chords(args.changes.view_of())?
+            std.json.encode(PinnedChords { pins: s.chords.clone() })
+        }
         "inspect_arrangement" => {
             let ctx = read_music(s, std.json.decode<MusicRange>(json)?)?
             std.json.encode(ctx.report)
@@ -644,8 +649,8 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
     handle_session_tool(mut studio.session, name, args_json)
 }
 
-priv const EDIT_COMMANDS: [str; 23] = [
-    "edit_track", "edit_region", "edit_beats", "set_arpeggiator", "print_arpeggiator", "add_notes", "delete_notes", "clear_track",
+priv const EDIT_COMMANDS: [str; 24] = [
+    "edit_track", "edit_region", "edit_beats", "edit_chords", "set_arpeggiator", "print_arpeggiator", "add_notes", "delete_notes", "clear_track",
     "edit_clip", "set_session", "set_conductor", "set_track_mix", "update_patch_json", "load_user_sound", "apply_midi_fx",
     "set_automation", "draw_automation", "set_midi_mapping", "set_insert", "set_knob", "set_returns", "set_master", "print_clips"
 ]
@@ -742,7 +747,8 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<ConductorEdit>("set_conductor", "Edit tempo at positive 480 PPQN ticks (50–220 BPM) and meter at zero-based bars (1–8 over 4, 1–16 over 8). Omitted maps stay unchanged. MIDI stays at its original ticks.")?
         studio_tool<NoArgs>("get_brief", "Read the current artist request, selection, revision and last reply. No brief means no request is pending.")?
         studio_tool<ReplyArgs>("reply_to_artist", "Answer the current artist request in Studio. Only text is shown. Use propose_edits with brief_id for changes.")?
-        studio_tool<MusicRange>("inspect_arrangement", "Estimate harmony and key, count rests, check voice limits and note overlaps in the selected bars. Bar indices start at zero.")?
+        studio_tool<MusicRange>("inspect_arrangement", "Read pinned chords, estimated harmony and key, count rests, check voice limits and overlaps. Bar indices start at zero.")?
+        studio_tool<ChordEdits>("edit_chords", "Guide future parts with symbols such as Dbmaj7, Am/C, rest or auto. Omit half for a whole bar. Inspect before editing. Does not rewrite notes.")?
         studio_tool<PartRequest>("suggest_part", "Stage an editable bass line, chord voicings, melodic answer or backing duo based on the sounding parts. Review with review_edits.")?
         propose_tool(review_only)?
         studio_tool<ReviewArgs>("review_edits", "Preview or return to the original. Apply the pending proposal as one undo step or reject it.")?
@@ -884,6 +890,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("get_brief", [], [])
             ("reply_to_artist", ["id", "expected_revision", "message"], [])
             ("inspect_arrangement", [], ["start_bar", "bars"])
+            ("edit_chords", ["changes"], [])
             ("suggest_part", ["kind", "expected_revision"], ["track_idx", "start_bar", "bars", "seed", "preset_index"])
             ("propose_edits", ["title", "reason", "expected_revision", "edits"], ["brief_id"])
             ("review_edits", ["id", "action"], [])

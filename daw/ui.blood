@@ -824,6 +824,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'n' }, mods, .File { action: .New })
         v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
         v.key(.Char { ch: 'k' }, mods, .Assist { action: .Tab { tab: .Ask } })
+        v.key(.Char { ch: 'h' }, mods, .Assist { action: .Tab { tab: .Chords } })
         v.key(.Char { ch: 'g' }, mods, .Page { page: .Arrange })
         v.key(.Char { ch: 'g' }, shifted, .Page { page: .Clips })
         v.key(.Char { ch: 'm' }, shifted, .Page { page: .Focus })
@@ -858,6 +859,12 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     if s.page == .Arrange {
         arrange_keys(mut v, s)
         if s.arrange.naming { return }
+    }
+    if s.page == .Assistant && s.co.tab == .Chords {
+        v.key(.Left, plain, .Assist { action: .Chord { act: .Step { back: true } } })
+        v.key(.Right, plain, .Assist { action: .Chord { act: .Step { back: false } } })
+        v.key(.Enter, plain, .Assist { action: .Chord { act: .Pin } })
+        v.key(.Delete, plain, .Assist { action: .Chord { act: .Infer } })
     }
     if s.page == .Assistant && s.co.tab == .Ask && !s.model.name.is_empty() {
         for mods in primary { v.key(.Enter, mods, .Assist { action: .AskModel }) }
@@ -1285,6 +1292,8 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Track { .. } => ("track", .None)
         .Arrange { action: .Edit { .. } } => ("arrangement", .None)
         .Clip { action: .Print { .. } } => ("print clips", .None)
+        .Assist { action: .Chord { act: .Pin } } | .Assist { action: .Chord { act: .Rest } } |
+        .Assist { action: .Chord { act: .Infer } } => ("chord chart", .None)
         .Tempo { action } => tempo_identity(action)
         .Beat { action } => beat_identity(action)
         .Perform { action: .Arp { op: .Print } } => ("print arpeggio", .None)
@@ -1357,7 +1366,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     if phase.is_some() && !s.session.in_gesture() { return }
     apply_studio_message(mut s, move msg, mut cmds)
     if !label.is_empty() && (phase is .None || phase == .Some(.End)) {
-        let _ = s.session.finish_edit()
+        if s.session.finish_edit() && s.page == .Assistant && s.co.tab == .Chords { refresh_report(mut s) }
     }
 }
 
@@ -1515,6 +1524,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .Mixer { action } => mixer_action(mut s, action)
         .Scope { action } => scope_action(mut s, action)
         .Assist { action } => {
+            if action == (.Tab { tab: .Chords }) { open_page(mut s, .Assistant) }
             if action == (.Tab { tab: .Ask }) {
                 open_page(mut s, .Assistant)
                 cmds.focus(ui.Id.root().child("root").child("assistant").child("body").child("local").child("request").child("brief"))
@@ -1671,6 +1681,7 @@ priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
         return
     }
     end_roll_gesture(mut s)
+    if s.page == .Assistant { refresh_report(mut s) }
     s.eq_band = .None
     s.lane.selected = .None
     s.files.track = s.session.tracks[s.session.selected_track].name.clone()
@@ -1800,6 +1811,15 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     }
     if page == "clips" { clip_fixture_view(mut state) catch { StudioError { .. } => return false } }
     if page == "arrange" { arrangement_fixture(mut state) catch { StudioError { .. } => return false } }
+    if page == "chords" {
+        state.session.edit_chords([ChordEdit { bar: 0, symbol: "F#m7" }, ChordEdit { bar: 1, half: .Some(0), symbol: "A/E" },
+            ChordEdit { bar: 1, half: .Some(1), symbol: "rest" }]) catch { StudioError { .. } => return false }
+        open_page(mut state, .Assistant)
+        state.co.tab = .Chords
+        focus_chord(mut state)
+        state.co.pad.bar = 2
+        state.session.status_msg = "Choose a chord, then pin it to the chart"
+    }
     if page == "assistant" || page == "midi-fx" || page == "review" || page == "brief" {
         open_page(mut state, .Assistant)
         if page == "midi-fx" { state.co.tab = .MidiFx }

@@ -5,6 +5,7 @@ namespace tympanic.daw
 priv struct PreviewVoice {
     inst: DawInstrument
     pitch: u8
+    chord: Option<[u8; 4]> = .None
     index: Option<u64> = .None
     frames: u64 = 0
     left: Vec<f32> = Vec.filled(DAW_BLOCK, 0.0f32)
@@ -23,10 +24,14 @@ priv fn start_audition(mut s: DawSession, preset: DawPresetId, pitch: u8) {
 priv fn mix_audition(mut voice: PreviewVoice, mut left: [f32], mut right: [f32]) {
     if voice.frames >= PREVIEW_END { return }
     let n = std.num.min(DAW_BLOCK, PREVIEW_END - voice.frames)
-    if voice.frames == 30720 { voice.inst.note_off(voice.pitch) }
+    if voice.frames == 30720 {
+        voice.inst.note_off(voice.pitch)
+        if voice.chord is .Some(notes) { for n in notes { voice.inst.note_off(n) } }
+    }
     voice.inst.render_block(mut voice.left.items.slice_mut(0, n), mut voice.right.items.slice_mut(0, n), n)
+    let level = if voice.chord.is_some() { 0.25f32 } else { 0.42f32 }
     for i in 0..n {
-        let gain = 0.42f32 * std.num.min(1.0f32, (PREVIEW_END - voice.frames - i).to_f32() / 960.0)
+        let gain = level * std.num.min(1.0f32, (PREVIEW_END - voice.frames - i).to_f32() / 960.0)
         left[i] += gain * voice.left[i]
         right[i] += gain * voice.right[i]
     }
