@@ -102,7 +102,10 @@ def exercise(binary, work):
                     assert len(data["channels"]) == len(before["tracks"])
                     assert "insert_catalog" not in data
                     assert len(data["channels"][3]["synth_knobs"]) == 5
-                    assert client.resource("brief")["brief"]["request"] == request
+                    local = client.resource("brief")["brief"]
+                    assert local["request"] == request and local["local_model"]
+                    client.call("reply_to_artist", id=local["id"], expected_revision=0,
+                                message="Colliding reply", expect_error=True)
                     assert client.call("session_info")["revision"] == 0  # no blocking while held
                     release.set()
                     followup, release = server.requests.get(timeout=5)
@@ -140,7 +143,9 @@ def exercise(binary, work):
                     key("key", "ctrl+Return")
                     body, release = server.requests.get(timeout=5)
                     assert len(body["messages"]) == 5 and body["messages"][1]["content"] == request
-                    summary = json.loads(body["messages"][-2]["content"])["mix_analysis"]
+                    context = json.loads(body["messages"][-2]["content"])
+                    assert context["last_review"] == dict(id=pending["id"], action="reject", revision=0, title="Make space")
+                    summary = context["mix_analysis"]
                     assert summary["track_idx"] == 3 and any(row["included"] for row in summary["rows"])
                     assert all("cuts_by_bar" not in row for row in summary["rows"])
                     release.set()
@@ -164,7 +169,9 @@ def exercise(binary, work):
                     key("key", "ctrl+Return")
                     body, release = server.requests.get(timeout=5)
                     assert "game_music" in body["messages"][0]["content"]
-                    assert "Dungeon" in json.loads(body["messages"][-2]["content"])["request"]
+                    refreshed = json.loads(body["messages"][-2]["content"])
+                    assert "Dungeon" in refreshed["request"]
+                    assert refreshed["revision"] == 2 and refreshed["last_review"]["revision"] == 0
                     release.set()
                     song = until(lambda: client.call("session_info").get("proposal"), 5)
                     assert "dungeon" in song["title"] and not song["previewing"]

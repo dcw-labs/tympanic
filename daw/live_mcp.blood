@@ -1,5 +1,5 @@
 /// A stdio MCP client can control the *open* project over an opt-in local
-/// socket. One bounded request per connection, terminated by shutdown_write.
+/// socket. Each connection carries one bounded request or a change stream.
 /// The UI owns the session. Socket work stays outside the audio block.
 namespace tympanic.daw
 
@@ -21,12 +21,15 @@ priv linear struct LinkPeer {
     output: std.bytes.Bytes
     sent: u64 = 0
     waiting: bool = false
+    watch: bool = false
     started: u64
 }
 
 priv linear struct StudioLink {
     listener: Option<std.os.Fd>
     clients: Vec<LinkPeer>
+    watches: Vec<std.os.Fd>
+    changes: StudioChanges = StudioChanges {}
     path: str
     identity: Option<std.sys.FileId>
 }
@@ -53,14 +56,14 @@ priv fn studio_link(path: str) -> StudioLink
     needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError }
 {
     if path.is_empty() {
-        return StudioLink { path: "", identity: .None, clients: Vec.new_linear<LinkPeer>(), listener: .None }
+        return StudioLink { path: "", identity: .None, clients: Vec.new_linear<LinkPeer>(), watches: Vec.new_linear<std.os.Fd>(), listener: .None }
     }
     let socket = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
     errdefer close_socket(move socket)
     let id = std.sys.Fs.stat(path)?.file_id()
     errdefer remove_socket(path, id)
     std.sys.Net.set_nonblocking(socket, true)?
-    StudioLink { path: path.clone(), identity: id, clients: Vec.new_linear<LinkPeer>(), listener: .Some(move socket) }
+    StudioLink { path: path.clone(), identity: id, clients: Vec.new_linear<LinkPeer>(), watches: Vec.new_linear<std.os.Fd>(), listener: .Some(move socket) }
 }
 
 priv fn close_peer(move peer: LinkPeer) needs { std.sys.Net } {
@@ -69,7 +72,8 @@ priv fn close_peer(move peer: LinkPeer) needs { std.sys.Net } {
 }
 
 priv fn close_link(move link: StudioLink) needs { std.sys.Fs, std.sys.Net } {
-    let StudioLink { listener, clients, path, identity } = move link
+    let StudioLink { listener, clients, watches, path, identity, .. } = move link
+    for fd in move watches { close_socket(move fd) }
     if move listener is .Some(fd) { close_socket(move fd) }
     for peer in move clients { close_peer(move peer) }
     remove_socket(path, identity)
@@ -188,6 +192,8 @@ priv fn pump_peer(mut state: StudioState, mut p: LinkPeer) -> bool
         else {
             let n = std.sys.Net.recv_upto(p.socket, mut p.input, LINK_CHUNK)?
             if p.input.len() > LINK_REQUEST_LIMIT { return false }
+            // A reserved non-JSON byte opens the read-only change stream.
+            if n == 1 && p.input.len() == 1 && p.input.byte(0) == WATCH_OPEN { p.watch = true; return true }
             if n > 0 { return true }
             if p.input.is_empty() { return false }
             link_result(mut state, p.input)
@@ -207,6 +213,7 @@ priv fn pump_link(mut link: StudioLink, mut state: StudioState)
     needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, LiveAudio }
 {
     let .Some(listener) = link.listener else { return }
+    pump_changes(mut link, state.session)
     if link.clients.len_linear() < 8 {
         let incoming: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(listener)?) }
             catch { std.sys.IoError { .. } => .None }
@@ -223,7 +230,10 @@ priv fn pump_link(mut link: StudioLink, mut state: StudioState)
     for peer in move clients {
         let keep = if !peer.waiting && std.sys.Clock.now() - peer.started > 10_000_000_000u64 { false }
             else { pump_peer(mut state, mut peer) catch { std.sys.IoError { kind, .. } => kind == .WouldBlock } }
-        if keep { link.clients.push_linear(move peer) } else { close_peer(move peer) }
+        if peer.watch {
+            let LinkPeer { socket, .. } = move peer
+            add_watch(mut link, move socket, state.session)
+        } else if keep { link.clients.push_linear(move peer) } else { close_peer(move peer) }
     }
 }
 
@@ -283,7 +293,7 @@ priv fn proxy_tool(path: str, name: str, args: str) -> Result<str, str>
 }
 
 pub fn run_mcp_proxy(path: str)
-    needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
 {
     let access = proxy_tool(path, LINK_ACCESS, "{}")
     let review = match move access {
@@ -292,10 +302,7 @@ pub fn run_mcp_proxy(path: str)
         .Ok(_) => fail std.sys.IoError { kind: .Invalid, path: "Unknown Studio access mode" }
         .Err(detail) => fail std.sys.IoError { kind: .Invalid, path: detail.clone() }
     }
-    serve_mcp(|name, args| {
-        if review && name == "describe_edit" { describe_edit(args) }
-        else { proxy_tool(path, name, args) }
-    }, review)?
+    serve_linked(path, review)?
 }
 
 @derive(Copy, Eq)
@@ -327,5 +334,6 @@ priv fn update_link(mut link: StudioLink, mut s: StudioState) needs { std.sys.Ne
     s.mcp_live = mode != .Off
     s.review_only = mode == .Review
     s.peers = 0
+    s.listeners = 0
     s.session.status_msg = if s.mcp_live { "MCP $access  •  $path" } else { "MCP off" }
 }

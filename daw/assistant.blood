@@ -41,6 +41,11 @@ pub struct ProposalInfo {
     pub previewing: bool = false
 }
 
+// Session-only receipt. A missing proposal alone cannot distinguish dismissal
+// from acceptance, especially after another edit or undo.
+@derive(std.Json)
+priv struct ReviewDecision { id: u64, action: ReviewAction, revision: u64, title: str }
+
 priv struct StudioProposal {
     new_song: bool = false
     info: ProposalInfo
@@ -81,7 +86,7 @@ priv fn propose_edits(mut s: DawSession, move args: ProposalArgs, review_only: b
 
 priv fn validate_batch(s: DawSession, args: ProposalArgs, review_only: bool) fails { StudioError } {
     check_proposal(s, args.expected_revision)?
-    if args.brief_id is .Some(id) { require_brief(s, id, args.expected_revision)? }
+    if args.brief_id is .Some(id) { require_mcp_brief(s, id, args.expected_revision)? }
     check_name(args.title)?
     if args.reason.trim().is_empty() || args.reason.len() > 512 || args.reason.contains("\0") {
         fail StudioError { detail: "Provide a short reason up to 512 bytes" }
@@ -150,6 +155,9 @@ pub fn DawSession.review(mut s: DawSession, id: u64, action: ReviewAction) fails
             let frame = EditFrame { label: p.info.title.clone(), version: s.history.version, doc: move p.original }
             record_edit(mut s, move frame)
         }
+    }
+    if action == .Apply || action == .Reject {
+        s.last_review = .Some(ReviewDecision { id, action, revision: s.revision(), title: move meta.title })
     }
 }
 

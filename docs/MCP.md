@@ -2,7 +2,7 @@
 
 See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio controls, MCP arguments and Ask proposals.
 
-Open **Co-producer → Ask** with **Ctrl+K**. Click **Review**, then **Copy config** and paste the JSON into your MCP host. The panel shows the socket path and active requests. Idle proxies reconnect per request. **Off** closes the listener. **Full** requires confirmation and allows direct editing and file access. Copy the config again after changing modes.
+Open **Co-producer → Ask** with **Ctrl+K**. Click **Review**, then **Copy config** and paste the JSON into your MCP host. The panel shows the socket path, subscribed listeners and any active requests. One listener represents one linked client with at least one subscription. Clients that only make requests can still connect when the count is zero. **Off** closes the listener. **Full** requires confirmation and allows direct editing and file access. Copy the config again after changing modes.
 
 For a custom socket path, launch Studio with a socket in your private runtime directory. Leave it open.
 
@@ -33,6 +33,31 @@ Run `out/tympanic-studio mcp` by itself for a separate, in-memory session with t
 3. Read the changes in **Co-producer**. Compare **A Original** and **B Preview**, then **Apply** as a single undo step or **Reject**. Unapproved changes stay out of automatic recovery.
 
 Use `tools/list` for current argument schemas. The four read-only resources are `tympanic://studio/session`, `/arrangement`, `/master` and `/brief` under the same prefix. Tool results include JSON in both structured and text form.
+
+## Live updates
+
+Linked clients in Review and Full can subscribe to the four resources. Resource subscriptions require a link to a Studio window. Standalone clients can read all four resources on demand. Subscribe first, read the current state, then read again on each `notifications/resources/updated`. Each notification identifies a resource URI. Project data stays in the read response.
+
+| Resource under `tympanic://studio/` | When to refresh |
+| --- | --- |
+| `brief` | New request, replacement, reply, withdrawal or clearing an active brief |
+| `session` | Project edit, save state, transport start/stop, recording, track selection, proposal, A/B or decision |
+| `arrangement` | Project revision, A/B change or new track spectra |
+| `master` | Project revision, A/B change, monitor setting or new Studio master analysis |
+
+For a client using the initialization handshake, send one request per URI, one line at a time. Use `resources/unsubscribe` with the same URI to stop listening.
+
+```jsonl
+{"jsonrpc":"2.0","id":11,"method":"resources/subscribe","params":{"uri":"tympanic://studio/brief"}}
+{"jsonrpc":"2.0","id":12,"method":"resources/subscribe","params":{"uri":"tympanic://studio/session"}}
+```
+
+Clients using the Blood library's `2026-07-28` protocol can send `subscriptions/listen` with `params.notifications.resourceSubscriptions`. Check the acknowledged URIs. Updates include the opening request ID in `params._meta["io.modelcontextprotocol/subscriptionId"]`. Send `notifications/cancelled` with that `requestId` to stop the stream.
+
+- Treat an update as a reason to refresh. Studio combines changes within 40 ms and skips playhead and meter frames. A busy proxy can deliver updates after its current call finishes. Only the latest state is available.
+- On a brief update, use `get_brief`. Skip missing, answered or `local_model` requests. Deduplicate by brief ID and revision so your own reply cannot start another turn. Use the current `expected_revision` and include `brief_id` when staging an answer.
+- On a session update, compare `proposal.id`, `proposal.previewing` and `last_review`. The last explicit decision records proposal ID, title, `action` (`apply` or `reject`) and the revision at that decision. Undo can change the project afterward. Read the current revision before proposing more changes.
+- Studio reserves four listener slots separately from eight active requests. A proxy shares one slot across its subscriptions. If all slots are busy, a subscription can fail while ordinary reads remain available. Switching access, closing Studio or a stalled reader can close a stream. Reconnect, subscribe and refresh after disconnect. Use a pipe for live stdio input.
 
 ## Client workflow
 

@@ -91,9 +91,11 @@ priv struct ModelMeasurement {
 
 @derive(std.Json)
 priv struct ModelInput {
+    revision: u64
     request: str
     source: u64
     bpm: f32
+    last_review: Option<ReviewDecision> = .None
     key: str
     start_tick: u32
     end_tick: u32
@@ -211,7 +213,8 @@ priv fn model_input(s: DawSession, span: MusicRange, mix: Option<FocusReport>) -
     let .Some(brief) = s.brief else { fail StudioError { detail: "Write a request first" } }
     let ctx = read_music(s, span)?
     let b = ctx.bounds
-    let input = ModelInput { request: brief.request.clone(), source: brief.track_idx, bpm: s.conductor.tempo_at(b.start), key: ctx.report.key.clone(), spectrum: ctx.report.spectrum.clone(),
+    let input = ModelInput { revision: s.revision(), last_review: s.last_review.clone(),
+        request: brief.request.clone(), source: brief.track_idx, bpm: s.conductor.tempo_at(b.start), key: ctx.report.key.clone(), spectrum: ctx.report.spectrum.clone(),
         loop_enabled: s.loop_enabled, loop_start_tick: s.loop_begin_tick(), loop_end_tick: s.loop_finish_tick(),
         start_tick: b.start, end_tick: b.end, findings: ctx.report.findings.clone(), mix_analysis: mix.clone() }
     if s.current_analysis() && s.analysis is .Some(a) {
@@ -265,7 +268,7 @@ priv fn ask_model(mut s: StudioState) fails { StudioError } {
     if s.model.name.is_empty() { fail StudioError { detail: "Scan and choose a local model first" } }
     if s.model.busy || s.model.discovering { fail StudioError { detail: "Withdraw the current model request first" } }
     let span = assist_range(s)
-    post_brief(mut s.session, s.co.request, span)?
+    post_brief(mut s.session, s.co.request, span, true)?
     let mix = model_mix_report(s, span)
     s.model.sent_mix = if mix is .Some(data) { .Some(std.json.encode(data)) } else { .None }
     let input = model_input(s.session, span, mix)?

@@ -37,14 +37,14 @@ python3 -B scripts/check_delivery.py out/tympanic-studio
 Install Xvfb, xauth, xdotool and a Vulkan driver such as Mesa lavapipe. The local model check needs `/usr/bin/curl` and runs a loopback stub. Each check opens a private X display and temporary Studio data directories with PulseAudio disconnected.
 
 ```sh
-for check in live_studio roll finder recording local_model recovery
+for check in live_studio subscriptions roll finder recording local_model recovery
 do
     python3 -B "scripts/check_$check.py" out/tympanic-studio || exit 1
 done
 python3 -B scripts/check_midi_port.py
 ```
 
-The live check connects two clients, exports files and verifies [review-only permissions](MCP.md), including approval and undo of a 16-track game arrangement from the desktop. The recording check exercises two-pass MIDI, raw take retrieval, reviewed comping, unarmed capture, Ctrl+Shift+C, a combined MIDI device and drum pad proposal, preview, rejection and undo. With the private ALSA pair it also captures a held note through source disconnect. The roll check clicks the top-left note before and after zoom, draws an envelope and checks the resulting MIDI and automation at both window sizes. The other checks exercise navigation, recording, mixer Touch, chat cancellation, crash recovery and file conflicts.
+The live check connects two clients, exports files and verifies [review-only permissions](MCP.md), including approval and undo of a 16-track game arrangement from the desktop. The subscription check uses both protocol formats, splits a request across notifications, fills the listener slots and checks a native brief, Review approval, undo and disconnect. The recording check exercises two-pass MIDI, raw take retrieval, reviewed comping, unarmed capture, Ctrl+Shift+C, a combined MIDI device and drum pad proposal, preview, rejection and undo. With the private ALSA pair it also captures a held note through source disconnect. The roll check clicks the top-left note before and after zoom, draws an envelope and checks the resulting MIDI and automation at both window sizes. The other checks exercise navigation, recording, mixer Touch, chat cancellation, crash recovery and file conflicts.
 
 With access to the Linux ALSA sequencer, add a private virtual keyboard and test disconnects. No physical port is required.
 

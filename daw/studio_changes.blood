@@ -1,0 +1,162 @@
+/// Invalidation bits follow STUDIO_URIS order. Never send project data,
+/// playhead ticks or meter frames down the change stream.
+namespace tympanic.daw
+
+priv const WATCH_OPEN: u8 = 1
+priv const SESSION_CHANGED: u8 = 1
+priv const ARRANGEMENT_CHANGED: u8 = 2
+priv const MASTER_CHANGED: u8 = 4
+priv const BRIEF_CHANGED: u8 = 8
+
+@derive(Eq)
+priv struct StudioStamp {
+    revision: u64 = 0
+    proposal: u64 = 0
+    decision: u64 = 0
+    preview: bool = false
+    brief: u64 = 0
+    replies: u64 = 0
+    selected: u64 = 0
+    playing: bool = false
+    recording: bool = false
+    modified: bool = false
+    spectrum: u64 = 0
+    analysis: u64 = 0
+    monitor: MasterMonitor = MasterMonitor {}
+}
+
+priv fn studio_stamp(s: DawSession) -> StudioStamp {
+    StudioStamp {
+        revision: s.revision(), selected: s.selected_track, playing: s.playing, recording: s.take.active, modified: s.history.saved != s.history.version, monitor: s.monitor,
+        proposal: if s.proposal is .Some(p) { p.info.id } else { 0u64 },
+        decision: if s.last_review is .Some(d) { d.id } else { 0u64 },
+        preview: s.auditioning(), replies: s.reply_seq,
+        brief: if s.brief is .Some(b) { b.id } else { 0u64 },
+        spectrum: s.spectrum_seq, analysis: s.analysis_seq
+    }
+}
+
+priv fn changed_resources(a: StudioStamp, b: StudioStamp) -> u8 {
+    let bits = 0u8
+    if a.revision != b.revision || a.preview != b.preview { bits = SESSION_CHANGED | ARRANGEMENT_CHANGED | MASTER_CHANGED }
+    if a.proposal != b.proposal || a.decision != b.decision || a.selected != b.selected ||
+        a.modified != b.modified || a.playing != b.playing || a.recording != b.recording { bits |= SESSION_CHANGED }
+    if a.brief != b.brief || a.replies != b.replies { bits |= BRIEF_CHANGED }
+    if a.spectrum != b.spectrum { bits |= ARRANGEMENT_CHANGED }
+    if a.analysis != b.analysis || a.monitor != b.monitor { bits |= MASTER_CHANGED }
+    bits
+}
+
+priv struct StudioChanges {
+    last: StudioStamp = StudioStamp {}
+    pending: u8 = 0
+    next_send: u64 = 0
+    next_check: u64 = 0
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn add_watch(mut link: StudioLink, move fd: std.os.Fd, s: DawSession) needs { std.sys.Net } {
+    // Separate limit so idle listeners cannot exhaust the eight request slots.
+    if link.watches.len_linear() >= 4 { close_socket(move fd); return }
+    let ready = std.bytes.Bytes.new()
+    ready.push_byte(0)
+    if (std.sys.Net.send_from(fd, ready, 0) ?? 0) != 1 { close_socket(move fd); return }
+    if link.watches.is_empty_linear() { link.changes = StudioChanges { last: studio_stamp(s) } }
+    link.watches.push_linear(move fd)
+}
+
+priv fn pump_changes(mut link: StudioLink, s: DawSession) needs { std.sys.Clock, std.sys.Net } {
+    if link.watches.is_empty_linear() { return }
+    let now = std.sys.Clock.now()
+    let stamp = studio_stamp(s)
+    link.changes.pending |= changed_resources(link.changes.last, stamp)
+    link.changes.last = move stamp
+    let send = link.changes.pending != 0 && now >= link.changes.next_send
+    let check = now >= link.changes.next_check
+    if !send && !check { return }
+    if check { link.changes.next_check = now + 250_000_000 }
+    let dead = 0u64
+    let packet = std.bytes.Bytes.new()
+    if send {
+        packet.push_byte(link.changes.pending)
+        link.changes.pending = 0
+        link.changes.next_send = now + 40_000_000
+    }
+    for i in 0..link.watches.len_linear() {
+        let fd = link.watches.view_linear()[i]
+        // A stream only receives its opening byte. EOF or extra input ends it.
+        if check {
+            link.changes.scratch.clear()
+            let closed = try { let _ = std.sys.Net.recv_upto(fd, mut link.changes.scratch, 1)?; true }
+                catch { std.sys.IoError { kind, .. } => kind != .WouldBlock }
+            if closed { dead |= 1u64 << i; continue }
+        }
+        // Disconnect on backpressure. The proxy must resubscribe and refresh
+        // instead of silently losing a change or blocking the editor.
+        if send && (std.sys.Net.send_from(fd, packet, 0) ?? 0) != 1 { dead |= 1u64 << i }
+    }
+    if dead == 0 { return }
+    let old = std.mem.replace(mut link.watches, Vec.new_linear<std.os.Fd>())
+    let index = 0u64
+    for fd in move old {
+        if (dead & (1u64 << index)) != 0 { close_socket(move fd) } else { link.watches.push_linear(move fd) }
+        index += 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stamp_budget(a: StudioStamp, s: DawSession) -> u8 {
+    changed_resources(a, studio_stamp(s))
+}
+
+test "Studio invalidates musical resources on review and edits, ignoring playback frames" {
+    provide { std.sys.MemFs } {
+        let s = starter_session()
+        let before = studio_stamp(s)
+        s.playhead_tick = 960.0
+        s.tracks[0].peak_l = 0.45
+        s.status_msg = "private/path"
+        assert stamp_budget(before, s) == 0
+        let _ = propose_edits(mut s, std.json.decode<ProposalArgs>(STAGED_IDEA)?)?
+        assert stamp_budget(before, s) == SESSION_CHANGED
+        let staged = studio_stamp(s)
+        s.review(1, .Preview)?
+        let audible = SESSION_CHANGED | MASTER_CHANGED | ARRANGEMENT_CHANGED
+        assert stamp_budget(staged, s) == audible && s.last_review.is_none()
+        s.review(1, .Original)?
+        assert stamp_budget(staged, s) == 0 && s.last_review.is_none()
+        s.review(1, .Reject)?
+        assert stamp_budget(staged, s) == SESSION_CHANGED && s.revision() == 0
+        let info: SessionInfo = std.json.decode(session_info(s,true))?
+        assert info.last_review is .Some(d) && d.action == .Reject && d.revision == 0 && d.id == 1
+        assert !std.json.encode(StudioSessionDoc.from_session(s)).contains("last_review")
+        post_brief(mut s, "Try something else", MusicRange {}, true)?
+        let ctx = model_input(s,MusicRange {},.None)?
+        assert ctx.last_review is .Some(d) && d.action == .Reject && d.title == "Articulation study"
+        replace_studio_session(mut s, starter_session())
+        assert s.last_review.is_none() && s.brief.is_none()
+    }
+}
+
+test "Brief notifications include replacement replies and keep local model requests separate" {
+    provide { std.sys.MemFs } {
+        let s = starter_session()
+        let empty = studio_stamp(s)
+        post_brief(mut s, "Make room", MusicRange {})?
+        assert stamp_budget(empty,s) == BRIEF_CHANGED
+        for text in ["Left", "Right"] {
+            let pending = studio_stamp(s)
+            let _ = reply_to_artist(mut s, ReplyArgs { id: 1, expected_revision: 0, message: text.clone() })?
+            assert stamp_budget(pending,s) == BRIEF_CHANGED
+        }
+        let answered = studio_stamp(s)
+        s.brief = .None
+        assert stamp_budget(answered,s) == BRIEF_CHANGED
+        post_brief(mut s, "Private turn", MusicRange {}, true)?
+        let args = r#"{"id":2,"expected_revision":0,"message":"Wrong client"}"#
+        assert handle_session_tool(mut s,"reply_to_artist",args,true).is_err()
+        let edits = STAGED_IDEA.replace("\"expected_revision\":0","\"expected_revision\":0,\"brief_id\":2")
+        assert handle_session_tool(mut s,"propose_edits",edits,true).is_err()
+        assert s.proposal.is_none() && s.brief is .Some(b) && b.reply.is_none()
+    }
+}

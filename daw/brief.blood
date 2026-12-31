@@ -6,6 +6,7 @@ namespace tympanic.daw
 pub struct ArtistBrief {
     pub id: u64
     pub revision: u64
+    pub local_model: bool = false
     pub request: str
     pub track_idx: u64
     pub start_bar: u32
@@ -32,7 +33,7 @@ priv fn brief_status(s: DawSession) -> str {
     std.json.encode(BriefStatus { revision: s.revision(), brief: s.brief.clone() })
 }
 
-priv fn post_brief(mut s: DawSession, request: str, span: MusicRange) fails { StudioError } {
+priv fn post_brief(mut s: DawSession, request: str, span: MusicRange, local_model: bool = false) fails { StudioError } {
     check_proposal(s, s.revision())?
     let b = music_bounds(s, span)?
     let text = request.trim()
@@ -45,7 +46,7 @@ priv fn post_brief(mut s: DawSession, request: str, span: MusicRange) fails { St
     }
     s.brief_seq += 1
     s.brief = .Some(ArtistBrief {
-        id: s.brief_seq, revision: s.revision(), request: text.clone(), track_idx: s.selected_track,
+        id: s.brief_seq, local_model, revision: s.revision(), request: text.clone(), track_idx: s.selected_track,
         start_bar: span.start_bar, bars: span.bars ?? (s.song_bars - span.start_bar), selected_ids
     })
     s.status_msg = "Request available to the connected MCP client"
@@ -57,6 +58,11 @@ priv fn require_brief(s: DawSession, id: u64, revision: u64) fails { StudioError
     }
 }
 
+priv fn require_mcp_brief(s: DawSession, id: u64, revision: u64) fails { StudioError } {
+    require_brief(s, id, revision)?
+    if s.brief is .Some(b) && b.local_model { fail StudioError { detail: "This request is for the local model" } }
+}
+
 priv fn reply_to_artist(mut s: DawSession, move args: ReplyArgs) -> str fails { StudioError } {
     require_brief(s, args.id, args.expected_revision)?
     if args.message.trim().is_empty() || args.message.len() > 2048 || args.message.contains("\0") {
@@ -64,6 +70,7 @@ priv fn reply_to_artist(mut s: DawSession, move args: ReplyArgs) -> str fails { 
     }
     let prior = std.mem.replace(mut s.brief, .None)
     if move prior is .Some(b) {
+        s.reply_seq += 1
         b.reply = .Some(move args.message)
         s.brief = .Some(move b)
     }

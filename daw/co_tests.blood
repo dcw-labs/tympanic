@@ -68,3 +68,30 @@ test "Native MCP brief stays opt-in, carries selected range and accepts a reply 
         assert s.session.brief.is_none() && !s.session.modified()
     }
 }
+
+test "Ask keeps MCP access and brief controls usable with listeners at both window sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            open_page(mut p.state, .Assistant)
+            p.state.co.tab = .Ask
+            p.state.co.request = "Lift the chorus"
+            p.state.model.name = "test:local"
+            p.state.socket_path = "/tmp/tympanic-1000-review.sock"
+            p.state.mcp_live = true
+            p.state.review_only = true
+            p.state.listeners = 4
+            p.state.peers = 8
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let local = ui.Id.root().child("root").child("assistant").child("body").child("local")
+            let row = local.child("request").child("controls")
+            click_studio_control(mut scene,mut p,row.child("post"),size)
+            assert p.state.session.brief is .Some(b) && !b.local_model && !p.state.model.busy
+            click_studio_control(mut scene,mut p,row.child("withdraw"),size)
+            assert p.state.session.brief.is_none()
+            click_studio_control(mut scene,mut p,local.child("connection").child("link").child("off"),size)
+            assert p.state.link_request == .Some(.Off)
+            assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+        }
+    }
+}

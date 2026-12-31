@@ -6,7 +6,7 @@
 
 ## Implementation update · 2026-12-31
 
-Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See [Ask](LOCAL_MODEL.md), [MCP](MCP.md) and [Racks](RACKS.md). Commit `bf2983c` records the first two slices. [Slice 3](PERFORMANCE.md) adds custom drum pads, live Scale, Chord, Arp, Velocity, Pitch and Random devices, and Capture MIDI. Commit `be2739a` records Slice 3. [Slice 4](ARRANGEMENT.md) adds one-level groups, bus analysis, clip launch modes, Follow Actions and MIDI take comping. Commit `47748f8` records Slice 4. Commit `9dc00e1` records the [five-style generator](MATH_OF_MUSIC.md) for native Studio projects and reviewable full-song proposals. [Note Length and CC Control](PERFORMANCE.md#shape-note-length-and-controllers) extend the live chain, MIDI export, Review and Ask. [Macro randomization](RACKS.md#randomize-mapped-macros) adds per-knob exclusions, gain protection and seeded variations in Device, MCP and Ask. MCP notifications are next.
+Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See [Ask](LOCAL_MODEL.md), [MCP](MCP.md) and [Racks](RACKS.md). Commit `bf2983c` records the first two slices. [Slice 3](PERFORMANCE.md) adds custom drum pads, live Scale, Chord, Arp, Velocity, Pitch and Random devices, and Capture MIDI. Commit `be2739a` records Slice 3. [Slice 4](ARRANGEMENT.md) adds one-level groups, bus analysis, clip launch modes, Follow Actions and MIDI take comping. Commit `47748f8` records Slice 4. Commit `9dc00e1` records the [five-style generator](MATH_OF_MUSIC.md) for native Studio projects and reviewable full-song proposals. [Note Length and CC Control](PERFORMANCE.md#shape-note-length-and-controllers) extend the live chain, MIDI export, Review and Ask. [Macro randomization](RACKS.md#randomize-mapped-macros) adds per-knob exclusions, gain protection and seeded variations in Device, MCP and Ask. Commit `f886f6e` records Macro randomization. [Linked notifications](MCP.md#live-updates) now cover briefs, project changes and review decisions. Ask receives the last decision in its next turn.
 
 ## 1. Original baseline (historical)
 
@@ -83,8 +83,8 @@ Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See
    - `set_clip_follow_action` / `find_similar_sounds`
 6. **Perceptual Audio / Spectral Telemetry for AI & MCP:**
    - Add `analyze_track_spectrum` (6-band spectral energy, centroid, crest factor, stereo width, transient density per track/bus) and include compact summaries in `inspect_arrangement` / `ModelInput` so agents can reason about *actual timbre and mix translation* rather than guessing from MIDI notes alone.
-7. **Live MCP Event Notifications (`resources/updated`):**
-   - Push lightweight notifications over the linked socket when the artist posts a brief, edits the session, or applies/rejects a proposal so MCP agents stay reactive without polling.
+7. **Live MCP Event Notifications** (implemented)
+   - Linked clients subscribe to `notifications/resources/updated` for the session, brief, arrangement and master. Keep this opt-in. Playback frames and meters stay off the notification path.
 
 ---
 

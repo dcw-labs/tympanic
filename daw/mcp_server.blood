@@ -40,6 +40,7 @@ priv struct SessionInfo {
     priv revision: u64
     priv status: str
     priv proposal: Option<ProposalInfo>
+    last_review: Option<ReviewDecision> = .None
     priv modified: bool
     priv can_undo: bool
     priv can_redo: bool
@@ -87,7 +88,7 @@ priv fn session_info(s: DawSession, review_only: bool = false) -> str {
     for i in 0..s.tracks.len() { tracks.push(track_info(s.tracks[i], i)) }
     std.json.encode(SessionInfo {
         status: if review_only { "Review access" } else { s.status_msg.clone() },
-        revision: s.revision(), proposal: s.proposal_info(), modified: s.modified(), can_undo: s.can_undo(), can_redo: s.can_redo(),
+        revision: s.revision(), proposal: s.proposal_info(), last_review: s.last_review.clone(), modified: s.modified(), can_undo: s.can_undo(), can_redo: s.can_redo(),
         playing: s.playing, recording: s.take.active, playhead_tick: s.playhead_tick, selected_track: s.selected_track,
         loop_enabled: s.loop_enabled, loop_start_tick: s.loop_begin_tick(), loop_end_tick: s.loop_finish_tick(),
         loop_start_bar: s.loop_start_bar, loop_end_bar: s.loop_end_bar,
@@ -481,7 +482,11 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             let _ = std.json.decode<NoArgs>(json)?
             brief_status(s)
         }
-        "reply_to_artist" => reply_to_artist(mut s, std.json.decode<ReplyArgs>(json)?)?
+        "reply_to_artist" => {
+            let args = std.json.decode<ReplyArgs>(json)?
+            require_mcp_brief(s, args.id, args.expected_revision)?
+            reply_to_artist(mut s, move args)?
+        }
         "inspect_groove" => std.json.encode(inspect_groove(s, std.json.decode<GrooveGuide>(json)?)?)
         "apply_groove" => std.json.encode(apply_groove(mut s, std.json.decode<GrooveArgs>(json)?)?)
         "edit_chords" => {
@@ -790,10 +795,10 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         }
     }"#)?
     [
-        studio_tool<NoArgs>("session_info", "Inspect tempo, key, loop, grid and zero-based instrument tracks.")?
+        studio_tool<NoArgs>("session_info", "Inspect revision, pending proposal, last_review decision, tempo, key, loop, grid and zero-based tracks.")?
         studio_tool<NoArgs>("get_conductor", "Read the tempo and meter maps, absolute tick of every bar plus song end, current BPM and duration in frames.")?
         studio_tool<ConductorEdit>("set_conductor", "Edit tempo at positive 480 PPQN ticks (50–220 BPM) and meter at zero-based bars (1–8 over 4, 1–16 over 8). Omitted maps stay unchanged. MIDI stays at its original ticks.")?
-        studio_tool<NoArgs>("get_brief", "Read the current artist request, selection, revision and last reply. No brief means no request is pending.")?
+        studio_tool<NoArgs>("get_brief", "Read the current artist request, selection, revision and last reply. Respond only to new MCP briefs. Skip local_model requests.")?
         studio_tool<ReplyArgs>("reply_to_artist", "Answer the current artist request in Studio. Only text is shown. Use propose_edits with brief_id for changes.")?
         studio_tool<SpectrumArgs>("analyze_track_spectrum", "Measure post-fader tracks before returns. Six band power fractions, RMS, centroid, crest, side width and onset rate. Omit track_idx for all tracks.")?
         studio_tool<MusicRange>("inspect_arrangement", "Read pinned chords, estimated harmony and key, count rests, check voice limits and overlaps. Bar indices start at zero.")?
@@ -877,7 +882,7 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
     ]
 }
 
-priv fn studio_protocol(review_only: bool) -> mcp.Session fails { mcp.Error } {
+priv fn studio_protocol(review_only: bool, linked: bool = false) -> mcp.Session fails { mcp.Error } {
     let tools = studio_tools(review_only)?
     if review_only {
         let allowed: Vec<mcp.Tool> = []
@@ -886,7 +891,13 @@ priv fn studio_protocol(review_only: bool) -> mcp.Session fails { mcp.Error } {
         tools = move allowed
     }
     let catalog = mcp.Catalog.new(resources: studio_resources(), prompts: studio_prompts(), tools: move tools)?
-    mcp.Session.new(mcp.Session.Config.new("tympanic", "0.1.0"), move catalog)?
+    let config = mcp.Session.Config.new("tympanic", "0.1.0")
+    if linked {
+        config.unhandled_requests = .Forward
+        config.resource_subscriptions = true
+        config.instructions = .Some("Subscribe to tympanic://studio/brief for artist requests and tympanic://studio/session for revision, proposal and last_review. Read after subscribing and after each update. Only answer new MCP briefs, never local_model requests. Leave approval to the artist.")
+    }
+    mcp.Session.new(move config, move catalog)?
 }
 
 /// The first-party runner owns framing, handshake, discovery, ping and EOF.
@@ -897,10 +908,10 @@ pub fn run_mcp_server(sounds_path: str = "") needs { std.sys.Fs, std.sys.Stdio }
     serve_mcp(|name, args| handle_mcp_tool(mut studio, name, args))?
 }
 
-priv fn serve_mcp(handle: |str, str| -> Result<str, str> from { handle }, review_only: bool = false)
+priv fn serve_mcp(handle: |str, str| -> Result<str, str> from { handle })
     needs { std.sys.Stdio } fails { std.sys.IoError }
 {
-    let protocol = studio_protocol(review_only) catch {
+    let protocol = studio_protocol(false) catch {
         err => fail std.sys.IoError { kind: .Invalid, path: "MCP catalog: ${err.message}" }
     }
     let runner = mcp.stdio.Runner.new()
@@ -909,35 +920,41 @@ priv fn serve_mcp(handle: |str, str| -> Result<str, str> from { handle }, review
             err => fail std.sys.IoError { kind: .Other(-1), path: "MCP stdio: ${err.message}" }
         }
         let .Some(ev) = move event else { break }
-        if ev is .ReadResource(req) {
-            let .Some(name) = resource_for(req.uri) else {
-                let _ = protocol.reply_error(req.id, mcp.resource_not_found(req.uri))
-                continue
-            }
-            match handle(name, "{}") {
-                .Ok(text) => {
-                    let _ = protocol.reply_resource_contents(req.id, [
-                        .Text { uri: req.uri.clone(), mime_type: .Some("application/json"), text }
-                    ]) catch { err => fail std.sys.IoError { kind: .Invalid, path: "MCP resource: ${err.message}" } }
-                }
-                .Err(message) => { let _ = protocol.reply_error(req.id, mcp.resource_not_found(req.uri, message)) }
-            }
-        } else if ev is .GetPrompt(req) {
-            let _ = protocol.reply_prompt(req.id, mcp.Prompt.Result {
-                messages: [mcp.Prompt.Message { role: .User, content: .Text(prompt_text(req.name)) }]
-            })
-        } else if move ev is .CallTool(call) {
-            let result = match handle(call.name, call.arguments_raw) {
-                .Ok(text) => {
-                    let value = mcp.JsonValue.parse(text) catch {
-                        err => fail std.sys.IoError { kind: .Invalid, path: "MCP result: ${err.message}" }
-                    }
-                    mcp.Tool.Result { content: [.Text(text)], structured: .Some(value) }
-                }
-                .Err(message) => mcp.Tool.Result.error(move message)
-            }
-            let _ = protocol.reply_tool(call.id, move result)
+        answer_mcp(mut protocol, move ev, handle)?
+    }
+}
+
+priv fn answer_mcp(mut protocol: mcp.Session, move ev: mcp.Event,
+    handle: |str, str| -> Result<str, str> from { handle }) fails { std.sys.IoError }
+{
+    if ev is .ReadResource(req) {
+        let .Some(name) = resource_for(req.uri) else {
+            let _ = protocol.reply_error(req.id, mcp.resource_not_found(req.uri))
+            return
         }
+        match handle(name, "{}") {
+            .Ok(text) => {
+                let _ = protocol.reply_resource_contents(req.id, [
+                    .Text { uri: req.uri.clone(), mime_type: .Some("application/json"), text }
+                ]) catch { err => fail std.sys.IoError { kind: .Invalid, path: "MCP resource: ${err.message}" } }
+            }
+            .Err(message) => { let _ = protocol.reply_error(req.id, mcp.resource_not_found(req.uri, message)) }
+        }
+    } else if ev is .GetPrompt(req) {
+        let _ = protocol.reply_prompt(req.id, mcp.Prompt.Result {
+            messages: [mcp.Prompt.Message { role: .User, content: .Text(prompt_text(req.name)) }]
+        })
+    } else if move ev is .CallTool(call) {
+        let result = match handle(call.name, call.arguments_raw) {
+            .Ok(text) => {
+                let value = mcp.JsonValue.parse(text) catch {
+                    err => fail std.sys.IoError { kind: .Invalid, path: "MCP result: ${err.message}" }
+                }
+                mcp.Tool.Result { content: [.Text(text)], structured: .Some(value) }
+            }
+            .Err(message) => mcp.Tool.Result.error(move message)
+        }
+        let _ = protocol.reply_tool(call.id, move result)
     }
 }
 

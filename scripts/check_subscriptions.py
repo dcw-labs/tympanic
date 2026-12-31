@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Exercise linked MCP push delivery with native Studio and independent stdio clients."""
+import json
+import os
+import select
+import socket
+import subprocess
+import time
+from contextlib import ExitStack
+
+from check_live_studio import Client, process, run_isolated, studio_id, until
+
+BASE = "tympanic://studio/"
+META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}}
+
+
+class Subscriber:
+    """Read one frame at a time, retaining any additional frames in a single read."""
+    def __init__(self, proc, modern=False):
+        self.proc = proc
+        self.buf = bytearray()
+        if modern:
+            self.send("server/discover", {"_meta": META})
+        else:
+            self.send("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                     "clientInfo": {"name": "listener", "version": "1"}})
+        assert self.read()["result"]["capabilities"]["resources"]["subscribe"]
+        if not modern:
+            self.send("notifications/initialized", {}, None)
+
+    def write(self, data):
+        self.proc.stdin.write(data)
+        self.proc.stdin.flush()
+
+    def send(self, method, params, serial=1):
+        obj = {"jsonrpc": "2.0", "method": method, "params": params}
+        if serial is not None:
+            obj["id"] = serial
+        self.write(json.dumps(obj).encode() + b"\n")
+
+    def read(self):
+        while b"\n" not in self.buf:
+            assert select.select([self.proc.stdout], [], [], 5)[0], "no push or response"
+            data = os.read(self.proc.stdout.fileno(), 65536)
+            assert data, "unexpected EOF"
+            self.buf.extend(data)
+        line, _, self.buf = self.buf.partition(b"\n")
+        return json.loads(line)
+
+    def quiet(self):
+        assert not self.buf and not select.select([self.proc.stdout], [], [], .18)[0], "unexpected message"
+
+    def watch(self, name, enable=True):
+        self.send("resources/subscribe" if enable else "resources/unsubscribe", {"uri": BASE + name})
+        assert self.read()["result"] == {}
+
+    def update(self, name, stream=None):
+        expected = {"uri": BASE + name}
+        if stream is not None:
+            expected["_meta"] = {"io.modelcontextprotocol/subscriptionId": stream}
+        msg = self.read()
+        assert msg == {"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": expected}, msg
+
+
+def exercise(binary, work):
+    def connect():
+        return stack.enter_context(process(binary, "mcp", "--connect", path))
+
+    path = work / "studio.sock"
+    with ExitStack() as stack:
+        stack.enter_context(process(binary, "studio", "--mcp", path))
+        until(lambda: path.exists() and studio_id())
+        writer = Client(connect())
+        reader = Subscriber(connect())
+        modern = Subscriber(connect(), modern=True)
+        reader.send("resources/subscribe", {"uri": BASE + "unknown"})
+        assert reader.read()["error"]["code"] == -32002
+        reader.send("resources/subscribe", {})
+        assert reader.read()["error"]["code"] == -32602
+        reader.watch("session")
+        reader.watch("session")
+        modern.send("subscriptions/listen", {"_meta": META, "notifications": {
+            "resourceSubscriptions": [BASE + "arrangement", BASE + "unknown"]}}, "music")
+        ack = modern.read()
+        assert ack["method"] == "notifications/subscriptions/acknowledged", ack
+        assert ack["params"]["notifications"] == {"resourceSubscriptions": [BASE + "arrangement"]}
+        assert ack["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == "music"
+        # Partial stdin must not block unsolicited messages, or swallow the next call.
+        reader.write(b'{"jsonrpc":"2.0","id":7,')
+        writer.call("set_session", bpm=139)
+        reader.update("session")
+        modern.update("arrangement", "music")
+        reader.write(b'"method":"ping"}\n')
+        assert reader.read()["id"] == 7
+        reader.quiet()
+        writer.call("transport", playing=True)
+        reader.update("session")
+        reader.quiet()
+        modern.quiet()
+        writer.call("transport", playing=False)
+        reader.update("session")
+        modern.send("notifications/cancelled", {"requestId": "music"}, None)
+        reader.watch("session", False)
+        writer.call("history", action="undo")
+        modern.quiet()
+        reader.quiet()
+        # Fill the dedicated stream slots and verify an ordinary call still completes.
+        with ExitStack() as holders:
+            for _ in range(4):
+                sock = holders.enter_context(socket.socket(socket.AF_UNIX))
+                sock.settimeout(3)
+                sock.connect(str(path))
+                sock.sendall(b"\x01")
+                assert sock.recv(1) == b"\0"
+            reader.send("resources/subscribe", {"uri": BASE + "session"})
+            assert reader.read()["error"]["code"] == -32000
+            assert writer.call("session_info")["bpm"] == 126
+        time.sleep(.35)
+        reader.watch("master")
+        reader.send("tools/call", {"name": "set_session", "arguments": {"bpm": 140}}, 8)
+        assert reader.read()["result"]["structuredContent"]["bpm"] == 140
+        reader.update("master")
+        reader.watch("session")
+        pending = writer.call("propose_edits", title="Contrast", reason="Try a slower chorus",
+                              expected_revision=3, edits=[{"tool": "set_session", "arguments": {"bpm": 131}}])
+        reader.update("session")
+        writer.call("review_edits", id=pending["id"], action="reject")
+        reader.update("session")
+        assert writer.resource("session")["last_review"] == dict(
+            id=pending["id"], action="reject", revision=3, title="Contrast")
+        reader.quiet()
+        print("Verified subscription filters, partial input, cancellation, playback silence and slot recovery.")
+
+    with ExitStack() as stack:
+        path = work / "review.sock"
+        stack.enter_context(process(binary, "studio", "--mcp-review", path, "--model", "test:local"))
+        wid = until(lambda: path.exists() and studio_id())
+        artist = Client(connect())
+        reader = Subscriber(connect())
+        reader.watch("brief")
+        reader.watch("session")
+
+        def key(*args):
+            subprocess.run(["xdotool", *args], check=True, timeout=5)
+
+        key("windowfocus", "--sync", str(wid), "key", "ctrl+k")
+        time.sleep(.3)
+        key("type", "--delay", "10", "Lift the chorus")
+        key("mousemove", "--window", str(wid), "219", "355", "click", "1")
+        reader.update("brief")
+        brief = artist.resource("brief")["brief"]
+        assert brief["request"] == "Lift the chorus" and not brief["local_model"]
+        artist.call("reply_to_artist", id=brief["id"], expected_revision=0, message="Try a faster tempo")
+        reader.update("brief")
+        proposal = artist.call("propose_edits", title="Lift", reason="More energy", brief_id=brief["id"],
+                               expected_revision=0, edits=[{"tool": "set_session", "arguments": {"bpm": 132}}])
+        reader.update("session")
+        assert artist.resource("session")["proposal"]["id"] == proposal["id"]
+        reader.send("tools/call", {"name": "review_edits", "arguments": {"id": proposal["id"], "action": "apply"}})
+        assert reader.read()["error"]["code"] == -32602
+        reader.quiet()
+        key("mousemove", "--window", str(wid), "798", "758", "click", "1")
+        reader.update("session")
+        assert artist.resource("session")["proposal"]["previewing"]
+        key("mousemove", "--window", str(wid), "960", "758", "click", "1")
+        reader.update("session")
+        reader.update("brief")
+        info = artist.resource("session")
+        assert info["last_review"] == dict(id=proposal["id"], action="apply", revision=1, title="Lift")
+        assert not artist.resource("brief").get("brief")
+        key("mousemove", "--window", str(wid), "1174", "25", "click", "1")
+        reader.update("session")
+        assert artist.resource("session")["revision"] == 2
+        key("mousemove", "--window", str(wid), "62", "735", "click", "1")
+        assert reader.proc.wait(timeout=5) == 0 and not path.exists()
+        print("Verified native brief, reply, Review permissions, preview, apply, undo and disconnect.")
+
+
+if __name__ == "__main__":
+    run_isolated(__file__, __doc__, exercise)
