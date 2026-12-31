@@ -23,7 +23,16 @@ pub fn ReturnSettings.valid(cfg: ReturnSettings) -> bool {
     cfg.decay_s >= 0.2 && cfg.decay_s <= 12.0 && cfg.predelay_ms >= 0.0 && cfg.predelay_ms <= 140.0
 }
 
+// Offline-only interleaved taps. Live sessions keep the buffer empty.
+// The three shared sources precede the variable number of track slots.
+priv const ROOM_TAP: u64 = 0
+priv const ECHO_TAP: u64 = 1
+priv const BEAT_TAP: u64 = 2
+priv const FIRST_TRACK_TAP: u64 = 3
+
 priv struct AuxMixer {
+    taps: Vec<f32> = []
+    tap_offset: u64 = 0
     room_l: [f32; 256] = [0.0f32; 256]
     room_r: [f32; 256] = [0.0f32; 256]
     echo_l: [f32; 256] = [0.0f32; 256]
@@ -35,6 +44,14 @@ priv struct AuxMixer {
     echo_tail: u64 = 0
     room_peak: f32 = 0.0
     echo_peak: f32 = 0.0
+}
+
+@inline(always)
+priv fn capture_tap(mut a: AuxMixer, bus: u64, i: u64, l: f32, r: f32) {
+    if a.taps.is_empty() { return }
+    let pos = 2 * (bus * DAW_BLOCK + a.tap_offset + i)
+    a.taps[pos] = l
+    a.taps[pos + 1] = r
 }
 
 priv fn new_aux_mixer() -> AuxMixer {
@@ -68,6 +85,7 @@ priv fn mix_returns(mut a: AuxMixer, cfg: ReturnSettings, mut l: [f32], mut r: [
             let (wl, wr) = a.room.step(a.room_l[i], a.room_r[i], (i & 31) == 0)
             l[i] += wl * cfg.room_level
             r[i] += wr * cfg.room_level
+            capture_tap(mut a, ROOM_TAP, i, wl * cfg.room_level, wr * cfg.room_level)
             a.room_peak = std.num.max(a.room_peak, std.num.max(wl.abs(), wr.abs()) * cfg.room_level)
         }
         a.room_tail -= std.num.min(a.room_tail, n)
@@ -81,6 +99,7 @@ priv fn mix_returns(mut a: AuxMixer, cfg: ReturnSettings, mut l: [f32], mut r: [
         for i in 0..n {
             l[i] += a.echo_l[i] * cfg.echo_level
             r[i] += a.echo_r[i] * cfg.echo_level
+            capture_tap(mut a, ECHO_TAP, i, a.echo_l[i] * cfg.echo_level, a.echo_r[i] * cfg.echo_level)
             let peak = std.num.max(a.echo_l[i].abs(), a.echo_r[i].abs())
             a.echo_peak = std.num.max(a.echo_peak, peak * cfg.echo_level)
         }

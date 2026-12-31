@@ -289,7 +289,7 @@ priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: b
 }
 
 priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixer,
-    frame: u64, tpf: f64, playing: bool, any_solo: bool) {
+    frame: u64, tpf: f64, playing: bool, any_solo: bool, track: u64) {
     if tr.muted || (any_solo && !tr.soloed) {
         tr.peak_l *= 0.82f32
         tr.peak_r *= 0.82f32
@@ -327,6 +327,7 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixe
         let xr = tr.source_r[i] * gain * gr
         l[i] += xl
         r[i] += xr
+        capture_tap(mut aux, FIRST_TRACK_TAP + track, i, xl, xr)
         if a_send > 0.0 {
             aux.room_l[i] += xl * a_send
             aux.room_r[i] += xr * a_send
@@ -354,9 +355,10 @@ priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bo
     }
     insert_pass(mut s, frame, n, tpf)
     clear_aux(mut s.aux, n)
+    s.aux.tap_offset = offset
     for ti in 0..s.tracks.len() {
         mix_track(mut s.tracks[ti], mut s.mix_l.items.slice_mut(offset, offset + n),
-            mut s.mix_r.items.slice_mut(offset, offset + n), mut s.aux, frame, tpf, s.playing, any_solo)
+            mut s.mix_r.items.slice_mut(offset, offset + n), mut s.aux, frame, tpf, s.playing, any_solo, ti)
     }
     mix_returns(mut s.aux, s.returns, mut s.mix_l.items.slice_mut(offset, offset + n),
         mut s.mix_r.items.slice_mut(offset, offset + n), s.bpm)
@@ -372,6 +374,7 @@ priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bo
             let (dl, dr) = LiveDrums.step_sample(mut s.drums)
             s.mix_l[offset + i] += dl * s.drum_vol
             s.mix_r[offset + i] += dr * s.drum_vol
+            capture_tap(mut s.aux, BEAT_TAP, i, dl * s.drum_vol, dr * s.drum_vol)
         }
     }
     if s.playing { s.playhead_frames += n }
