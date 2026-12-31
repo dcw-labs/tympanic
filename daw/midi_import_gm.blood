@@ -1,0 +1,136 @@
+/// General MIDI's zero-based wire programs. A program identifies a family,
+/// not a patch document. Use the native models where there is a close match.
+namespace tympanic.daw
+
+priv fn gm_preset(program: u8) -> DawPresetId {
+    match program {
+        0 | 1 | 2 | 3 => .Modal { kind: .FeltPiano }
+        4 => .Modal { kind: .TineKeys }
+        5 => .Fm { kind: .CrystalEp }
+        6 => .Dx7 { cart: .SnesJrpg, voice_idx: 16 }
+        7 => .Dx7 { cart: .SnesJrpg, voice_idx: 17 }
+        8 => .Dx7 { cart: .SnesJrpg, voice_idx: 18 }
+        9 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 27 }
+        10 => .Dx7 { cart: .SnesJrpg, voice_idx: 19 }
+        11 | 114 => .Modal { kind: .GlassVibes }
+        12 | 13 | 115 => .Modal { kind: .RoseMarimba }
+        14 => .Dx7 { cart: .SnesJrpg, voice_idx: 31 }
+        15 | 107 => .Modal { kind: .HammerDulcimer }
+        16 | 17 | 18 | 20 => .Modal { kind: .Tonewheel }
+        19 => .Fm { kind: .CathedralOrgan }
+        21 | 22 | 23 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 9 }
+        24 | 26 | 27 | 28 | 31 => .Modal { kind: .NylonGuitar }
+        25 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 1 }
+        29 | 30 => .Dx7 { cart: .SnesJrpg, voice_idx: 27 }
+        // The DX7 bass voices transpose down an octave. Keep GM bass in register.
+        32 | 33 | 35 => .Modal { kind: .UprightBass }
+        34 | 36 | 37 => .Fm { kind: .SlapFmBass }
+        38 => .Va { kind: .MoogSubBass }
+        39 => .Wt { kind: .NeuroGrowlBass }
+        40 | 41 | 110 => .Modal { kind: .SoloViolin }
+        42 | 43 => .Modal { kind: .ArcoCello }
+        44 | 48 | 49 | 50 | 51 => .Modal { kind: .SilkStrings }
+        45 => .Dx7 { cart: .SnesJrpg, voice_idx: 4 }
+        46 => .Modal { kind: .ConcertHarp }
+        47 => .Dx7 { cart: .SnesJrpg, voice_idx: 30 }
+        52 | 54 | 85 | 91 => .Wt { kind: .CelestialChoirPad }
+        53 => .Fm { kind: .DarkChoirFm }
+        55 | 90 => .Va { kind: .ProphetPolyStab }
+        56 | 59 => .Modal { kind: .SoloTrumpet }
+        57 | 58 | 60 => .Modal { kind: .FrenchHorn }
+        61 => .Dx7 { cart: .SnesJrpg, voice_idx: 7 }
+        62 | 63 => .Va { kind: .Cs80BrassSwell }
+        64 | 65 | 66 | 67 | 69 | 70 | 71 | 111 => .Modal { kind: .SoloClarinet }
+        68 => .Dx7 { cart: .SnesJrpg, voice_idx: 12 }
+        72 | 73 | 74 | 76 | 77 | 79 => .Modal { kind: .ConcertFlute }
+        75 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 7 }
+        78 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 8 }
+        80 | 83 | 86 => .Va { kind: .VelvetSoloLead }
+        81 => .Wt { kind: .HyperSupersawLead }
+        82 => .Fm { kind: .ProgLeadFm }
+        84 | 104 | 106 => .Wt { kind: .CyberCombPluck }
+        87 => .Wt { kind: .AcidReeseDrive }
+        88 | 96 | 100 => .Va { kind: .DreamyTapeKeys }
+        89 | 92 | 94 | 95 | 97 => .Va { kind: .JunoWarmPad }
+        93 => .Fm { kind: .CyberBellPluck }
+        98 => .Wt { kind: .CrystalJrpgLead }
+        99 | 101 | 102 | 103 => .Wt { kind: .QuantumArpBell }
+        105 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 2 }
+        108 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 25 }
+        109 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 10 }
+        112 | 113 | 119 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 28 }
+        116 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 30 }
+        117 => .Dx7 { cart: .Ps1Jrpg, voice_idx: 29 }
+        118 => .Wt { kind: .SubPunch808 }
+        // GM sound effects 120..127 have no native equivalent. Keep them playable.
+        _ => .Va { kind: .DreamyTapeKeys }
+    }
+}
+
+/// Closest GM program for Studio's SMF writer. Kits already use channel ten.
+/// Each non-cartridge melodic preset has a distinct preferred program.
+pub fn studio_gm_program(preset: DawPresetId) -> Option<u8> {
+    let program: u8 = match preset {
+        .Drums { .. } => return .None
+        .Modal { kind } => match kind {
+            .FeltPiano => 0
+            .TineKeys => 4
+            .SilkStrings => 48
+            .ConcertHarp => 46
+            .NylonGuitar => 24
+            .RoseMarimba => 12
+            .GlassVibes => 11
+            .Tonewheel => 16
+            .UprightBass => 32
+            .HammerDulcimer => 15
+            .ConcertFlute => 73
+            .SoloClarinet => 71
+            .FrenchHorn => 60
+            .SoloTrumpet => 56
+            .SoloViolin => 40
+            .ArcoCello => 42
+        }
+        .Fm { kind } => match kind {
+            .CrystalEp => 5
+            .SlapFmBass => 36
+            .CathedralOrgan => 19
+            .CyberBellPluck => 93
+            .ProgLeadFm => 82
+            .DarkChoirFm => 53
+        }
+        .Va { kind } => match kind {
+            .MoogSubBass => 38
+            .JunoWarmPad => 89
+            .Cs80BrassSwell => 62
+            .ProphetPolyStab => 55
+            .VelvetSoloLead => 80
+            .DreamyTapeKeys => 88
+        }
+        .Wt { kind } => match kind {
+            .NeuroGrowlBass => 39
+            .HyperSupersawLead => 81
+            .CyberCombPluck => 84
+            .CelestialChoirPad => 91
+            .AcidReeseDrive => 87
+            .CrystalJrpgLead => 98
+            .SubPunch808 => 118
+            .QuantumArpBell => 99
+        }
+        .Dx7 { cart, voice_idx } => {
+            if voice_idx >= 32 { return .None }
+            // Cartridge order in build_jrpg_dx7_voices and build_ps1_dx7_voices.
+            let programs: [u8; 32] = match cart {
+                .SnesJrpg => [
+                    46, 0, 4, 48, 45, 40, 42, 61, 60, 56, 57, 73, 68, 71, 70, 24,
+                    6, 7, 8, 10, 12, 19, 18, 52, 53, 89, 81, 29, 34, 38, 47, 14
+                ]
+                .Ps1Jrpg => [
+                    24, 25, 105, 46, 0, 4, 93, 75, 78, 21, 109, 42, 110, 48, 89, 52,
+                    53, 61, 60, 35, 36, 38, 18, 19, 6, 108, 12, 9, 112, 117, 116, 82
+                ]
+            }
+            programs[voice_idx.to_u64()]
+        }
+    }
+    .Some(program)
+}
