@@ -3,7 +3,7 @@ namespace tympanic.synth
 
 /// Neutral, hard-bypassed by default. Target loudness is a suggestion parameter.
 /// Only trim drives the bus. Enabling a flat config engages just peak protection.
-@derive(Copy, Eq, std.Json, std.JsonSchema)
+@derive(Eq, std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
 pub struct MasterConfig {
     pub enabled: bool = false
@@ -21,6 +21,12 @@ pub struct MasterConfig {
     pub presence_db: f32 = 0.0
     /// 8 kHz high shelf, +/-4 dB.
     pub air_db: f32 = 0.0
+    /// Low band dynamic cut below 250 Hz, 0..1.
+    pub control_low: f32 = 0.0
+    /// Mid band dynamic cut from 250 Hz to 4 kHz, 0..1.
+    pub control_mid: f32 = 0.0
+    /// High band dynamic cut above 4 kHz, 0..1.
+    pub control_high: f32 = 0.0
     /// Stereo-linked parallel bus compression, 0..1.
     pub glue: f32 = 0.0
     /// Oversampled parallel soft saturation, 0..1.
@@ -45,6 +51,9 @@ pub fn MasterConfig.valid(c: MasterConfig) -> bool {
         && c.trim_db >= -36.0 && c.trim_db <= 24.0
         && c.low_db.abs() <= 4.0 && c.body_db.abs() <= 4.0
         && c.presence_db.abs() <= 4.0 && c.air_db.abs() <= 4.0
+        && c.control_low >= 0.0 && c.control_low <= 1.0
+        && c.control_mid >= 0.0 && c.control_mid <= 1.0
+        && c.control_high >= 0.0 && c.control_high <= 1.0
         && c.glue >= 0.0 && c.glue <= 1.0 && c.excite >= 0.0 && c.excite <= 1.0
         && c.width >= 0.0 && c.width <= 1.5
         && c.mono_bass_hz >= 0.0 && c.mono_bass_hz <= 200.0
@@ -59,6 +68,7 @@ priv struct MasterGains {
     body: f32
     presence: f32
     air: f32
+    control: [f32; 3]
     glue: f32
     excite: f32
     width: f32
@@ -84,6 +94,7 @@ priv fn master_gains(c: MasterConfig) -> MasterGains {
         body: audio.db_to_lin(c.body_db) - 1.0
         presence: audio.db_to_lin(c.presence_db) - 1.0
         air: audio.db_to_lin(c.air_db * 0.5) - 1.0
+        control: [c.control_low, c.control_mid, c.control_high]
         glue: c.glue
         excite: if c.bypass { 0.0 } else { 0.32 * c.excite }
         width: c.width
@@ -105,6 +116,7 @@ priv fn MasterGains.approach(mut g: MasterGains, dest: MasterGains, remaining: u
     g.body += k * (dest.body - g.body)
     g.presence += k * (dest.presence - g.presence)
     g.air += k * (dest.air - g.air)
+    for i in 0..3u64 { g.control[i] += k * (dest.control[i] - g.control[i]) }
     g.glue += k * (dest.glue - g.glue)
     g.excite += k * (dest.excite - g.excite)
     g.width += k * (dest.width - g.width)
@@ -197,6 +209,7 @@ pub struct MasterChain {
     priv tone_l: MasterTone
     priv tone_r: MasterTone
     priv side: audio.CytomicSvf
+    priv dynamics: MasterDynamics = MasterDynamics {}
     priv glue: audio.GlueCompressor
     priv exciter_l: MasterExciter = MasterExciter {}
     priv exciter_r: MasterExciter = MasterExciter {}
@@ -227,14 +240,21 @@ pub fn MasterChain.latency_frames(chain: MasterChain) -> u64 {
     chain.monitor.len()
 }
 
-/// Current positive limiter attenuation in dB, excluding glue and audition gain.
+/// Current positive limiter attenuation in dB, excluding band cuts, glue and audition gain.
 pub fn MasterChain.reduction_db(chain: MasterChain) -> f32 {
     -audio.lin_to_db(chain.limiter.gain.to_f64())
 }
 
-priv fn MasterChain.prepare(mut chain: MasterChain, cfg: MasterConfig) {
+/// Current dynamic EQ attenuation in dB, 0 = low, 1 = mid, 2 = high.
+/// Reads zero for an invalid band, a fully dry monitor or an inactive chain.
+pub fn MasterChain.band_reduction_db(chain: MasterChain, band: u64) -> f32 {
+    if band >= 3 || chain.gains.wet == 0.0 { return 0.0 }
+    chain.dynamics.bands[band].db * chain.gains.control[band]
+}
+
+priv fn master_prepare(mut chain: MasterChain, cfg: MasterConfig) {
     if chain.active && chain.cfg == cfg { return }
-    chain.cfg = cfg
+    chain.cfg = cfg.clone()
     chain.destination = master_gains(cfg)
     if chain.active {
         chain.remaining = 240
@@ -251,7 +271,7 @@ priv fn master_input(x: f32) -> f32 {
 }
 
 @inline
-priv fn MasterChain.shape(mut chain: MasterChain, l: f32, r: f32) -> (f32, f32) {
+priv fn master_band_input(mut chain: MasterChain, l: f32, r: f32) -> (f32, f32) {
     if chain.remaining > 0 {
         let last_hz = chain.gains.side_hz
         chain.gains.approach(chain.destination, chain.remaining)
@@ -265,8 +285,14 @@ priv fn MasterChain.shape(mut chain: MasterChain, l: f32, r: f32) -> (f32, f32) 
     let high = chain.side.step(.HighPass, side)
     chain.side.flush_denorm()
     let change = (side + g.side_cut * (high - side)) * g.width - side
-    a += change
-    b -= change
+    (a + change, b - change)
+}
+
+@inline
+priv fn MasterChain.shape(mut chain: MasterChain, l: f32, r: f32) -> (f32, f32) {
+    let (left, right) = master_band_input(mut chain, l, r)
+    let g = chain.gains
+    let (a, b) = master_dynamics(mut chain.dynamics, left, right, g.control)
     let (gl, gr) = chain.glue.step(a, b)
     a += g.glue * (gl - a)
     b += g.glue * (gr - b)
@@ -287,7 +313,7 @@ pub fn MasterChain.process_block(mut chain: MasterChain, mut l: [f32], mut r: [f
         if chain.active { chain.reset() }
         return
     }
-    chain.prepare(cfg)
+    master_prepare(mut chain, cfg)
     // Small margin for interpolation across a changing gain envelope.
     let ceiling = audio.db_to_lin(cfg.ceiling_dbtp - 0.10)
     for i in 0..n {

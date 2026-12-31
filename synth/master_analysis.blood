@@ -209,12 +209,79 @@ priv fn choose_master_color(mut cfg: MasterConfig, source: MasterMetrics, style:
     }
 }
 
+// Probe the actual pre-glue signal at the trial trim, using the same stereo
+// filters and RMS integration as playback. Ignore silent milliseconds in the
+// average so adding rests cannot turn a steady sound into a band surge.
+priv fn choose_master_control(raw: audio.Buffer, mut cfg: MasterConfig, strength: f32, sparse: bool, mut reasons: Vec<str>) {
+    if strength == 0.0 { return }
+    if sparse {
+        reasons.push("Band control stays off to preserve isolated transients.")
+        return
+    }
+    let probe = MasterChain.new()
+    master_prepare(mut probe, cfg)
+    let sum: [f64; 3] = [0.0; 3]
+    let sum_squared: [f64; 3] = [0.0; 3]
+    let hot: [u64; 3] = [0; 3]
+    let active = 0u64
+    let energy = 0.0f32
+    for i in 0..raw.frames() {
+        let (l, r) = master_band_input(mut probe, master_input(raw.samples[2 * i]), master_input(raw.samples[2 * i + 1]))
+        let _ = master_detect_bands(mut probe.dynamics, l, r)
+        energy += l * l + r * r
+        if probe.dynamics.elapsed != 0 { continue }
+        let audible = energy >= 96.0 * 1.0e-5  // -50 dBFS stereo RMS
+        energy = 0.0
+        if !audible { continue }
+        active += 1
+        for j in 0..3u64 {
+            let band = probe.dynamics.bands[j]
+            let power = band.power.to_f64()
+            sum[j] += power
+            sum_squared[j] += power * power
+            if band.target >= 0.25 { hot[j] += 1 }
+        }
+    }
+    if active < 120 {
+        reasons.push("Less than 120 ms of active signal. Leave band control off.")
+        return
+    }
+    let labels: [str; 3] = ["Low", "Mid", "High"]
+    let control: [f32; 3] = [0.0; 3]
+    for j in 0..3u64 {
+        if sum[j] <= 0.0 { continue }
+        // Weight each millisecond by its energy to represent loud passages.
+        // A single maximum would overstate motion on a steady, hot bed.
+        let loud = audio.lin_to_db(std.f64.sqrt(sum_squared[j] / sum[j]))
+        let rise = loud - audio.lin_to_db(std.f64.sqrt(sum[j] / active.to_f64()))
+        // A loud but steady band is already handled by the static EQ.
+        // Require both motion and time above the knee. Even at full
+        // strength the assistant can only request 1.5 dB of dynamic cut.
+        let level = audio.clamp_f32((loud - MASTER_KNEE_DB[j] + 1.0) / 8.0, 0.0, 1.0)
+        let motion = audio.clamp_f32((rise - 1.5) / 6.0, 0.0, 1.0)
+        let duration = audio.clamp_f32((hot[j].to_f32() - 15.0) / 45.0, 0.0, 1.0)
+        let amount = 0.5 * strength * level * motion * duration
+        if amount < 0.02 { continue }
+        control[j] = amount
+        let name = labels[j]
+        let pct = audio.fmt_fixed(amount * 100.0, 0)
+        let db = audio.fmt_fixed(loud, 1)
+        let swing = audio.fmt_fixed(rise, 1)
+        reasons.push("$name control $pct%. At trial trim, loud passages measured $db dBFS RMS, $swing dB above average.")
+    }
+    cfg.control_low = control[0]
+    cfg.control_mid = control[1]
+    cfg.control_high = control[2]
+    if control[0] + control[1] + control[2] == 0.0 {
+        reasons.push("No band rose far or long enough above its usual level to need dynamic control.")
+    }
+}
+
 // Each trial rerenders from the untouched source through the live processor.
 // Use the measured response to trim for the next bounded secant step. Keep
 // the closest measured result if gating or a limiter plateau breaks monotonicity.
 priv fn fit_master_trim(raw: audio.Buffer, mut cfg: MasterConfig, source: MasterMetrics, limit: f32) -> MasterMetrics {
     let out = audio.Buffer.silent(audio.SR, raw.frames())
-    cfg.trim_db = audio.clamp_f32(cfg.target_lufs - source.lufs_i, -36.0, limit)
     let best = cfg.trim_db
     let closest = 1000.0f32
     let previous_lufs = source.lufs_i
@@ -256,7 +323,7 @@ priv fn master_unavailable(move reason: str) -> MasterReport {
 }
 
 /// Analyze and audition a conservative starting point. Strength (0..1) controls
-/// tone, compression, excitation and stereo shaping. Loudness is fitted separately.
+/// tone, dynamic EQ, compression, excitation and stereo shaping. Loudness is fitted separately.
 /// No machine learning or external model is involved.
 pub fn suggest_master(raw: audio.Buffer, style: MasterStyle, target_lufs: f32, ceiling_dbtp: f32, strength: f32) -> MasterReport {
     let config = MasterConfig { target_lufs, ceiling_dbtp }
@@ -287,6 +354,8 @@ pub fn suggest_master(raw: audio.Buffer, style: MasterStyle, target_lufs: f32, c
     // Cap drive relative to measured input peaks. A single transient must
     // never trigger an unbounded search for loudness underneath a limiter.
     let limit = audio.clamp_f32(ceiling_dbtp - before.true_peak_dbtp + push, -36.0, 24.0)
+    config.trim_db = audio.clamp_f32(target_lufs - before.lufs_i, -36.0, limit)
+    choose_master_control(raw, mut config, strength, sparse, mut reasons)
     let after = fit_master_trim(raw, mut config, before, limit)
     config.match_source_dbtp = before.true_peak_dbtp
     config.match_offset_db = audio.clamp_f32(after.lufs_i - before.lufs_i - config.trim_db, -60.0, 60.0)

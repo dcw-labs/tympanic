@@ -52,7 +52,7 @@ pub struct MasterAnalysis {
     pub report: tympanic.synth.MasterReport
 }
 
-@derive(Copy, std.Json, std.JsonSchema)
+@derive(std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
 priv struct MasterArgs {
     /// Complete chain. Copy from get_master or analyze_master.report.config.
@@ -83,10 +83,9 @@ pub fn DawSession.current_analysis(s: DawSession) -> bool {
 }
 
 pub fn DawSession.monitor_config(s: DawSession) -> tympanic.synth.MasterConfig {
-    let config = s.master
-    if s.monitor.suggestion && s.current_analysis() && s.analysis is .Some(a) && a.report.config.enabled {
-        config = a.report.config
-    }
+    let config = if s.monitor.suggestion && s.current_analysis() && s.analysis is .Some(a) && a.report.config.enabled {
+        a.report.config.clone()
+    } else { s.master.clone() }
     config.bypass = s.monitor.dry
     config.gain_match = s.monitor.gain_match
     config
@@ -102,7 +101,7 @@ pub fn DawSession.monitor_master(mut s: DawSession, cfg: MasterMonitor) fails { 
 priv fn master_status(s: DawSession) -> str {
     let latency = if s.monitor_config().enabled { s.master_chain.latency_frames() } else { 0u64 }
     std.json.encode(MasterStatus {
-        config: s.master, monitor: s.monitor, latency_frames: latency, reduction_db: s.master_chain.reduction_db(),
+        config: s.master.clone(), monitor: s.monitor, latency_frames: latency, reduction_db: s.master_chain.reduction_db(),
         momentary_lufs: s.loudness.momentary, short_term_lufs: s.loudness.short_term,
         hold_dbfs: s.loudness.hold_db, correlation: s.loudness.correlation,
         clipped: s.loudness.clipped, analysis_current: s.current_analysis()
@@ -202,7 +201,7 @@ test "Studio master analysis, monitoring and printing stay independent and rever
         assert studio.session.monitor_config().gain_match && studio.session.monitor_config().bypass
         assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == std.json.encode(original)
         let cfg = analysis.report.config
-        let result: MasterStatus = std.json.decode(call_studio(mut studio, "set_master", std.json.encode(MasterArgs { config: cfg }))?)?
+        let result: MasterStatus = std.json.decode(call_studio(mut studio, "set_master", std.json.encode(MasterArgs { config: cfg.clone() }))?)?
         assert result.latency_frames == 192 && !result.analysis_current && result.config == cfg
         let _ = call_studio(mut studio, "monitor_master", r#"{"dry":true,"gain_match":true,"mono":true}"#)?
         let _ = call_studio(mut studio, "save_session_json", r#"{"out_path":"master.json"}"#)?

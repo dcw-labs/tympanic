@@ -1,0 +1,49 @@
+# Studio master bus
+
+Use one `tympanic.synth.MasterChain` for the 48 kHz stereo bus. Keep it across blocks and call `reset()` on a seek. The chain uses fixed storage, including its detectors, delay and meters.
+
+```blood
+let chain = tympanic.synth.MasterChain.new()
+let cfg = tympanic.synth.MasterConfig {
+    enabled: true, control_low: 0.3, control_mid: 0.0, control_high: 0.2,
+}
+chain.process_block(mut left, mut right, frames, cfg)
+let bass_cut_db = chain.band_reduction_db(0)
+let limiter_cut_db = chain.reduction_db()
+```
+
+`MasterConfig` defaults to disabled. An enabled flat chain applies peak protection and 192 frames of delay (4 ms). A disabled or invalid chain passes input straight through and clears pending audio on the next nonempty block. Validate edits with `cfg.valid()`. Configs contain only scalar values. Use `cfg.clone()` when storing a second owned copy.
+
+## Dynamic EQ
+
+The signal passes through trim, static tone, stereo width and side filtering, dynamic EQ, parallel glue, the dry audition crossfade, the oversampled exciter and the true-peak limiter. The exciter mix fades to zero for dry audition. The dynamic EQ adds no delay.
+
+| Meter | JSON field | Range | Knee center, dBFS RMS | RMS / attack / release, ms |
+| --- | --- | --- | ---: | ---: |
+| 0 | `control_low` | Below 250 Hz | −24 | 20 / 18 / 120 |
+| 1 | `control_mid` | 250 Hz to 4 kHz | −21 | 10 / 9 / 90 |
+| 2 | `control_high` | Above 4 kHz | −28 | 5 / 4 / 65 |
+
+Each amount is a finite `f32` from 0 to 1. Omitted fields load as zero. At 1, a band cuts 1 dB per 4 dB above threshold, with a 6 dB soft knee and a 3 dB cap. At 0.5, the maximum is 1.5 dB. Live amount changes ramp over 5 ms.
+
+The detector splits both channels at 250 Hz and 4 kHz. It averages stereo power every millisecond, smooths it per band and drives the same gains for left and right. Gain envelopes advance every sample, independent of host block length. Two shelves relative to the mid gain shape the audio. At zero reduction the samples pass through exactly. With all controls at zero the detector also switches off.
+
+`band_reduction_db(band)` reports the current positive cut at the EQ stage. Near a crossover, the audible cut blends neighboring settings. Invalid indices, fully dry monitoring and reset return zero. `reduction_db()` continues to show just the final limiter.
+
+## Measured suggestions
+
+`suggest_master(raw, style, target_lufs, ceiling_dbtp, strength)` measures the source, proposes tone and width, and runs the same band detectors at the initial peak-constrained trim. Read `report.reasons` for the measurements behind each proposed cut.
+
+- The probe ignores milliseconds below −50 dBFS stereo RMS. It skips band control for sparse transients, under 120 ms of active audio, or zero strength.
+- The average level uses mean band power. The loud-passage estimate weights each millisecond by its power, giving repeated surges more influence than a single maximum. For power `p`, its RMS is `sqrt(sum(p²) / sum(p))`.
+- Control grows with loud-passage level, its rise above the average and time spent demanding at least 0.25 dB of cut at full control. A rise of at most 1.5 dB or at most 15 ms of demand leaves the band alone. Suggestions top out at `0.5 × strength` and omit amounts below 0.02.
+
+The assistant then fits trim by rerendering the untouched source through the complete chain. `report.after` is measured on the selected render. Check `report.usable` before applying. The monitor uses the measured loudness difference and source peak for gain-matched A/B. Reanalyze after changing the mix or processing.
+
+## Monitoring and printing
+
+Keep `enabled` true for aligned A/B. Set `bypass` for dry monitoring and `gain_match` for level comparison. The limiter protects both paths. Print with both monitor flags false.
+
+`process_master(raw, cfg)` discards the 192-frame lead-in, drains the chain and keeps the original stereo frame count. A final measurement attenuates the file only if cropping its tail exposes an intersample peak above the ceiling. This finite-file correction can make the print quieter than the otherwise identical live stream.
+
+Run `blood test synth/master_tests.blood daw/mastering.blood --release --guard` for DSP, calibration, allocation, monitoring and project export checks.
