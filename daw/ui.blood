@@ -79,7 +79,7 @@ pub enum StudioMsg {
     SelectTrack { idx: u64 }
     ToggleMute { idx: u64 }
     ToggleSolo { idx: u64 }
-    TrackVolume { idx: u64, vol: f32 }
+    TrackVolume { idx: u64, vol: f32, phase: ui.DragKind }
     SwapPreset { kind: tympanic.synth.WtFactoryPatch }
     SwapDawPreset { preset: DawPresetId }
     StepPreset { delta: i64 }
@@ -163,9 +163,8 @@ priv fn local_drag(ev: ui.DragEvent) -> ui.DragEvent {
 }
 
 priv fn fader_message(idx: u64, ev: ui.DragEvent) -> Option<StudioMsg> {
-    if ev.kind == .Cancel { return .None }
     let ratio = local_drag(ev).x / std.num.max(1.0f32, ev.rect.w)
-    .Some(StudioMsg.TrackVolume { idx, vol: audio.clamp_f32(ratio, 0.0f32, 1.0f32) * 1.25f32 })
+    .Some(StudioMsg.TrackVolume { idx, phase: ev.kind, vol: audio.clamp_f32(ratio, 0.0f32, 1.0f32) * 1.25f32 })
 }
 
 priv fn grid_w(w: f32) -> f32 { std.num.max(w - KEY_GUTTER_W, 1.0f32) }
@@ -1146,7 +1145,47 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 // STATE UPDATE & LIVE AUDIO PUMP (`update_studio`)
 // =============================================================================
 
+priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
+    match msg {
+        .RollDrag { ev } => ("note", .Some(ev.kind))
+        .VelEdit { ev } => ("velocity", .Some(ev.kind))
+        .RulerDrag { ev } => ("loop", .Some(ev.kind))
+        .EqDrag { ev } => ("EQ", .Some(ev.kind))
+        .KnobDrag { ev, .. } => ("device knob", .Some(ev.kind))
+        .TrackVolume { phase, .. } => ("volume", .Some(phase))
+        .ToggleDrums => ("groove", .None)
+        .BpmDelta { .. } => ("tempo", .None)
+        .CycleLoopBars | .LengthDelta { .. } | .ResetLoop => ("song range", .None)
+        .CycleRoot | .CycleMode => ("key", .None)
+        .ToggleMute { .. } | .ToggleSolo { .. } => ("mixer", .None)
+        .SwapPreset { .. } | .SwapDawPreset { .. } | .StepPreset { .. } |
+        .SwitchEngine { .. } | .ToggleDx7Bank => ("instrument", .None)
+        .DisableBand { .. } => ("EQ", .None)
+        .RollPointerDown { delete: true, .. } | .DeleteSel | .ClearTrack => ("remove notes", .None)
+        .NudgeSel { .. } | .TransposeSel { .. } | .DuplicateSel | .QuantizeSel | .LegatoSel => ("note edit", .None)
+        _ => ("", .None)
+    }
+}
+
 pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds<StudioMsg>)
+    needs { LiveAudio, std.sys.Fs }
+{
+    let (label, phase) = ui_edit(msg)
+    if !label.is_empty() && (phase is .None || phase == .Some(.Start)) { s.session.begin_edit(label) }
+    if phase == .Some(.Cancel) {
+        s.session.cancel_edit()
+        s.grip = .None
+        s.eq_band = .None
+        return
+    }
+    if phase.is_some() && !s.session.in_gesture() { return }
+    apply_studio_message(mut s, move msg)
+    if !label.is_empty() && (phase is .None || phase == .Some(.End)) {
+        let _ = s.session.finish_edit()
+    }
+}
+
+priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg)
     needs { LiveAudio, std.sys.Fs }
 {
     let ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
@@ -1287,7 +1326,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds
         .ToggleSolo { idx } => {
             if idx < s.session.tracks.len() { s.session.tracks[idx].soloed = !s.session.tracks[idx].soloed }
         }
-        .TrackVolume { idx, vol } => {
+        .TrackVolume { idx, vol, .. } => {
             if idx < s.session.tracks.len() { s.session.tracks[idx].volume = audio.clamp_f32(vol, 0.0f32, 1.25f32) }
         }
         .SwapPreset { kind } => {
@@ -1346,7 +1385,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds
         .VelEdit { ev } => edit_velocity(mut s, ev)
         .KnobDrag { param, ev } => {
             if ev.kind == .Start { s.drag_knob_start = get_knob_norm(s, param) }
-            if ev.kind != .Cancel {
+            else if ev.kind != .Cancel {
                 let next = s.drag_knob_start - ev.dy / 140.0f32
                 set_knob_norm(mut s, param, next)
             }
@@ -1385,16 +1424,8 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds
             s.session.tracks[ti].notes.clear()
             s.session.status_msg = "Cleared track notes"
         }
-        .Undo => {
-            if s.session.tracks[ti].undo_last() {
-                s.session.status_msg = "Undid edit"
-            } else {
-                s.session.status_msg = "Nothing to undo"
-            }
-        }
-        .Redo => {
-            s.session.status_msg = if s.session.tracks[ti].redo_last() { "Redid edit" } else { "Nothing to redo" }
-        }
+        .Undo => step_history(mut s, false)
+        .Redo => step_history(mut s, true)
         .ExportMidi => {
             let mid = s.session.to_midi_file()
             let ok = try {
@@ -1407,6 +1438,19 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds
             s.session.status_msg = if ok { "Saved out/studio_session.mid!" } else { "Export failed" }
         }
     }
+}
+
+priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
+    if !s.session.history_step(redo) {
+        s.session.status_msg = if redo { "Nothing to redo" } else { "Nothing to undo" }
+        return
+    }
+    s.grip = .None
+    s.eq_band = .None
+    let span = s.view_span_ticks
+    let start = s.view_start_tick
+    set_view(mut s, start, span)
+    if s.audio_live { LiveAudio.clear() }
 }
 
 // =============================================================================
@@ -1488,9 +1532,12 @@ test "Tympanic Studio UI builds cleanly headless, handles Piano Roll clicks, dra
         update_studio(mut state, .KnobDrag { param: .WtPos, ev: drag_at(.Start, rect, 0.0f32, 42.0f32, 0.0f32, 42.0f32) }, mut cmds)
         update_studio(mut state, .KnobDrag { param: .WtPos, ev: drag_at(.End, rect, 0.0f32, 42.0f32, 0.0f32, 0.0f32) }, mut cmds)
         assert get_knob_norm(state, .WtPos) > pos0
-        // Scale Fold + Undo
+        // Scale fold is a view preference. Knob and roll gestures each consume one undo.
         update_studio(mut state, .ToggleScaleFold, mut cmds)
         assert state.session.scale_fold
+        update_studio(mut state, .Undo, mut cmds)
+        assert get_knob_norm(state, .WtPos) == pos0
+        assert state.session.tracks[3].notes.len() == before_n + 1u64
         update_studio(mut state, .Undo, mut cmds)
         assert state.session.tracks[3].notes.len() == before_n
     }

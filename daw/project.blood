@@ -155,7 +155,7 @@ priv fn restore_track(tr: StudioTrackDoc, bpm: f32) -> DawTrack fails { StudioEr
 }
 
 /// Validate the complete handoff before replacing any part of a live session.
-pub fn StudioSessionDoc.to_session(doc: StudioSessionDoc) -> DawSession fails { StudioError } {
+pub fn StudioSessionDoc.validate(doc: StudioSessionDoc) -> tympanic.theory.Mode fails { StudioError } {
     if doc.schema != "tympanic.studio.v1" { fail StudioError { detail: "Expected tympanic.studio.v1" } }
     check_transport(doc.bpm, doc.loop_bars)?
     let loop_end = doc.loop_end_bar ?? doc.loop_bars
@@ -191,13 +191,23 @@ pub fn StudioSessionDoc.to_session(doc: StudioSessionDoc) -> DawSession fails { 
             }
         }
     }
+    mode
+}
+
+pub fn StudioSessionDoc.to_session(doc: StudioSessionDoc) -> DawSession fails { StudioError } {
+    let mode = doc.validate()?
     let restored: Vec<DawTrack> = []
     for tr in doc.tracks { restored.push(restore_track(tr, doc.bpm)?) }
     let s = DawSession.from_tracks(move restored)
+    apply_settings(mut s, doc, mode)
+    s
+}
+
+priv fn apply_settings(mut s: DawSession, doc: StudioSessionDoc, mode: tympanic.theory.Mode) {
     s.title = doc.title.clone()
-    s.bpm = doc.bpm
+    if s.bpm != doc.bpm { s.set_bpm(doc.bpm) }
     s.set_song_bars(doc.loop_bars)
-    s.set_loop(doc.loop_start_bar, loop_end)
+    s.set_loop(doc.loop_start_bar, doc.loop_end_bar ?? doc.loop_bars)
     s.drums_on = doc.drums_on
     s.drum_vol = doc.drum_vol
     s.selected_track = doc.selected_track
@@ -207,7 +217,6 @@ pub fn StudioSessionDoc.to_session(doc: StudioSessionDoc) -> DawSession fails { 
     s.grid_ticks = doc.grid_ticks
     s.default_dur_ticks = doc.default_dur_ticks
     s.next_note_id = doc.next_note_id
-    s
 }
 
 // WtPresetDoc supplies defaults for every field. A partial replacement would
@@ -236,7 +245,9 @@ priv fn check_path(path: str) fails { StudioError } {
 
 pub fn save_project(s: DawSession, path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
     check_path(path)?
-    let text = std.json.encode(StudioSessionDoc.from_session(s))
+    let doc = StudioSessionDoc.from_session(s)
+    let _ = doc.validate()?
+    let text = std.json.encode(doc)
     if text.len() > STUDIO_JSON_BYTES { fail StudioError { detail: "Session exceeds 16 MiB" } }
     std.sys.Fs.write_atomic(path, text)?
 }
