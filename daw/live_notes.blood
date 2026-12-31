@@ -12,6 +12,13 @@ priv struct LiveNotes {
     pressure: Option<f32> = .None
     bend: Option<f32> = .None
     pedal: Option<bool> = .None
+    synth: [Option<f32>; 5] = [.None; 5]
+    fx: [Option<f32>; 4] = [.None; 4]
+    macros: [Option<f32>; 8] = [.None; 8]
+    inserts: [Option<f32>; 16] = [.None; 16]
+    sends: [Option<f32>; 2] = [.None; 2]
+    has_knobs: bool = false
+    has_inserts: bool = false
     dirty: bool = false
 }
 
@@ -51,7 +58,12 @@ priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latenc
         if s.tracks[ti].muted { return }
         if s.tracks[ti].inst.kind == .Drums && (pitch < 35 || pitch > 81) { return }
         s.tracks[ti].live.dirty = true
-        take_live_gate(mut s.tracks[ti], pitch, velocity)
+        if s.tracks[ti].live.has_knobs {
+            let base = s.tracks[ti].inst.snapshot_knobs()
+            apply_live_knobs(mut s.tracks[ti])
+            take_live_gate(mut s.tracks[ti], pitch, velocity)
+            s.tracks[ti].inst.restore_knobs(base)
+        } else { take_live_gate(mut s.tracks[ti], pitch, velocity) }
         s.tracks[ti].live.held[i] = old | mask
         s.tracks[ti].live.velocity[i] = velocity
         if record {
@@ -72,9 +84,20 @@ priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latenc
 }
 
 priv fn live_control(mut s: DawSession, control: Control, value: f32, latency: u64) {
+    live_target(mut s, LaneId { control }, value, latency)
+}
+
+priv fn apply_live_knobs(mut tr: DawTrack) {
+    for i in 0..5 { if tr.live.synth[i] is .Some(x) { tr.inst.set_synth_knob(i, x) } }
+    for i in 0..4 { if tr.live.fx[i] is .Some(x) { tr.inst.set_fx_knob(i, x) } }
+    for i in 0..8 { if tr.live.macros[i] is .Some(x) { tr.inst.set_macro(i, x) } }
+}
+
+priv fn live_target(mut s: DawSession, target: LaneId, value: f32, latency: u64) {
     let ti = if s.take.active { s.take.track } else { s.selected_track }
-    if ti >= s.tracks.len() || !(value >= 0.0 && value <= 1.0) { return }
-    match control {
+    if ti >= s.tracks.len() || !target.valid() || !(value >= 0.0 && value <= 1.0) { return }
+    let k = target.slot.to_u64()
+    match target.control {
         .Volume => s.tracks[ti].live.volume = .Some(value * 1.25)
         .Pan => s.tracks[ti].live.pan = .Some(value * 2.0 - 1.0)
         .Expression => s.tracks[ti].live.expression = .Some(value)
@@ -82,7 +105,11 @@ priv fn live_control(mut s: DawSession, control: Control, value: f32, latency: u
         .ModWheel => s.tracks[ti].live.wheel = .Some(value)
         .Pressure => s.tracks[ti].live.pressure = .Some(value)
         .Sustain => s.tracks[ti].live.pedal = .Some(value >= 0.5)
-        _ => return
+        .Synth => { s.tracks[ti].live.synth[k] = .Some(value); s.tracks[ti].live.has_knobs = true }
+        .Fx => { s.tracks[ti].live.fx[k] = .Some(value); s.tracks[ti].live.has_knobs = true }
+        .Macro => { s.tracks[ti].live.macros[k] = .Some(value); s.tracks[ti].live.has_knobs = true }
+        .Insert => { s.tracks[ti].live.inserts[k] = .Some(value); s.tracks[ti].live.has_inserts = true }
+        .Send => s.tracks[ti].live.sends[k] = .Some(value)
     }
     s.tracks[ti].live.dirty = true
     let base = s.tracks[ti].inst.snapshot_knobs()
@@ -90,7 +117,7 @@ priv fn live_control(mut s: DawSession, control: Control, value: f32, latency: u
     s.tracks[ti].inst.restore_knobs(base)
     if s.take.active && !s.take.done && s.take.count_left == 0 {
         let tick = capture_tick(s, latency)
-        capture_cc(mut s.take, LaneId { control }, value, tick)
+        capture_cc(mut s.take, target, value, tick)
     }
 }
 
@@ -102,6 +129,7 @@ priv fn midi_event(mut s: DawSession, packed: i32, filter: u8 = 0, latency: u64 
     let a = ((packed >> 8) & 127).to_u8()
     let b = ((packed >> 16) & 127).to_u8()
     let value = b.to_f32() / 127.0f32
+    if status == 0xB0 && a < 120 && mapped_cc(mut s, a, b, latency) { return }
     match status {
         0x80 => live_key(mut s, channel, a, 0, latency)
         0x90 => live_key(mut s, channel, a, b, latency)

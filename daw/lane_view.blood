@@ -67,9 +67,14 @@ priv fn lane_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, label: u
         }
         if automated && !s.lane.picker {
             let tick = if s.lane.selected is .Some(t) { t.to_f32() } else { s.session.playhead_tick }
-            let value = if slot is .Some(i) { tr.automation[i].curve_at(tick) } else { tr.lane_base(id) }
-            if w > 820.0 { v.text("reading", "${tick.to_u32()}t   ${lane_value_text(id, value)}", mono) }
+            let value = live_value(tr, id) ?? tr.control_at(id, tick, tr.lane_base(id))
+            if w > 1000.0 { v.text("reading", "${tick.to_u32()}t   ${lane_value_text(id, value)}", mono) }
             v.row("draw", ui.Box { w: .Hug, align: .Center, gap: 4.0f32 }) { mut v =>
+                let armed = s.keys.learn.is_some()
+                let bind = binding_for(tr, id)
+                let caption = if armed { "Move CC…" } else if bind is .Some(m) { "CC ${m.cc}" } else { "Learn MIDI" }
+                lane_btn(mut v, "learn", caption, armed || bind.is_some(), ACCENT_VIOLET, .Learn)
+                if bind.is_some() && !armed { lane_btn(mut v, "unmap", "×", false, ACCENT_MUTE, .Unlearn) }
                 lane_btn(mut v, "pen", if s.lane.pencil { "Draw  B" } else { "Point  B" }, s.lane.pencil, ACCENT_GOLD, .Pencil)
                 lane_btn(mut v, "snap", "Snap", s.lane.snap, ACCENT_CYAN, .Snap)
                 lane_btn(mut v, "curve", s.lane.shape.label(), false, BORDER_HI, .Shape)
@@ -162,11 +167,12 @@ priv fn draw_lane(mut v: ui.View<StudioMsg>, s: StudioState, id: LaneId, w: f32,
             stroke_line(mut c, x, y, x + dx * 0.55f32, y, 1.0, ui.Color.from_rgb(INK_MUTED, 0.65))
         }
     }
+    let live = live_value(tr, id)
     let top = if id.control == .Pan { "R" } else { lane_value_text(id, 1.0) }
     let bottom = if id.control == .Pan { "L" } else { lane_value_text(id, 0.0) }
     v.col("axis", ui.Box { w: ui.Sizing.fixed(KEY_GUTTER_W), h: ui.Sizing.fixed(h), align: .Center, justify: .SpaceBetween, pad: ui.Insets.all(4.0f32) }) { mut v =>
         v.text("top", top, label)
-        v.text("mark", lane_value_text(id, tr.control_at(id, s.session.playhead_tick, base)), label)
+        v.text("mark", lane_value_text(id, live ?? tr.control_at(id, s.session.playhead_tick, base)), label)
         v.text("base", bottom, label)
     }
     if slot is .Some(k) && !tr.automation[k].points.is_empty() {
@@ -188,7 +194,13 @@ priv fn draw_lane(mut v: ui.View<StudioMsg>, s: StudioState, id: LaneId, w: f32,
             v.text("hint", if s.lane.pencil { "Drag to draw a curve" } else { "Click to add a point   •   Drag to move   •   Right-click to remove" }, label)
         }
     }
-    v.canvas_static("cursor", size) { mut c => paint_head(mut c, s, w, h) }
+    v.canvas_static("cursor", size) { mut c =>
+        if live is .Some(x) {
+            let y = lane_y(x, h)
+            stroke_line(mut c, KEY_GUTTER_W, y, w, y, 1.8, ui.Color.from_rgb(ACCENT_VIOLET, 0.88))
+        }
+        paint_head(mut c, s, w, h)
+    }
 }
 
 priv fn lane_input(move ev: ui.InputEvent) -> ui.Reply<StudioMsg> {

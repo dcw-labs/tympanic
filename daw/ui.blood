@@ -862,6 +862,8 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         return
     }
     roll_keys(mut v)
+    if s.keys.learn.is_some() { v.key(.Escape, plain, .Lane { action: .Learn }) }
+    else { v.key(.Escape, plain, .Roll { action: .Deselect }) }
     v.key(.Char { ch: 'a' }, plain, .Lane { action: .Toggle })
     v.key(.Char { ch: 'b' }, plain, .Lane { action: .Pencil })
     if s.lane.target.is_some() {
@@ -1300,6 +1302,9 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
         }
     }
     let (label, phase) = ui_edit(msg)
+    if !label.is_empty() || msg == .Undo || msg == .Redo || msg is .Perform { action: .Record } {
+        s.keys.learn = .None
+    }
     if s.session.auditioning() && (!label.is_empty() || msg == .Undo || msg == .Redo ||
             msg == .ToggleScaleFold || msg == .CycleGrid) {
         s.session.status_msg = "Apply or dismiss the preview before editing"
@@ -1764,7 +1769,7 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
             start_audition(mut state.session, .Drums { kind: .DeepCircuit }, 36)
         }
     }
-    if page == "automation" || page == "lanes" {
+    if page == "automation" || page == "lanes" || page == "midi-learn" {
         let target = LaneId { control: .Expression }
         choose_lane(mut state, .Some(target))
         state.lane.picker = page == "lanes"
@@ -1785,6 +1790,10 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
             ControlPoint { tick: 6720, value: 0.83, curve: .EaseIn }
             ControlPoint { tick: 7680, value: 0.32 }
         ] })
+        if page == "midi-learn" {
+            edit_mapping(mut state.session, MapArgs { track_idx: 3, target, cc: .Some(74) }) catch { StudioError { .. } => return false }
+            midi_event(mut state.session, 0x564AB0)
+        }
         state.lane.selected = .Some(2640)
         state.lane.shape = .EaseOut
     }

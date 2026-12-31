@@ -211,6 +211,7 @@ priv fn perform_at(mut tr: DawTrack, tick: f32, playing: bool) {
             }
         }
     }
+    if tr.live.has_knobs { apply_live_knobs(mut tr) }
     p.bend = tr.live.bend ?? p.bend
     p.wheel = tr.live.wheel ?? p.wheel
     p.pressure = tr.live.pressure ?? p.pressure
@@ -339,7 +340,7 @@ priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64,
         offset = stop
     }
     // Save and patch inspection must always see the authored knob positions.
-    if controlled { tr.inst.restore_knobs(base) }
+    if controlled || tr.live.has_knobs { tr.inst.restore_knobs(base) }
 }
 
 priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixer,
@@ -352,16 +353,16 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixe
     let volume = tr.lane_index(LaneId { control: .Volume })
     let pan = tr.lane_index(LaneId { control: .Pan })
     let expression = tr.lane_index(LaneId { control: .Expression })
-    let room = tr.lane_index(LaneId { control: .Send })
-    let echo = tr.lane_index(LaneId { control: .Send, slot: 1 })
+    let room: Option<u64> = if tr.live.sends[0].is_some() { .None } else { tr.lane_index(LaneId { control: .Send }) }
+    let echo: Option<u64> = if tr.live.sends[1].is_some() { .None } else { tr.lane_index(LaneId { control: .Send, slot: 1 }) }
     let (pl, pr) = audio.equal_power_pan(tr.live.pan ?? tr.pan)
     let pk_l = 0.0f32
     let pk_r = 0.0f32
     for i in 0..l.len() {
         let tick = (origin + i.to_f64() * tpf).to_f32()
         let gain = tr.live.volume ?? tr.volume
-        let a_send = tr.send_room
-        let b_send = tr.send_echo
+        let a_send = tr.live.sends[0] ?? tr.send_room
+        let b_send = tr.live.sends[1] ?? tr.send_echo
         let gl = pl
         let gr = pr
         if playing {

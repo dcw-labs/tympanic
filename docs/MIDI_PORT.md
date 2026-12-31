@@ -2,6 +2,14 @@
 
 Press **Ctrl+M** for **Perform**. Choose a track, open **ALSA** or start with `tympanic studio --midi`. The port starts closed by default. Select all channels or a single input channel. A connected input plays the selected instrument through the track and master chain.
 
+## MIDI Learn
+
+Right-click a strip, insert or mapped device control to open its lane. Choose **Learn MIDI** and move one hardware knob. The button opens the ALSA input if needed. The first CC from the input channel binds to the selected lane. Press **Esc** to cancel, **×** to unlink, or click the CC number to reassign it. The purple line shows the live value. **P** writes that value at the playhead. **Ctrl+.** clears live overrides.
+
+- Each track stores its own bindings in the project. One controller drives one lane. Moving an insert also moves its bindings. The eight modulation macros work on WT, VA, FM and DX7 instruments.
+- A binding overrides the incoming controller's standard meaning. CC 120–127 stay reserved for channel mode. When recording with **CC** enabled, Studio captures the destination envelope, so playback needs no controller. Studio-only controls stay in the project during MIDI export.
+- MCP clients inspect bindings with `get_automation` and edit them with `set_midi_mapping`. Supply `track_idx`, `target` and `cc` or `remove: true`. Optional `low` and `high` map the hardware endpoints and can be reversed. Set `reassign: true` to move an occupied CC.
+
 ## Recording a take
 
 - **R** starts recording. From stop it records the loop, with an optional one-bar count-in. During playback it punches in at the current position inside the loop. At the loop end the take closes automatically.

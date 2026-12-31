@@ -498,6 +498,7 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
         }
         "set_automation" => set_envelope(mut s, std.json.decode<LaneArgs>(json)?)?
         "set_insert" => set_insert(mut s, std.json.decode<InsertArgs>(json)?)?
+        "set_midi_mapping" => set_mapping(mut s, std.json.decode<MapArgs>(json)?)?
         "set_knob" => set_base_control(mut s, std.json.decode<SetKnobArgs>(json)?)?
         "set_returns" => {
             let cfg: ReturnSettings = std.json.decode(json)?
@@ -602,7 +603,7 @@ priv fn is_edit_command(name: str) -> bool {
     match name {
         "edit_track" | "edit_region" | "edit_beats" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
         "set_session" | "set_conductor" | "set_track_mix" | "update_patch_json" | "apply_midi_fx" |
-        "set_automation" | "set_insert" | "set_knob" | "set_returns" | "set_master" => true
+        "set_automation" | "set_midi_mapping" | "set_insert" | "set_knob" | "set_returns" | "set_master" => true
         _ => false
     }
 }
@@ -699,6 +700,7 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<MidiFxArgs>("apply_midi_fx", "Transform selected note IDs or an entire track with a deterministic MIDI effect. One undo restores the source.")?
         studio_tool<TrackArgs>("get_automation", "List supported lane targets, base and current values, and authored control points.")?
         studio_tool<LaneArgs>("set_automation", "Write one control envelope at 480 PPQN. Values 0..1, pan and bend center 0.5. Use [] to remove, merge to preserve other points.")?
+        studio_tool<MapArgs>("set_midi_mapping", "Bind a MIDI CC to one automation target on a track. The desktop MIDI input is opened only by the musician.")?
         studio_tool<SetKnobArgs>("set_knob", "Set a mixer, synth, send or insert knob using a normalized get_automation target.")?
         studio_tool<TrackArgs>("get_inserts", "Inspect insert order, parameters, gain reduction, sidechain source, sends and effects returns.")?
         studio_tool<InsertArgs>("set_insert", "Set up, adjust, bypass or exchange two serial insert devices. Moving a device moves its envelopes.")?
@@ -819,6 +821,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("apply_midi_fx", ["track_idx", "config"], ["ids"])
             ("get_automation", ["track_idx"], [])
             ("set_automation", ["track_idx", "target", "points"], ["enabled", "merge"])
+            ("set_midi_mapping", ["track_idx", "target"], ["cc", "low", "high", "remove", "reassign"])
             ("set_knob", ["track_idx", "target", "value"], [])
             ("get_inserts", ["track_idx"], [])
             ("set_insert", ["track_idx", "slot"], ["kind", "bypass", "params", "swap_with"])

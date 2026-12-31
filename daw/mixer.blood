@@ -113,7 +113,14 @@ pub fn DawTrack.swap_inserts(mut tr: DawTrack, a: u64, b: u64) {
     let tmp = tr.inserts[a]
     tr.inserts[a] = tr.inserts[b]
     tr.inserts[b] = tmp
-    // Envelopes belong to the device and must travel with it.
+    // Both automation and physical controls follow the device.
+    for item in mut tr.mappings {
+        if item.target.control != .Insert { continue }
+        let slot = item.target.slot.to_u64() / 4
+        let dest = if slot == a { b } else if slot == b { a } else { continue }
+        item.target.slot = dest.to_u8() * 4 + item.target.slot % 4
+    }
+    for i in 0..4 { tr.live.inserts.swap(4 * a + i, 4 * b + i) }
     for lane in mut tr.automation {
         if lane.target.control != .Insert { continue }
         let slot = lane.target.slot.to_u64() / 4
@@ -131,20 +138,25 @@ priv fn process_inserts(mut tr: DawTrack, side_l: [f32], side_r: [f32],
     let automated = playing && for lane in tr.automation {
         if lane.target.control == .Insert && lane.enabled && !lane.points.is_empty() { break true }
     } else { false }
-    if !automated {
+    if !automated && !tr.live.has_inserts {
         tr.rack.process_block(mut tr.source_l.slice_mut(0, n), mut tr.source_r.slice_mut(0, n),
             side_l, side_r, n, bpm, tr.inserts)
         return
     }
     let offset = 0u64
     while offset < n {
-        let stop = std.num.min(n, offset + 32)
+        let stop = if automated { std.num.min(n, offset + 32) } else { n }
         let tick = (origin + offset.to_f64() * tpf).to_f32()
         let slots = tr.inserts
         for lane in tr.automation {
-            if lane.target.control != .Insert || !lane.enabled || lane.points.is_empty() { continue }
+            if !automated || lane.target.control != .Insert || !lane.enabled || lane.points.is_empty() { continue }
             let knob = lane.target.slot.to_u64()
             slots[knob / 4].params[knob % 4] = lane.curve_at(tick)
+        }
+        if tr.live.has_inserts {
+            for k in 0..16 {
+                if tr.live.inserts[k] is .Some(x) { slots[k / 4].params[k % 4] = x }
+            }
         }
         let a = std.num.min(offset, side_l.len())
         let b = std.num.min(stop, side_l.len())

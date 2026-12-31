@@ -23,6 +23,8 @@ pub struct StudioTrackDoc {
     @std.Json(omit_empty)
     pub automation: Vec<AutomationLane> = []
     @std.Json(omit_empty)
+    pub mappings: Vec<MidiMapping> = []
+    @std.Json(omit_empty)
     pub inserts: Vec<tympanic.synth.InsertConfig> = []
     @std.Json(omit_empty)
     pub sidechain: Option<u64> = .None
@@ -81,7 +83,7 @@ priv fn track_doc(tr: DawTrack) -> StudioTrackDoc {
         name: tr.name.clone(), color_rgb: tr.color_rgb, preset: tr.preset_kind,
         max_voices: tr.inst.max_voices(), volume: tr.volume, pan: tr.pan,
         muted: tr.muted, soloed: tr.soloed, notes: tr.notes.clone(), patch: track_patch(tr),
-        automation: tr.automation.clone(),
+        automation: tr.automation.clone(), mappings: tr.mappings.clone(),
         inserts: tr.inserts[0..4].to_vec(), sidechain: tr.sidechain,
         send_room: tr.send_room, send_echo: tr.send_echo,
         daw_preset: if is_wt { .None } else { .Some(tr.preset) },
@@ -185,6 +187,10 @@ priv fn restore_track(tr: StudioTrackDoc, bpm: f32) -> DawTrack fails { StudioEr
 }
 
 priv fn apply_routing(mut tr: DawTrack, d: StudioTrackDoc) {
+    if tr.mappings != d.mappings {
+        release_input(mut tr)
+        tr.mappings = d.mappings.clone()
+    }
     tr.inserts = [tympanic.synth.InsertConfig {}; 4]
     for j in 0..d.inserts.len() { tr.inserts[j] = d.inserts[j] }
     tr.send_room = d.send_room
@@ -236,6 +242,7 @@ priv fn checked_settings(doc: StudioSessionDoc) -> (tympanic.theory.Mode, Conduc
         }
         check_mix(tr.volume, tr.pan)?
         validate_lanes(tr.automation.view_of())?
+        validate_mappings(tr.mappings.view_of())?
         for lane in tr.automation { check_lane_end(lane, limit)? }
         check_patch(tr.patch)?
         if tr.max_voices == 0 || tr.max_voices > tympanic.synth.WT_MAX_VOICES || tr.notes.len() > STUDIO_MAX_NOTES {

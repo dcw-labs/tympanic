@@ -49,6 +49,7 @@ int main(int argc, char **argv) {
         { .type = SNDRV_SEQ_EVENT_PITCHBEND, .data.control = { .channel = 2, .value = 4096 } },
         { .type = SNDRV_SEQ_EVENT_CONTROLLER, .data.control = { .channel = 2, .param = 1, .value = 101 } },
         { .type = SNDRV_SEQ_EVENT_CONTROLLER, .data.control = { .channel = 2, .param = 64, .value = 127 } },
+        { .type = SNDRV_SEQ_EVENT_CONTROLLER, .data.control = { .channel = 2, .param = 74, .value = 118 } },
         { .type = SNDRV_SEQ_EVENT_CHANPRESS, .data.control = { .channel = 2, .value = 60 } },
     };
     for (unsigned i = 0; i < sizeof(events) / sizeof(*events); ++i) {
@@ -130,6 +131,9 @@ def exercise(binary, work):
             assert not call("session_info")["modified"]
             print("Verified typing chords, white and black key glissando, cancellation and undo.")
             if loopback:
+                mapping = {"control": "macro", "slot": 7}
+                linked = call("set_midi_mapping", track_idx=3, cc=74, target=mapping)
+                assert linked["mappings"][0]["target"] == mapping
                 record()
                 subprocess.run([source, str(info["port_id"])], check=True, timeout=3)
                 until(lambda: status()["recorded_notes"] == 1 and not status()["held"], 4)
@@ -143,9 +147,13 @@ def exercise(binary, work):
                 assert lanes["sustain"][-1]["value"] == 0
                 assert any(p["value"] == 1 for p in lanes["sustain"])
                 assert all(k in lanes for k in ("mod_wheel", "pressure"))
+                assert any(abs(p["value"] - 118 / 127) < 1e-6 for p in lanes["macro"])
+                assert call("history", action="undo")["modified"]
+                remaining = call("get_automation", track_idx=3)
+                assert not remaining["lanes"] and remaining["mappings"][0]["cc"] == 74
                 undo()
-                assert not call("get_automation", track_idx=3)["lanes"]
-                print("Verified private ALSA input, pedal, wheel, pressure, bend and disconnect.")
+                assert not call("get_automation", track_idx=3)["mappings"]
+                print("Verified private ALSA, mapped macro, pedal, wheel, pressure, bend and disconnect.")
             request_close(wid)
             assert gui.wait(timeout=8) == 0
 

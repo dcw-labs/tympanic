@@ -6,6 +6,8 @@ namespace tympanic.daw
 pub enum LaneAction {
     Pick
     Toggle
+    Learn
+    Unlearn
     Choose { target: Option<LaneId> }
     Step { delta: i32 }
     Pencil
@@ -36,6 +38,7 @@ priv struct LaneEditor {
 
 priv fn lane_identity(action: LaneAction) -> (str, Option<ui.DragKind>) {
     match action {
+        .Unlearn => ("remove MIDI assignment", .None)
         .Drag { ev } => ("automation gesture", .Some(ev.kind))
         .Remove { .. } | .Delete | .Nudge { .. } | .Shape | .Bypass | .Clear | .AddAtPlayhead => ("automation", .None)
         _ => ("", .None)
@@ -112,16 +115,17 @@ pub fn DawTrack.lane_targets(tr: DawTrack) -> Vec<LaneId> {
     for slot in 0..4u64 { targets.push(LaneId { control: .Fx, slot: slot.to_u8() }) }
     for slot in 0..8u64 {
         let id = LaneId { control: .Macro, slot: slot.to_u8() }
-        if tr.inst.has_macros() || tr.lane_index(id).is_some() { targets.push(id) }
+        if tr.inst.has_macros() || tr.lane_index(id).is_some() || binding_for(tr, id).is_some() { targets.push(id) }
     }
     for j in 0..16u64 {
         let id = LaneId { control: .Insert, slot: j.to_u8() }
-        if tr.inserts[j / 4].kind != .Off || tr.lane_index(id).is_some() { targets.push(id) }
+        if tr.inserts[j / 4].kind != .Off || tr.lane_index(id).is_some() || binding_for(tr, id).is_some() { targets.push(id) }
     }
     targets
 }
 
 priv fn choose_lane(mut s: StudioState, target: Option<LaneId>) {
+    s.keys.learn = .None
     s.lane.target = target
     s.lane.selected = .None
     s.lane.grip = .None
@@ -234,7 +238,7 @@ priv fn change_point(mut s: StudioState, id: LaneId, action: LaneAction) {
     let ti = s.session.selected_track
     if action == .AddAtPlayhead {
         let tick = s.session.playhead_tick.to_u32()
-        let val = s.session.tracks[ti].control_at(id, tick.to_f32(), s.session.tracks[ti].lane_base(id))
+        let val = live_value(s.session.tracks[ti], id) ?? s.session.tracks[ti].control_at(id, tick.to_f32(), s.session.tracks[ti].lane_base(id))
         if s.session.tracks[ti].point_count() >= MAX_TRACK_POINTS { return }
         let p = ControlPoint { tick, value: val, curve: s.lane.shape }
         if s.session.tracks[ti].lane_index(id) is .Some(i) {
@@ -302,7 +306,9 @@ priv fn change_point(mut s: StudioState, id: LaneId, action: LaneAction) {
 
 priv fn edit_lane(mut s: StudioState, action: LaneAction) {
     match action {
-        .Pick => s.lane.picker = !s.lane.picker
+        .Learn => toggle_learn(mut s)
+        .Unlearn => forget_mapping(mut s)
+        .Pick => { s.keys.learn = .None; s.lane.picker = !s.lane.picker }
         .Toggle => {
             let next: Option<LaneId> = if s.lane.target.is_some() { .None } else { .Some(s.lane.last) }
             choose_lane(mut s, next)

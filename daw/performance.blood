@@ -17,6 +17,7 @@ pub enum PerformAction {
 priv struct PerformPanel {
     settings: TakeSettings = TakeSettings {}
     want_port: bool = false
+    learn: Option<LearnRequest> = .None
     port_id: i32 = -1
     channel: u8 = 0
     octave: u8 = 4
@@ -98,6 +99,7 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
         .LastTake => reuse_take(mut s.session, s.keys.settings)?
         .Discard => record_toggle(mut s, true)?
         .Panic => {
+            s.keys.learn = .None
             release_controller(mut s.session, latency)
             s.keys.pointer = .None
             s.keys.pointing = false
@@ -168,6 +170,7 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
 
 priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
     if !s.keys.want_port {
+        s.keys.learn = .None
         if s.keys.port_id >= 0 {
             release_controller(mut s.session)
             MidiPort.close()
@@ -179,6 +182,7 @@ priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
     if s.keys.port_id < 0 {
         s.keys.port_id = MidiPort.open()
         if s.keys.port_id < 0 {
+            s.keys.learn = .None
             s.keys.want_port = false
             s.session.status_msg = "MIDI input unavailable (${s.keys.port_id})  •  Check /dev/snd/seq"
             return
@@ -190,6 +194,7 @@ priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
         let event = MidiPort.read_event()
         if event == 0 { break }
         if event < 0 {
+            s.keys.learn = .None
             release_controller(mut s.session, latency)
             if event == -107 || event == -28 {
                 s.session.status_msg = if event == -107 { "MIDI disconnected  •  Held notes released" } else { "MIDI overrun  •  Held notes released" }
@@ -201,9 +206,7 @@ priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
             }
             break
         }
-        s.keys.received += 1
-        s.keys.last = event
-        midi_event(mut s.session, event, s.keys.channel, latency)
+        accept_midi(mut s, event, latency)
     }
 }
 
