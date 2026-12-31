@@ -1,0 +1,134 @@
+/// Measurements are indexed by the conductor's real bar boundaries. The
+/// chart uses equal cell widths so even a single 1/8 bar is selectable.
+namespace tympanic.daw
+
+priv fn seek_master_bar(mut s: StudioState, bar: u32) fails { StudioError } {
+    if s.session.take.active { fail StudioError { detail: "Finish the recording before seeking" } }
+    let .Some(a) = s.session.analysis else { return }
+    if !s.session.current_analysis() || bar < a.start_bar || bar >= a.start_bar + a.bars {
+        fail StudioError { detail: "Analyze the current mix before jumping to a measurement" }
+    }
+    s.desk.cue = .Some(bar)
+    s.session.seek(s.session.bar_start(bar))
+    s.session.status_msg = "Bar ${bar + 1}    /    Press Space to listen"
+}
+
+priv fn bar_meter_color(row: BarLevels) -> u32 {
+    if row.sample_peak_dbfs > 0.0 { ACCENT_MUTE }
+    else if row.rms_dbfs >= -60.0 && row.mono_loss_db > 4.0 { ACCENT_VIOLET }
+    else { INK_MUTED }
+}
+
+priv fn draw_bar_meter(mut c: ui.canvas.Ctx, x: f32, w: f32, h: f32, b: BarLevels, color: u32) {
+    let energy = audio.clamp_f32(1.0 + b.rms_dbfs / 48.0, 0.0, 1.0) * h
+    let peak = audio.clamp_f32(1.0 + b.sample_peak_dbfs / 48.0, 0.0, 1.0) * h
+    if energy > 0.0 { canvas_rect(mut c, x, h - energy, w, energy, ui.Color.from_rgb(color, 0.82)) }
+    if peak > 0.0 {
+        let ink = if b.sample_peak_dbfs > 0.0 { ACCENT_MUTE } else { color }
+        canvas_rect(mut c, x, h - peak, w, std.num.min(peak, 2.0f32), ui.Color.from_rgb(ink, 1.0))
+    }
+}
+
+priv fn bar_cue_button(mut v: ui.View<StudioMsg>, key: str, label: str, bar: Option<u32>, selected: u32) {
+    if bar is .Some(b) {
+        master_button(mut v, key, "$label   ${b + 1}", selected == b, ACCENT_CYAN, .Jump { bar: b })
+    }
+}
+
+priv fn bar_focus_notes(mut v: ui.View<StudioMsg>, a: MasterAnalysis, selected: MasterBar, current: bool, width: f32) {
+    let text = studio_text(mut v, 11.0, INK_TEXT)
+    let caption = studio_text(mut v, 11.0, INK_MUTED)
+    let mix = selected.mix
+    let color = studio_text(mut v, 11.0, bar_meter_color(mix))
+    v.col("cues", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.row("jump", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            if current {
+                v.text("label", "JUMP TO", caption)
+                bar_cue_button(mut v, "peak", "Peak", a.timeline.highest_peak, selected.bar)
+                bar_cue_button(mut v, "level", "Loudest", a.timeline.loudest_rms, selected.bar)
+                bar_cue_button(mut v, "mono", "Mono loss", a.timeline.most_mono_loss, selected.bar)
+            } else { v.text("old", "PREVIOUS MEASUREMENT", caption) }
+        }
+        let note = if mix.sample_peak_dbfs > 0.0 {
+            "The input peaks above 0 dBFS. Check channel levels and inserts before adding more gain."
+        } else if mix.rms_dbfs < -60.0 {
+            "Very little signal in this bar. Check rests or mute states before raising the level."
+        } else if mix.mono_loss_db > 4.0 {
+            "This bar loses more than 4 dB in mono. Compare Sides and Mono, then check wideners and returns."
+        } else if mix.sample_peak_dbfs - mix.rms_dbfs > 20.0 {
+            "A brief peak stands above this bar. Check the attack in Delta before increasing limiter drive."
+        } else { "Click a bar to listen from its downbeat. The lines show sample peaks. Use Overview for true peak." }
+        studio_lines(mut v, "note", note, if bar_meter_color(mix) == INK_MUTED { text } else { color }, width)
+    }
+}
+
+priv fn master_bar_compare(mut v: ui.View<StudioMsg>, s: StudioState, a: MasterAnalysis, width: f32, h: f32) {
+    if a.timeline.bars.is_empty() { return }
+    let caption = studio_text(mut v, 11.0, INK_MUTED)
+    let dry = studio_text(mut v, 11.5, ACCENT_CYAN, true)
+    let wet = studio_text(mut v, 11.5, ACCENT_GOLD, true)
+    let count = a.bars
+    let first = a.start_bar
+    let index = std.num.clamp(s.desk.cue ?? (a.timeline.highest_peak ?? first), first, first + count - 1)
+    let selected = a.timeline.bars[(index - first).to_u64()]
+    let height = std.num.clamp(h - 652.0f32, 64.0f32, 165.0f32)
+    let cell = width / count.to_f32()
+    let bar_w = std.num.min(26.0f32, cell * 0.34)
+    let current = s.session.current_analysis()
+    v.col("timeline", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.canvas_static("plot", ui.Size.new(width, height)) { mut c =>
+            canvas_rect(mut c, 0.0, 0.0, width, height, ui.Color.from_rgb(BG_ROOT, 1.0))
+            for j in 1..4u64 {
+                let y = j.to_f32() * height / 4.0
+                stroke_line(mut c, 0.0, y, width, y, 1.0, ui.Color.from_rgb(BORDER_DIM, 0.8))
+            }
+            for b in a.timeline.bars {
+                let x = cell * (b.bar - first).to_f32()
+                let center = x + cell * 0.5
+                if b.bar == index {
+                    canvas_rect(mut c, x, 0.0, cell, height, ui.Color.from_rgb(ACCENT_CYAN, 0.12))
+                    canvas_rect(mut c, x, height - 2.0, cell, 2.0, ui.Color.from_rgb(ACCENT_CYAN, 1.0))
+                }
+                draw_bar_meter(mut c, center - 1.08 * bar_w, bar_w, height, b.mix, ACCENT_CYAN)
+                draw_bar_meter(mut c, center + 0.08 * bar_w, bar_w, height, b.suggested, ACCENT_GOLD)
+                if bar_meter_color(b.mix) == ACCENT_VIOLET {
+                    canvas_rect(mut c, x, 0.0, cell, 2.0, ui.Color.from_rgb(ACCENT_VIOLET, 1.0))
+                }
+            }
+        }
+        v.on_drag { ev =>
+            if ev.kind == .Start {
+                let d = local_drag(ev)
+                let t = audio.clamp_f32(d.x / std.num.max(1.0f32, d.rect.w), 0.0, 1.0)
+                let bar = first + std.num.min(count - 1, (t * count.to_f32()).to_u32())
+                .Some(StudioMsg.Master { action: .Jump { bar } })
+            } else { .None }
+        }
+        v.row("range", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+            v.text("from", "Bar ${first + 1}", caption)
+            v.text("legend", "RMS    /    Sample peak    •    −48 to 0 dBFS", caption)
+            v.text("to", "Bar ${first + count}", caption)
+        }
+    }
+    v.row("local", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+        v.col("metric", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+            v.text("header", "BAR   ${index + 1}    /    ${audio.fmt_fixed(selected.frames.to_f32() / audio.SR_F32, 2)} s", caption)
+            v.text("level", "RMS  /  dBFS", caption)
+            v.text("peak", "Sample peak  /  dBFS", caption)
+            v.text("mono", "Mono loss  /  dB", caption)
+            v.text("phase", "Correlation", caption)
+        }
+        for i in 0..2u64 {
+            let m = if i == 0 { selected.mix } else { selected.suggested }
+            let st = if i == 0 { dry } else { wet }
+            v.col_ix(i, ui.Box { w: .Hug, gap: 4.5, align: .End }) { mut v =>
+                v.text("name", if i == 0 { "Mix" } else if a.report.config.enabled { a.style.label() } else { "Unchanged" }, st)
+                v.text("level", meter_text(m.rms_dbfs, 2), st)
+                v.text("peak", meter_text(m.sample_peak_dbfs, 2), st)
+                v.text("mono", if m.rms_dbfs <= -119.9 { "–" } else { audio.fmt_fixed(m.mono_loss_db, 2) }, st)
+                v.text("phase", if m.rms_dbfs <= -119.9 { "–" } else { audio.fmt_fixed(m.correlation, 2) }, st)
+            }
+        }
+    }
+    bar_focus_notes(mut v, a, selected, current, width)
+}

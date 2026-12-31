@@ -7,6 +7,8 @@ priv struct MasterForm {
     args: AnalyzeArgs = AnalyzeArgs {}
     loop_only: bool = false
     reason: u64 = 0
+    by_bar: bool = false
+    cue: Option<u32> = .None
 }
 
 @derive(Copy, Eq)
@@ -23,7 +25,8 @@ pub enum MasterAction {
     Enable, Reset, ClearPeak, Dry, Match, Mono, Preview, Apply
     Listen { mode: MasterListen }
     Style { style: tympanic.synth.MasterStyle }
-    Range, Analyze, NextReason
+    Range, Analyze, NextReason, ByBar
+    Jump { bar: u32 }
     Goal { goal: MasterGoal, ev: ui.DragEvent }
 }
 
@@ -91,6 +94,8 @@ priv fn master_action(mut s: StudioState, action: MasterAction) fails { StudioEr
             s.desk.reason = 0
         }
         .NextReason => s.desk.reason += 1
+        .ByBar => s.desk.by_bar = !s.desk.by_bar
+        .Jump { bar } => seek_master_bar(mut s, bar)?
         .Preview => {
             let mon = s.session.monitor
             mon.suggestion = !mon.suggestion
@@ -360,8 +365,9 @@ priv fn draw_master_report(mut v: ui.View<StudioMsg>, s: StudioState, width: f32
     let note = studio_text(mut v, 11.0, INK_TEXT)
     let warn = studio_text(mut v, 11.0, ACCENT_GOLD)
     if s.session.analysis is .Some(a) {
-        master_compare(mut v, a, width, h)
-        if !a.report.reasons.is_empty() {
+        if s.desk.by_bar { master_bar_compare(mut v, s, a, width, h) }
+        else { master_compare(mut v, a, width, h) }
+        if !s.desk.by_bar && !a.report.reasons.is_empty() {
             let n = a.report.reasons.len()
             let i = s.desk.reason % n
             v.col("reasons", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
@@ -404,6 +410,9 @@ priv fn draw_master_assist(mut v: ui.View<StudioMsg>, s: StudioState, width: f32
         v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
             v.text("name", "Mastering assistant", title)
             v.row("range", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                if s.session.analysis.is_some() {
+                    master_button(mut v, "bars", if s.desk.by_bar { "Overview" } else { "By bar" }, s.desk.by_bar, ACCENT_CYAN, .ByBar)
+                }
                 let range_text = if s.desk.loop_only { "Loop ${s.session.loop_start_bar + 1}–${s.session.loop_end_bar}" } else { "Full song" }
                 master_button(mut v, "scope", range_text, s.desk.loop_only, ACCENT_CYAN, .Range)
                 master_button(mut v, "analyze", if s.offline.busy { "Working…" } else { "Analyze" }, !s.offline.busy, ACCENT_VIOLET, .Analyze)

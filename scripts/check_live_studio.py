@@ -195,7 +195,13 @@ def exercise(binary, work):
                 assert observer.call("get_master")["config"]["enabled"] is False
                 analysis = pending.result(timeout=25)
             assert analysis["report"]["config"]["enabled"]
-            observer.call("monitor_master", suggestion=True, gain_match=True)
+            sections = analysis["timeline"]["bars"]
+            assert [bar["bar"] for bar in sections] == [0, 1]
+            assert sections[0]["start_frame"] == 0 and sections[0]["frames"] == sections[1]["start_frame"]
+            assert analysis["timeline"]["highest_peak"] in (0, 1)
+            assert any(bar["mix"] != bar["suggested"] for bar in sections)
+            observer.call("monitor_master", suggestion=True, gain_match=True, listen="delta")
+            assert producer.call("get_master")["monitor"]["listen"] == "delta"
             producer.call("set_master", config=analysis["report"]["config"])
             assert observer.resource("master")["config"] == analysis["report"]["config"]
             wav = work / "mix.wav"

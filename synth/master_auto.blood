@@ -161,6 +161,7 @@ priv fn choose_auto_master(raw: audio.Buffer, mut cfg: MasterConfig, before: Mas
     // the same LU change here, then fit the absolute goal on the full mix.
     let goal = dry.lufs_i + (cfg.target_lufs - before.lufs_i)
     let fit = MasterFit { goal, passes: 2, trial: true }
+    let trial_audio = audio.Buffer.silent(audio.SR, probe.frames())
     let initial = cfg.clone()
     let best = std.f32.MAX
     let selected = MasterStyle.Auto
@@ -171,7 +172,7 @@ priv fn choose_auto_master(raw: audio.Buffer, mut cfg: MasterConfig, before: Mas
         notes.clear()
         choose_master_color(mut trial, before, style, strength, mut notes)
         if style != .Auto { choose_master_control(probe, mut trial, strength, sparse, mut notes) }
-        let wet = fit_master_trim(probe, mut trial, limit, fit)
+        let wet = fit_master_trim(probe, mut trial, limit, fit, mut trial_audio)
         // Keep trim alone when processing buys only a marginal improvement.
         let penalty = if style == .Auto { 0.0f32 } else { 0.02f32 }
         let score = master_auto_cost(dry, wet, goal, cfg.ceiling_dbtp, strength) + penalty
@@ -189,7 +190,7 @@ priv fn choose_auto_master(raw: audio.Buffer, mut cfg: MasterConfig, before: Mas
     let trials = 5u64
     let refined = false
     if master_auto_adjust(mut adjusted, dry, result, strength) {
-        let wet = fit_master_trim(probe, mut adjusted, limit, fit)
+        let wet = fit_master_trim(probe, mut adjusted, limit, fit, mut trial_audio)
         trials += 1
         if master_auto_cost(dry, wet, goal, cfg.ceiling_dbtp, strength) + 0.025 < best {
             refined = true

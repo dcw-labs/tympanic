@@ -52,6 +52,7 @@ pub struct MasterAnalysis {
     pub start_bar: u32
     pub bars: u32
     pub report: tympanic.synth.MasterReport
+    pub timeline: MasterTimeline
 }
 
 @derive(std.Json, std.JsonSchema)
@@ -148,8 +149,11 @@ priv fn analyze_doc(doc: StudioSessionDoc, revision: u64, args: AnalyzeArgs) -> 
     check_master(limits)?
     if !(args.strength >= 0.0 && args.strength <= 1.0) { fail StudioError { detail: "Strength must be in [0, 1]" } }
     let raw = raw_mix(doc, args.start_bar, bars, 0.0)?
-    let report = tympanic.synth.suggest_master(raw, args.style, args.target_lufs, args.ceiling_dbtp, args.strength)
-    MasterAnalysis { revision, style: args.style, strength: args.strength, start_bar: args.start_bar, bars, report }
+    let print = audio.Buffer.silent(audio.SR, 0)
+    let report = tympanic.synth.suggest_master_into(raw, args.style, args.target_lufs, args.ceiling_dbtp, args.strength, mut print)
+    let clock = Conductor.new(doc.bpm, doc.tempos.view_of(), doc.meters.view_of())?
+    let timeline = master_timeline(raw, print, clock, args.start_bar, bars)?
+    MasterAnalysis { revision, style: args.style, strength: args.strength, start_bar: args.start_bar, bars, report, timeline }
 }
 
 priv fn render_doc(doc: StudioSessionDoc, args: RenderArgs) -> PreviewInfo

@@ -14,7 +14,7 @@ tympanic studio --model YOUR_LOCAL_MODEL --port 8080 --mcp-review "$XDG_RUNTIME_
 
 The model can propose a native accompaniment, [measured expression changes](MIX_ASSIST.md), a measured master, or a batch of up to 16 edits. A batch can include notes, drum steps on a kit, a MIDI transform, mix settings, inserts, automation and tempo points. Tempo and envelope edits return to the existing arrangement at loop end. Inserts use free slots or adjust a named slot's settings. Mix and rack changes affect the whole track.
 
-For a master proposal, choose the whole song in **Master** and **Co-producer**, then run **Analyze**. The model can request the measured chain only if the analysis is usable and still current. Studio supplies the exact settings. A model cannot supply its own master gain or limiter parameters.
+For a master proposal, choose the whole song in **Master** and **Co-producer**, then run **Analyze**. The model can request the measured chain only if the analysis is usable and still current. Studio supplies the exact settings and shares [up to three measured bars](MASTERING.md#finding-trouble-by-bar) covering peaks, average energy and mono loss. A model cannot supply its own master gain or limiter parameters.
 
 Changes are validated together. A stale or malformed plan never applies. **Withdraw** cancels a request. Editing the project also cancels it. An unsupported JSON response, service error or 90-second timeout appears in the status line.
 

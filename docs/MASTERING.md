@@ -42,6 +42,14 @@ Choose **Auto** to compare five chains on the current mix, then measure the winn
 
 The assistant then fits trim by rerendering the untouched source through the complete chain. `report.after` is measured on the selected render. Check `report.usable` before applying. The monitor uses the measured loudness difference and source peak for gain-matched A/B. Reanalyze after changing the mix or processing.
 
+## Finding trouble by bar
+
+Choose **By bar** after an analysis. Cyan and gold show the original mix and suggestion. Each bar shows stereo RMS with a line for its highest sample. Use **Overview** for integrated loudness and reconstructed true peak. These measurements reuse the chosen chain's final print and preserve continuous filter and limiter state across bars.
+
+Click a bar or jump to the highest input peak, highest input RMS or greatest mono loss. Seeking leaves the loop and history intact. A changed project requires a fresh analysis. Red marks samples over 0 dBFS. Purple flags more than 4 dB of lost energy when summing to mono. The mono cue ignores bars below −60 dBFS RMS.
+
+`analyze_master` returns `timeline.bars` with absolute zero-based bars, start frames, durations and both sets of measurements. Mono loss compares the averaged channels with the original mean channel power. Complete cancellation reads 120 dB. Silent bars have no loss. Each bar uses the project tempo and meter map, including partial-song analyses.
+
 ## Monitoring and printing
 
 Keep `enabled` true for aligned A/B. Set `bypass` for dry monitoring and `gain_match` for level comparison. The limiter protects both paths. Print with both monitor flags false.

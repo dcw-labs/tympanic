@@ -329,8 +329,7 @@ priv struct MasterFit {
 // Each trial rerenders from the untouched source through the live processor.
 // Use the measured response to trim for the next bounded secant step. Keep
 // the closest measured result if gating or a limiter plateau breaks monotonicity.
-priv fn fit_master_trim(raw: audio.Buffer, mut cfg: MasterConfig, limit: f32, fit: MasterFit) -> MasterMetrics {
-    let out = audio.Buffer.silent(audio.SR, raw.frames())
+priv fn fit_master_trim(raw: audio.Buffer, mut cfg: MasterConfig, limit: f32, fit: MasterFit, mut out: audio.Buffer) -> MasterMetrics {
     let best = cfg.trim_db
     let closest = 1000.0f32
     let previous_lufs = 0.0f32
@@ -382,6 +381,15 @@ priv fn master_unavailable(move reason: str) -> MasterReport {
 /// Auto scores short renders and remeasures the chosen chain over the complete input.
 /// All decisions are deterministic and local. No external model is involved.
 pub fn suggest_master(raw: audio.Buffer, style: MasterStyle, target_lufs: f32, ceiling_dbtp: f32, strength: f32) -> MasterReport {
+    let print = audio.Buffer.silent(audio.SR, 0)
+    suggest_master_into(raw, style, target_lufs, ceiling_dbtp, strength, mut print)
+}
+
+/// Return the already measured, delay-compensated final pass for time-local
+/// comparisons. A disabled suggestion has no output buffer.
+pub fn suggest_master_into(raw: audio.Buffer, style: MasterStyle, target_lufs: f32, ceiling_dbtp: f32,
+    strength: f32, mut print: audio.Buffer) -> MasterReport {
+    print = audio.Buffer.silent(audio.SR, 0)
     let config = MasterConfig { target_lufs, ceiling_dbtp }
     if !config.valid() || !(strength >= 0.0 && strength <= 1.0) {
         return master_unavailable("Use -30 to -6 LUFS, -12 to 0 dBTP and strength 0 to 1.")
@@ -450,7 +458,8 @@ pub fn suggest_master(raw: audio.Buffer, style: MasterStyle, target_lufs: f32, c
         choose_master_control(raw, mut config, strength, sparse, mut reasons)
     }
     let passes = if style == .Auto && raw.frames() > MASTER_AUTO_FRAMES { 3u64 } else { 5u64 }
-    let after = fit_master_trim(raw, mut config, limit, MasterFit { goal: target_lufs, passes })
+    print = audio.Buffer.silent(audio.SR, raw.frames())
+    let after = fit_master_trim(raw, mut config, limit, MasterFit { goal: target_lufs, passes }, mut print)
     config.match_source_dbtp = input_peak
     config.match_offset_db = audio.clamp_f32(after.lufs_i - before.lufs_i - config.trim_db, -60.0, 60.0)
     let trim = audio.fmt_fixed(config.trim_db, 2)
