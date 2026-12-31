@@ -1,0 +1,214 @@
+/// Offline exports work on an owned project snapshot, independent of live transport.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum StemFormat { Wav, Flac }
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct StemArgs {
+    /// New folder under an existing directory. Never replaces an existing entry.
+    pub out_dir: str
+    /// Zero-based absolute arrangement bar, ignoring the loop brace.
+    pub start_bar: u32 = 0
+    /// Number of bars. Omit to print to the end of the song.
+    pub bars: Option<u32> = .None
+    /// Additional release and feedback time in seconds, from 0 to 12.
+    pub tail_seconds: f32 = 0.0
+    /// Stereo float32 WAV or lossless PCM24 FLAC. FLAC rejects overs.
+    pub format: StemFormat = .Wav
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum StemRole { Track, Room, Echo, Beat }
+
+@derive(std.Json, std.JsonSchema)
+pub struct StemFile {
+    pub path: str
+    pub role: StemRole
+    pub track_idx: Option<u64> = .None
+    /// Maximum absolute sample before conversion.
+    pub peak: f32 = 0.0
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct StemReport {
+    pub out_dir: str
+    pub format: StemFormat
+    pub sample_rate: u32 = audio.SR
+    pub frames: u64
+    pub start_bar: u32
+    pub bars: u32
+    pub tail_seconds: f32
+    pub files: Vec<StemFile>
+}
+
+/// Absolute positions preserve the exact origin-aligned DSP block boundaries
+/// of raw_mix, even when the first printed sample falls inside a block.
+@derive(Copy)
+priv struct MixPass {
+    offset: u64
+    end: u64
+    length: u64
+    frame: u64 = 0
+}
+
+priv fn mix_bar_frame(s: DawSession, bar: u32) -> u64 {
+    let per_bar = 240.0 * audio.SR_F64 / s.bpm.to_f64()
+    std.f64.round(bar.to_f64() * per_bar).to_u64()
+}
+
+priv fn begin_mix_pass(doc: StudioSessionDoc, start: u32, bars: u32, tail_seconds: f32)
+    -> (DawSession, MixPass) fails { StudioError }
+{
+    let _ = range_bars(doc, start, .Some(bars))?
+    if !(tail_seconds >= 0.0 && tail_seconds <= 12.0) {
+        fail StudioError { detail: "Tail must be 0..12 seconds" }
+    }
+    if !std.f32.is_finite(doc.bpm) { fail StudioError { detail: "Non-finite tempo" } }
+    let s = doc.to_session()?
+    s.set_loop(0, s.song_bars)
+    s.rewind()
+    s.playing = true
+    let offset = mix_bar_frame(s, start)
+    let end = mix_bar_frame(s, start + bars)
+    let length = end + std.f64.round(tail_seconds.to_f64() * audio.SR_F64).to_u64()
+    (s, MixPass { offset, end, length })
+}
+
+/// Play through the preroll. Split only at the release boundary and the end,
+/// then yield the half-open subrange of this block that belongs in the file.
+priv fn next_mix_block(mut s: DawSession, mut pass: MixPass) -> Option<(u64, u64)> fails { StudioError } {
+    while pass.frame < pass.length {
+        if pass.frame == pass.end { s.toggle_play() }
+        let until = if pass.frame < pass.end { pass.end } else { pass.length }
+        let n = std.num.min(DAW_BLOCK, until - pass.frame)
+        let skip = std.num.min(n, pass.offset - std.num.min(pass.offset, pass.frame))
+        // Silent tracks, disabled sends and stopped drums may skip their taps.
+        if skip < n { std.slice.fill(mut s.aux.taps.view_of_mut(), 0.0f32) }
+        render_mix_block(mut s, n)
+        pass.frame += n
+        if skip == n { continue }
+        for i in skip..n {
+            if !std.f32.is_finite(s.mix_l[i]) || !std.f32.is_finite(s.mix_r[i]) {
+                fail StudioError { detail: "Non-finite sample in the mix" }
+            }
+        }
+        return .Some((skip, n))
+    }
+    .None
+}
+
+// Filename data never comes from a raw title or track path. A stable ordinal
+// distinguishes duplicates, empty labels and labels with no ASCII letters.
+priv fn track_stem_name(i: u64, label: str) -> str {
+    let number = i + 1
+    let prefix = if number < 10 { "0$number" } else { "$number" }
+    let slug = ""
+    let separator = false
+    for k in 0..label.len() {
+        let b = label.byte(k)
+        if std.text.is_ascii_alnum(b) {
+            if separator { slug.push("-") }
+            slug.push(label[k..k + 1])
+            separator = false
+            if slug.len() >= 48 { break }
+        } else { separator = !slug.is_empty() }
+    }
+    if slug.is_empty() { slug = "track" }
+    "$prefix-${std.text.ascii_lower_str(slug)}"
+}
+
+priv fn stem_files(doc: StudioSessionDoc, args: StemArgs) -> Vec<StemFile> {
+    let ext = if args.format == .Wav { "wav" } else { "flac" }
+    let files: Vec<StemFile> = []
+    for i in 0..doc.tracks.len() {
+        let name = track_stem_name(i, doc.tracks[i].name)
+        files.push(StemFile {
+            path: std.path.join(args.out_dir, "$name.$ext"), role: .Track, track_idx: .Some(i)
+        })
+    }
+    files.push(StemFile { path: std.path.join(args.out_dir, "return-room.$ext"), role: .Room })
+    files.push(StemFile { path: std.path.join(args.out_dir, "return-echo.$ext"), role: .Echo })
+    if doc.drums_on {
+        files.push(StemFile { path: std.path.join(args.out_dir, "starter-beat.$ext"), role: .Beat })
+    }
+    files
+}
+
+priv fn stem_bus(file: StemFile) -> u64 {
+    match file.role {
+        .Track => FIRST_TRACK_TAP + (file.track_idx ?? 0)
+        .Room => ROOM_TAP
+        .Echo => ECHO_TAP
+        .Beat => BEAT_TAP
+    }
+}
+
+priv fn print_stems(mut s: DawSession, mut pass: MixPass, mut report: StemReport, dir: std.os.Fd,
+    mut entries: Vec<DeliveryEntry>) needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    let handles = Vec.new_linear<std.os.Fd>()
+    defer close_delivery_files(move handles)?
+    let writers: Vec<StemWriter> = []
+    for file in report.files {
+        let dest = pinned_destination(dir, file.path)?
+        let fd = create_delivery_file(dest, mut entries)?
+        handles.push_linear(move fd)
+        writers.push(begin_stem_file(handles.view_linear()[writers.len()], report.format, report.frames)?)
+    }
+    let packet: Vec<u8> = []
+    s.aux.taps = Vec.filled(2 * DAW_BLOCK * (FIRST_TRACK_TAP + s.tracks.len()), 0.0f32)
+    while next_mix_block(mut s, mut pass)? is .Some(span) {
+        let (skip, n) = span
+        for i in 0..writers.len() {
+            let base = stem_bus(report.files[i]) * DAW_BLOCK
+            let samples = s.aux.taps[2 * (base + skip)..2 * (base + n)]
+            append_stem(mut writers[i], handles.view_linear()[i], samples, report.files[i].path, mut packet)?
+        }
+    }
+    for i in 0..writers.len() {
+        finish_stem_file(mut writers[i], handles.view_linear()[i], report.frames, mut packet)?
+        report.files[i].peak = writers[i].peak
+    }
+}
+
+priv fn deliver_stems(mut s: DawSession, mut pass: MixPass, mut report: StemReport)
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    let parent = delivery_parent(report.out_dir)?
+    defer std.sys.Fs.close_quiet(move parent)
+    let dest = pinned_destination(parent, report.out_dir)?
+    std.sys.Fs.create_dir_mode(dest, 0o700)?
+    let folder = delivery_entry(dest, std.sys.Fs.stat(dest)?)?
+    errdefer discard_delivery(folder)
+    let dir = open_delivery_dir(dest)?
+    defer std.sys.Fs.close_quiet(move dir)
+    if std.sys.Fs.stat_fd(dir)?.file_id() != .Some(folder.id) {
+        fail StudioError { detail: "Export folder changed before rendering" }
+    }
+    let entries: Vec<DeliveryEntry> = []
+    errdefer discard_entries(entries)
+    print_stems(mut s, mut pass, mut report, dir, mut entries)?
+    for entry in entries { verify_delivery(entry, entry.path)? }
+    verify_delivery(folder, report.out_dir)?
+}
+
+/// Export every track plus the two wet returns and, when enabled, the starter
+/// beat. File order matches the addition order at the unprocessed master bus.
+pub fn export_stems(doc: StudioSessionDoc, args: StemArgs) -> StemReport needs { std.sys.Fs } fails { StudioError } {
+    check_delivery_path(args.out_dir)?
+    let bars = range_bars(doc, args.start_bar, args.bars)?
+    let (s, pass) = begin_mix_pass(doc, args.start_bar, bars, args.tail_seconds)?
+    let report = StemReport {
+        out_dir: args.out_dir.clone(), format: args.format, frames: pass.length - pass.offset,
+        start_bar: args.start_bar, bars, tail_seconds: args.tail_seconds, files: stem_files(doc, args)
+    }
+    deliver_stems(mut s, mut pass, mut report) catch {
+        std.sys.IoError { kind, path } => fail delivery_error(std.sys.IoError { kind, path }, args.out_dir)
+        _ => ?
+    }
+    report
+}

@@ -1,0 +1,150 @@
+/// Exclusive output creation and scoped cleanup for offline delivery.
+namespace tympanic.daw
+
+priv fn check_delivery_path(path: str) fails { StudioError } {
+    check_path(path)?
+    if path.len() > 4000 || path.ends_with("/") || path.contains("//") {
+        fail StudioError { detail: "Choose a path with a final name and no empty components" }
+    }
+    for c in path.chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code <= 159) || (code >= 0x202a && code <= 0x202e) ||
+            (code >= 0x2066 && code <= 0x2069) || code == '\\' || code == ':' || code == '*' ||
+            code == '?' || code == '"' || code == '<' || code == '>' || code == '|' {
+            fail StudioError { detail: "Invalid character in export path" }
+        }
+    }
+    for part in path.split("/") {
+        if part.is_empty() { continue } // Leading slash of an absolute path.
+        if part == "." || part == ".." || part.len() > 255 || part.trim() != part || part.ends_with(".") {
+            fail StudioError { detail: "Use ordinary file names without dot segments or surrounding spaces" }
+        }
+    }
+}
+
+priv fn check_flac_path(path: str) fails { StudioError } {
+    check_delivery_path(path)?
+    let name = std.path.file_name(path) ?? ""
+    if name.len() <= 5 || !std.text.ascii_lower_str(name).ends_with(".flac") {
+        fail StudioError { detail: "Choose a file name ending in .flac" }
+    }
+}
+
+priv fn delivery_error(err: std.sys.IoError, path: str) -> StudioError {
+    let detail = match err.kind {
+        .Exists => "Export destination already exists. Choose a new name for $path"
+        .NotFound => "Export parent folder does not exist for $path"
+        .NotDir | .Invalid => "Use existing folders without symbolic links for $path"
+        .Denied | .NotPermitted => "Permission denied while exporting $path"
+        _ => "Cannot write $path ($err)"
+    }
+    StudioError { detail }
+}
+
+// Keep all operations inside the caller's Fs capability. For the Linux host,
+// /proc/self/fd/N/leaf resolves under the directory we still hold even if its
+// old name is replaced during a render. MemFs uses its own virtual paths.
+priv fn delivery_child(dir: std.os.Fd, virtual_path: str, leaf: str) -> str
+    needs { std.sys.Fs } fails { StudioError }
+{
+    if std.sys.Fs.native_fd(dir).is_none() { return std.path.join(virtual_path, leaf) }
+    if !std.os.linux() || !std.sys.Fs.allow_native_child_mutations(dir) {
+        fail StudioError { detail: "This filesystem cannot safely create export files under a pinned directory" }
+    }
+    "/proc/self/fd/${dir.borrow().raw_fd()}/$leaf"
+}
+
+priv fn open_delivery_dir(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .Dir {
+        fail std.sys.IoError { kind: .NotDir, path: path.clone() }
+    }
+    move fd
+}
+
+// Walk one component per no-follow open. Passing a multi-component parent to
+// O_NOFOLLOW would still permit symlinks earlier in that path.
+priv fn delivery_parent(path: str) -> std.os.Fd needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    let base = if path.starts_with("/") { "/" } else { "." }
+    let dir = open_delivery_dir(base)?
+    errdefer std.sys.Fs.close_quiet(move dir)
+    let parent = std.path.parent(path) ?? ""
+    for part in parent.split("/") {
+        if part.is_empty() { continue }
+        let next = delivery_child(dir, base, part)?
+        let child = open_delivery_dir(next)?
+        std.sys.Fs.close_quiet(std.mem.replace(mut dir, move child))
+        base = std.path.join(base, part)
+    }
+    move dir
+}
+
+priv fn pinned_destination(dir: std.os.Fd, path: str) -> str needs { std.sys.Fs } fails { StudioError } {
+    let leaf = std.path.file_name(path) catch {
+        NotFound { .. } => fail StudioError { detail: "Expected a new destination name" }
+    }
+    delivery_child(dir, std.path.parent(path) ?? "", leaf)?
+}
+
+/// Optional early UI feedback. The actual write is always exclusive, even if
+/// something creates this path between the preflight and the worker opening it.
+pub fn check_export_destination(path: str) needs { std.sys.Fs } fails { StudioError } {
+    check_delivery_path(path)?
+    try {
+        let dir = delivery_parent(path)?
+        defer std.sys.Fs.close_quiet(move dir)
+        let dest = pinned_destination(dir, path)?
+        if std.sys.Fs.exists(dest)? { fail std.sys.IoError { kind: .Exists, path: path.clone() } }
+    } catch {
+        std.sys.IoError { kind, path: failed } => fail delivery_error(std.sys.IoError { kind, path: failed }, path)
+        _ => ?
+    }
+}
+
+priv struct DeliveryEntry {
+    path: str
+    id: std.sys.FileId
+}
+
+priv fn delivery_entry(path: str, st: std.sys.Stat) -> DeliveryEntry fails { StudioError } {
+    let .Some(id) = st.file_id() else {
+        fail StudioError { detail: "Export destination has no verifiable file identity" }
+    }
+    DeliveryEntry { path: path.clone(), id }
+}
+
+priv fn verify_delivery(entry: DeliveryEntry, path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.file_id() != .Some(entry.id) {
+        fail StudioError { detail: "Export destination changed during the render" }
+    }
+}
+
+// Never recursively delete a destination. Only remove the specific entries
+// created by this attempt, provided each name still identifies the same file.
+priv fn discard_delivery(entry: DeliveryEntry) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(entry.path) catch { std.sys.IoError { .. } => return }
+    if st.file_id() != .Some(entry.id) { return }
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(entry.path)) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn create_delivery_file(path: str, mut entries: Vec<DeliveryEntry>) -> std.os.Fd
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    entries.push(delivery_entry(path, std.sys.Fs.stat_fd(fd)?)?)
+    move fd
+}
+
+priv fn close_delivery_files(move files: Vec<std.os.Fd>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let failure: Option<std.sys.IoError> = .None
+    for fd in move files {
+        std.sys.Fs.close(move fd) catch { err => failure = .Some(move err) }
+    }
+    if move failure is .Some(err) { fail err }
+}
+
+priv fn discard_entries(entries: Vec<DeliveryEntry>) needs { std.sys.Fs } {
+    for entry in entries { discard_delivery(entry) }
+}

@@ -1,0 +1,118 @@
+/// Bounded stereo writers. The audio package's WAV encoder takes a full
+/// buffer, so the offline pass writes the same 44-byte float WAV layout and
+/// streams the payload. FLAC finalizes STREAMINFO after its last short frame.
+namespace tympanic.daw
+
+priv fn float_wav_header(frames: u64) -> Vec<u8> fails { StudioError } {
+    if frames == 0 || frames > (std.u32.MAX.to_u64() - 36) / 8 {
+        fail StudioError { detail: "Stem exceeds the RIFF WAV size limit" }
+    }
+    let size = (8 * frames).to_u32()
+    let bytes: Vec<u8> = Vec.with_capacity(44)
+    bytes.push_str("RIFF")
+    bytes.push_u32_le(36 + size)
+    bytes.push_str("WAVEfmt ")
+    bytes.push_u32_le(16)
+    bytes.push_u16_le(3) // WAVE_FORMAT_IEEE_FLOAT
+    bytes.push_u16_le(2)
+    bytes.push_u32_le(audio.SR)
+    bytes.push_u32_le(audio.SR * 8)
+    bytes.push_u16_le(8)
+    bytes.push_u16_le(32)
+    bytes.push_str("data")
+    bytes.push_u32_le(size)
+    bytes
+}
+
+priv fn new_flac_encoder() -> flac.Encoder fails { StudioError } {
+    flac.Encoder.new(flac.Format { sample_rate: audio.SR, channels: 2, bits_per_sample: 24 }) catch {
+        err => fail StudioError { detail: "Cannot initialize FLAC encoder ($err)" }
+    }
+}
+
+// Signed PCM has one more negative code. Keep zero and -1 exact, map +1 to
+// the highest positive code, and never silently flatten a floating-point over.
+priv fn pcm24(sample: f32, path: str) -> i32 fails { StudioError } {
+    if !std.f32.is_finite(sample) { fail StudioError { detail: "Non-finite sample in $path" } }
+    if sample.abs() > 1.0 {
+        fail StudioError { detail: "FLAC would clip $path. Lower the level or choose float WAV" }
+    }
+    std.num.min(8388607i32, std.f64.round(sample.to_f64() * 8388608.0).to_i32())
+}
+
+priv fn flac_packet(mut enc: flac.Encoder, pcm: [u8], mut packet: Vec<u8>) fails { StudioError } {
+    let _ = enc.encode_frame_into(pcm, mut packet) catch {
+        err => fail StudioError { detail: "Cannot encode FLAC frame ($err)" }
+    }
+}
+
+priv struct StemWriter {
+    // A single-slot vector permits mutable dispatch without copying the codec.
+    codec: Vec<flac.Encoder> = []
+    pcm: Vec<u8>
+    block_bytes: u64
+    bytes: u64
+    peak: f32 = 0.0
+}
+
+priv fn begin_stem_file(fd: std.os.Fd, format: StemFormat, frames: u64) -> StemWriter
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    if format == .Wav {
+        let header = float_wav_header(frames)?
+        std.sys.Fs.write_all(fd, header.view_of())?
+        return StemWriter { pcm: Vec.with_capacity(32768), block_bytes: 32768, bytes: header.len() }
+    }
+    let enc = new_flac_encoder()?
+    let size = enc.block_size() * 6
+    let header = enc.stream_header()
+    std.sys.Fs.write_all(fd, header)?
+    StemWriter { codec: [enc], pcm: Vec.with_capacity(size), block_bytes: size, bytes: header.len() }
+}
+
+priv fn flush_stem(mut w: StemWriter, fd: std.os.Fd, mut packet: Vec<u8>)
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    if w.pcm.is_empty() { return }
+    if w.codec.is_empty() {
+        std.sys.Fs.write_all(fd, w.pcm.view_of())?
+        w.bytes += w.pcm.len()
+    } else {
+        flac_packet(mut w.codec[0], w.pcm.view_of(), mut packet)?
+        std.sys.Fs.write_all(fd, packet.view_of())?
+        w.bytes += packet.len()
+    }
+    w.pcm.clear()
+}
+
+priv fn append_stem(mut w: StemWriter, fd: std.os.Fd, samples: [f32], path: str, mut packet: Vec<u8>)
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    for x in samples {
+        if w.codec.is_empty() {
+            if !std.f32.is_finite(x) { fail StudioError { detail: "Non-finite sample in $path" } }
+            w.pcm.push_u32_le(x.to_bits())
+        } else {
+            w.pcm.push_u24_le((pcm24(x, path)? & 0xffffff).to_u32())
+        }
+        w.peak = std.num.max(w.peak, x.abs())
+        if w.pcm.len() == w.block_bytes { flush_stem(mut w, fd, mut packet)? }
+    }
+}
+
+priv fn finish_stem_file(mut w: StemWriter, fd: std.os.Fd, frames: u64, mut packet: Vec<u8>)
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    flush_stem(mut w, fd, mut packet)?
+    if !w.codec.is_empty() {
+        if w.codec[0].info().samples_per_channel != frames {
+            fail StudioError { detail: "Incomplete FLAC stream" }
+        }
+        let header = w.codec[0].stream_header()
+        let _ = std.sys.Fs.write_at(fd, 0, header)?
+    } else if w.bytes != 44 + 8 * frames {
+        fail StudioError { detail: "Incomplete WAV stream" }
+    }
+    if std.sys.Fs.size(fd)? != w.bytes { fail StudioError { detail: "Incomplete stem file" } }
+    std.sys.Fs.sync(fd, .Ordered)?
+}
