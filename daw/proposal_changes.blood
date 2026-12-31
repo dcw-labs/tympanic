@@ -93,6 +93,23 @@ priv fn track_changes(mut rows: Vec<ProjectChange>, num: u64, a: StudioTrackDoc,
     if a.parallel != b.parallel {
         describe_rack(mut rows, num, a.parallel ?? ParallelRack {}, b.parallel ?? ParallelRack {})
     }
+    if a.midi_chain != b.midi_chain {
+        for i in 0..std.num.max(a.midi_chain.len(),b.midi_chain.len()) {
+            let x = stage_summary(a.midi_chain.view_of(),i)
+            let y = stage_summary(b.midi_chain.view_of(),i)
+            if x != y { edit_line(mut rows,"$num  MIDI FX ${i+1}",x,y) }
+        }
+    }
+    if a.pads != b.pads {
+        for pitch in 35..82 {
+            for j in 0..4u64 {
+                let before = pad_summary(a.pads.view_of(),pitch.to_u8(),j)
+                let after = pad_summary(b.pads.view_of(),pitch.to_u8(),j)
+                let label = ["voice","gain / choke","room / echo","FX"][j]
+                if before != after { edit_line(mut rows, "$num  Pad $pitch $label", before, after) }
+            }
+        }
+    }
     if a.arp != b.arp {
         edit_line(mut rows, "$num  Arpeggiator", std.json.encode(a.arp), std.json.encode(b.arp))
     }
@@ -152,4 +169,31 @@ priv fn proposal_changes(a: StudioSessionDoc, b: StudioSessionDoc) -> Vec<Projec
         } else { track_changes(mut rows, i + 1, a.tracks[i], b.tracks[i]) }
     }
     rows
+}
+
+priv fn stage_summary(list: [MidiStage], i: u64) -> str {
+    if i >= list.len() { return "—" }
+    let d = list[i]
+    let state = if d.bypass { "Off " } else { "" }
+    let param = match d.kind {
+        .Arp => ""
+        .Scale => if d.minor { "${d.amount} minor" } else { "${d.amount} major" }
+        .Random => "±${d.amount} #${d.seed}"
+        _ => "${d.amount}"
+    }
+    "$state${stage_title(d.kind)} $param"
+}
+
+priv fn pad_summary(list: [DrumPad], pitch: u8, row: u64) -> str {
+    for pad in list {
+        if pad.pitch != pitch { continue }
+        let name = if pad.preset is .Some(i) { factory_library()[i].name } else { "Factory kit" }
+        return match row {
+            0 => "${pad.play_pitch ?? pitch}  $name"
+            1 => "${audio.fmt_fixed(pad.gain,2)}× / Group ${pad.choke}"
+            2 => "${audio.fmt_fixed(pad.send_room,2)} / ${audio.fmt_fixed(pad.send_echo,2)}"
+            _ => "${pad.insert.kind.label()} ${if pad.insert.bypass { "off" } else { std.json.encode(pad.insert.params) }}"
+        }
+    }
+    "Shared kit"
 }

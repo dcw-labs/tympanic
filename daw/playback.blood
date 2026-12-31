@@ -226,6 +226,7 @@ priv fn perform_at(mut tr: DawTrack, tick: f32, playing: bool) {
     p.pressure = tr.live.pressure ?? p.pressure
     p.sustain = tr.live.pedal ?? p.sustain
     set_performance(mut tr.inst, p)
+    for pad in mut tr.pad_voices { set_performance(mut pad.inst,p) }
     for layer in mut tr.layers { for d in mut layer.synth { set_performance(mut d, p) } }
 }
 
@@ -299,6 +300,7 @@ priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64,
             // note changes its future release immediately, even mid-drag.
             if note.start_tick < start && off > time.active {
                 let key = note.pitch.to_u64()
+                expected.onsets[key] = std.num.max(expected.onsets[key],note.start_tick)
                 expected.held[key] = std.num.max(expected.held[key], note.velocity)
             }
             if note.start_tick >= start && note.start_tick < end { events[(note.start_tick - start).to_u64()] = true }
@@ -346,6 +348,7 @@ priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64,
         let count = stop - offset
         if arpeggiate && !playing && tr.arp_player.last != std.u32.MAX { tr.arp_player.idle_frames += count }
         tr.inst.render_block(mut tr.source_l.slice_mut(offset, stop), mut tr.source_r.slice_mut(offset, stop), count)
+        render_pads(mut tr,offset,stop,time.bpm)
         render_layers(mut tr, offset, stop, clock.to_f32(), sequence, time.bpm)
         if tr.preview_rem_frames > 0 {
             tr.preview_rem_frames -= count
@@ -399,6 +402,19 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixe
         l[i] += xl
         r[i] += xr
         capture_tap(mut aux, FIRST_TRACK_TAP + track, i, xl, xr)
+        if !tr.pad_bus.is_empty() {
+            let pad = tr.pad_bus[i]
+            if pad.room_l != 0.0 || pad.room_r != 0.0 {
+                aux.room_l[i] += pad.room_l * gain * gl
+                aux.room_r[i] += pad.room_r * gain * gr
+                aux.room_tail = 20 * audio.SR.to_u64()
+            }
+            if pad.echo_l != 0.0 || pad.echo_r != 0.0 {
+                aux.echo_l[i] += pad.echo_l * gain * gl
+                aux.echo_r[i] += pad.echo_r * gain * gr
+                aux.echo_tail = 90 * audio.SR.to_u64()
+            }
+        }
         if a_send > 0.0 {
             aux.room_l[i] += xl * a_send
             aux.room_r[i] += xr * a_send

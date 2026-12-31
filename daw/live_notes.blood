@@ -38,6 +38,9 @@ priv fn release_input(mut tr: DawTrack) {
 }
 
 priv fn clear_input(mut s: DawSession) {
+    for key in mut s.recent.keys {
+        if key.off.is_none() { key.off = .Some(s.recent.now) }
+    }
     for tr in mut s.tracks { release_input(mut tr) }
 }
 
@@ -63,6 +66,7 @@ priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latenc
     if velocity > 0 {
         if s.tracks[ti].muted { return }
         if s.tracks[ti].inst.kind == .Drums && (pitch < 35 || pitch > 81) { return }
+        remember_key(mut s,ti,pitch,velocity,latency)
         s.tracks[ti].live.dirty = true
         if s.tracks[ti].arp.enabled {
             if !s.playing && !arp_has_input(s.tracks[ti]) { arp_silence(mut s.tracks[ti]) }
@@ -82,6 +86,7 @@ priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latenc
         let remaining = old & ~mask
         s.tracks[ti].live.held[i] = remaining
         if remaining != 0 { return }
+        remember_key(mut s,ti,pitch,0,latency)
         s.tracks[ti].live.velocity[i] = 0
         if s.tracks[ti].arp.enabled {
             if !s.playing && !arp_has_input(s.tracks[ti]) { arp_silence(mut s.tracks[ti]) }

@@ -44,11 +44,13 @@ Use `tympanic.daw.midi_fx_kinds()`, `kind.label()`, `kind.defaults()` and `confi
 
 ## Live arpeggiator
 
+Use [Perform → MIDI FX](PERFORMANCE.md) to place devices before and after the arpeggiator.
+
 Open **Perform** with **Ctrl+M**, then **Arpeggiator**. Enable it on the current track. It listens to the piano roll and held keys. At rest the first key starts a repeating bar at the tempo under the playhead. During playback the device follows the song clock, including meter changes and swung subdivisions. Replace recording monitors only the live keys.
 
 Choose Up, Down, Up/down, Outside in or seeded Random. Set a division, gate length, swing, octave range and transposition. Click each of the 16 steps to cycle through hit, accent and rest. The mask repeats every 16 steps and restarts on each downbeat. Accents add 20 velocity points up to 127. Rests advance the order. The device reads keys held at each grid onset. Short notes entirely between onsets can be silent.
 
-Recording stores the original key presses. The project saves the device settings. **Print to notes** replaces the track's chords with generated notes, then bypasses the device. Undo restores the original. Printing refuses an empty pattern or hidden notes. MIDI export always writes the audible sequence of enabled devices, including the step mask, independent of incoming keys.
+Recording stores the original key presses. The project saves the device settings. **Print to notes** replaces the track's chords with generated notes, then clears the full live chain. Undo restores the original. Printing refuses an empty pattern or hidden notes. MIDI export always writes the audible sequence of enabled devices, including the step mask, independent of incoming keys.
 
 MCP `session_info` includes each track's `arpeggiator`. Pass a complete setting to `set_arpeggiator`, or `track_idx` alone to `print_arpeggiator`. Both are reviewable via `propose_edits`. The local model can propose a live configuration.
 

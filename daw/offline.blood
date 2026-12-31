@@ -18,6 +18,7 @@ priv struct OfflineJob {
     doc: StudioSessionDoc
     revision: u64
     action: OfflineAction
+    recent: RecentPerformance = RecentPerformance {}
 }
 
 priv enum OfflineResult {
@@ -67,6 +68,7 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
     state.offline.remote = remote
     state.offline.from_preview = state.session.auditioning()
     state.offline.pending = .Some(OfflineJob {
+        recent: if action is .Edits { .. } || action is .Model { .. } { state.session.recent.clone() } else { RecentPerformance {} },
         doc: StudioSessionDoc.from_session(state.session), revision: state.session.revision(), action
     })
 }
@@ -76,7 +78,7 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
 priv fn run_offline(move job: OfflineJob) -> OfflineResult needs { std.sys.Fs } {
     match move job.action {
         .Edits { args, bank, .. } => {
-            let value = prepare_batch(move job.doc, move args, bank) catch {
+            let value = prepare_batch(move job.doc, move args, bank,job.recent) catch {
                 StudioError { detail } => return .Failed { message: detail }
                 audio.Error { detail } => return .Failed { message: detail }
                 std.json.Bad { at, field, expected, found } => {
@@ -88,7 +90,7 @@ priv fn run_offline(move job: OfflineJob) -> OfflineResult needs { std.sys.Fs } 
             .Draft { value }
         }
         .Model { batch } => {
-            let value = prepare_model_batch(move job.doc, batch.brief, batch.plan, batch.bounds) catch {
+            let value = prepare_model_batch(move job.doc, batch.brief, batch.plan, batch.bounds,job.recent) catch {
                 StudioError { detail } => return .Failed { message: detail }
             }
             .Draft { value }

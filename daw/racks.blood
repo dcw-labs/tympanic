@@ -172,9 +172,9 @@ priv fn install_rack(mut tr: DawTrack, move cfg: ParallelRack) {
     reset_track_voices(mut tr)
 }
 
-pub fn DawTrack.strike(mut tr: DawTrack, pitch: u8, velocity: u8) {
+pub fn DawTrack.sound_on(mut tr: DawTrack, pitch: u8, velocity: u8) {
     let v = velocity.to_f32() / 127.0f32
-    tr.inst.note_on(pitch, v)
+    if !pad_hit(mut tr,pitch,v) { tr.inst.note_on(pitch, v) }
     for i in 0..tr.layers.len() {
         let z = tr.parallel.chains[i].zones
         if pitch >= z.key_low && pitch <= z.key_high && velocity >= z.velocity_low && velocity <= z.velocity_high &&
@@ -182,13 +182,19 @@ pub fn DawTrack.strike(mut tr: DawTrack, pitch: u8, velocity: u8) {
     }
 }
 
-pub fn DawTrack.release_pitch(mut tr: DawTrack, pitch: u8) {
+pub fn DawTrack.sound_off(mut tr: DawTrack, pitch: u8) {
     tr.inst.note_off(pitch)
+    for i in 0..tr.pad_voices.len() {
+        if tr.pads[i].pitch == pitch { tr.pad_voices[i].inst.note_off(tr.pads[i].play_pitch ?? pitch) }
+    }
     for layer in mut tr.layers { for d in mut layer.synth { d.note_off(pitch) } }
 }
 
 pub fn DawTrack.silence_layers(mut tr: DawTrack) {
+    tr.owners = [false; 128]
+    tr.references = [0; 128]
     tr.inst.all_notes_off()
+    for pad in mut tr.pad_voices { pad.inst.all_notes_off(); pad.cutting = true }
     for layer in mut tr.layers { for d in mut layer.synth { d.all_notes_off() } }
 }
 

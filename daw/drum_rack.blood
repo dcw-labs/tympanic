@@ -1,0 +1,141 @@
+/// Sparse overrides leave ordinary GM hits on the authored kit. Each override
+/// has an independent synth, one serial insert and two pre-strip FX sends.
+namespace tympanic.daw
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct DrumPad {
+    pitch: u8
+    /// Zero-based list_library index. Omit to use the track's factory kit.
+    preset: Option<u64> = .None
+    play_pitch: Option<u8> = .None
+    choke: u8 = 0
+    gain: f32 = 1.0
+    send_room: f32 = 0.0
+    send_echo: f32 = 0.0
+    insert: ChainInsert = ChainInsert { kind: .Off }
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct PadArgs {
+    track_idx: u64
+    pad: DrumPad
+    remove: bool = false
+}
+
+priv struct PadVoice {
+    inst: DawInstrument
+    rack: Vec<tympanic.synth.InsertRack> = []
+    slots: [tympanic.synth.InsertConfig; 4] = [tympanic.synth.InsertConfig {}; 4]
+    started: bool = false
+    level: f32 = 0.0
+    cutting: bool = false
+}
+
+@derive(Copy)
+priv struct PadBus { room_l: f32 = 0.0, room_r: f32 = 0.0, echo_l: f32 = 0.0, echo_r: f32 = 0.0 }
+
+priv fn validate_pads(pads: [DrumPad]) fails { StudioError } {
+    if pads.len() > 16 { fail StudioError { detail: "Up to 16 custom pads per kit" } }
+    let used = [false; 128]
+    for d in pads {
+        if d.pitch < 35 || d.pitch > 81 || used[d.pitch.to_u64()] || d.choke > 16 ||
+            !(d.gain >= 0.0 && d.gain <= 2.0 && d.send_room >= 0.0 && d.send_room <= 1.0 && d.send_echo >= 0.0 && d.send_echo <= 1.0) {
+            fail StudioError { detail: "Use unique pads 35–81, choke 0–16, gain 0–2 and sends 0–1" }
+        }
+        used[d.pitch.to_u64()] = true
+        let kit = true
+        if d.preset is .Some(p) {
+            if p >= factory_library().len() { fail StudioError { detail: "Unknown pad preset" } }
+            kit = factory_library()[p].preset is .Drums { .. }
+        }
+        let key = d.play_pitch ?? d.pitch
+        if key < 24 || key > 108 || (kit && (key < 35 || key > 81)) { fail StudioError { detail: "Invalid pad playback pitch" } }
+        if !d.insert.params.is_empty() && d.insert.params.len() != 4 { fail StudioError { detail: "Expected four pad insert knobs" } }
+        for x in d.insert.params { if !(x >= 0.0 && x <= 1.0) { fail StudioError { detail: "Pad insert knob outside 0–1" } } }
+    }
+}
+
+priv fn build_pads(mut tr: DawTrack) {
+    tr.pad_voices.clear()
+    tr.pad_bus.clear()
+    if tr.inst.kind != .Drums || tr.pads.is_empty() { return }
+    tr.pad_bus = Vec.filled(DAW_BLOCK,PadBus {})
+    for d in tr.pads {
+        let preset = if d.preset is .Some(p) { factory_library()[p].preset } else { tr.preset }
+        let voice = PadVoice { inst: DawInstrument.from_preset(preset,tr.inst.bpm(),4) }
+        if d.insert.kind != .Off {
+            voice.rack.push(tympanic.synth.InsertRack.new(audio.SR_F32))
+            voice.slots[0] = d.insert.kind.defaults()
+            voice.slots[0].bypass = d.insert.bypass
+            for k in 0..d.insert.params.len() { voice.slots[0].params[k] = d.insert.params[k] }
+        }
+        tr.pad_voices.push(move voice)
+    }
+}
+
+priv fn edit_pad(mut s: DawSession, args: PadArgs) fails { StudioError } {
+    let i = checked_track(s,args.track_idx)?
+    if s.tracks[i].inst.kind != .Drums { fail StudioError { detail: "Choose a drum kit track" } }
+    let list = s.tracks[i].pads.clone()
+    let j = for k in 0..list.len() { if list[k].pitch == args.pad.pitch { break k } } else { list.len() }
+    if args.remove {
+        let _ = list.remove(j) catch { NotFound { .. } => fail StudioError { detail: "Pad already uses the shared kit" } }
+    } else if j < list.len() { list[j] = args.pad.clone() }
+    else { list.push(args.pad.clone()) }
+    validate_pads(list.view_of())?
+    s.tracks[i].pads = move list
+    build_pads(mut s.tracks[i])
+    reset_track_voices(mut s.tracks[i])
+}
+
+priv fn pad_hit(mut tr: DawTrack, pitch: u8, velocity: f32) -> bool {
+    for i in 0..tr.pad_voices.len() {
+        let d = tr.pads[i]
+        if d.pitch != pitch { continue }
+        if d.choke > 0 {
+            for j in 0..tr.pad_voices.len() {
+                if i != j && tr.pads[j].choke == d.choke {
+                    tr.pad_voices[j].inst.all_notes_off()
+                    tr.pad_voices[j].cutting = true
+                }
+            }
+        }
+        tr.pad_voices[i].started = true
+        tr.pad_voices[i].cutting = false
+        tr.pad_voices[i].level = 1.0
+        tr.pad_voices[i].inst.note_on(d.play_pitch ?? pitch, velocity)
+        return true
+    }
+    false
+}
+
+priv fn render_pads(mut tr: DawTrack, start: u64, stop: u64, bpm: f32) {
+    if tr.pad_voices.is_empty() { return }
+    let n = stop - start
+    let l = [0.0f32; 256]
+    let r = [0.0f32; 256]
+    for j in start..stop { tr.pad_bus[j] = PadBus {} }
+    for i in 0..tr.pad_voices.len() {
+        if !tr.pad_voices[i].started { continue }
+        if tr.pad_voices[i].inst.bpm() != bpm { tr.pad_voices[i].inst.set_bpm(bpm) }
+        tr.pad_voices[i].inst.render_block(mut l,mut r,n)
+        if !tr.pad_voices[i].rack.is_empty() {
+            let slots = tr.pad_voices[i].slots
+            tr.pad_voices[i].rack[0].process_block(mut l,mut r,[],[],n,bpm,slots)
+        }
+        let d = tr.pads[i]
+        for j in 0..n {
+            if tr.pad_voices[i].cutting { tr.pad_voices[i].level = std.num.max(0.0f32,tr.pad_voices[i].level - 0.015625f32) }
+            let gain = tr.pad_voices[i].level * d.gain
+            let k = start + j
+            tr.source_l[k] += l[j] * gain
+            tr.source_r[k] += r[j] * gain
+            tr.pad_bus[k].room_l += l[j] * gain * d.send_room
+            tr.pad_bus[k].room_r += r[j] * gain * d.send_room
+            tr.pad_bus[k].echo_l += l[j] * gain * d.send_echo
+            tr.pad_bus[k].echo_r += r[j] * gain * d.send_echo
+        }
+    }
+}

@@ -10,6 +10,10 @@ Right-click a strip, insert or mapped device control to open its lane. Choose **
 - A binding overrides the incoming controller's standard meaning. CC 120–127 stay reserved for channel mode. When recording with **CC** enabled, Studio captures the destination envelope, so playback needs no controller. Studio-only controls stay in the project during MIDI export.
 - MCP clients inspect bindings with `get_automation` and edit them with `set_midi_mapping`. Supply `track_idx`, `target` and `cc` or `remove: true`. Optional `low` and `high` map the hardware endpoints and can be reversed. Set `reassign: true` to move an occupied CC.
 
+## Capture MIDI
+
+Press **Ctrl+Shift+C** after playing with Record off. See [Capture MIDI](PERFORMANCE.md) for timing, tempo detection and buffer limits.
+
 ## Recording a take
 
 - **R** starts recording. From stop it records the loop, with an optional one-bar count-in. During playback it punches in at the current position inside the loop. At the loop end the take closes automatically.

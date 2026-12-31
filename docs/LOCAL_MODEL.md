@@ -28,7 +28,9 @@ Changes are validated together. A stale or malformed plan never applies. **Withd
 
 Studio sends up to three previous question and answer pairs with a fresh summary. Rejected suggestions can remain in that conversation. The current project determines what is actually committed. Changing the model, scanning again or opening another project clears the conversation.
 
-The first request includes up to six source notes and eight bars of context. The model can ask for up to three read-only follow-ups per turn. It can inspect `list_notes` (up to 64), `get_inserts`, `get_rack`, `list_library`, `analyze_track_spectrum`, `plan_help` or `rack_help`. For example, try “Read get_rack on track_idx 3 first. Then propose adding one FM layer there with preset 8 and gain 0.25 using racks.” The stream counter shows received chunks and reads. Studio validates the complete JSON before displaying a proposal.
+See [live performance edits](PERFORMANCE.md) for Capture MIDI, drum pads and live MIDI chains. The model sees counts of recent keys, custom pads and MIDI devices.
+
+The first request includes up to six source notes and eight bars of context. The model can ask for up to three read-only follow-ups per turn. It can inspect `list_notes` (up to 64), `get_inserts`, `get_rack`, `get_midi_fx`, `get_drum_rack`, `get_capture_midi`, `performance_help`, `list_library`, `analyze_track_spectrum`, `plan_help` or `rack_help`. For example, try “Read get_rack on track_idx 3 first. Then propose adding one FM layer there with preset 8 and gain 0.25 using racks.” The stream counter shows received chunks and reads. Studio validates the complete JSON before displaying a proposal.
 
 ## Data boundary
 

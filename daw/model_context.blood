@@ -6,7 +6,8 @@ priv fn model_prompt() -> str {
 Loop example: {"reply":"Try this loop.","loop_enabled":true,"loop_start_tick":240,"loop_end_tick":960}. End is exclusive.
 Mix: "mix":[{"track_idx":0,"volume":0.7,"pan":-0.2}]. For measured master or mix only, use "use_measured_master":true when master_analysis.can_propose or "use_measured_mix":true with mix_analysis. Never invent measurements.
 Rack example: "racks":[{"tool":"add_rack_chain","arguments":{"track_idx":0,"chain":{"name":"Layer","preset":8}}}]. For rack mappings, variations or automation read rack_help. For notes, beats, part, inserts, automation, shapes, chords, groove, tempos, arpeggiators and fx read plan_help.
-To inspect first, output ONLY {"read":"get_rack","track_idx":0} replacing read with get_rack, list_notes, get_inserts, analyze_track_spectrum, list_library, plan_help or rack_help. Up to three reads. After results answer the original request."#
+Live MIDI, custom drums and Capture use "performance":[{"tool":"set_midi_fx","arguments":{"track_idx":0,"devices":[{"kind":"chord","amount":7},{"kind":"arp"}]}}]. Read performance_help for details. Only capture recent playing when requested.
+To inspect first, output ONLY {"read":"get_rack","track_idx":0} replacing read with get_rack, get_midi_fx, get_drum_rack, get_capture_midi, performance_help, list_notes, get_inserts, analyze_track_spectrum, list_library, plan_help or rack_help. Up to three reads. After results answer the original request."#
 }
 
 priv fn insert_catalog() -> Vec<ModelDevice> {
@@ -63,6 +64,8 @@ priv fn model_read(mut s: StudioState, id: u64, revision: u64, bytes: [u8]) -> b
     s.model.reads += 1
     s.model.turns.push(ModelMessage { role: "assistant", content: std.json.encode(query) })
     let data = match tool {
+        "get_midi_fx" | "get_drum_rack" | "get_capture_midi" => performance_info(s.session,tool,i)
+        "performance_help" => r#"performance is an ordered list of {tool,arguments}. Always include track_idx. set_midi_fx replaces devices with up to 8 {kind,amount,minor?,seed?,bypass?}: scale root 0..11, chord interval ±1..24, velocity delta ±126, pitch ±24, random radius 0..24 or arp. Include one arp marker at the desired position. print_midi_fx renders the chain to notes and clears it. set_drum_pad takes pad:{pitch:35..81,preset?:library index,play_pitch?,choke:0..16,gain:0..2,send_room:0..1,send_echo:0..1,insert?:{kind:"Tape"}} and optional remove. capture_midi adds recent live playing, optional seconds 1..30, start_tick, detect_tempo."#
         "get_rack" => std.json.encode(tr.parallel)
         "get_inserts" => "${rack_info(s.session, i)} Catalog: ${std.json.encode(insert_catalog())}"
         "list_notes" => {

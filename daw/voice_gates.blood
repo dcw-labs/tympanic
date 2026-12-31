@@ -6,6 +6,7 @@ namespace tympanic.daw
 priv struct SequenceGates {
     held: [u8; 128] = [0; 128]
     strike: [bool; 128] = [false; 128]
+    onsets: [u32; 128] = [0; 128]
 }
 
 priv fn release_audition(mut tr: DawTrack) {
@@ -15,7 +16,7 @@ priv fn release_audition(mut tr: DawTrack) {
         let key = pitch.to_u64()
         if tr.arp.enabled || tr.live.held[key] == 0 {
             tr.release_pitch(pitch)
-            if tr.sequence[key] != 0 { tr.strike(pitch, tr.sequence[key]) }
+            if tr.sequence[key] != 0 { tr.strike(pitch, tr.sequence[key],tr.sequence_ticks[key]) }
         }
     }
 }
@@ -23,7 +24,7 @@ priv fn release_audition(mut tr: DawTrack) {
 priv fn end_live_gate(mut tr: DawTrack, pitch: u8) {
     let i = pitch.to_u64()
     tr.release_pitch(pitch)
-    if tr.sequence[i] != 0 && !tr.muted { tr.strike(pitch, tr.sequence[i]) }
+    if tr.sequence[i] != 0 && !tr.muted { tr.strike(pitch, tr.sequence[i],tr.sequence_ticks[i]) }
 }
 
 priv fn take_live_gate(mut tr: DawTrack, pitch: u8, velocity: u8) {
@@ -35,7 +36,8 @@ priv fn take_live_gate(mut tr: DawTrack, pitch: u8, velocity: u8) {
         tr.preview_pitch = .None
         tr.preview_rem_frames = 0
     }
-    tr.strike(pitch, velocity)
+    tr.live_strikes = (tr.live_strikes + 1) % 1_000_000_000
+    tr.strike(pitch, velocity,tr.live_strikes)
 }
 
 priv fn sync_gates(mut tr: DawTrack, gates: SequenceGates) {
@@ -47,10 +49,11 @@ priv fn sync_gates(mut tr: DawTrack, gates: SequenceGates) {
     for key in 24..109 {
         if gates.held[key] == 0 || (tr.sequence[key] != 0 && !gates.strike[key]) { continue }
         if (tr.arp.enabled || tr.live.held[key] == 0) && tr.preview_pitch != .Some(key.to_u8()) {
-            tr.strike(key.to_u8(), gates.held[key])
+            tr.strike(key.to_u8(), gates.held[key],gates.onsets[key])
         }
     }
     tr.sequence = gates.held
+    tr.sequence_ticks = gates.onsets
 }
 
 // Only exact event ticks are visited. A second onset of a held pitch
@@ -64,6 +67,7 @@ priv fn play_tick(mut tr: DawTrack, tick: u32) {
             if !gates.strike[key] { gates.held[key] = 0 }
             gates.strike[key] = true
         } else if gates.strike[key] { continue }
+        gates.onsets[key] = std.num.max(gates.onsets[key],note.start_tick)
         gates.held[key] = std.num.max(gates.held[key], note.velocity)
     }
     sync_gates(mut tr, gates)

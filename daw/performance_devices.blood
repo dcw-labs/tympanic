@@ -1,0 +1,185 @@
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum ChainOp {
+    Add { kind: MidiStageKind }, Pick { slot: u64 }, Left, Right, Remove, Bypass, Less, More, Mode, Print
+}
+
+priv fn stage_title(kind: MidiStageKind) -> str {
+    match kind {
+        .Scale => "Scale"
+        .Chord => "Chord"
+        .Arp => "Arp"
+        .Velocity => "Velocity"
+        .Random => "Random"
+        .Pitch => "Pitch"
+    }
+}
+
+priv fn chain_action(mut s: StudioState, op: ChainOp) fails { StudioError } {
+    let ti = s.session.selected_track
+    let list = chain_devices(s.session.tracks[ti])
+    let n = list.len()
+    let i = if s.keys.stage < n { s.keys.stage } else { 0u64 }
+    match op {
+        .Print => {
+            print_chain(mut s.session,ti)?
+            s.keys.stage = 0
+            s.session.status_msg = "Printed MIDI chain  •  Undo to restore devices"
+            return
+        }
+        .Pick { slot } => { if slot < n { s.keys.stage = slot }; return }
+        .Add { kind } => {
+            let amount = match kind {
+                .Chord => 7, .Velocity => 12, .Pitch => 12, .Random => 2, .Scale => s.session.root_pc.to_i32(), .Arp => 0
+            }
+            list.push(MidiStage { kind, amount })
+            i = n
+        }
+        _ if n == 0 => return
+        .Left => { if i > 0 { list.swap(i,i-1); i -= 1 } }
+        .Right => { if i + 1 < n { list.swap(i,i+1); i += 1 } }
+        .Remove => { let _ = list.remove(i) catch { NotFound { .. } => return }; i = 0 }
+        .Bypass => list[i].bypass = !list[i].bypass
+        .Mode => {
+            if list[i].kind == .Random { list[i].seed = (list[i].seed % 65535) + 1 }
+            else { list[i].minor = !list[i].minor }
+        }
+        .Less | .More => {
+            let step = if op == .Less { -1i32 } else { 1i32 }
+            let x = list[i].amount + step
+            list[i].amount = match list[i].kind {
+                .Scale => (x + 12) % 12
+                .Chord => if x == 0 { step } else { std.num.clamp(x,-24,24) }
+                .Velocity => std.num.clamp(x,-126,126)
+                .Random => std.num.clamp(x,0,24)
+                _ => std.num.clamp(x,-24,24)
+            }
+        }
+    }
+    set_chain(mut s.session, ChainArgs { track_idx: ti, devices: move list })?
+    s.keys.stage = i
+}
+
+priv fn fx_btn(mut v: ui.View<StudioMsg>, id: str, text: str, op: ChainOp, active: bool = false) {
+    perform_button(mut v,id,text,active,ACCENT_CYAN,.Chain { op })
+}
+
+priv fn draw_midi_chain(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let list = chain_devices(s.session.tracks[s.session.selected_track])
+    let n = list.len()
+    let i = if s.keys.stage < n { s.keys.stage } else { 0u64 }
+    let label = studio_text(mut v,12.0,INK_TEXT)
+    let hint = studio_text(mut v,11.0,INK_MUTED)
+    let bright = studio_text(mut v,13.0,ACCENT_CYAN)
+    v.row("heading",ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("title","LIVE MIDI FX    /    $n of 8",bright)
+        fx_btn(mut v,"print","Print to notes",.Print)
+    }
+    v.col("add",ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for row in 0..2u64 {
+            v.row_ix(row,ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                for k in (row*3)..(row*3+3) {
+                    let kind = [MidiStageKind.Scale,.Chord,.Arp,.Velocity,.Random,.Pitch][k]
+                    fx_btn(mut v,"add$k","+ ${stage_title(kind)}",.Add { kind })
+                }
+            }
+        }
+    }
+    if list.is_empty() {
+        v.text("empty","Add a device, then play a chord.",label)
+        v.text("tip","The original notes stay editable until you print.",hint)
+        return
+    }
+    v.col("order",ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for row in 0..((n+3)/4) {
+            v.row_ix(row,ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                for j in (row*4)..std.num.min(n,row*4+4) {
+                    let mark = if list[j].bypass { "×" } else { "${j+1}" }
+                    fx_btn(mut v,"stage$j","$mark  ${stage_title(list[j].kind)}",.Pick { slot: j },i == j)
+                }
+            }
+        }
+    }
+    let d = list[i]
+    v.row("change",ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        fx_btn(mut v,"left","<",.Left)
+        fx_btn(mut v,"right",">",.Right)
+        fx_btn(mut v,"on",if d.bypass { "Bypassed" } else { "On" },.Bypass,!d.bypass)
+        fx_btn(mut v,"remove","Remove",.Remove)
+    }
+    v.row("amount",ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        if d.kind == .Arp {
+            perform_button(mut v,"arp","Edit arpeggiator",false,ACCENT_VIOLET,.ArpPanel)
+        } else {
+            let value = if d.kind == .Scale { pitch_label((60+d.amount).to_u8()) } else { "${d.amount}" }
+            fx_btn(mut v,"less","−",.Less)
+            v.text("value","${stage_title(d.kind)}    $value",label)
+            fx_btn(mut v,"more","+",.More)
+            if d.kind == .Scale { fx_btn(mut v,"mode",if d.minor { "Minor" } else { "Major" },.Mode) }
+            if d.kind == .Random { fx_btn(mut v,"seed","Seed ${d.seed}",.Mode) }
+        }
+    }
+    v.text("tip","Select a device and use < > to change its position.",hint)
+}
+
+@derive(Copy, Eq)
+pub enum PadOp { Prev, Next, TuneDown, TuneUp, Choke, Effect, Room, Echo, Gain, Reset }
+
+priv fn pad_settings(tr: DawTrack, pitch: u8) -> DrumPad {
+    for pad in tr.pads { if pad.pitch == pitch { return pad.clone() } }
+    DrumPad { pitch }
+}
+
+priv fn next_send(x: f32) -> f32 { if x >= 1.0 { 0.0 } else { std.num.min(1.0f32,x+0.25f32) } }
+
+priv fn pad_action(mut s: StudioState, op: PadOp) fails { StudioError } {
+    let i = s.session.selected_track
+    let pad = pad_settings(s.session.tracks[i],s.beats.pitch)
+    match op {
+        .Prev | .Next => {
+            let n = factory_library().len()
+            let j = pad.preset ?? n
+            let k = if op == .Next { (j+1)%(n+1) } else { (j+n)%(n+1) }
+            pad.preset = if k == n { .None } else { .Some(k) }
+            pad.play_pitch = .None
+        }
+        .TuneDown | .TuneUp => {
+            let p = (pad.play_pitch ?? pad.pitch).to_i32()
+            pad.play_pitch = .Some(std.num.clamp(p + if op == .TuneUp { 1i32 } else { -1i32 },24,108).to_u8())
+        }
+        .Choke => pad.choke = (pad.choke+1)%17
+        .Effect => pad.insert = ChainInsert { kind: device_cycle(pad.insert.kind,tympanic.synth.insert_kinds(),false) }
+        .Room => pad.send_room = next_send(pad.send_room)
+        .Echo => pad.send_echo = next_send(pad.send_echo)
+        .Gain => pad.gain = if pad.gain >= 2.0 { 0.0 } else { std.num.min(2.0f32,pad.gain+0.25f32) }
+        .Reset => ()
+    }
+    edit_pad(mut s.session,PadArgs { track_idx: i,pad,remove: op == .Reset })?
+    if s.beats.audition { s.session.preview_note(i,s.beats.pitch,s.beats.velocity) }
+}
+
+priv fn draw_pad_settings(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let d = pad_settings(s.session.tracks[s.session.selected_track],s.beats.pitch)
+    let text = studio_text(mut v,12.0,INK_TEXT)
+    let name = if d.preset is .Some(i) { short_text(s.browser.entries[i].name,22) } else { "Factory kit" }
+    v.row("voice",ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0),gap: 7.0,align: .Center }) { mut v =>
+        beat_btn(mut v,"back","< Steps",.PadPanel,true,ACCENT_GOLD)
+        v.text("pad","PAD ${d.pitch}",text)
+        beat_btn(mut v,"prev","<",.Pad { op: .Prev })
+        v.text("preset",name,text)
+        beat_btn(mut v,"next",">",.Pad { op: .Next })
+        beat_btn(mut v,"down","−",.Pad { op: .TuneDown })
+        v.text("pitch","Play ${d.play_pitch ?? d.pitch}",text)
+        beat_btn(mut v,"up","+",.Pad { op: .TuneUp })
+        beat_btn(mut v,"gain","Gain ${audio.fmt_fixed(d.gain,2)}×",.Pad { op: .Gain })
+        beat_btn(mut v,"choke","Choke ${d.choke}",.Pad { op: .Choke },d.choke > 0)
+        beat_btn(mut v,"reset","Reset pad",.Pad { op: .Reset })
+    }
+    v.row("send",ui.Box { w: .Fill,h: ui.Sizing.fixed(26.0),gap: 7.0,align: .Center }) { mut v =>
+        beat_btn(mut v,"insert","FX  ${d.insert.kind.label()}  >",.Pad { op: .Effect })
+        beat_btn(mut v,"room","Room  ${audio.fmt_fixed(d.send_room,2)}",.Pad { op: .Room })
+        beat_btn(mut v,"echo","Echo  ${audio.fmt_fixed(d.send_echo,2)}",.Pad { op: .Echo })
+        v.text("status",short_text(s.session.status_msg,50),text)
+    }
+}

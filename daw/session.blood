@@ -57,6 +57,15 @@ pub struct DawTrack {
     pub notes: Vec<DawNote> = []
     pub automation: Vec<AutomationLane> = []
     pub arp: ArpConfig = ArpConfig {}
+    priv pads: Vec<DrumPad> = []
+    priv pad_voices: Vec<PadVoice> = []
+    priv pad_bus: Vec<PadBus> = []
+    priv midi_chain: Vec<MidiStage> = []
+    priv owners: [bool; 128] = [false; 128]
+    priv owner_ticks: [u32; 128] = [0; 128]
+    priv sequence_ticks: [u32; 128] = [0; 128]
+    priv live_strikes: u32 = 0
+    priv references: [u8; 128] = [0; 128]
     priv arp_player: ArpPlayer = ArpPlayer {}
     pub mappings: Vec<MidiMapping> = []
     pub inserts: [tympanic.synth.InsertConfig; 4] = [tympanic.synth.InsertConfig {}; 4]
@@ -123,6 +132,7 @@ pub fn DawTrack.swap_daw_preset(mut tr: DawTrack, preset: DawPresetId, bpm: f32)
     let floor = if preset is .Drums { .. } { 16u64 } else if preset is .Modal { .. } { 12u64 } else { 4u64 }
     let voices = std.num.max(tr.inst.max_voices(), floor)
     tr.inst = DawInstrument.from_preset(preset, bpm, voices)
+    build_pads(mut tr)
     reset_track_voices(mut tr)
     if auto_name {
         tr.name = match preset {
@@ -180,6 +190,7 @@ pub struct DawSession {
     priv proposal: Option<StudioProposal> = .None
     priv brief_seq: u64 = 0
     priv brief: Option<ArtistBrief> = .None
+    priv recent: RecentPerformance = RecentPerformance {}
     priv take: MidiTake = MidiTake {}
     priv clips: ClipPlayer = ClipPlayer {}
     priv last_take: Option<TakeClip> = .None

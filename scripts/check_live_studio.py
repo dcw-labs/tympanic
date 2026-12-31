@@ -296,11 +296,15 @@ def exercise(binary, work):
         with process(binary, "mcp", "--connect", endpoint) as link:
             reviewer = Client(link)
             catalog = {t["name"]: t for t in reviewer.send("tools/list", {})["tools"]}
-            assert len(catalog) == 20 and {"get_rack", "analyze_track_spectrum", "inspect_groove", "analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
+            assert len(catalog) == 23 and {"get_capture_midi", "get_midi_fx", "get_drum_rack", "get_rack", "analyze_track_spectrum", "inspect_groove", "analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
             assert not {"review_edits", "set_session", "load_user_sound", "save_session_json"} & catalog.keys()
             edits = catalog["propose_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]
             assert "load_user_sound" not in edits["tool"]["enum"]
             assert {"bpm", "loop_enabled", "loop_start_tick", "loop_end_tick"} <= reviewer.call("describe_edit", tool="set_session")["properties"].keys()
+            for tool, field in (("capture_midi", "seconds"), ("set_midi_fx", "devices"),
+                                ("print_midi_fx", "track_idx"), ("set_drum_pad", "pad")):
+                assert tool in edits["tool"]["enum"] and tool not in catalog
+                assert field in reviewer.call("describe_edit", tool=tool)["properties"]
             assert "rack" in reviewer.call("describe_edit", tool="set_rack")["properties"]
             spectrum = reviewer.call("analyze_track_spectrum", track_idx=3, bars=1)
             assert spectrum["tracks"][0]["track_idx"] == 3 and spectrum["tracks"][0]["centroid_hz"] > 0
@@ -327,6 +331,9 @@ def exercise(binary, work):
                     assert not reply["ok"] and "Review access" in reply["text"]
 
             refuse("set_session", bpm=205)
+            refuse("capture_midi", track_idx=3)
+            refuse("set_midi_fx", track_idx=3, devices=[])
+            refuse("set_drum_pad", track_idx=5, pad={"pitch": 46})
             refuse("set_rack", track_idx=0, rack={})
             refuse("edit_chords", changes=[{"bar": 0, "symbol": "A7"}])
             refuse("record_midi", action="start")

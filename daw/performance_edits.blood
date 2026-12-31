@@ -1,0 +1,38 @@
+namespace tympanic.daw
+
+@derive(std.Json)
+priv struct PadList { track_idx: u64, pads: Vec<DrumPad> }
+@derive(Copy, std.Json)
+priv struct CaptureStatus { track_idx: u64, available_notes: u64, seconds: u32 = 30 }
+
+priv fn performance_info(s: DawSession, tool: str, i: u64) -> str {
+    let tr = s.tracks[i]
+    match tool {
+        "get_drum_rack" => std.json.encode(PadList { track_idx: i, pads: tr.pads.clone() })
+        "get_capture_midi" => std.json.encode(CaptureStatus { track_idx: i, available_notes: capture_size(s,i) })
+        _ => std.json.encode(ChainArgs { track_idx: i, devices: chain_devices(tr), arpeggiator: .Some(tr.arp) })
+    }
+}
+
+// Shared closed set for MCP, Review and the local model. No general dispatch.
+priv fn performance_edit(mut s: DawSession, tool: str, json: str) -> str fails { StudioError, std.json.Bad } {
+    match tool {
+        "set_midi_fx" => {
+            let args: ChainArgs = std.json.decode(json)?
+            set_chain(mut s,args)?
+            performance_info(s,"get_midi_fx",args.track_idx)
+        }
+        "print_midi_fx" => {
+            let i = std.json.decode<TrackArgs>(json)?.track_idx
+            print_chain(mut s,i)?
+            std.json.encode(NoteList { track_idx: i, notes: s.tracks[i].notes.clone() })
+        }
+        "set_drum_pad" => {
+            let args: PadArgs = std.json.decode(json)?
+            edit_pad(mut s,args)?
+            performance_info(s,"get_drum_rack",args.track_idx)
+        }
+        "capture_midi" => capture_recent(mut s,std.json.decode<CaptureArgs>(json)?)?
+        _ => fail StudioError { detail: "Expected a MIDI chain, drum pad or capture edit" }
+    }
+}

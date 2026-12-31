@@ -1,0 +1,178 @@
+/// Live MIDI stages. The existing arpeggiator owns the clock and settings.
+/// Its position splits the held chord from the output voicing.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum MidiStageKind { Scale, Chord, Arp, Velocity, Random, Pitch }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MidiStage {
+    kind: MidiStageKind
+    /// Scale root 0..11, signed chord or pitch interval, velocity delta or random radius.
+    amount: i32 = 0
+    minor: bool = false
+    seed: u32 = 1
+    bypass: bool = false
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ChainArgs {
+    track_idx: u64
+    devices: Vec<MidiStage>
+    arpeggiator: Option<ArpConfig> = .None
+}
+
+priv fn check_chain(devices: [MidiStage]) fails { StudioError } {
+    if devices.len() > 8 { fail StudioError { detail: "Use up to eight MIDI devices" } }
+    let chords = 0u64
+    let arps = 0u64
+    for d in devices {
+        let a = d.amount
+        let valid = match d.kind {
+            .Scale => a >= 0 && a < 12
+            .Chord => { chords += 1; a >= -24 && a <= 24 && a != 0 }
+            .Pitch => a >= -24 && a <= 24
+            .Velocity => a >= -126 && a <= 126
+            .Random => a >= 0 && a <= 24
+            .Arp => { arps += 1; a == 0 }
+        }
+        if !valid || chords > 3 || arps > 1 {
+            fail StudioError { detail: "Check device amount, at most three Chords and one Arp" }
+        }
+    }
+}
+
+priv fn chain_devices(tr: DawTrack) -> Vec<MidiStage> {
+    let list = tr.midi_chain.clone()
+    for d in mut list {
+        if d.kind == .Arp { d.bypass = !tr.arp.enabled; return list }
+    }
+    if tr.arp.enabled { list.push(MidiStage { kind: .Arp }) }
+    list
+}
+
+priv fn set_chain(mut s: DawSession, args: ChainArgs) fails { StudioError } {
+    let i = checked_track(s,args.track_idx)?
+    check_chain(args.devices.view_of())?
+    let cfg = args.arpeggiator ?? s.tracks[i].arp
+    check_arp(cfg)?
+    cfg.enabled = false
+    for d in args.devices { if d.kind == .Arp { cfg.enabled = !d.bypass } }
+    s.tracks[i].midi_chain = args.devices.clone()
+    s.tracks[i].arp = cfg
+    reset_track_voices(mut s.tracks[i])
+}
+
+@derive(Copy)
+priv struct Voicing {
+    keys: [u8; 8] = [0; 8]
+    count: u64 = 0
+    velocity: u8 = 0
+}
+
+priv fn folded(p: i32, d: MidiStage) -> i32 {
+    let pc = (p + 12 - d.amount) % 12
+    let ok = if d.minor { pc == 0 || pc == 2 || pc == 3 || pc == 5 || pc == 7 || pc == 8 || pc == 10 }
+        else { pc == 0 || pc == 2 || pc == 4 || pc == 5 || pc == 7 || pc == 9 || pc == 11 }
+    if ok { p } else { p - 1 }
+}
+
+priv fn voicing(devices: [MidiStage], pitch: u8, velocity: u8, before: bool, kit: bool, tick: u32, split: bool = true) -> Voicing {
+    let v = Voicing { count: 1, velocity }
+    v.keys[0] = pitch
+    let pre = true
+    for d in devices {
+        if d.kind == .Arp { pre = !split; continue }
+        if d.bypass || pre != before { continue }
+        if d.kind == .Velocity {
+            v.velocity = std.num.clamp(v.velocity.to_i32() + d.amount,1i32,127i32).to_u8()
+            continue
+        }
+        let prior = v
+        if d.kind != .Chord { v.count = 0 }
+        for j in 0..prior.count {
+            let p = prior.keys[j].to_i32()
+            let x = match d.kind {
+                .Chord | .Pitch => p + d.amount
+                .Scale => folded(p,d)
+                .Random => p + (std.rand.splitmix_word(d.seed.to_u64(),tick.to_u64()*128 + p.to_u64()) % (2*d.amount + 1).to_u64()).to_i32() - d.amount
+                _ => p
+            }
+            if x < 24 || x > 108 || (kit && (x < 35 || x > 81)) { continue }
+            let duplicate = for k in 0..v.count { if v.keys[k] == x.to_u8() { break true } } else { false }
+            if !duplicate && v.count < 8 { v.keys[v.count] = x.to_u8(); v.count += 1 }
+        }
+    }
+    v
+}
+
+priv fn outgoing(tr: DawTrack, pitch: u8, velocity: u8, tick: u32 = 0) -> Voicing {
+    let devices = tr.midi_chain.view_of()
+    let kit = tr.inst.kind == .Drums
+    if tr.arp.enabled { return voicing(devices,pitch,velocity,false,kit,tick) }
+    // A bypassed arp is transparent, including to devices following it.
+    voicing(devices,pitch,velocity,true,kit,tick,false)
+}
+
+pub fn DawTrack.strike(mut tr: DawTrack, pitch: u8, velocity: u8, tick: u32 = 0) {
+    if tr.midi_chain.is_empty() { tr.sound_on(pitch,velocity); return }
+    let notes = outgoing(tr,pitch,velocity,tick)
+    let k = pitch.to_u64()
+    if tr.owners[k] { tr.release_pitch(pitch) }
+    tr.owners[k] = true
+    tr.owner_ticks[k] = tick
+    for i in 0..notes.count {
+        let p = notes.keys[i]
+        tr.references[p.to_u64()] += 1
+        tr.sound_on(p,notes.velocity)
+    }
+}
+
+pub fn DawTrack.release_pitch(mut tr: DawTrack, pitch: u8) {
+    if tr.midi_chain.is_empty() { tr.sound_off(pitch); return }
+    let k = pitch.to_u64()
+    if !tr.owners[k] { return }
+    tr.owners[k] = false
+    let notes = outgoing(tr,pitch,1,tr.owner_ticks[k])
+    for i in 0..notes.count {
+        let p = notes.keys[i]
+        tr.references[p.to_u64()] -= 1
+        if tr.references[p.to_u64()] == 0 { tr.sound_off(p) }
+    }
+}
+
+priv fn chain_score(tr: DawTrack, c: Conductor, bars: u32) -> Vec<DawNote> {
+    let input = if tr.arp.enabled { arp_score(tr,c,bars) } else { tr.notes.clone() }
+    let output: Vec<DawNote> = []
+    for n in input {
+        let v = outgoing(tr,n.pitch,n.velocity,n.start_tick)
+        for j in 0..v.count {
+            let copy = n
+            copy.pitch = v.keys[j]
+            copy.velocity = v.velocity
+            output.push(copy)
+        }
+    }
+    output
+}
+
+priv fn print_chain(mut s: DawSession, index: u64) fails { StudioError } {
+    let i = checked_track(s,index)?
+    let tr = s.tracks[i]
+    if !tr.arp.enabled && tr.midi_chain.is_empty() { fail StudioError { detail: "Add a MIDI device first" } }
+    for n in tr.notes {
+        if n.start_tick + n.dur_tick > s.song_ticks() { fail StudioError { detail: "Extend the song to include hidden notes" } }
+    }
+    let score = chain_score(tr,s.conductor,s.song_bars)
+    if score.is_empty() || score.len() > STUDIO_MAX_NOTES || s.next_note_id >= std.u64.MAX - score.len() {
+        fail StudioError { detail: "MIDI chain output is empty or exceeds track capacity" }
+    }
+    for n in mut score { n.id = s.next_note_id; s.next_note_id += 1 }
+    s.tracks[i].notes = move score
+    s.tracks[i].midi_chain.clear()
+    s.tracks[i].arp.enabled = false
+    reset_track_voices(mut s.tracks[i])
+}

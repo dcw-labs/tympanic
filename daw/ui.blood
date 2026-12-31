@@ -987,6 +987,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 's' }, mods, .File { action: .QuickSave })
         let shifted = mods
         shifted.shift = true
+        v.key(.Char { ch: 'c' }, shifted, .Perform { action: .Capture })
         v.key(.Char { ch: 's' }, shifted, .File { action: .SaveAs })
         v.key(.Char { ch: 'o' }, mods, .Page { page: .Project })
         v.key(.Char { ch: 'n' }, mods, .File { action: .New })
@@ -1478,6 +1479,9 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Assist { action: .Chord { act: .Infer } } => ("chord chart", .None)
         .Tempo { action } => tempo_identity(action)
         .Beat { action } => beat_identity(action)
+        .Perform { action: .Capture } => ("capture MIDI",.None)
+        .Perform { action: .Chain { op: .Pick { .. } } } => ("",.None)
+        .Perform { action: .Chain { .. } } => ("MIDI chain",.None)
         .Perform { action: .Arp { op: .Print } } => ("print arpeggio", .None)
         .Perform { action: .Arp { .. } } => ("arpeggiator", .None)
         .Mixer { action: .SelectSlot { .. } } => ("", .None)
@@ -2022,8 +2026,14 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         state.files.loop_only = true
         state.files.tail_seconds = 3.0
     }
-    if page == "beats" || page == "choose-kit" {
-        if page == "beats" { state.session.print_groove() catch { StudioError { .. } => return false } }
+    if page == "beats" || page == "choose-kit" || page == "drum-rack" {
+        if page != "choose-kit" { state.session.selected_track = 5 }
+        if page == "drum-rack" {
+            state.beats.pad_panel = true
+            state.beats.pitch = 46
+            edit_pad(mut state.session,PadArgs { track_idx: 5,pad: DrumPad { pitch: 46,choke: 1,send_room: 0.25,
+                insert: ChainInsert { kind: .Tape } } }) catch { StudioError { .. } => return false }
+        }
         open_page(mut state, .Beats)
     }
     if page == "focus" { focus_fixture_view(mut state) catch { StudioError { .. } => return false } }
@@ -2031,6 +2041,15 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     if page == "scope" { scope_fixture(mut state) }
     if page.starts_with("device") { device_fixture(mut state, page) }
     if page == "perform" { performance_fixture(mut state) }
+    if page == "midi-chain" {
+        performance_fixture(mut state)
+        state.keys.chain_panel = true
+        set_chain(mut state.session,ChainArgs { track_idx: state.session.selected_track, devices: [
+            MidiStage { kind: .Chord,amount: 7 }, MidiStage { kind: .Arp }, MidiStage { kind: .Scale,amount: 6,minor: true },
+            MidiStage { kind: .Velocity,amount: -8 }
+        ] }) catch { StudioError { .. } => return false }
+        state.keys.stage = 2
+    }
     if page == "arpeggiator" {
         performance_fixture(mut state)
         state.keys.arp_panel = true

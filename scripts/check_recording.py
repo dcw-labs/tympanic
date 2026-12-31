@@ -102,6 +102,31 @@ def exercise(binary, work):
             send("windowfocus", "--sync", wid, "key", "ctrl+m")
             time.sleep(0.18)
             assert info["desktop"] and not info["active"] and bool(info.get("port_id")) == loopback
+            send("keydown", "a", "keydown", "d")
+            until(lambda: status()["held"] == [60, 64], 3)
+            time.sleep(0.13)
+            send("keyup", "d", "keyup", "a")
+            until(lambda: not status()["held"], 3)
+            assert call("get_capture_midi", track_idx=3)["available_notes"] == 2
+            assert not call("session_info")["modified"]
+            send("key", "ctrl+shift+c")
+            until(lambda: len(selected()) == 2, 4)
+            assert {n["pitch"] for n in selected()} == {60, 64}
+            undo()
+            plan = call("propose_edits", expected_revision=call("session_info")["revision"],
+                        title="Capture", reason="Keep the unarmed chord", edits=[
+                            {"tool": "capture_midi", "arguments": {"track_idx": 3}},
+                            {"tool": "set_midi_fx", "arguments": {"track_idx": 3, "devices": [
+                                {"kind": "chord", "amount": 7}, {"kind": "arp"}]}},
+                            {"tool": "set_drum_pad", "arguments": {"track_idx": 5,
+                                "pad": {"pitch": 46, "choke": 1, "send_room": 0.25}}}])
+            call("review_edits", id=plan["id"], action="preview")
+            assert len(selected()) == 2 and len(call("get_midi_fx", track_idx=3)["devices"]) == 2
+            assert call("get_drum_rack", track_idx=5)["pads"][0]["choke"] == 1
+            call("review_edits", id=plan["id"], action="reject")
+            assert not selected() and not call("get_drum_rack", track_idx=5)["pads"]
+            assert not call("get_midi_fx", track_idx=3)["devices"]
+            print("Verified Capture MIDI, keyboard shortcut, MIDI FX and drum pad proposal preview and rejection.")
             fx = call("set_arpeggiator", track_idx=3, config={"enabled": True, "step_ticks": 80, "order": "up_down"})
             assert fx["arpeggiator"]["enabled"]
             record()
@@ -136,6 +161,14 @@ def exercise(binary, work):
             assert not call("session_info")["modified"]
             print("Verified source chords through an arpeggiator, white and black key glissando, cancellation and undo.")
             if loopback:
+                call("transport", playing=False, rewind=True)
+                subprocess.run([source, str(info["port_id"])], check=True, timeout=3)
+                until(lambda: not status()["held"], 3)
+                call("capture_midi", track_idx=3, seconds=2)
+                captured = [n for n in selected() if n["pitch"] == 68]
+                assert len(captured) == 1 and captured[0]["velocity"] == 107 and captured[0]["dur_tick"] > 60, captured
+                undo()
+                print("Verified unarmed ALSA Capture MIDI and release on source disconnect.")
                 mapping = {"control": "macro", "slot": 7}
                 linked = call("set_midi_mapping", track_idx=3, cc=74, target=mapping)
                 assert linked["mappings"][0]["target"] == mapping
@@ -162,7 +195,7 @@ def exercise(binary, work):
             # Native 1320x820 window. Record a move on an unselected strip,
             # then check the project from an independent MCP connection.
             call("transport", playing=False, rewind=True)
-            send("mousemove", "--window", wid, 565, 68, "click", 1)
+            send("mousemove", "--window", wid, 162, 65, "click", 1)
             time.sleep(0.16)
             send("key", "t", "key", "space")
             until(lambda: call("session_info")["playing"])

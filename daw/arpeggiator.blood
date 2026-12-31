@@ -111,7 +111,7 @@ priv fn arp_rank(cfg: ArpConfig, cell: ArpCell, count: u32) -> u32 {
 
 priv fn arp_bit(i: u32) -> u16 { (1u32 << (i % 16)).to_u16() }
 
-priv fn arp_voice(cfg: ArpConfig, cell: ArpCell, notes: [DawNote], held: [u8], kit: bool) -> ArpVoice {
+priv fn arp_voice(cfg: ArpConfig, cell: ArpCell, notes: [DawNote], held: [u8], kit: bool, devices: [MidiStage]) -> ArpVoice {
     let bit = arp_bit(cell.index)
     if (cfg.pattern & bit) == 0 { return ArpVoice {} }
     let pool = [0u8; 128]
@@ -122,6 +122,18 @@ priv fn arp_voice(cfg: ArpConfig, cell: ArpCell, notes: [DawNote], held: [u8], k
         }
     }
     for key in 0..held.len() { pool[key] = std.num.max(pool[key], held[key]) }
+    if !devices.is_empty() {
+        let raw = pool
+        pool = [0; 128]
+        for key in 24..109 {
+            if raw[key] == 0 { continue }
+            let v = voicing(devices,key.to_u8(),raw[key],true,kit,cell.tick)
+            for j in 0..v.count {
+                let p = v.keys[j].to_u64()
+                pool[p] = std.num.max(pool[p],v.velocity)
+            }
+        }
+    }
     let low = if kit { 35i32 } else { 24i32 }
     let high = if kit { 81i32 } else { 108i32 }
     let velocities = [0u8; 128]
@@ -159,7 +171,7 @@ priv fn arp_score(tr: DawTrack, conductor: Conductor, bars: u32) -> Vec<DawNote>
         let tick = first
         while tick < end {
             let cell = arp_cell(tr.arp, first, end, tick)
-            let hit = arp_voice(tr.arp, cell, tr.notes.view_of(), input[0..0], tr.inst.kind == .Drums)
+            let hit = arp_voice(tr.arp, cell, tr.notes.view_of(), input[0..0], tr.inst.kind == .Drums, tr.midi_chain.view_of())
             if hit.velocity > 0 {
                 score.push(DawNote { id: 0, pitch: hit.pitch, velocity: hit.velocity, start_tick: cell.tick, dur_tick: cell.off - cell.tick })
             }
@@ -179,27 +191,18 @@ priv fn update_arp(mut tr: DawTrack, config: ArpConfig) {
 pub fn DawSession.set_arpeggiator(mut s: DawSession, track: u64, config: ArpConfig) fails { StudioError } {
     let i = checked_track(s, track)?
     check_arp(config)?
+    if config.enabled && s.tracks[i].midi_chain.len() == 8 &&
+        !(for d in s.tracks[i].midi_chain { if d.kind == .Arp { break true } } else { false }) {
+        fail StudioError { detail: "Free a MIDI device slot for Arp" }
+    }
     update_arp(mut s.tracks[i], config)
 }
 
 pub fn DawSession.print_arpeggiator(mut s: DawSession, track: u64) fails { StudioError } {
-    let i = checked_track(s, track)?
-    let tr = s.tracks[i]
-    if !tr.arp.enabled { fail StudioError { detail: "Enable the arpeggiator first" } }
-    check_arp(tr.arp)?
-    for n in tr.notes {
-        if n.start_tick + n.dur_tick > s.song_ticks() { fail StudioError { detail: "Extend the song to include hidden material before printing" } }
-    }
-    let score = arp_score(tr, s.conductor, s.song_bars)
-    if score.is_empty() { fail StudioError { detail: "No strikes to print. Check held notes and the step mask" } }
-    if score.len() > STUDIO_MAX_NOTES || s.next_note_id >= std.u64.MAX - score.len() {
-        fail StudioError { detail: "Arpeggio exceeds track capacity" }
-    }
-    for n in mut score { n.id = s.next_note_id; s.next_note_id += 1 }
-    let config = tr.arp
-    config.enabled = false
-    s.tracks[i].notes = move score
-    update_arp(mut s.tracks[i], config)
+    let i = checked_track(s,track)?
+    if !s.tracks[i].arp.enabled { fail StudioError { detail: "Enable the arpeggiator first" } }
+    check_arp(s.tracks[i].arp)?
+    print_chain(mut s,i)?
 }
 
 @derive(Copy, std.Json, std.JsonSchema)

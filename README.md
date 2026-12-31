@@ -6,7 +6,7 @@ Tympanic Studio is a native MIDI workstation written in [Blood](https://github.c
 
 ## Studio
 
-- **Write and arrange** up to 16 tracks over 64 bars. Edit regions, tempo, meter, markers, notes, velocity and drum steps. Import and export [Standard MIDI](docs/MIDI_IMPORT.md). Use the [live arpeggiator and 14 MIDI effects](docs/MIDI_FX.md) for variations.
+- **Write and arrange** up to 16 tracks over 64 bars. Edit regions, tempo, meter, markers, notes, velocity and drum steps. Import and export [Standard MIDI](docs/MIDI_IMPORT.md). Try [Capture MIDI, live device chains and custom drum pads](docs/PERFORMANCE.md) or apply [14 MIDI effects](docs/MIDI_FX.md).
 - **Play and design sounds** with 128 factory presets across wavetable, FM with DX7 cartridges, virtual analog, [modal instruments](docs/MODAL.md) and synthesized drum kits. Edit [devices](docs/DEVICES.md), macros and modulation, then save your own sounds.
 - **Mix** with four serial slots per strip, [23 insert effects](docs/INSERTS.md), sidechain compression, two sends, [parallel racks and variations](docs/RACKS.md) and up to 52 automation targets per track. Draw curves or record Touch and Latch passes. Check the result with the [spectrum, phase and loudness meters](docs/SCOPE.md).
 - **Master** with measured suggestions, dynamic EQ, stereo shaping, compression and a true-peak limiter. [Inspect each bar and audition the difference](docs/MASTERING.md), compare at matched loudness and print the committed chain or [export pre-master stems](docs/STEMS.md).

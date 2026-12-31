@@ -6,7 +6,7 @@
 
 ## Implementation update · 2026-12-31
 
-Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See [Ask](LOCAL_MODEL.md), [MCP](MCP.md) and [Racks](RACKS.md). The next planned slice covers Drum Rack, MIDI FX chains and Capture MIDI. The remaining roadmap includes groups, bus analysis, Follow Actions, comping, variation randomization and MCP notifications.
+Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See [Ask](LOCAL_MODEL.md), [MCP](MCP.md) and [Racks](RACKS.md). Commit `bf2983c` records the first two slices. [Slice 3](PERFORMANCE.md) adds custom drum pads, live Scale, Chord, Arp, Velocity, Pitch and Random devices, and Capture MIDI. Slice 4 still needs groups, bus analysis, Follow Actions and comping. Note Length and CC Control devices, variation randomization and MCP notifications remain on the broader roadmap.
 
 ## 1. Original baseline (historical)
 
