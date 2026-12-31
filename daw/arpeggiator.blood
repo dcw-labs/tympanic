@@ -1,0 +1,211 @@
+/// A per-track MIDI device. One clock and chord selector serve playback,
+/// held keys, MIDI export and printing. Only the configuration is persisted.
+namespace tympanic.daw
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum ArpOrder { Up, Down, UpDown, OutsideIn, Random }
+
+pub fn ArpOrder.label(order: ArpOrder) -> str {
+    match order {
+        .Up => "Up"
+        .Down => "Down"
+        .UpDown => "Up/down"
+        .OutsideIn => "Outside in"
+        .Random => "Random"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ArpConfig {
+    pub enabled: bool = false
+    pub order: ArpOrder = .Up
+    /// Grid in quarter-note ticks. Restarts at each downbeat.
+    pub step_ticks: u32 = 120
+    /// Percentage of the swung cell occupied by the note.
+    pub gate: u8 = 70
+    /// 50..75. Delays odd steps.
+    pub swing: u8 = 50
+    pub octaves: u8 = 1
+    pub transpose: i32 = 0
+    /// A 16-step mask. Bit zero is the downbeat. A rest advances the pattern.
+    pub pattern: u16 = 65535
+    /// Active steps with a 20-point velocity lift.
+    pub accents: u16 = 0
+    pub seed: u32 = 1
+}
+
+pub fn ArpConfig.valid(cfg: ArpConfig) -> bool {
+    (beat_grid_ticks(cfg.step_ticks) || cfg.step_ticks == 720 || cfg.step_ticks == 960) &&
+        cfg.gate >= 5 && cfg.gate <= 100 && cfg.swing >= 50 && cfg.swing <= 75 &&
+        cfg.octaves >= 1 && cfg.octaves <= 4 && cfg.transpose >= -24 && cfg.transpose <= 24
+}
+
+priv fn check_arp(cfg: ArpConfig) fails { StudioError } {
+    if !cfg.valid() {
+        fail StudioError { detail: "Use arp ticks 60/80/120/160/240/320/480/720/960, gate 5–100, swing 50–75, octaves 1–4 and transpose ±24" }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ArpCell {
+    index: u32
+    tick: u32
+    off: u32
+    next: u32
+}
+
+@derive(Copy, Eq)
+priv struct ArpVoice {
+    pitch: u8 = 0
+    velocity: u8 = 0
+}
+
+@derive(Copy)
+priv struct ArpPlayer {
+    last: u32 = std.u32.MAX
+    idle_frames: u64 = 0
+    running: bool = false
+    voice: ArpVoice = ArpVoice {}
+    open: bool = false
+}
+
+priv fn arp_step_at(cfg: ArpConfig, first: u32, end: u32, index: u32) -> u32 {
+    let tick = first + index * cfg.step_ticks
+    if tick >= end { return end }
+    if index % 2 == 0 { return tick }
+    let width = std.num.min(cfg.step_ticks, end - tick)
+    tick + width * (cfg.swing.to_u32() - 50) / 50
+}
+
+// Lookup is independent of render block size and does not advance a mutable
+// phase on seek. Swing splits each pair, including a shortened final cell.
+priv fn arp_cell(cfg: ArpConfig, first: u32, end: u32, tick: u32) -> ArpCell {
+    let index = (tick - first) / cfg.step_ticks
+    let onset = arp_step_at(cfg, first, end, index)
+    if onset > tick {
+        index -= 1
+        onset = arp_step_at(cfg, first, end, index)
+    }
+    let next = arp_step_at(cfg, first, end, index + 1)
+    let gate = std.num.max(1u32, (next - onset) * cfg.gate.to_u32() / 100)
+    ArpCell { index, tick: onset, off: onset + gate, next }
+}
+
+priv fn arp_rank(cfg: ArpConfig, cell: ArpCell, count: u32) -> u32 {
+    if count < 2 { return 0 }
+    let n = cell.index % count
+    match cfg.order {
+        .Up => n
+        .Down => count - n - 1
+        .UpDown => {
+            let span = count * 2 - 2
+            let pos = cell.index % span
+            std.num.min(pos, span - pos)
+        }
+        .OutsideIn => if n % 2 == 0 { n / 2 } else { count - n / 2 - 1 }
+        .Random => (std.rand.splitmix_word(cfg.seed.to_u64(), cell.tick.to_u64()) % count.to_u64()).to_u32()
+    }
+}
+
+priv fn arp_bit(i: u32) -> u16 { (1u32 << (i % 16)).to_u16() }
+
+priv fn arp_voice(cfg: ArpConfig, cell: ArpCell, notes: [DawNote], held: [u8], kit: bool) -> ArpVoice {
+    let bit = arp_bit(cell.index)
+    if (cfg.pattern & bit) == 0 { return ArpVoice {} }
+    let pool = [0u8; 128]
+    for n in notes {
+        if n.start_tick <= cell.tick && n.start_tick + n.dur_tick > cell.tick {
+            let key = n.pitch.to_u64()
+            pool[key] = std.num.max(pool[key], n.velocity)
+        }
+    }
+    for key in 0..held.len() { pool[key] = std.num.max(pool[key], held[key]) }
+    let low = if kit { 35i32 } else { 24i32 }
+    let high = if kit { 81i32 } else { 108i32 }
+    let velocities = [0u8; 128]
+    let count = 0u32
+    for key in 24..109 {
+        if pool[key] == 0 { continue }
+        for oct in 0..cfg.octaves.to_u64() {
+            let note = key.to_i32() + cfg.transpose + oct.to_i32() * 12
+            if note < low || note > high { continue }
+            let p = note.to_u64()
+            if velocities[p] == 0 { count += 1 }
+            velocities[p] = std.num.max(velocities[p], pool[key])
+        }
+    }
+    if count == 0 { return ArpVoice {} }
+    let rank = arp_rank(cfg, cell, count)
+    for key in 24..109 {
+        if velocities[key] == 0 { continue }
+        if rank == 0 {
+            let v = velocities[key]
+            if (cfg.accents & bit) != 0 { v = std.num.min(127u8, v + 20) }
+            return ArpVoice { pitch: key.to_u8(), velocity: v }
+        }
+        rank -= 1
+    }
+    ArpVoice {}
+}
+
+priv fn arp_score(tr: DawTrack, conductor: Conductor, bars: u32) -> Vec<DawNote> {
+    let score: Vec<DawNote> = []
+    let input: [u8; 0] = []
+    for j in 0..bars.to_u64() {
+        let first = conductor.bar_start(j.to_u32())
+        let end = conductor.bar_start(j.to_u32() + 1)
+        let tick = first
+        while tick < end {
+            let cell = arp_cell(tr.arp, first, end, tick)
+            let hit = arp_voice(tr.arp, cell, tr.notes.view_of(), input[0..0], tr.inst.kind == .Drums)
+            if hit.velocity > 0 {
+                score.push(DawNote { id: 0, pitch: hit.pitch, velocity: hit.velocity, start_tick: cell.tick, dur_tick: cell.off - cell.tick })
+            }
+            tick = cell.next
+        }
+    }
+    score
+}
+
+priv fn update_arp(mut tr: DawTrack, config: ArpConfig) {
+    if tr.arp == config { return }
+    let audible = config.enabled || tr.arp.enabled
+    tr.arp = config
+    if audible { reset_track_voices(mut tr) }
+}
+
+pub fn DawSession.set_arpeggiator(mut s: DawSession, track: u64, config: ArpConfig) fails { StudioError } {
+    let i = checked_track(s, track)?
+    check_arp(config)?
+    update_arp(mut s.tracks[i], config)
+}
+
+pub fn DawSession.print_arpeggiator(mut s: DawSession, track: u64) fails { StudioError } {
+    let i = checked_track(s, track)?
+    let tr = s.tracks[i]
+    if !tr.arp.enabled { fail StudioError { detail: "Enable the arpeggiator first" } }
+    check_arp(tr.arp)?
+    for n in tr.notes {
+        if n.start_tick + n.dur_tick > s.song_ticks() { fail StudioError { detail: "Extend the song to include hidden material before printing" } }
+    }
+    let score = arp_score(tr, s.conductor, s.song_bars)
+    if score.is_empty() { fail StudioError { detail: "No strikes to print. Check held notes and the step mask" } }
+    if score.len() > STUDIO_MAX_NOTES || s.next_note_id >= std.u64.MAX - score.len() {
+        fail StudioError { detail: "Arpeggio exceeds track capacity" }
+    }
+    for n in mut score { n.id = s.next_note_id; s.next_note_id += 1 }
+    let config = tr.arp
+    config.enabled = false
+    s.tracks[i].push_undo()
+    s.tracks[i].notes = move score
+    update_arp(mut s.tracks[i], config)
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ArpArgs {
+    track_idx: u64
+    config: ArpConfig
+}

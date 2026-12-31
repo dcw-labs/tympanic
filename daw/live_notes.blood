@@ -25,8 +25,11 @@ priv struct LiveNotes {
 priv fn release_input(mut tr: DawTrack) {
     if !tr.live.dirty { return }
     set_performance(mut tr.inst, Performance {})
-    for i in 0..128 {
-        if tr.live.held[i] != 0 { end_live_gate(mut tr, i.to_u8()) }
+    if tr.arp.enabled { arp_silence(mut tr) }
+    else {
+        for i in 0..128 {
+            if tr.live.held[i] != 0 { end_live_gate(mut tr, i.to_u8()) }
+        }
     }
     tr.live = LiveNotes {}
 }
@@ -58,7 +61,9 @@ priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latenc
         if s.tracks[ti].muted { return }
         if s.tracks[ti].inst.kind == .Drums && (pitch < 35 || pitch > 81) { return }
         s.tracks[ti].live.dirty = true
-        if s.tracks[ti].live.has_knobs {
+        if s.tracks[ti].arp.enabled {
+            if !s.playing && !arp_has_input(s.tracks[ti]) { arp_silence(mut s.tracks[ti]) }
+        } else if s.tracks[ti].live.has_knobs {
             let base = s.tracks[ti].inst.snapshot_knobs()
             apply_live_knobs(mut s.tracks[ti])
             take_live_gate(mut s.tracks[ti], pitch, velocity)
@@ -75,7 +80,9 @@ priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latenc
         s.tracks[ti].live.held[i] = remaining
         if remaining != 0 { return }
         s.tracks[ti].live.velocity[i] = 0
-        end_live_gate(mut s.tracks[ti], pitch)
+        if s.tracks[ti].arp.enabled {
+            if !s.playing && !arp_has_input(s.tracks[ti]) { arp_silence(mut s.tracks[ti]) }
+        } else { end_live_gate(mut s.tracks[ti], pitch) }
         if record {
             let tick = capture_tick(s, latency)
             capture_off(mut s.take, pitch, tick)

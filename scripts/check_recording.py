@@ -102,6 +102,8 @@ def exercise(binary, work):
             send("windowfocus", "--sync", wid, "key", "ctrl+m")
             time.sleep(0.18)
             assert info["desktop"] and not info["active"] and bool(info.get("port_id")) == loopback
+            fx = call("set_arpeggiator", track_idx=3, config={"enabled": True, "step_ticks": 80, "order": "up_down"})
+            assert fx["arpeggiator"]["enabled"]
             record()
             send("keydown", "a", "keydown", "d")
             until(lambda: status()["held"] == [60, 64], 3)
@@ -112,7 +114,10 @@ def exercise(binary, work):
             until(lambda: not status()["active"], 3)
             chord = selected()
             assert len(chord) == 2 and all(n["dur_tick"] > 20 for n in chord), chord
+            assert call("history", action="undo")["modified"]
+            assert call("session_info")["tracks"][3]["arpeggiator"]["step_ticks"] == 80
             undo()
+            assert not call("session_info")["tracks"][3]["arpeggiator"]["enabled"]
             record()
             send("mousemove", "--window", wid, 38, 755, "mousedown", 1)
             until(lambda: status()["held"] == [60], 3)
@@ -129,7 +134,7 @@ def exercise(binary, work):
             send("key", "Escape")
             until(lambda: not status()["active"], 3)
             assert not call("session_info")["modified"]
-            print("Verified typing chords, white and black key glissando, cancellation and undo.")
+            print("Verified source chords through an arpeggiator, white and black key glissando, cancellation and undo.")
             if loopback:
                 mapping = {"control": "macro", "slot": 7}
                 linked = call("set_midi_mapping", track_idx=3, cc=74, target=mapping)

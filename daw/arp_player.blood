@@ -1,0 +1,73 @@
+/// The live arpeggiator borrows the transport clock while rolling. Idle keys
+/// start their own repeating bar at the tempo under the stopped playhead.
+namespace tympanic.daw
+
+priv fn arp_has_input(tr: DawTrack) -> bool {
+    if !tr.live.dirty { return false }
+    for i in 24..109 { if tr.live.held[i] != 0 { return true } }
+    false
+}
+
+priv fn arp_silence(mut tr: DawTrack) {
+    if tr.arp_player.open { sync_gates(mut tr, SequenceGates {}) }
+    tr.arp_player = ArpPlayer {}
+}
+
+priv fn arp_step_gate(mut tr: DawTrack, cell: ArpCell, tick: u32, running: bool, read_notes: bool) {
+    let strike = tr.arp_player.last != cell.tick || tr.arp_player.running != running
+    if strike {
+        let notes = if read_notes { tr.notes.len() } else { 0u64 }
+        let voice = arp_voice(tr.arp, cell, tr.notes.view_of()[0..notes], tr.live.velocity[0..128], tr.inst.kind == .Drums)
+        tr.arp_player.last = cell.tick
+        tr.arp_player.running = running
+        tr.arp_player.voice = voice
+    }
+    let voice = tr.arp_player.voice
+    let open = tick < cell.off && voice.velocity > 0
+    if strike || open != tr.arp_player.open {
+        let gates = SequenceGates {}
+        if open {
+            let pitch = voice.pitch.to_u64()
+            gates.held[pitch] = voice.velocity
+            gates.strike[pitch] = strike
+        }
+        sync_gates(mut tr, gates)
+        tr.arp_player.open = open
+    }
+}
+
+// Return a strictly positive frame count until the next gate transition.
+// The caller also splits at the block, tempo, preview and automation bounds.
+priv fn arp_span(mut tr: DawTrack, c: Conductor, time: RenderClock, offset: u64, running: bool, read_notes: bool) -> u64 {
+    tr.chase = false
+    if !running && !arp_has_input(tr) {
+        arp_silence(mut tr)
+        return DAW_BLOCK
+    }
+    let frame = time.frame + offset
+    let tick = if offset == 0 || !running { time.active } else { c.next_tick(frame + 1) - 1 }
+    let bar = std.num.min(c.bar_index(tick), STUDIO_MAX_BARS - 1)
+    let first = c.bar_start(bar)
+    let end = c.bar_start(bar + 1)
+    if !running {
+        let frames = std.f64.ceil((end - first).to_f64() / time.tpf).to_u64()
+        if tr.arp_player.idle_frames >= frames || tr.arp_player.running {
+            tr.arp_player.idle_frames = 0
+            tr.arp_player.last = std.u32.MAX
+        }
+        let raw = (tr.arp_player.idle_frames.to_f64() * time.tpf).to_u32()
+        tick = std.num.min(end - 1, first + raw)
+        // Invert the same ceil operation used for scheduling below. Avoid
+        // delaying an event a sample at a floating-point division boundary.
+        if tick + 1 < end && std.f64.ceil((tick + 1 - first).to_f64() / time.tpf).to_u64() <= tr.arp_player.idle_frames {
+            tick += 1
+        }
+    }
+    if tick >= end { arp_silence(mut tr); return DAW_BLOCK }
+    let cell = arp_cell(tr.arp, first, end, tick)
+    arp_step_gate(mut tr, cell, tick, running, read_notes)
+    let next = if tick < cell.off { cell.off } else { cell.next }
+    let now = if running { frame } else { tr.arp_player.idle_frames }
+    let due = if running { c.frame_at(next.to_f64()) } else { std.f64.ceil((next - first).to_f64() / time.tpf).to_u64() }
+    if due > now { due - now } else { 1u64 }
+}

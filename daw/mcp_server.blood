@@ -17,6 +17,7 @@ priv struct TrackInfo {
     priv preset: tympanic.synth.WtFactoryPatch
     priv daw_preset: DawPresetId
     priv lane_count: u64
+    priv arpeggiator: ArpConfig = ArpConfig {}
     priv patch_name: str
     priv note_count: u64
     priv volume: f32
@@ -65,7 +66,7 @@ priv struct SessionInfo {
 priv fn track_info(tr: DawTrack, index: u64) -> TrackInfo {
     TrackInfo {
         index, name: tr.name.clone(), engine: tr.inst.bank_label(), preset: tr.preset_kind,
-        daw_preset: tr.preset, lane_count: tr.automation.len(), peak: std.num.max(tr.peak_l, tr.peak_r),
+        daw_preset: tr.preset, arpeggiator: tr.arp, lane_count: tr.automation.len(), peak: std.num.max(tr.peak_l, tr.peak_r),
         send_room: tr.send_room, send_echo: tr.send_echo, sidechain: tr.sidechain,
         patch_name: tr.inst.patch_name(), note_count: tr.notes.len(), volume: tr.volume,
         pan: tr.pan, muted: tr.muted, soloed: tr.soloed,
@@ -491,6 +492,16 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             edit_track(mut s, std.json.decode<TrackEditArgs>(json)?)?
             session_info(s)
         }
+        "set_arpeggiator" => {
+            let args = std.json.decode<ArpArgs>(json)?
+            s.set_arpeggiator(args.track_idx, args.config)?
+            std.json.encode(track_info(s.tracks[args.track_idx], args.track_idx))
+        }
+        "print_arpeggiator" => {
+            let args = std.json.decode<TrackArgs>(json)?
+            s.print_arpeggiator(args.track_idx)?
+            std.json.encode(track_info(s.tracks[args.track_idx], args.track_idx))
+        }
         "apply_midi_fx" => {
             let args: MidiFxArgs = std.json.decode(json)?
             s.apply_midi_fx(args.track_idx, args.config, args.ids)?
@@ -611,7 +622,7 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
 
 priv fn is_edit_command(name: str) -> bool {
     match name {
-        "edit_track" | "edit_region" | "edit_beats" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
+        "edit_track" | "edit_region" | "edit_beats" | "set_arpeggiator" | "print_arpeggiator" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
         "set_session" | "set_conductor" | "set_track_mix" | "update_patch_json" | "load_user_sound" | "apply_midi_fx" |
         "set_automation" | "draw_automation" | "set_midi_mapping" | "set_insert" | "set_knob" | "set_returns" | "set_master" => true
         _ => false
@@ -710,6 +721,8 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<TrackEditArgs>("edit_track", "Add, select, duplicate, move, rename or remove a track. print_groove converts the starter beat to drum MIDI.")?
         studio_tool<RegionEdit>("edit_region", "Edit zero-based bars. Copy/move replace the destination. Omit track_idx for all. Time edits ripple notes, markers and automation. Mark sets a label at the bar.")?
         studio_tool<BeatRow>("edit_beats", "Write one GM kit row as MIDI. Bar and step start at zero. Velocity zero clears the cell. Supports 1–4 repeats, 50–75% swing and straight or triplet grids.")?
+        studio_tool<ArpArgs>("set_arpeggiator", "Set the non-destructive track arpeggiator. Existing settings are in session_info. Use enabled true to process chords and live input.")?
+        studio_tool<TrackArgs>("print_arpeggiator", "Replace visible track chords with the arpeggiator output, then bypass it. Rejects hidden material and empty patterns. Undo restores the chords.")?
         studio_tool<MidiFxArgs>("apply_midi_fx", "Transform selected note IDs or an entire track with a deterministic MIDI effect. One undo restores the source.")?
         studio_tool<TrackArgs>("get_automation", "List supported lane targets, base and current values, and authored control points.")?
         studio_tool<DrawEnvelope>("draw_automation", "Draw a ramp or 1–64 waveform cycles inside a half-open tick range. Restores the prior envelope outside the range.")?
@@ -836,6 +849,8 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("edit_beats", ["track_idx", "bar", "pitch", "hits"], ["step_ticks", "swing", "replace"])
             ("get_conductor", [], [])
             ("set_conductor", [], ["bpm", "tempos", "meters", "merge"])
+            ("set_arpeggiator", ["track_idx", "config"], [])
+            ("print_arpeggiator", ["track_idx"], [])
             ("apply_midi_fx", ["track_idx", "config"], ["ids"])
             ("get_automation", ["track_idx"], [])
             ("set_automation", ["track_idx", "target", "points"], ["enabled", "merge"])

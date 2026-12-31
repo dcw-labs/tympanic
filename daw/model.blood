@@ -50,6 +50,7 @@ priv struct ModelChannel {
     notes: u64
     audible: bool
     percussion: bool
+    arpeggiator: Option<ArpConfig> = .None
     inserts: Vec<ModelSlot> = []
     synth_knobs: Vec<str> = []
 }
@@ -122,6 +123,7 @@ priv struct ModelPlan {
     notes: Vec<NoteInput> = []
     beats: Vec<BeatRow> = []
     shapes: Vec<DrawEnvelope> = []
+    arpeggiators: Vec<ArpArgs> = []
     inserts: Vec<InsertArgs> = []
     tempos: Vec<TempoPoint> = []
     use_measured_master: bool = false
@@ -138,6 +140,7 @@ For requested changes include reply and title plus the relevant optional fields 
 - "inserts":[{"track_idx":0,"slot":1,"kind":"Chorus"}] adds an effect with defaults. Use free slots 0..3, matching the exact insert_catalog kind. Optional params are four 0..1 values in listed order, last is wet. To edit an existing device, omit kind and send params or bypass boolean.
 - "beats":[{"track_idx":0,"bar":0,"pitch":36,"step_ticks":120,"swing":55,"hits":[{"step":0,"velocity":99},{"step":4,"velocity":80,"repeat":2}]}] edits GM notes 35..81 on percussion tracks only. Bar and step zero-based. Steps restart at each bar. Swing 50..75. Repeat 1..4. Velocity 0 erases a step. Omitted steps stay unless replace is true.
 - "tempos":[{"tick":0,"bpm":110}] merges ascending absolute changes in range, 50..220 BPM. Max 32.
+- "arpeggiators":[{"track_idx":0,"config":{"enabled":true,"order":"up_down","step_ticks":120,"octaves":2,"gate":65,"swing":54}}] sets a live track effect without rewriting the chords. Order up, down, up_down, outside_in, random. Gate 5..100, swing 50..75, octaves 1..4.
 - "fx":{"kind":"humanize","amount":0.32,"step_ticks":120} processes selected notes or the source in range. Kind humanize, swing, harmonize, chord, arp_up, arp_down, arp_up_down, arp_random, repeat, velocity, reverse, scale, strum_up, strum_down. Amount 0..1.
 - "notes":[{"start_tick":0,"dur_tick":480,"pitch":60,"velocity":88}] adds up to 64 notes to source. MIDI pitch 24..108, velocity 1..127.
 Up to 16 edits. Track indices start at zero. Absolute ticks from start_tick inclusive to end_tick exclusive, 480 per quarter note. Use timeline for bar boundaries, meter, downbeat bpm and harmony. Source notes are a partial excerpt. Never invent track indices."#
@@ -181,6 +184,7 @@ priv fn model_request(s: DawSession, model: str, span: MusicRange) -> str fails 
             volume: tr.volume, pan: tr.pan, send_room: tr.send_room, send_echo: tr.send_echo, notes: part.notes,
             audible: part.audible, percussion: part.percussion
         }
+        if tr.arp.enabled { ch.arpeggiator = .Some(tr.arp) }
         for i in 0..4u64 {
             if tr.inserts[i].kind != .Off { ch.inserts.push(ModelSlot { slot: i, config: tr.inserts[i] }) }
         }
@@ -274,7 +278,7 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
 {
     let span = MusicRange { start_bar: brief.start_bar, bars: .Some(brief.bars) }
     let b = music_bounds(s, span)?
-    let edits = plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.inserts.len() + plan.shapes.len() +
+    let edits = plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
         (if plan.tempos.is_empty() { 0u64 } else { 1u64 }) + (if plan.fx.is_some() { 1u64 } else { 0u64 }) +
         (if plan.notes.is_empty() { 0u64 } else { 1u64 })
     if plan.use_measured_master {
@@ -324,6 +328,10 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
         let _ = set_mix(mut trial, MixArgs { track_idx: m.track_idx, volume: m.volume, pan: m.pan,
             send_room: m.send_room, send_echo: m.send_echo })?
         steps.push("Mix track ${m.track_idx + 1}")
+    }
+    for item in plan.arpeggiators {
+        trial.set_arpeggiator(item.track_idx, item.config)?
+        steps.push("Arpeggiator on track ${item.track_idx + 1}")
     }
     for shape in plan.shapes {
         if shape.start_tick < b.start || shape.end_tick > b.end {

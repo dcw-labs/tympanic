@@ -45,7 +45,8 @@ priv fn piano_gesture(move e: ui.InputEvent, base: u8, dragging: bool) -> ui.Rep
 
 priv fn perform_key(mut c: ui.canvas.Ctx, tr: DawTrack, pitch: u8, x: f32, w: f32, h: f32, dark: bool) {
     let down = tr.live.held[pitch.to_u64()] != 0
-    let color = if down { tr.color_rgb } else if dark { 0x232938u32 } else { 0xDDE3EEu32 }
+    let active = tr.arp.enabled && tr.sequence[pitch.to_u64()] != 0
+    let color = if active { ACCENT_CYAN } else if down { tr.color_rgb } else if dark { 0x232938u32 } else { 0xDDE3EEu32 }
     canvas_rect(mut c, x, 0.0, w, h, ui.Color.from_rgb(if dark { 0x090D16u32 } else { 0x8391A9u32 }, 1.0))
     canvas_rect(mut c, x + 1.0, 1.0, w - 2.0, h - (if down { 3.0f32 } else { 7.0f32 }), ui.Color.from_rgb(color, 1.0))
     if pitch % 12 == 0 {
@@ -225,6 +226,8 @@ priv fn draw_perform(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) 
             track_buttons(mut v, s)
             v.text("name", short_text(tr.name, 35), name)
             v.row("links", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                perform_button(mut v, "arp", if s.keys.arp_panel { "MIDI input" } else if tr.arp.enabled { "Arp  •  On" } else { "Arpeggiator" },
+                    s.keys.arp_panel || tr.arp.enabled, ACCENT_VIOLET, .ArpPanel)
                 pill_btn(mut v, "patch", "Instruments", false, BORDER_HI, .Page { page: .Library })
                 pill_btn(mut v, "device", "Device", false, BORDER_HI, .Page { page: .Device })
             }
@@ -234,7 +237,7 @@ priv fn draw_perform(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) 
                 draw_take(mut v, s, inner, plot_h)
             }
             v.col("input", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
-                draw_input_panel(mut v, s, inner)
+                if s.keys.arp_panel { draw_arpeggiator(mut v, s, inner) } else { draw_input_panel(mut v, s, inner) }
             }
         }
         v.row("layout", ui.Box { w: .Fill, h: ui.Sizing.fixed(27.0), align: .Center, justify: .SpaceBetween }) { mut v =>

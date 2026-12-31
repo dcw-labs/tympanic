@@ -20,6 +20,7 @@ pub struct StudioTrackDoc {
     pub muted: bool
     pub soloed: bool
     pub notes: Vec<DawNote>
+    pub arp: ArpConfig = ArpConfig {}
     @std.Json(omit_empty)
     pub automation: Vec<AutomationLane> = []
     @std.Json(omit_empty)
@@ -83,7 +84,7 @@ priv fn track_doc(tr: DawTrack) -> StudioTrackDoc {
         name: tr.name.clone(), color_rgb: tr.color_rgb, preset: tr.preset_kind,
         max_voices: tr.inst.max_voices(), volume: tr.volume, pan: tr.pan,
         muted: tr.muted, soloed: tr.soloed, notes: tr.notes.clone(), patch: track_patch(tr),
-        automation: tr.automation.clone(), mappings: tr.mappings.clone(),
+        arp: tr.arp, automation: tr.automation.clone(), mappings: tr.mappings.clone(),
         inserts: tr.inserts[0..4].to_vec(), sidechain: tr.sidechain,
         send_room: tr.send_room, send_echo: tr.send_echo,
         daw_preset: if is_wt { .None } else { .Some(tr.preset) },
@@ -187,6 +188,7 @@ priv fn restore_track(tr: StudioTrackDoc, bpm: f32) -> DawTrack fails { StudioEr
 }
 
 priv fn apply_routing(mut tr: DawTrack, d: StudioTrackDoc) {
+    update_arp(mut tr, d.arp)
     if tr.mappings != d.mappings {
         release_input(mut tr)
         tr.mappings = d.mappings.clone()
@@ -243,6 +245,7 @@ priv fn checked_settings(doc: StudioSessionDoc) -> (tympanic.theory.Mode, Conduc
         check_mix(tr.volume, tr.pan)?
         validate_lanes(tr.automation.view_of())?
         validate_mappings(tr.mappings.view_of())?
+        check_arp(tr.arp)?
         for lane in tr.automation { check_lane_end(lane, limit)? }
         check_patch(tr.patch)?
         if tr.max_voices == 0 || tr.max_voices > tympanic.synth.WT_MAX_VOICES || tr.notes.len() > STUDIO_MAX_NOTES {

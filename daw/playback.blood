@@ -273,15 +273,16 @@ priv fn LiveDrums.step_sample(mut d: LiveDrums) -> (f32, f32) {
     (l, r)
 }
 
-priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64, playing: bool) {
+priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64, playing: bool, replace: bool = false) {
     let start = time.first
     let end = time.end
     let frame = time.frame
     // 256 frames at the maximum supported 220 BPM span fewer than 11 ticks.
     let events: [bool; 12] = [false; 12]
-    let sequence = playing && !tr.muted
+    let sequence = playing && !tr.muted && !replace
+    let arpeggiate = tr.arp.enabled && !tr.muted && tr.arp.valid()
     let expected = SequenceGates {}
-    if sequence {
+    if sequence && !arpeggiate {
         for note in tr.notes {
             let off = note.start_tick + note.dur_tick
             // Reconcile active pitches at every block. Moving a sounding
@@ -310,7 +311,10 @@ priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64,
         let clock = time.origin + offset.to_f64() * time.tpf
         let stop = if controlled { std.num.min(offset + 32, n) } else { n }
         if controlled || offset == 0 { perform_at(mut tr, clock.to_f32(), sequence) }
-        if sequence && offset == 0 {
+        if arpeggiate {
+            let span = arp_span(mut tr, c, time, offset, playing, sequence)
+            stop = std.num.min(stop, offset + span)
+        } else if sequence && offset == 0 {
             if tr.chase { tr.sequence = [0; 128] }
             sync_gates(mut tr, expected)
             tr.chase = false
@@ -330,6 +334,7 @@ priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64,
             stop = std.num.min(stop, offset + tr.preview_rem_frames)
         }
         let count = stop - offset
+        if arpeggiate && !playing && tr.arp_player.last != std.u32.MAX { tr.arp_player.idle_frames += count }
         tr.inst.render_block(mut tr.source_l.slice_mut(offset, stop), mut tr.source_r.slice_mut(offset, stop), count)
         if tr.preview_rem_frames > 0 {
             tr.preview_rem_frames -= count
@@ -425,7 +430,7 @@ priv fn DawSession.mix_segment(mut s: DawSession, offset: u64, n: u64, any_solo:
     s.sync_tempo(time.bpm)
     for ti in 0..s.tracks.len() {
         let replace = s.take.active && s.take.settings.mode == .Replace && ti == s.take.track
-        render_source(mut s.tracks[ti], s.conductor, time, n, s.playing && !replace)
+        render_source(mut s.tracks[ti], s.conductor, time, n, s.playing, replace)
     }
     insert_pass(mut s, time, n)
     clear_aux(mut s.aux, n)

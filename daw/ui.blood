@@ -1262,6 +1262,8 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Arrange { action: .Edit { .. } } => ("arrangement", .None)
         .Tempo { action } => tempo_identity(action)
         .Beat { action } => beat_identity(action)
+        .Perform { action: .Arp { op: .Print } } => ("print arpeggio", .None)
+        .Perform { action: .Arp { .. } } => ("arpeggiator", .None)
         .Mixer { action: .SelectSlot { .. } } => ("", .None)
         .Mixer { .. } => ("mixer", .None)
         .Master { action: .Apply } | .Master { action: .Enable } | .Master { action: .Reset } => ("master bus", .None)
@@ -1740,6 +1742,13 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     if page == "scope" { scope_fixture(mut state) }
     if page.starts_with("device") { device_fixture(mut state, page) }
     if page == "perform" { performance_fixture(mut state) }
+    if page == "arpeggiator" {
+        performance_fixture(mut state)
+        state.keys.arp_panel = true
+        let cfg = ArpConfig { enabled: true, order: .UpDown, step_ticks: 120, swing: 54, octaves: 2, accents: 4369, pattern: 65367 }
+        state.session.set_arpeggiator(state.session.selected_track, cfg) catch { StudioError { .. } => return false }
+        state.session.status_msg = "Play a chord or start the transport"
+    }
     if page == "expanded" {
         state.roll.expanded = true
         state.roll.tool = .Box

@@ -5,6 +5,7 @@ namespace tympanic.daw
 @derive(Copy, Eq)
 pub enum PerformAction {
     Record, Discard, LastTake, Panic, Metronome
+    ArpPanel, Arp { op: ArpAction }
     CountIn, Quantize, Mode, Controllers
     Port, Channel { up: bool }
     Octave { up: bool }
@@ -16,6 +17,7 @@ pub enum PerformAction {
 
 priv struct PerformPanel {
     settings: TakeSettings = TakeSettings {}
+    arp_panel: bool = false
     want_port: bool = false
     learn: Option<LearnRequest> = .None
     port_id: i32 = -1
@@ -89,12 +91,14 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
     let latency = input_latency(s)
     if s.session.take.active {
         match action {
-            .CountIn | .Quantize | .Mode | .Controllers | .Channel { .. } | .Port =>
+            .CountIn | .Quantize | .Mode | .Controllers | .Channel { .. } | .Port | .Arp { .. } =>
                 fail StudioError { detail: "Finish the take before changing input settings" }
             _ => ()
         }
     }
     match action {
+        .ArpPanel => s.keys.arp_panel = !s.keys.arp_panel
+        .Arp { op } => arp_action(mut s, op)?
         .Record => record_toggle(mut s, false)?
         .LastTake => reuse_take(mut s.session, s.keys.settings)?
         .Discard => record_toggle(mut s, true)?
