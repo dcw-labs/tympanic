@@ -162,7 +162,7 @@ pub fn DawSession.print_groove(mut s: DawSession) fails { StudioError } {
 
 /// Source IDs are optional. An omitted list uses all audible-time notes on
 /// the strip. A supplied list must be nonempty, distinct and entirely visible.
-pub fn DawSession.apply_midi_fx(mut s: DawSession, ti: u64, cfg: MidiFxConfig, ids: Option<Vec<u64>>) fails { StudioError } {
+priv fn transformed_notes(s: DawSession, ti: u64, cfg: MidiFxConfig, ids: Option<Vec<u64>>) -> (Vec<DawNote>, u64) fails { StudioError } {
     let _ = checked_track(s, ti)?
     let wanted: Set<u64> = Set.new()
     if ids is .Some(keys) {
@@ -190,6 +190,11 @@ pub fn DawSession.apply_midi_fx(mut s: DawSession, ti: u64, cfg: MidiFxConfig, i
         output.selected = true
         kept.push(output)
     }
+    (kept, next)
+}
+
+pub fn DawSession.apply_midi_fx(mut s: DawSession, ti: u64, cfg: MidiFxConfig, ids: Option<Vec<u64>>) fails { StudioError } {
+    let (kept, next) = transformed_notes(s, ti, cfg, ids)?
     s.tracks[ti].push_undo()
     s.tracks[ti].notes = move kept
     s.tracks[ti].inst.all_notes_off()

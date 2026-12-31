@@ -1,0 +1,191 @@
+/// A native review surface shared by local parts, MIDI processors and any
+/// MCP client attached to this project. No model response executes directly.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum AssistTab { Ideas, MidiFx, Ask }
+
+@derive(Copy, Eq)
+pub enum NoteRange { Track, Selected, Loop }
+
+@derive(Copy, Eq)
+pub enum AssistAction {
+    Tab { tab: AssistTab }
+    Range, Inspect, NextFinding, NextBars
+    Part { idea: PartIdea }
+    Effect { kind: MidiFxKind }
+    Amount { ev: ui.DragEvent }
+    Notes, Division, Degree { up: bool }, Variation
+    TryEffect
+    Review { id: u64, action: ReviewAction }
+    NextChanges, Post, Withdraw, NextReply
+}
+
+priv struct AssistPanel {
+    tab: AssistTab = .Ideas
+    report: Option<MusicReading> = .None
+    loop_only: bool = false
+    finding: u64 = 0
+    bar_page: u64 = 0
+    change_page: u64 = 0
+    fx: MidiFxConfig = MidiFxConfig { kind: .Humanize }
+    scope: NoteRange = .Track
+    request: str = ""
+    reply_page: u64 = 0
+}
+
+priv fn assist_range(s: StudioState) -> MusicRange {
+    if s.co.loop_only { loop_range(s.session) } else { MusicRange {} }
+}
+
+priv fn refresh_report(mut s: StudioState) {
+    s.co.finding = 0
+    s.co.bar_page = 0
+    s.co.report = .None
+    if s.session.auditioning() { return }
+    let ctx = read_music(s.session, assist_range(s)) catch {
+        StudioError { detail } => { s.session.status_msg = detail; return }
+    }
+    s.co.report = .Some(move ctx.report)
+}
+
+priv fn assist_notes(s: DawSession, scope: NoteRange) -> Option<Vec<u64>> {
+    if scope == .Track { return .None }
+    let ids: Vec<u64> = []
+    let first = s.loop_start_bar * BAR_TICKS
+    let end = s.loop_end_bar * BAR_TICKS
+    for note in s.tracks[s.selected_track].notes {
+        let match_range = if scope == .Selected { note.selected } else { note.start_tick >= first && note.start_tick < end }
+        if match_range && note.start_tick < s.song_ticks() { ids.push(note.id) }
+    }
+    .Some(move ids)
+}
+
+priv fn effect_scope(scope: NoteRange) -> str {
+    match scope { .Track => "Whole track", .Selected => "Selection", .Loop => "Loop starts" }
+}
+
+priv fn stage_effect(mut s: DawSession, cfg: MidiFxConfig, scope: NoteRange) fails { StudioError } {
+    check_proposal(s, s.revision())?
+    let ti = s.selected_track
+    let (notes, next) = transformed_notes(s, ti, cfg, assist_notes(s, scope))?
+    let original = StudioSessionDoc.from_session(s)
+    let proposed = original.clone()
+    let before = proposed.tracks[ti].notes.len()
+    let after = notes.len()
+    proposed.tracks[ti].notes = move notes
+    proposed.next_note_id = next
+    let reason = "${effect_scope(scope)} on track ${ti + 1}. $before notes become $after. ${fx_hint(cfg.kind)}"
+    let _ = stage_proposal(mut s, cfg.kind.label(), reason, ["Apply ${cfg.kind.label()} to track ${ti + 1}"], move original, move proposed)?
+}
+
+priv fn next_division(step: u32) -> u32 {
+    match step {
+        30 => 40
+        40 => 60
+        60 => 80
+        80 => 120
+        120 => 160
+        160 => 240
+        240 => 320
+        320 => 480
+        480 => 720
+        720 => 960
+        _ => 30
+    }
+}
+
+priv fn division_text(step: u32) -> str {
+    match step {
+        30 => "1/64"
+        40 => "1/32T"
+        60 => "1/32"
+        80 => "1/16T"
+        120 => "1/16"
+        160 => "1/8T"
+        240 => "1/8"
+        320 => "1/4T"
+        480 => "1/4"
+        720 => "1/4D"
+        960 => "1/2"
+        _ => "$step ticks"
+    }
+}
+
+priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } fails { StudioError } {
+    match action {
+        .Tab { tab } => s.co.tab = tab
+        .Range => {
+            s.co.loop_only = !s.co.loop_only
+            refresh_report(mut s)
+        }
+        .Inspect => refresh_report(mut s)
+        .NextFinding => s.co.finding += 1
+        .NextBars => s.co.bar_page += 1
+        .Part { idea } => {
+            let span = assist_range(s)
+            let req = PartRequest { kind: idea, expected_revision: s.session.revision(), start_bar: span.start_bar,
+                bars: span.bars, seed: s.co.fx.seed }
+            let _ = s.session.suggest_part(req)?
+            s.co.change_page = 0
+        }
+        .Effect { kind } => s.co.fx.kind = kind
+        .Amount { ev } => {
+            if ev.kind == .Start { s.drag_knob_start = s.co.fx.amount }
+            s.co.fx.amount = if ev.kind == .Cancel { s.drag_knob_start } else {
+                audio.clamp_f32((ev.x - ev.rect.x) / std.num.max(ev.rect.w, 1.0f32), 0.0, 1.0)
+            }
+        }
+        .Notes => s.co.scope = match s.co.scope { .Track => .Selected, .Selected => .Loop, .Loop => .Track }
+        .Division => s.co.fx.step_ticks = next_division(s.co.fx.step_ticks)
+        .Degree { up } => {
+            let amount = if up { 1i32 } else { -1i32 }
+            let next = std.num.clamp(s.co.fx.degree_steps + amount, -14, 14)
+            s.co.fx.degree_steps = if next == 0 { amount } else { next }
+        }
+        .Variation => s.co.fx.seed = s.co.fx.seed % 9999 + 1
+        .TryEffect => {
+            stage_effect(mut s.session, s.co.fx, s.co.scope)?
+            s.co.change_page = 0
+        }
+        .Review { id, action: verdict } => {
+            s.session.review(id, verdict)?
+            s.grip = .None
+            s.lane.selected = .None
+            s.eq_band = .None
+            s.files.confirm = .None
+            let start = s.view_start_tick
+            let span = s.view_span_ticks
+            set_view(mut s, start, span)
+            if s.audio_live { LiveAudio.clear() }
+            if verdict == .Apply || verdict == .Reject { refresh_report(mut s) }
+        }
+        .NextChanges => s.co.change_page += 1
+        .Post => {
+            if !s.mcp_live { fail StudioError { detail: "Launch Studio with --mcp SOCKET to share requests" } }
+            let span = assist_range(s)
+            post_brief(mut s.session, s.co.request, span)?
+            s.co.reply_page = 0
+        }
+        .Withdraw => {
+            s.session.brief = .None
+            s.session.status_msg = "Request withdrawn"
+        }
+        .NextReply => s.co.reply_page += 1
+    }
+}
+
+priv fn fx_hint(kind: MidiFxKind) -> str {
+    match kind {
+        .ArpUp | .ArpDown | .ArpUpDown | .ArpRandom => "Cycle held pitches. Gate sets the sounding fraction of each step."
+        .Scale => "Fit each chord to separate keys in the project scale. Choose the tie direction."
+        .Harmonize => "Keep the melody and add a diatonic voice. Two steps make a third."
+        .Chord => "Add a third and fifth in the project scale, skipping occupied keys."
+        .Swing => "Delay alternate steps in each pair. The default gives a 2 to 1 swing."
+        .StrumUp | .StrumDown => "Spread simultaneous attacks across part of a step, keeping releases fixed."
+        .Humanize => "Vary timing and dynamics. Change the variation for a new take."
+        .Repeat => "Subdivide each note and fade the repeated attacks."
+        .Velocity => "Raise or soften the quiet notes while preserving both ends of the velocity range."
+        .Reverse => "Mirror note spans between the first attack and the last release."
+    }
+}

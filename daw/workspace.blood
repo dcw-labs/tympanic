@@ -5,7 +5,7 @@ priv const NAV_H: f32 = 38.0
 priv const ACCENT_VIOLET: u32 = 0xBBA1FF
 
 @derive(Copy, Eq)
-pub enum StudioPage { Project, Roll, Library, Mixer, Master }
+pub enum StudioPage { Project, Roll, Library, Mixer, Master, Assistant }
 
 @derive(Copy, Eq)
 pub enum TrackAction { Add, Duplicate, Up, Down, Delete, Rename, PrintGroove }
@@ -60,6 +60,7 @@ priv fn draw_navigation(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
             nav_tab(mut v, s, "library", "Instruments", .Library, ACCENT_VIOLET)
             nav_tab(mut v, s, "mixer", "Mixer", .Mixer, ACCENT_PLAY)
             nav_tab(mut v, s, "master", "Master", .Master, ACCENT_GOLD)
+            nav_tab(mut v, s, "assistant", if s.session.proposal.is_some() { "Review •" } else { "Co-producer" }, .Assistant, ACCENT_VIOLET)
         }
         v.row("identity", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
             if s.mcp_live { v.text("link", "MCP •", live) }
@@ -73,6 +74,10 @@ priv fn draw_navigation(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
 }
 
 priv fn open_page(mut state: StudioState, page: StudioPage) {
+    if page == .Assistant && state.page != .Assistant {
+        state.co.change_page = 0
+        if state.session.proposal.is_none() { refresh_report(mut state) }
+    }
     if page == .Library && state.page != .Library { focus_library(mut state) }
     if page != .Library { state.session.preview = .None }
     if page == .Project && state.page != .Project {
@@ -148,22 +153,28 @@ priv fn track_header(mut v: ui.View<StudioMsg>, s: StudioState, start: u64, show
 /// Keep user or assistant text inside compact panels, even when pasted words
 /// are longer than a row. Bound layout work for very long untrusted messages.
 priv fn studio_lines(mut v: ui.View<StudioMsg>, key: str, text: str, style: ui.StyleId, width: f32, limit: u64 = 3) {
+    v.col(key, ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        write_lines(mut v, text, style, width, limit)
+    }
+}
+
+priv fn write_lines(mut v: ui.View<StudioMsg>, text: str, style: ui.StyleId, width: f32, limit: u64) {
     let count = std.num.max(12u64, (width / 6.7).to_u64())
-    let words = short_text(text, count * limit).split(" ")
+    let words = short_text(text, count * limit).replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ")
     let line = ""
     let i = 0u64
     for word in words {
         if word.is_empty() { continue }
         if !line.is_empty() && line.len() + word.len() + 1 > count {
             if i + 1 == limit {
-                v.text("$key$i", short_text("$line $word", count), style)
+                v.text("line$i", short_text("$line $word", count), style)
                 return
             }
-            v.text("$key$i", line, style)
+            v.text("line$i", line, style)
             i += 1
             line = ""
         }
         if line.is_empty() { line = short_text(word, count) } else { line = "$line $word" }
     }
-    if !line.is_empty() { v.text("$key$i", line, style) }
+    if !line.is_empty() { v.text("line$i", line, style) }
 }

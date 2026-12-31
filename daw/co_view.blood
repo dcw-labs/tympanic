@@ -1,0 +1,390 @@
+/// The right pane always shows a pending edit, regardless of its origin.
+namespace tympanic.daw
+
+priv fn co_button(mut v: ui.View<StudioMsg>, key: str, label: str, on: bool, accent: u32, action: AssistAction) {
+    pill_btn(mut v, key, label, on, accent, .Assist { action })
+}
+
+priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let label = studio_text(mut v, 11.0, INK_MUTED)
+    let text = studio_text(mut v, 12.0, INK_TEXT)
+    let title = studio_text(mut v, 14.0, INK_TEXT)
+    let chord = studio_text(mut v, 12.0, ACCENT_CYAN)
+    let readout = studio_text(mut v, 11.5, ACCENT_GOLD, true)
+    let idx = s.session.selected_track
+    v.row("header", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("title", "Arrangement check", title)
+        co_button(mut v, "refresh", "Refresh", false, BORDER_HI, .Inspect)
+    }
+    if !(s.co.report is .Some(data) && data.revision == s.session.revision()) {
+        v.text("stale", "Project changed. Refresh for a new analysis.", label)
+        return
+    }
+    let .Some(report) = s.co.report else { return }
+    let n = report.timeline.len()
+    let start = (s.co.bar_page % ((n + 7) / 8)) * 8
+    let end = std.num.min(n, start + 8)
+    let cell_w = (w - 18.0) / 4.0f32
+    v.row("key", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("project_key", "Key   ${report.key}", text)
+        v.text("estimate", "Estimate   ${report.estimated_key ?? "–"}", label)
+    }
+    v.col("chart", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("name", "ESTIMATED CHORDS   /   MIDI ATTACKS", label)
+            if n > 8 { co_button(mut v, "next", "Next bars", false, ACCENT_CYAN, .NextBars) }
+        }
+        let highest = 1u64
+        for bar in report.timeline { highest = std.num.max(highest, bar.attacks) }
+        let style = studio_card(mut v, BG_CARD, 7.0)
+        for row in 0..((end - start + 3) / 4) {
+            v.row_ix(row, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                for i in (start + row * 4)..std.num.min(end, start + (row + 1) * 4) {
+                    let bar = report.timeline[i]
+                    let line = cell_w - 14.0f32
+                    v.col_ix(i, ui.Box { w: ui.Sizing.fixed(cell_w), gap: 5.0, style }) { mut v =>
+                        v.row("count", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+                            v.text("bar", "Bar ${bar.bar + 1}", label)
+                            v.text("notes", "${bar.attacks}", label)
+                        }
+                        let names = bar.harmony.split(" · ")
+                        v.text("chord", if bar.harmony.is_empty() { "–" } else { names[0] }, chord)
+                        v.text("second", if names.len() > 1 { names[1] } else { " " }, chord)
+                        v.canvas_static("activity", ui.Size.new(line, 6.0)) { mut c =>
+                            canvas_rect(mut c, 0.0, 0.0, line, 5.0, ui.Color.from_rgb(BG_ROOT, 1.0))
+                            if bar.attacks > 0 {
+                                canvas_rect(mut c, 0.0, 0.0, line * bar.attacks.to_f32() / highest.to_f32(), 5.0,
+                                    ui.Color.from_rgb(ACCENT_CYAN, 0.78))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tr = report.tracks[idx]
+    v.col("track", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.text("name", "TRACK ${idx + 1}    /    ${short_text(tr.name, 35)}", text)
+        let pitches = if tr.low is .Some(low) && tr.high is .Some(high) { "${pitch_label(low)}–${pitch_label(high)}" } else { "–" }
+        let quiet = audio.fmt_fixed(tr.rest_ticks.to_f32() * 100.0 / (report.bars * BAR_TICKS).to_f32(), 0)
+        v.row("metrics", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+            let values = ["${tr.notes}", pitches, "${tr.max_polyphony}", "$quiet%"]
+            for i in 0..4u64 {
+                v.col_ix(i, ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                    v.text("label", ["Notes", "Range", "Polyphony", "Rest"][i], label)
+                    v.text("value", values[i], readout)
+                }
+            }
+        }
+        let vel = audio.fmt_fixed(tr.mean_velocity, 1)
+        let other = if tr.percussion { "Kit" } else { "${tr.out_of_scale} outside key" }
+        v.text("extra", "Avg velocity  $vel    •    $other    •    ${tr.same_pitch_overlaps} overlaps", label)
+    }
+    v.col("findings", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        let count = report.findings.len()
+        let j = if count > 0 { s.co.finding % count } else { 0u64 }
+        v.row("header", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "LISTEN FOR", label)
+            if count > 1 { co_button(mut v, "next", "Next    ${j + 1} / $count", false, ACCENT_CYAN, .NextFinding) }
+        }
+        let detail = if count == 0 { "No overlapping keys, crowded bass parts or voice-limit issues detected." } else { report.findings[j] }
+        studio_lines(mut v, "finding", detail, text, w)
+    }
+}
+
+priv fn render_note_strip(mut v: ui.View<StudioMsg>, key: str, notes: [DawNote], color: u32, span: u32,
+    head: f32, width: f32, height: f32) {
+    let low = 108u8
+    let high = 24u8
+    for n in notes {
+        if n.start_tick < span { low = std.num.min(low, n.pitch); high = std.num.max(high, n.pitch) }
+    }
+    let range = std.num.max(12.0f32, high.to_f32() - low.to_f32() + 1.0)
+    let step = (height - 14.0) / range
+    let xscale = width / span.to_f32()
+    v.canvas_static(key, ui.Size.new(width, height)) { mut c =>
+        canvas_rect(mut c, 0.0, 0.0, width, height, ui.Color.from_rgb(BG_ROOT, 1.0))
+        for i in 1..(span / BAR_TICKS) {
+            let x = (i * BAR_TICKS).to_f32() * xscale
+            stroke_line(mut c, x, 0.0, x, height, 1.0, ui.Color.from_rgb(BORDER_DIM, 1.0))
+        }
+        let y0 = (height - (high.to_f32() - low.to_f32()) * step) * 0.5
+        let h = std.num.clamp(step, 1.5f32, 5.0f32)
+        let stride = std.num.max(1u64, (notes.len() + 511) / 512)
+        for i in 0..notes.len() {
+            let n = notes[i]
+            if n.start_tick >= span || i % stride != 0 { continue }
+            let x = n.start_tick.to_f32() * xscale
+            let w = std.num.min(width - x, std.num.max(1.5f32, n.dur_tick.to_f32() * xscale - 0.75))
+            let y = y0 + (high - n.pitch).to_f32() * step
+            canvas_rect(mut c, x, y - 0.5 * h, w, h, ui.Color.from_rgb(color, 0.35 + n.velocity.to_f32() * 0.005))
+        }
+        if head >= 0.0 && head < span.to_f32() {
+            stroke_line(mut c, head * xscale, 0.0, head * xscale, height, 1.0, ui.Color.from_rgb(INK_TEXT, 0.84))
+        }
+    }
+}
+
+priv fn co_ideas(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
+    let tr = s.session.tracks[s.session.selected_track]
+    let title = studio_text(mut v, 14.0, INK_TEXT)
+    let note = studio_text(mut v, 11.5, INK_MUTED)
+    let data = studio_text(mut v, 11.0, tr.color_rgb)
+    v.text("title", "Arrange from the music", title)
+    v.col("source", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        v.text("name", "SOURCE    /    ${short_text(tr.name, 30)}", data)
+        render_note_strip(mut v, "phrase", tr.notes.view_of(), tr.color_rgb, s.session.song_ticks(), s.session.playhead_tick, w,
+            std.num.clamp(h - 612.0f32, 104.0f32, 200.0f32))
+    }
+    v.col("parts", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        let ideas = [PartIdea.Answer, .Bass, .Voicings, .Ensemble]
+        let notes = ["Answer the selected melody in its rests.", "Follow chord roots and slash basses.",
+            "Connect nearby inversions on electric piano.", "Pair upright bass with electric piano."]
+        for i in 0..4u64 {
+            let idea = ideas[i]
+            let st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(BG_CARD, 1.0)), hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
+                border: .Some(ui.Color.from_rgb(BORDER_HI, 1.0)), border_w: 1.0, radius: 5.0,
+                color: .Some(ui.Color.from_rgb(ACCENT_VIOLET, 1.0)),
+                font: ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
+            })
+            v.row_ix(i, ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                v.button_box("stage", idea.label(), ui.Sizing.fixed(122.0), ui.Sizing.fixed(32.0), st,
+                    .Assist { action: .Part { idea } })
+                v.text("hint", notes[i], note)
+            }
+        }
+    }
+    v.row("choices", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        co_button(mut v, "seed", "Variation    ${s.co.fx.seed}", false, ACCENT_VIOLET, .Variation)
+        v.text("hint", "Each idea opens for review.", note)
+    }
+    studio_lines(mut v, "scope", "Uses the audible MIDI parts and your project key.", note, w)
+}
+
+priv fn co_midi_fx(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let fx = s.co.fx
+    let title = studio_text(mut v, 14.0, INK_TEXT)
+    let note = studio_text(mut v, 11.5, INK_MUTED)
+    let data = studio_text(mut v, 11.5, ACCENT_CYAN)
+    let options = midi_fx_kinds()
+    let kind = fx.kind
+    let division = kind is .ArpUp | .ArpDown | .ArpUpDown | .ArpRandom | .Swing | .StrumUp | .StrumDown | .Repeat | .Humanize
+    v.row("controls", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("name", "MIDI effects", title)
+        co_button(mut v, "scope", effect_scope(s.co.scope), true, ACCENT_CYAN, .Notes)
+    }
+    v.col("options", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        for row in 0..5u64 {
+            v.row_ix(row, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                for i in (row * 3)..(row * 3 + 3) {
+                    if i >= options.len() {
+                        v.col("end", ui.Box { w: .Fill }) { mut _v => () }
+                        continue
+                    }
+                    let chosen = options[i] == kind
+                    let style = v.style(ui.Style {
+                        bg: .Some(ui.Color.from_rgb(if chosen { ACCENT_VIOLET } else { BG_CARD }, 1.0)),
+                        hover_bg: .Some(ui.Color.from_rgb(if chosen { ACCENT_VIOLET } else { BG_CARD_HI }, 1.0)),
+                        color: .Some(ui.Color.from_rgb(if chosen { BG_ROOT } else { INK_TEXT }, 1.0)),
+                        radius: 4.0, font: ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
+                    })
+                    v.button_box("fx$i", options[i].label(), .Fill, ui.Sizing.fixed(30.0), style, .Assist { action: .Effect { kind: options[i] } })
+                }
+            }
+        }
+    }
+    v.col("parameters", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        let label = match kind {
+            .ArpUp | .ArpDown | .ArpUpDown | .ArpRandom => "Gate"
+            .StrumUp | .StrumDown => "Spread"
+            .Chord | .Harmonize => "Added velocity"
+            .Scale => "Tie preference"
+            .Swing => "Swing"
+            .Humanize => "Amount"
+            .Repeat => "Fade"
+            .Velocity => "Curve"
+            .Reverse => ""
+        }
+        if !label.is_empty() {
+            let value = if kind == .Scale { if fx.amount < 0.5 { "Lower note" } else { "Higher note" } }
+                else if kind == .Swing { "${audio.fmt_fixed(50.0 + 25.0 * fx.amount, 1)}%" }
+                else { "${audio.fmt_fixed(fx.amount * 100.0, 0)}%" }
+            v.row("name", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+                v.text("label", label, note)
+                v.text("value", value, data)
+            }
+            v.canvas_static("amount", ui.Size.new(w, 18.0)) { mut c =>
+                canvas_rect(mut c, 0.0, 6.0, w, 6.0, ui.Color.from_rgb(BG_ROOT, 1.0))
+                canvas_rect(mut c, 0.0, 6.0, w * fx.amount, 6.0, ui.Color.from_rgb(ACCENT_CYAN, 0.88))
+                stroke_line(mut c, w * fx.amount, 1.0, w * fx.amount, 17.0, 3.0, ui.Color.from_rgb(INK_TEXT, 1.0))
+            }
+            v.on_drag { ev => .Some(StudioMsg.Assist { action: .Amount { ev } }) }
+        }
+        v.row("specific", ui.Box { w: .Fill, gap: 9.0, align: .Center }) { mut v =>
+            if division {
+                co_button(mut v, "division", "Step    ${division_text(fx.step_ticks)}", false, ACCENT_VIOLET, .Division)
+                v.text("ticks", "${fx.step_ticks} ticks", note)
+            }
+            if kind == .Harmonize {
+                co_button(mut v, "down", "–", false, ACCENT_CYAN, .Degree { up: false })
+                v.text("degree", "${fx.degree_steps} scale steps", data)
+                co_button(mut v, "up", "+", false, ACCENT_CYAN, .Degree { up: true })
+            }
+            if kind == .Humanize || kind == .ArpRandom {
+                co_button(mut v, "seed", "Variation    ${fx.seed}", false, ACCENT_VIOLET, .Variation)
+            }
+        }
+    }
+    studio_lines(mut v, "help", fx_hint(kind), note, w)
+    v.row("print", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        co_button(mut v, "stage", "Review ${kind.label()}", true, ACCENT_PLAY, .TryEffect)
+        v.text("target", short_text(s.session.tracks[s.session.selected_track].name, 28), note)
+    }
+}
+
+priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let title = studio_text(mut v, 14.0, INK_TEXT)
+    let note = studio_text(mut v, 11.0, INK_MUTED)
+    let command = studio_text(mut v, 11.0, ACCENT_CYAN, true)
+    let body = studio_text(mut v, 11.5, INK_TEXT)
+    v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("title", "Artist brief", title)
+        v.text("link", if s.mcp_live { "MCP ENABLED" } else { "LOCAL ONLY" }, command)
+    }
+    v.col("request", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+        v.text("scope", "Track ${s.session.selected_track + 1}    /    ${if s.co.loop_only { "Loop" } else { "Whole song" }}    /    Selected note IDs", note)
+        project_field(mut v, "brief", "What would you like to change?", s.co.request, .Request)
+        v.row("controls", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            co_button(mut v, "post", "Post to MCP", s.mcp_live, ACCENT_VIOLET, .Post)
+            if s.session.brief.is_some() { co_button(mut v, "withdraw", "Withdraw", false, ACCENT_MUTE, .Withdraw) }
+        }
+    }
+    if s.session.brief is .Some(b) {
+        v.col("messages", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            v.text("id", "REQUEST ${b.id}   /   REVISION ${b.revision}", note)
+            studio_lines(mut v, "brief", b.request, body, w, 3)
+            if b.reply is .Some(reply) {
+                let per_page = 300u64
+                let pages = (reply.len() + per_page - 1) / per_page
+                let page = s.co.reply_page % pages
+                let first = reply.floor_char_boundary(page * per_page)
+                let end = reply.floor_char_boundary(std.num.min(reply.len(), (page + 1) * per_page))
+                v.row("reply", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("label", "ASSISTANT", command)
+                    if pages > 1 { co_button(mut v, "next", "Next    ${page + 1} / $pages", false, BORDER_HI, .NextReply) }
+                }
+                studio_lines(mut v, "line", reply[first..end], body, w, 6)
+            } else {
+                studio_lines(mut v, "waiting", "Available through get_brief. Ask your connected client to run the co-produce prompt.", note, w)
+            }
+        }
+    } else {
+        studio_lines(mut v, "explain", "Post your request, then run co-produce in an MCP client. The client can read this project and suggest edits. You can audition them here.", body, w)
+    }
+    v.col("connection", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+        if !s.mcp_live {
+            v.text("launch", "Launch Studio with a private socket", note)
+            v.text("command", "tympanic studio --mcp /path/studio.sock", command)
+        }
+        v.text("client", "MCP client command", note)
+        let path = if s.mcp_live { s.socket_path } else { "/path/studio.sock" }
+        studio_lines(mut v, "connect", "tympanic mcp --connect $path", command, w)
+        studio_lines(mut v, "privacy", "Use a trusted client. A connection permits full tool access, including edits and file operations.", note, w)
+    }
+}
+
+priv fn co_review(mut v: ui.View<StudioMsg>, s: StudioState, p: StudioProposal, w: f32, h: f32) {
+    let info = p.info
+    let title = studio_text(mut v, 14.0, ACCENT_VIOLET)
+    let caption = studio_text(mut v, 11.0, INK_MUTED)
+    let text = studio_text(mut v, 11.5, INK_TEXT)
+    let before = studio_text(mut v, 11.0, ACCENT_CYAN)
+    let after = studio_text(mut v, 11.0, ACCENT_GOLD)
+    let id = info.id
+    let count = info.changes.len()
+    let per_page = if h >= 795.0 { 6u64 } else { 4u64 }
+    let pages = std.num.max(1u64, (count + per_page - 1) / per_page)
+    let page = s.co.change_page % pages
+    let first = page * per_page
+    let end = std.num.min(first + per_page, count)
+    let col = (w - 14.0f32) / 3.0
+    let cap = (col / 7.0).to_u64()
+    v.col("summary", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        v.text("label", "PROPOSAL  $id    /    REVISION ${info.base_revision}", caption)
+        v.text("title", short_text(info.title, (w / 9.0).to_u64()), title)
+        studio_lines(mut v, "reason", info.reason, text, w, 3)
+    }
+    v.col("changes", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("label", "CHANGES    /    $count", caption)
+            if pages > 1 { co_button(mut v, "next", "Next    ${page + 1} / $pages", false, ACCENT_GOLD, .NextChanges) }
+        }
+        for i in first..end {
+            let change = info.changes[i]
+            v.row_ix(i, ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                for j in 0..3u64 {
+                    v.col_ix(j, ui.Box { w: ui.Sizing.fixed(col) }) { mut v =>
+                        let value = if j == 0 { change.item } else if j == 1 { change.before } else { change.after }
+                        v.text("value", short_text(value, cap), [text, before, after][j])
+                    }
+                }
+            }
+        }
+    }
+    let a = p.original.tracks[p.original.selected_track]
+    let b = p.proposed.tracks[p.proposed.selected_track]
+    let ticks = std.num.max(p.original.loop_bars, p.proposed.loop_bars) * BAR_TICKS
+    let chart_h = std.num.clamp(h - 657.0f32, 52.0f32, 90.0f32)
+    v.col("compare", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.text("original", "A    ${short_text(a.name, 36)}    •    ${a.notes.len()} notes", before)
+        render_note_strip(mut v, "notes_a", a.notes.view_of(), ACCENT_CYAN, ticks, s.session.playhead_tick, w, chart_h)
+        v.text("proposed", "B    ${short_text(b.name, 36)}    •    ${b.notes.len()} notes", after)
+        render_note_strip(mut v, "notes_b", b.notes.view_of(), ACCENT_GOLD, ticks, s.session.playhead_tick, w, chart_h)
+    }
+    v.row("actions", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        co_button(mut v, "original", "A    Original", !info.previewing, ACCENT_CYAN, .Review { id, action: .Original })
+        co_button(mut v, "preview", "B    Preview", info.previewing, ACCENT_GOLD, .Review { id, action: .Preview })
+        pill_btn(mut v, "play", if s.session.playing { "Stop" } else { "Play" }, false, ACCENT_PLAY, .TogglePlay)
+        co_button(mut v, "reject", "Reject", false, ACCENT_MUTE, .Review { id, action: .Reject })
+        co_button(mut v, "apply", "Apply", true, ACCENT_PLAY, .Review { id, action: .Apply })
+    }
+}
+
+priv fn draw_assistant(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
+    let width = (w - 30.0f32) * 0.5
+    let inner = width - 28.0f32
+    let shell = studio_card(mut v)
+    let caption = studio_text(mut v, 11.5, INK_MUTED)
+    let tab = s.co.tab
+    v.col("assistant", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), gap: 10.0 }) { mut v =>
+        v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            track_buttons(mut v, s)
+            v.row("tabs", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                co_button(mut v, "ideas", "Local ideas", tab == .Ideas, ACCENT_VIOLET, .Tab { tab: .Ideas })
+                co_button(mut v, "midi", "MIDI FX", tab == .MidiFx, ACCENT_VIOLET, .Tab { tab: .MidiFx })
+                co_button(mut v, "ask", "Ask via MCP", tab == .Ask, ACCENT_VIOLET, .Tab { tab: .Ask })
+            }
+            if tab != .MidiFx {
+                let span = if s.co.loop_only { "Loop    ${s.session.loop_start_bar + 1}–${s.session.loop_end_bar}" } else { "Whole song" }
+                co_button(mut v, "range", span, s.co.loop_only, ACCENT_CYAN, .Range)
+            } else {
+                v.text("key", "${tympanic.theory.pitch_name(s.session.root_pc)} ${studio_mode(s.session.mode)}", caption)
+            }
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            v.col("local", ui.Box { w: ui.Sizing.fixed(width), h: .Fill, style: shell, justify: .SpaceBetween }) { mut v =>
+                match tab {
+                    .Ideas => co_ideas(mut v, s, inner, h)
+                    .MidiFx => co_midi_fx(mut v, s, inner)
+                    .Ask => co_ask(mut v, s, inner)
+                }
+            }
+            v.col("review", ui.Box { w: .Fill, h: .Fill, style: shell, justify: .SpaceBetween }) { mut v =>
+                if s.session.proposal is .Some(p) { co_review(mut v, s, p, inner, h) }
+                else { co_inspect(mut v, s, inner) }
+            }
+        }
+        v.text("status", short_text(s.session.status_msg, (w / 8.0).to_u64()), caption)
+    }
+}

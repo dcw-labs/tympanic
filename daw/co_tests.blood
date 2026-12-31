@@ -1,0 +1,70 @@
+namespace tympanic.daw
+
+test "Native co-producer buttons preview, reject and apply ideas and selection effects at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root")
+            let panel = root.child("assistant")
+            let tabs = panel.child("toolbar").child("tabs")
+            let local = panel.child("body").child("local")
+            let review = panel.child("body").child("review").child("actions")
+            studio_input(mut scene, mut p, .Activate { id: root.child("nav").child("pages").child("assistant") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.co.report is .Some(data) && data.timeline.len() == 4
+            studio_input(mut scene, mut p, .Activate { id: local.child("parts").index(0).child("stage") })
+            assert p.state.session.proposal.is_some() && p.state.session.tracks.len() == 5
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(button) = scene.rect_of(review.child("apply")) else { assert false; return }
+            assert button.x + button.w < size.w && button.y + button.h < size.h
+            studio_input(mut scene, mut p, .Activate { id: review.child("preview") })
+            assert p.state.session.auditioning() && p.state.session.tracks.len() == 6
+            studio_input(mut scene, mut p, .Activate { id: review.child("original") })
+            assert !p.state.session.auditioning() && p.state.session.tracks.len() == 5
+            studio_input(mut scene, mut p, .Activate { id: review.child("reject") })
+            assert p.state.session.proposal.is_none() && !p.state.session.modified()
+            studio_input(mut scene, mut p, .Activate { id: tabs.child("midi") })
+            p.state.session.tracks[3].notes[0].selected = true
+            let source = p.state.session.tracks[3].notes.clone()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: local.child("controls").child("scope") })
+            studio_input(mut scene, mut p, .Activate { id: local.child("options").index(3).child("fx11") })
+            assert p.state.co.scope == .Selected && p.state.co.fx.kind == .Repeat
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: local.child("print").child("stage") })
+            assert p.state.session.proposal_info() is .Some(info) && info.changes[0].after.contains("+2")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: review.child("apply") })
+            assert p.state.session.tracks[3].notes.len() == source.len() + 2 && p.state.session.revision() == 1
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+            assert p.state.session.tracks[3].notes == source
+        }
+    }
+}
+
+test "Native MCP brief stays opt-in, carries selected range and accepts a reply from the link" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        open_page(mut s, .Assistant)
+        update_studio(mut s, .Assist { action: .Tab { tab: .Ask } }, mut cmds)
+        update_studio(mut s, .Input { field: .Request, value: "Open up bar two" }, mut cmds)
+        update_studio(mut s, .Assist { action: .Post }, mut cmds)
+        assert s.session.brief.is_none()
+        s.mcp_live = true
+        s.session.set_loop(1, 2)
+        update_studio(mut s, .Assist { action: .Range }, mut cmds)
+        update_studio(mut s, .Assist { action: .Post }, mut cmds)
+        assert s.session.brief is .Some(b) && b.bars == 1 && b.start_bar == 1
+        let call = LinkCall { tool: "reply_to_artist", arguments: r#"{"id":1,"expected_revision":0,"message":"Use a half-bar rest."}"# }
+        let raw = std.bytes.Bytes.with_capacity(512)
+        raw.push_str(std.json.encode(call))
+        assert link_result(mut s, raw) is .Some(reply) && reply.ok
+        assert s.session.brief is .Some(b) && b.reply == .Some("Use a half-bar rest.")
+        update_studio(mut s, .Assist { action: .Withdraw }, mut cmds)
+        assert s.session.brief.is_none() && !s.session.modified()
+    }
+}
