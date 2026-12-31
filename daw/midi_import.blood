@@ -242,6 +242,13 @@ priv fn MidiImport.build(move m: MidiImport, file: tympanic.midi.MidiFile) -> Da
         if file.is_minor { s.mode = .Aeolian }
     }
     s.set_song_bars(m.bars)
+    for cue in file.markers {
+        let name = midi_name(cue.name, "")
+        if !name.is_empty() {
+            s.markers.push(tympanic.midi.MidiMarker { tick: studio_tick(cue.tick.to_u64(), m.ppqn), name })
+        }
+    }
+    s.markers.sort_by_key { cue => cue.tick }
     s.next_note_id = m.next_id
     for i in 0..m.parts.len() {
         let source = m.parts[i].source
@@ -299,6 +306,7 @@ pub fn import_studio_midi(file: tympanic.midi.MidiFile) -> DawSession fails { St
     let m = MidiImport { ppqn: file.ppqn.to_u64() }
     for track in file.tracks { m.ports.push(track.port) }
     m.include_tick(file.end_tick.to_u64())?
+    for cue in file.markers { m.include_tick(cue.tick.to_u64())? }
     for i in 0..file.tracks.len() {
         if file.tracks[i].channel > 15 {
             fail StudioError { detail: "Invalid MIDI channel on track ${i + 1}. Use channels 1–16." }

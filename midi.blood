@@ -63,6 +63,13 @@ pub struct MidiTrack {
     pub program_changes: Vec<MidiProgram> = []
 }
 
+/// A named cue, expressed in the source file's PPQN. SMF meta event FF 06.
+@derive(Eq, Show, std.Json)
+pub struct MidiMarker {
+    pub tick: u32
+    pub name: str
+}
+
 @derive(Eq, Show)
 pub struct MidiFile {
     pub title: str = "Untitled"
@@ -75,6 +82,7 @@ pub struct MidiFile {
     pub key_sharps: i8 = 0i8
     pub is_minor: bool = false
     pub tracks: Vec<MidiTrack>
+    pub markers: Vec<MidiMarker> = []
     // Import metadata. Keep the silence before an SMF end-of-track event.
     pub end_tick: u32 = 0
     pub timing_changes: bool = false
@@ -180,8 +188,15 @@ priv fn encode_conductor_track(file: MidiFile) -> Vec<u8> {
     trk.push_byte(0x03u8)
     trk.push_u24_be(us_per_q)
 
+    let markers = file.markers.clone()
+    markers.sort_by_key { m => m.tick }
+    let last = 0u32
+    for marker in markers {
+        push_meta_str(mut trk, marker.tick - last, 0x06, marker.name)
+        last = marker.tick
+    }
     // The conductor can carry a sketch's final rest past the last note-off.
-    push_vlq(mut trk, file.end_tick)
+    push_vlq(mut trk, std.num.max(last, file.end_tick) - last)
     trk.push_byte(0xFFu8)
     trk.push_byte(0x2Fu8)
     trk.push_byte(0x00u8)
@@ -514,12 +529,17 @@ priv fn parse_smf(data: [u8], strict: bool) -> MidiFile fails { MidiError } {
                 }
                 if meta_type == 0x21 && mlen == 1 && abs_tick == 0 {
                     trk_port = data[cur]
-                } else if meta_type == 0x03u8 {
+                } else if meta_type == 0x03u8 || meta_type == 0x06u8 {
                     let sbytes = std.bytes.Bytes.with_capacity(mlen)
                     for bi in 0..mlen {
                         sbytes.push_byte(data[cur + bi])
                     }
-                    trk_name = std.bytes.Bytes.into_str_lossy(move sbytes)
+                    let name = std.bytes.Bytes.into_str_lossy(move sbytes)
+                    if meta_type == 0x03 {
+                        trk_name = name
+                    } else {
+                        file.markers.push(MidiMarker { tick: abs_tick, name })
+                    }
                 } else if meta_type == 0x51u8 && mlen == 3 {
                     let us = (data[cur].to_u32() << 16u32) |
                         (data[cur + 1].to_u32() << 8u32) |
@@ -676,6 +696,7 @@ priv fn parse_smf(data: [u8], strict: bool) -> MidiFile fails { MidiError } {
     if file.title.is_empty() {
         file.title = "Untitled"
     }
+    file.markers.sort_by_key { m => m.tick }
     file
 }
 

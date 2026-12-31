@@ -45,6 +45,8 @@ pub struct StudioSessionDoc {
     pub loop_start_bar: u32 = 0
     @std.Json(omit_empty)
     pub loop_end_bar: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub markers: Vec<tympanic.midi.MidiMarker> = []
     pub drums_on: bool
     pub drum_vol: f32
     pub returns: ReturnSettings = ReturnSettings {}
@@ -89,6 +91,7 @@ pub fn StudioSessionDoc.from_session(s: DawSession) -> StudioSessionDoc {
     StudioSessionDoc {
         schema: "tympanic.studio.v1", title: s.title.clone(), bpm: s.bpm, loop_bars: s.song_bars,
         loop_start_bar: s.loop_start_bar, loop_end_bar: .Some(s.loop_end_bar),
+        markers: s.markers.clone(),
         drums_on: s.drums_on, drum_vol: s.drum_vol, selected_track: s.selected_track,
         returns: s.returns, master: s.master.clone(),
         root_pc: s.root_pc, mode: studio_mode(s.mode), scale_fold: s.scale_fold,
@@ -188,6 +191,7 @@ priv fn apply_routing(mut tr: DawTrack, d: StudioTrackDoc) {
 pub fn StudioSessionDoc.validate(doc: StudioSessionDoc) -> tympanic.theory.Mode fails { StudioError } {
     if doc.schema != "tympanic.studio.v1" { fail StudioError { detail: "Expected tympanic.studio.v1" } }
     check_transport(doc.bpm, doc.loop_bars)?
+    check_markers(doc.markers.view_of())?
     let loop_end = doc.loop_end_bar ?? doc.loop_bars
     if loop_end > doc.loop_bars || doc.loop_start_bar >= loop_end {
         fail StudioError { detail: "Loop must be a nonempty bar range inside the song" }
@@ -251,6 +255,7 @@ priv fn apply_settings(mut s: DawSession, doc: StudioSessionDoc, mode: tympanic.
     s.title = doc.title.clone()
     if s.bpm != doc.bpm { s.set_bpm(doc.bpm) }
     s.set_song_bars(doc.loop_bars)
+    s.markers = doc.markers.clone()
     let end_bar = doc.loop_end_bar ?? doc.loop_bars
     if s.loop_start_bar != doc.loop_start_bar || s.loop_end_bar != end_bar {
         s.set_loop(doc.loop_start_bar, end_bar)

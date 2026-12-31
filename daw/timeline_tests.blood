@@ -1,0 +1,142 @@
+namespace tympanic.daw
+
+test "Arrange copies clipped notes and uses the original window for overlapping moves" {
+    let s = DawSession.new_project()
+    let a = s.add_note(0, 120, 100, 63, 87)
+    let b = s.add_note(0, BAR_TICKS + 120, 100, 68, 86)
+    let _ = s.add_note(0, BAR_TICKS * 2 + 120, 100, 71, 85)
+    s.begin_edit("move")
+    s.edit_region(RegionEdit { action: .Move, start_bar: 0, bars: 2, to_bar: .Some(1) })?
+    assert s.finish_edit()
+    assert s.tracks[0].notes.len() == 2
+    assert s.tracks[0].notes[0].id == a && s.tracks[0].notes[0].start_tick == BAR_TICKS + 120
+    assert s.tracks[0].notes[1].id == b && s.tracks[0].notes[1].start_tick == BAR_TICKS * 2 + 120
+    assert s.history_step(false) && s.tracks[0].notes.len() == 3
+    assert s.history_step(true)
+    s.edit_region(RegionEdit { action: .Copy, start_bar: 1, bars: 2, to_bar: .Some(7) })?
+    assert s.song_bars == 9 && s.loop_end_bar == 9 && s.tracks[0].notes.len() == 4
+    assert s.tracks[0].notes[2].pitch == 63 && s.tracks[0].notes[2].id != a
+    assert s.tracks[0].notes[3].pitch == 68 && s.tracks[0].notes[3].id != b
+    let _ = StudioSessionDoc.from_session(s).validate()?
+}
+
+test "Arrange cuts across tied notes without losing either outside fragment" {
+    let s = DawSession.new_project()
+    let id = s.add_note(0, 480, 3 * BAR_TICKS, 61, 95)
+    let dest = s.add_track(.Modal { kind: .FeltPiano }, "Layer")?
+    let _ = s.add_note(dest, 480, 3 * BAR_TICKS, 66, 99)
+    s.edit_region(RegionEdit { action: .Move, start_bar: 1, track_idx: .Some(0), to_bar: .Some(1), to_track: .Some(dest) })?
+    let left = s.tracks[0].notes
+    let right = s.tracks[1].notes
+    assert left.len() == 2 && left[0].id == id && left[0].dur_tick == BAR_TICKS - 480
+    assert left[1].id != id && left[1].start_tick == BAR_TICKS * 2 && left[1].dur_tick == BAR_TICKS + 480
+    assert right.len() == 3 && right[0].dur_tick == BAR_TICKS - 480
+    assert right[1].pitch == 61 && right[1].start_tick == BAR_TICKS && right[1].dur_tick == BAR_TICKS
+    assert right[2].start_tick == 2 * BAR_TICKS && right[2].pitch == 66
+    let _ = StudioSessionDoc.from_session(s).validate()?
+}
+
+test "Arrange preserves clipped automation to 0.001 through copy, move, clear and notes-only edits" {
+    for shape in [Curve.Hold, .Linear, .Smooth, .EaseIn, .EaseOut] {
+        let s = DawSession.new_project()
+        let dest = s.add_track(.Modal { kind: .FeltPiano }, "Layer")?
+        let target = LaneId { control: .PitchBend }
+        let lane = AutomationLane { target, points: [
+            ControlPoint { tick: 120, value: 0.12, curve: shape }
+            ControlPoint { tick: 6800, value: 0.98, curve: shape }
+            ControlPoint { tick: 7900, value: 0.2 }
+        ] }
+        s.tracks[0].replace_lane(lane.clone())?
+        s.edit_region(RegionEdit { action: .Copy, start_bar: 1, to_bar: .Some(5), track_idx: .Some(0),
+            to_track: .Some(dest), automation: false })?
+        assert s.tracks[dest].automation.is_empty() && s.tracks[0].automation[0] == lane
+        s.edit_region(RegionEdit { action: .Move, start_bar: 1, to_bar: .Some(5), track_idx: .Some(0),
+            to_track: .Some(dest) })?
+        for t in 0..(8 * BAR_TICKS).to_u64() {
+            let tick = t.to_u32()
+            let expected = if tick >= BAR_TICKS && tick < 2 * BAR_TICKS { 0.5f32 } else { lane.curve_at(tick.to_f32()) }
+            let pasted = if tick >= 5 * BAR_TICKS && tick < 6 * BAR_TICKS { lane.curve_at((tick - 4 * BAR_TICKS).to_f32()) } else { 0.5f32 }
+            assert (s.tracks[0].automation[0].curve_at(tick.to_f32()) - expected).abs() < 0.001
+            assert (s.tracks[dest].automation[0].curve_at(tick.to_f32()) - pasted).abs() < 0.001
+        }
+        s.edit_region(RegionEdit { action: .Clear, start_bar: 5, track_idx: .Some(dest) })?
+        assert s.tracks[dest].automation[0].curve_at((5 * BAR_TICKS).to_f32()) == 0.5
+    }
+}
+
+test "Arrange ripple maps the loop, markers, hidden notes and automation through insert, delete and duplicate" {
+    let s = DawSession.new_project()
+    let a = s.add_note(0, 2 * BAR_TICKS, 120, 59, 70)
+    let b = s.add_note(0, 7 * BAR_TICKS, 120, 64, 80)
+    s.set_song_bars(6)
+    s.set_loop(2, 4)
+    s.edit_region(RegionEdit { action: .Mark, start_bar: 2, label: .Some("B • echo") })?
+    s.tracks[0].replace_lane(AutomationLane { target: LaneId { control: .Sustain }, enabled: false,
+        points: [ControlPoint { tick: 2 * BAR_TICKS, value: 1.0, curve: .Hold }, ControlPoint { tick: 7 * BAR_TICKS, value: 0.1 }] })?
+    s.edit_region(RegionEdit { action: .InsertTime, start_bar: 1, bars: 2 })?
+    assert s.song_bars == 8 && s.loop_start_bar == 4 && s.loop_end_bar == 6
+    assert s.tracks[0].notes[1].id == b && s.tracks[0].notes[1].start_tick == 9 * BAR_TICKS
+    assert s.markers[0].tick == 4 * BAR_TICKS
+    assert !s.tracks[0].automation[0].enabled && s.tracks[0].automation[0].curve_at((9 * BAR_TICKS).to_f32()) == 0.1f32
+    s.edit_region(RegionEdit { action: .DeleteTime, start_bar: 1, bars: 2 })?
+    assert s.loop_start_bar == 2 && s.loop_end_bar == 4 && s.tracks[0].notes[0].id == a
+    s.edit_region(RegionEdit { action: .DuplicateTime, start_bar: 2, bars: 2 })?
+    assert s.song_bars == 8 && s.loop_start_bar == 2 && s.loop_end_bar == 6
+    assert s.markers.len() == 2 && s.markers[1].tick == 4 * BAR_TICKS && s.markers[1].name == "B • echo"
+    assert s.tracks[0].notes.len() == 3 && s.tracks[0].notes[1].id != a && s.tracks[0].notes[1].start_tick == 4 * BAR_TICKS
+    s.edit_region(RegionEdit { action: .DeleteTime, start_bar: 1, bars: 6 })?
+    assert s.song_bars == 2 && s.loop_start_bar == 1 && s.loop_end_bar == 2 && s.markers.is_empty()
+}
+
+test "Arrange refuses an invalid range and overflow including hidden notes and a final envelope endpoint atomically" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        studio.session.set_song_bars(64)
+        let id = studio.session.add_note(0, TIMELINE_END - 120, 120, 72, 116)
+        studio.session.set_song_bars(4)
+        let before = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        for json in [
+            r#"{"action":"insert_time","start_bar":2}"#
+            r#"{"action":"delete_time","start_bar":0,"bars":4}"#
+            r#"{"action":"copy","start_bar":0,"to_bar":4294967295}"#
+            r#"{"action":"clear","start_bar":4294967295,"bars":2}"#
+            r#"{"action":"move","start_bar":0,"to_bar":2,"to_track":0}"#
+            r#"{"action":"insert_time","start_bar":0,"track_idx":0}"#
+            r#"{"action":"mark","start_bar":0,"label":" "}"#
+        ] {
+            assert handle_mcp_tool(mut studio, "edit_region", json) is .Err(_)
+            assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == before
+            assert !studio.session.can_undo() && !studio.session.modified()
+        }
+        assert studio.session.delete_note_id(0, id)
+        studio.session.tracks[0].replace_lane(AutomationLane { target: LaneId { control: .Pan },
+            points: [ControlPoint { tick: TIMELINE_END, value: 0.1 }] })?
+        assert handle_mcp_tool(mut studio, "edit_region", r#"{"action":"insert_time","start_bar":1}"#) is .Err(_)
+        assert studio.session.song_bars == 4 && studio.session.tracks[0].automation[0].points[0].tick == TIMELINE_END
+    }
+}
+
+test "Arrange edits are reviewable, carry marker text to Studio JSON and MIDI, and undo together" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        let _ = studio.session.add_note(0, 0, 120, 72, 99)
+        let reply = call_studio(mut studio, "propose_edits", r#"{
+            "title":"Reprise","reason":"Leave breathing room","expected_revision":0,"edits":[
+                {"tool":"edit_region","arguments":{"action":"mark","start_bar":0,"label":"Thème"}},
+                {"tool":"edit_region","arguments":{"action":"duplicate_time","start_bar":0,"bars":2}}
+            ]}"#)?
+        assert reply.contains("Markers") && studio.session.markers.is_empty()
+        studio.session.review(1, .Apply)?
+        assert studio.session.markers.len() == 2 && studio.session.song_bars == 10
+        save_project(studio.session, "arrange.json")?
+        let restored = load_project("arrange.json")?
+        assert restored.markers == studio.session.markers
+        let smf = tympanic.midi.decode_smf(tympanic.midi.encode_smf(restored.to_midi_file()))?
+        assert smf.markers == restored.markers && smf.end_tick == restored.song_ticks()
+        let imported = import_studio_midi(smf)?
+        assert imported.markers == restored.markers && imported.markers[1].name == "Thème"
+        assert studio.session.history_step(false) && studio.session.markers.is_empty() && studio.session.song_bars == 8
+        let info: SessionInfo = std.json.decode(call_studio(mut studio, "edit_region", r#"{"action":"mark","start_bar":1,"label":"Lift"}"#)?)?
+        assert info.markers[0].name == "Lift" && info.revision == studio.session.revision()
+    }
+}
