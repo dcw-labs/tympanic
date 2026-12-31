@@ -850,6 +850,11 @@ priv fn draw_knob(mut v: ui.View<StudioMsg>, key: str, label: str, param: KnobPa
 }
 
 priv fn pill_btn(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, accent_rgb: u32, move msg: StudioMsg) {
+    let st = pill_style(mut v, active, accent_rgb)
+    v.button_styled(key, label, st, move msg)
+}
+
+priv fn pill_style(mut v: ui.View<StudioMsg>, active: bool, accent_rgb: u32) -> ui.StyleId {
     let f = ui.Font { size_pt: 11.0f32, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
     let bg = if active { ui.Color.from_rgb(accent_rgb, 1.0f32) } else { ui.Color.from_rgb(BG_CARD, 1.0f32) }
     let hbg = if active { ui.Color.from_rgb(accent_rgb, 0.85f32) } else { ui.Color.from_rgb(BG_CARD_HI, 1.0f32) }
@@ -858,7 +863,7 @@ priv fn pill_btn(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, 
         bg: .Some(bg), hover_bg: .Some(hbg), border: .Some(ui.Color.from_rgb(if active { accent_rgb } else { BORDER_DIM }, 1.0f32)),
         border_w: 1.0f32, radius: 4.0f32, pad: ui.Insets.xy(7.0f32, 4.0f32), color: .Some(fg), font: f,
     })
-    v.button_styled(key, label, st, move msg)
+    st
 }
 
 // =============================================================================
@@ -2059,14 +2064,15 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     if page == "scope" { scope_fixture(mut state) }
     if page.starts_with("device") { device_fixture(mut state, page) }
     if page == "perform" { performance_fixture(mut state) }
-    if page == "midi-chain" {
+    if page == "midi-chain" || page == "cc-control" {
         performance_fixture(mut state)
         state.keys.chain_panel = true
         set_chain(mut state.session,ChainArgs { track_idx: state.session.selected_track, devices: [
             MidiStage { kind: .Chord,amount: 7 }, MidiStage { kind: .Arp }, MidiStage { kind: .Scale,amount: 6,minor: true },
-            MidiStage { kind: .Velocity,amount: -8 }
+            MidiStage { kind: .Velocity,amount: -8 }, MidiStage { kind: .NoteLength,amount: 120,gate: 65 },
+            MidiStage { kind: .CcControl,controller: .Some(.ModWheel),amount: 48 }
         ] }) catch { StudioError { .. } => return false }
-        state.keys.stage = 2
+        state.keys.stage = if page == "cc-control" { 5 } else { 4 }
     }
     if page == "arpeggiator" {
         performance_fixture(mut state)

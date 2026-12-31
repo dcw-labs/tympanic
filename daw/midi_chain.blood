@@ -4,14 +4,23 @@ namespace tympanic.daw
 
 @derive(Copy, Eq, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
-priv enum MidiStageKind { Scale, Chord, Arp, Velocity, Random, Pitch }
+priv enum MidiStageKind { Scale, Chord, Arp, Velocity, Random, Pitch, NoteLength, CcControl }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum MidiController { ModWheel, Expression, Sustain, Pressure, PitchBend }
 
 @derive(Copy, Eq, std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
 priv struct MidiStage {
     kind: MidiStageKind
-    /// Scale root 0..11, signed chord or pitch interval, velocity delta or random radius.
+    /// Scale root 0..11, signed chord or pitch interval, velocity delta, random radius, length in ticks or controller value 0..127.
     amount: i32 = 0
+    /// Note Length gate in percent, 1..200.
+    gate: u8 = 100
+    /// CC Control destination. Pitch bend is centered at 64.
+    @std.Json(omit_empty)
+    controller: Option<MidiController> = .None
     minor: bool = false
     seed: u32 = 1
     bypass: bool = false
@@ -31,7 +40,12 @@ priv fn check_chain(devices: [MidiStage]) fails { StudioError } {
     let arps = 0u64
     for d in devices {
         let a = d.amount
+        if (d.kind == .CcControl) != d.controller.is_some() || (d.kind != .NoteLength && d.gate != 100) {
+            fail StudioError { detail: "Use controller only with CC Control and gate only with Note Length" }
+        }
         let valid = match d.kind {
+            .NoteLength => a >= 1 && a <= 7680 && d.gate >= 1 && d.gate <= 200
+            .CcControl => a >= 0 && a <= 127
             .Scale => a >= 0 && a < 12
             .Chord => { chords += 1; a >= -24 && a <= 24 && a != 0 }
             .Pitch => a >= -24 && a <= 24
@@ -39,6 +53,8 @@ priv fn check_chain(devices: [MidiStage]) fails { StudioError } {
             .Random => a >= 0 && a <= 24
             .Arp => { arps += 1; a == 0 }
         }
+        if !valid && d.kind == .NoteLength { fail StudioError { detail: "Use 1–7680 ticks and a gate of 1–200%" } }
+        if !valid && d.kind == .CcControl { fail StudioError { detail: "Use a controller value from 0 to 127" } }
         if !valid || chords > 3 || arps > 1 {
             fail StudioError { detail: "Check device amount, at most three Chords and one Arp" }
         }
@@ -86,7 +102,7 @@ priv fn voicing(devices: [MidiStage], pitch: u8, velocity: u8, before: bool, kit
     let pre = true
     for d in devices {
         if d.kind == .Arp { pre = !split; continue }
-        if d.bypass || pre != before { continue }
+        if d.bypass || pre != before || d.kind is .NoteLength | .CcControl { continue }
         if d.kind == .Velocity {
             v.velocity = std.num.clamp(v.velocity.to_i32() + d.amount,1i32,127i32).to_u8()
             continue
@@ -147,10 +163,15 @@ pub fn DawTrack.release_pitch(mut tr: DawTrack, pitch: u8) {
 priv fn chain_score(tr: DawTrack, c: Conductor, bars: u32) -> Vec<DawNote> {
     let input = if tr.arp.enabled { arp_score(tr,c,bars) } else { tr.notes.clone() }
     let output: Vec<DawNote> = []
+    let length = input_length(tr.midi_chain.view_of(), tr.arp.enabled)
+    let end = c.bar_start(bars)
     for n in input {
         let v = outgoing(tr,n.pitch,n.velocity,n.start_tick)
         for j in 0..v.count {
             let copy = n
+            if !tr.arp.enabled && length > 0 && n.start_tick < end {
+                copy.dur_tick = std.num.min(length, end - n.start_tick)
+            }
             copy.pitch = v.keys[j]
             copy.velocity = v.velocity
             output.push(copy)
@@ -170,9 +191,83 @@ priv fn print_chain(mut s: DawSession, index: u64) fails { StudioError } {
     if score.is_empty() || score.len() > STUDIO_MAX_NOTES || s.next_note_id >= std.u64.MAX - score.len() {
         fail StudioError { detail: "MIDI chain output is empty or exceeds track capacity" }
     }
+    let controls = device_lanes(tr)
+    if tr.point_count() + controls.len() > MAX_TRACK_POINTS {
+        fail StudioError { detail: "No room for CC Control automation on this track" }
+    }
+    for lane in controls {
+        if tr.lane_index(lane.target).is_some() {
+            fail StudioError { detail: "Enable or remove the disabled controller lane before printing" }
+        }
+    }
+    for lane in move controls { s.tracks[i].automation.push(move lane) }
     for n in mut score { n.id = s.next_note_id; s.next_note_id += 1 }
     s.tracks[i].notes = move score
     s.tracks[i].midi_chain.clear()
     s.tracks[i].arp.enabled = false
     reset_track_voices(mut s.tracks[i])
+}
+
+// The last active length on each side of the clock sets that gate.
+// Zero means the authored duration. Round once on the 480 PPQN grid.
+priv fn stage_ticks(d: MidiStage) -> u32 {
+    std.num.max(1u32, (d.amount.to_u32() * d.gate.to_u32() + 50) / 100)
+}
+
+priv fn input_length(devices: [MidiStage], clock: bool) -> u32 {
+    let ticks = 0u32
+    for d in devices {
+        if d.kind == .Arp && clock { break }
+        if d.kind == .NoteLength && !d.bypass { ticks = stage_ticks(d) }
+    }
+    ticks
+}
+
+priv fn chain_cell(tr: DawTrack, first: u32, end: u32, tick: u32) -> ArpCell {
+    let cell = arp_cell(tr.arp, first, end, tick)
+    let after = false
+    for d in tr.midi_chain {
+        if d.kind == .Arp { after = true }
+        if after && d.kind == .NoteLength && !d.bypass {
+            cell.off = std.num.min(cell.next, cell.tick + stage_ticks(d))
+        }
+    }
+    cell
+}
+
+// Controller devices supply the unautomated value. Existing curves and
+// live input retain priority, including when a MIDI chain is bypassed.
+priv fn device_value(tr: DawTrack, target: MidiController) -> Option<f32> {
+    let value: Option<f32> = .None
+    for d in tr.midi_chain {
+        if d.bypass || d.controller != .Some(target) { continue }
+        let x = d.amount.to_f32()
+        value = .Some(match target {
+            .PitchBend => if x <= 64.0 { x / 128.0f32 } else { 0.5f32 + (x - 64.0f32) / 126.0f32 }
+            .Sustain => if x < 64.0 { 0.0f32 } else { 1.0f32 }
+            _ => x / 127.0f32
+        })
+    }
+    value
+}
+
+priv fn controller_target(k: MidiController) -> LaneId {
+    LaneId { control: match k {
+        .ModWheel => .ModWheel
+        .Expression => .Expression
+        .PitchBend => .PitchBend
+        .Pressure => .Pressure
+        .Sustain => .Sustain
+    } }
+}
+
+priv fn device_lanes(tr: DawTrack) -> Vec<AutomationLane> {
+    let result: Vec<AutomationLane> = []
+    for k in [MidiController.ModWheel, .Expression, .PitchBend, .Pressure, .Sustain] {
+        let .Some(value) = device_value(tr, k) else { continue }
+        let target = controller_target(k)
+        if tr.lane_index(target) is .Some(i) && tr.automation[i].enabled && !tr.automation[i].points.is_empty() { continue }
+        result.push(AutomationLane { target, points: [ControlPoint { tick: 0, value, curve: .Hold }] })
+    }
+    result
 }

@@ -4,7 +4,7 @@ namespace tympanic.daw
 
 priv fn arp_has_input(tr: DawTrack) -> bool {
     if !tr.live.dirty { return false }
-    for i in 24..109 { if tr.live.held[i] != 0 { return true } }
+    for i in 24..109 { if tr.live.gates[i] != 0 { return true } }
     false
 }
 
@@ -17,7 +17,7 @@ priv fn arp_step_gate(mut tr: DawTrack, cell: ArpCell, tick: u32, running: bool,
     let strike = tr.arp_player.last != cell.tick || tr.arp_player.running != running
     if strike {
         let notes = if read_notes { tr.notes.len() } else { 0u64 }
-        let voice = arp_voice(tr.arp, cell, tr.notes.view_of()[0..notes], tr.live.velocity[0..128], tr.inst.kind == .Drums, tr.midi_chain.view_of())
+        let voice = arp_voice(tr.arp, cell, tr.notes.view_of()[0..notes], tr.live.gates[0..128], tr.inst.kind == .Drums, tr.midi_chain.view_of())
         tr.arp_player.last = cell.tick
         tr.arp_player.running = running
         tr.arp_player.voice = voice
@@ -65,7 +65,7 @@ priv fn arp_span(mut tr: DawTrack, c: Conductor, time: RenderClock, offset: u64,
         }
     }
     if tick >= end { arp_silence(mut tr); return DAW_BLOCK }
-    let cell = arp_cell(tr.arp, first, end, tick)
+    let cell = chain_cell(tr, first, end, tick)
     arp_step_gate(mut tr, cell, tick, running, read_notes)
     let next = if tick < cell.off { cell.off } else { cell.next }
     let now = if running { frame } else { tr.arp_player.idle_frames }

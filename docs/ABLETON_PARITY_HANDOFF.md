@@ -6,7 +6,7 @@
 
 ## Implementation update · 2026-12-31
 
-Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See [Ask](LOCAL_MODEL.md), [MCP](MCP.md) and [Racks](RACKS.md). Commit `bf2983c` records the first two slices. [Slice 3](PERFORMANCE.md) adds custom drum pads, live Scale, Chord, Arp, Velocity, Pitch and Random devices, and Capture MIDI. Commit `be2739a` records Slice 3. [Slice 4](ARRANGEMENT.md) adds one-level groups, bus analysis, clip launch modes, Follow Actions and MIDI take comping. Commit `47748f8` records Slice 4. The [five-style generator](MATH_OF_MUSIC.md) now creates native Studio projects and reviewable full-song proposals through Local ideas, Ask and MCP. Note Length and CC Control devices, variation randomization and MCP notifications remain on the broader roadmap.
+Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See [Ask](LOCAL_MODEL.md), [MCP](MCP.md) and [Racks](RACKS.md). Commit `bf2983c` records the first two slices. [Slice 3](PERFORMANCE.md) adds custom drum pads, live Scale, Chord, Arp, Velocity, Pitch and Random devices, and Capture MIDI. Commit `be2739a` records Slice 3. [Slice 4](ARRANGEMENT.md) adds one-level groups, bus analysis, clip launch modes, Follow Actions and MIDI take comping. Commit `47748f8` records Slice 4. Commit `9dc00e1` records the [five-style generator](MATH_OF_MUSIC.md) for native Studio projects and reviewable full-song proposals. [Note Length and CC Control](PERFORMANCE.md#shape-note-length-and-controllers) extend the live chain, MIDI export, Review and Ask. Variation randomization and MCP notifications remain on the roadmap.
 
 ## 1. Original baseline (historical)
 

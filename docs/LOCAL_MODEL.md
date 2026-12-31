@@ -34,7 +34,7 @@ Studio sends up to three previous question and answer pairs with a fresh summary
 
 Small local models can describe a different change from the one they emit. For arrangement requests, Studio supplies examples specific to the latest question. When the request and reply both name an arrangement command, Studio rejects an edit batch that omits it. Always check the actual routing, clip rule or notes during B. Use Advice only for questions that should never create a proposal.
 
-See [live performance edits](PERFORMANCE.md) for Capture MIDI, drum pads and live MIDI chains. The model sees counts of recent keys, custom pads and MIDI devices.
+See [live performance edits](PERFORMANCE.md) for Capture MIDI, drum pads and live MIDI chains. The model sees counts of recent keys, custom pads and MIDI devices. Try “Read my MIDI chain. Keep the current devices and add Note Length after Arp at 120 ticks with a 75% gate, then set CC Control to expression 96.” Review the device order and values before applying.
 
 The first request includes up to six source notes and eight bars of context. The model can ask for up to three read-only follow-ups per turn. It can inspect `list_notes` (up to 64), `get_inserts`, `get_rack`, `get_midi_fx`, `get_drum_rack`, `get_capture_midi`, `performance_help`, `list_library`, `analyze_track_spectrum`, `plan_help` or `rack_help`. For example, try “Read get_rack on track_idx 3 first. Then propose adding one FM layer there with preset 8 and gain 0.25 using racks.” The stream counter shows received chunks and reads. Studio validates the complete JSON before displaying a proposal.
 

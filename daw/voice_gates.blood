@@ -14,7 +14,7 @@ priv fn release_audition(mut tr: DawTrack) {
         tr.preview_pitch = .None
         tr.preview_rem_frames = 0
         let key = pitch.to_u64()
-        if tr.arp.enabled || tr.live.held[key] == 0 {
+        if tr.arp.enabled || tr.live.gates[key] == 0 {
             tr.release_pitch(pitch)
             if tr.sequence[key] != 0 { tr.strike(pitch, tr.sequence[key],tr.sequence_ticks[key]) }
         }
@@ -29,7 +29,7 @@ priv fn end_live_gate(mut tr: DawTrack, pitch: u8) {
 
 priv fn take_live_gate(mut tr: DawTrack, pitch: u8, velocity: u8) {
     let key = pitch.to_u64()
-    if tr.live.held[key] != 0 || tr.sequence[key] != 0 || tr.preview_pitch == .Some(pitch) {
+    if tr.live.gates[key] != 0 || tr.sequence[key] != 0 || tr.preview_pitch == .Some(pitch) {
         tr.release_pitch(pitch)
     }
     if tr.preview_pitch == .Some(pitch) {
@@ -44,11 +44,11 @@ priv fn sync_gates(mut tr: DawTrack, gates: SequenceGates) {
     // Complete releases before new strikes, including adjacent repeated keys.
     for key in 24..109 {
         if tr.sequence[key] == 0 || (gates.held[key] != 0 && !gates.strike[key]) { continue }
-        if (tr.arp.enabled || tr.live.held[key] == 0) && tr.preview_pitch != .Some(key.to_u8()) { tr.release_pitch(key.to_u8()) }
+        if (tr.arp.enabled || tr.live.gates[key] == 0) && tr.preview_pitch != .Some(key.to_u8()) { tr.release_pitch(key.to_u8()) }
     }
     for key in 24..109 {
         if gates.held[key] == 0 || (tr.sequence[key] != 0 && !gates.strike[key]) { continue }
-        if (tr.arp.enabled || tr.live.held[key] == 0) && tr.preview_pitch != .Some(key.to_u8()) {
+        if (tr.arp.enabled || tr.live.gates[key] == 0) && tr.preview_pitch != .Some(key.to_u8()) {
             tr.strike(key.to_u8(), gates.held[key],gates.onsets[key])
         }
     }
@@ -58,10 +58,10 @@ priv fn sync_gates(mut tr: DawTrack, gates: SequenceGates) {
 
 // Only exact event ticks are visited. A second onset of a held pitch
 // retriggers it. Its first release must not stop another overlapping note.
-priv fn play_tick(mut tr: DawTrack, tick: u32) {
+priv fn play_tick(mut tr: DawTrack, tick: u32, length: u32) {
     let gates = SequenceGates {}
     for note in tr.notes {
-        if note.start_tick > tick || note.start_tick + note.dur_tick <= tick { continue }
+        if note.start_tick > tick || note.start_tick + (if length > 0 { length } else { note.dur_tick }) <= tick { continue }
         let key = note.pitch.to_u64()
         if note.start_tick == tick {
             if !gates.strike[key] { gates.held[key] = 0 }
@@ -74,6 +74,14 @@ priv fn play_tick(mut tr: DawTrack, tick: u32) {
 }
 priv fn reset_track_voices(mut tr: DawTrack) {
     tr.silence_layers()
+    let length = input_length(tr.midi_chain.view_of(), tr.arp.enabled)
+    if tr.live.length != length {
+        tr.live.length = length
+        tr.live.gates = tr.live.velocity
+        for key in 24..109 {
+            tr.live.remaining[key] = if tr.live.gates[key] == 0 { 0.0 } else { length.to_f64() }
+        }
+    }
     tr.sequence = [0; 128]
     tr.chase = true
     tr.arp_player = ArpPlayer {}
@@ -81,7 +89,7 @@ priv fn reset_track_voices(mut tr: DawTrack) {
     tr.preview_rem_frames = 0
     if tr.live.dirty && !tr.muted && !tr.arp.enabled {
         for key in 24..109 {
-            if tr.live.held[key] != 0 { tr.strike(key.to_u8(), tr.live.velocity[key]) }
+            if tr.live.gates[key] != 0 { tr.strike(key.to_u8(), tr.live.gates[key]) }
         }
     }
 }

@@ -115,8 +115,9 @@ priv fn arp_voice(cfg: ArpConfig, cell: ArpCell, notes: [DawNote], held: [u8], k
     let bit = arp_bit(cell.index)
     if (cfg.pattern & bit) == 0 { return ArpVoice {} }
     let pool = [0u8; 128]
+    let length = input_length(devices, true)
     for n in notes {
-        if n.start_tick <= cell.tick && n.start_tick + n.dur_tick > cell.tick {
+        if n.start_tick <= cell.tick && n.start_tick + (if length > 0 { length } else { n.dur_tick }) > cell.tick {
             let key = n.pitch.to_u64()
             pool[key] = std.num.max(pool[key], n.velocity)
         }
@@ -170,7 +171,7 @@ priv fn arp_score(tr: DawTrack, conductor: Conductor, bars: u32) -> Vec<DawNote>
         let end = conductor.bar_start(j.to_u32() + 1)
         let tick = first
         while tick < end {
-            let cell = arp_cell(tr.arp, first, end, tick)
+            let cell = chain_cell(tr, first, end, tick)
             let hit = arp_voice(tr.arp, cell, tr.notes.view_of(), input[0..0], tr.inst.kind == .Drums, tr.midi_chain.view_of())
             if hit.velocity > 0 {
                 score.push(DawNote { id: 0, pitch: hit.pitch, velocity: hit.velocity, start_tick: cell.tick, dur_tick: cell.off - cell.tick })

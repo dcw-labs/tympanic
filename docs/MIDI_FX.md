@@ -50,7 +50,7 @@ Open **Perform** with **Ctrl+M**, then **Arpeggiator**. Enable it on the current
 
 Choose Up, Down, Up/down, Outside in or seeded Random. Set a division, gate length, swing, octave range and transposition. Click each of the 16 steps to cycle through hit, accent and rest. The mask repeats every 16 steps and restarts on each downbeat. Accents add 20 velocity points up to 127. Rests advance the order. The device reads keys held at each grid onset. Short notes entirely between onsets can be silent.
 
-Recording stores the original key presses. The project saves the device settings. **Print to notes** replaces the track's chords with generated notes, then clears the full live chain. Undo restores the original. Printing refuses an empty pattern or hidden notes. MIDI export always writes the audible sequence of enabled devices, including the step mask, independent of incoming keys.
+Recording stores the original key presses. The project saves the device settings. **Print chain** replaces the track's chords with generated notes, writes [controller lanes](PERFORMANCE.md#shape-note-length-and-controllers) and clears the full live chain. Undo restores the original. Printing refuses an empty pattern or hidden notes. MIDI export always writes the audible sequence of enabled devices, including the step mask, independent of incoming keys.
 
 MCP `session_info` includes each track's `arpeggiator`. Pass a complete setting to `set_arpeggiator`, or `track_idx` alone to `print_arpeggiator`. Both are reviewable via `propose_edits`. The local model can propose a live configuration.
 

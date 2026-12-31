@@ -308,6 +308,9 @@ def exercise(binary, work):
                                 ("set_clip_follow_action", "rule"), ("comp_takes", "take_idx"), ("delete_take", "take_idx")):
                 assert tool in edits["tool"]["enum"] and tool not in catalog
                 assert field in reviewer.call("describe_edit", tool=tool)["properties"]
+            stage = reviewer.call("describe_edit", tool="set_midi_fx")["properties"]["devices"]["items"]["properties"]
+            assert {"cc_control", "note_length"} <= set(stage["kind"]["enum"])
+            assert {"gate", "controller"} <= stage.keys()
             assert "rack" in reviewer.call("describe_edit", tool="set_rack")["properties"]
             spectrum = reviewer.call("analyze_track_spectrum", track_idx=3, bars=1)
             assert spectrum["tracks"][0]["track_idx"] == 3 and spectrum["tracks"][0]["centroid_hz"] > 0

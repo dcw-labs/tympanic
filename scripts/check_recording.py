@@ -117,11 +117,19 @@ def exercise(binary, work):
                         title="Capture", reason="Keep the unarmed chord", edits=[
                             {"tool": "capture_midi", "arguments": {"track_idx": 3}},
                             {"tool": "set_midi_fx", "arguments": {"track_idx": 3, "devices": [
-                                {"kind": "chord", "amount": 7}, {"kind": "arp"}]}},
+                                {"kind": "chord", "amount": 7}, {"kind": "arp"},
+                                {"kind": "note_length", "amount": 90, "gate": 80},
+                                {"kind": "cc_control", "controller": "pressure", "amount": 55}]}},
                             {"tool": "set_drum_pad", "arguments": {"track_idx": 5,
                                 "pad": {"pitch": 46, "choke": 1, "send_room": 0.25}}}])
             call("review_edits", id=plan["id"], action="preview")
-            assert len(selected()) == 2 and len(call("get_midi_fx", track_idx=3)["devices"]) == 2
+            devices = call("get_midi_fx", track_idx=3)["devices"]
+            assert len(selected()) == 2 and len(devices) == 4
+            assert devices[2]["kind"] == "note_length" and devices[2]["gate"] == 80
+            assert devices[3]["controller"] == "pressure" and devices[3]["amount"] == 55
+            targets = call("get_automation", track_idx=3)["targets"]
+            pressure = next(t for t in targets if t["target"]["control"] == "pressure")
+            assert abs(pressure["base"] - 55 / 127) < 1e-5
             assert call("get_drum_rack", track_idx=5)["pads"][0]["choke"] == 1
             call("review_edits", id=plan["id"], action="reject")
             assert not selected() and not call("get_drum_rack", track_idx=5)["pads"]

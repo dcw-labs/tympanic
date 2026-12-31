@@ -2,7 +2,7 @@ namespace tympanic.daw
 
 @derive(Copy, Eq)
 pub enum ChainOp {
-    Add { kind: MidiStageKind }, Pick { slot: u64 }, Left, Right, Remove, Bypass, Less, More, Mode, Print
+    Add { kind: MidiStageKind }, Pick { slot: u64 }, Left, Right, Remove, Bypass, Less, More, Mode, Print, Gate { up: bool }, Jump { up: bool }, Pedal
 }
 
 priv fn stage_title(kind: MidiStageKind) -> str {
@@ -13,6 +13,18 @@ priv fn stage_title(kind: MidiStageKind) -> str {
         .Velocity => "Velocity"
         .Random => "Random"
         .Pitch => "Pitch"
+        .NoteLength => "Note Length"
+        .CcControl => "CC Control"
+    }
+}
+
+priv fn controller_name(k: MidiController) -> str {
+    match k {
+        .ModWheel => "Mod wheel"
+        .Expression => "Expression"
+        .Sustain => "Sustain"
+        .PitchBend => "Pitch bend"
+        .Pressure => "Pressure"
     }
 }
 
@@ -31,9 +43,9 @@ priv fn chain_action(mut s: StudioState, op: ChainOp) fails { StudioError } {
         .Pick { slot } => { if slot < n { s.keys.stage = slot }; return }
         .Add { kind } => {
             let amount = match kind {
-                .Chord => 7, .Velocity => 12, .Pitch => 12, .Random => 2, .Scale => s.session.root_pc.to_i32(), .Arp => 0
+                .NoteLength => 120, .CcControl => 64, .Chord => 7, .Velocity => 12, .Pitch => 12, .Random => 2, .Scale => s.session.root_pc.to_i32(), .Arp => 0
             }
-            list.push(MidiStage { kind, amount })
+            list.push(MidiStage { kind, amount, controller: if kind == .CcControl { .Some(.ModWheel) } else { .None } })
             i = n
         }
         _ if n == 0 => return
@@ -41,14 +53,29 @@ priv fn chain_action(mut s: StudioState, op: ChainOp) fails { StudioError } {
         .Right => { if i + 1 < n { list.swap(i,i+1); i += 1 } }
         .Remove => { let _ = list.remove(i) catch { NotFound { .. } => return }; i = 0 }
         .Bypass => list[i].bypass = !list[i].bypass
+        .Gate { up } => {
+            let step = if up { 5i32 } else { -5i32 }
+            list[i].gate = std.num.clamp(list[i].gate.to_i32() + step, 1, 200).to_u8()
+        }
+        .Pedal => list[i].amount = if list[i].amount < 64 { 127 } else { 0 }
+        .Jump { up } => list[i].amount = std.num.clamp(list[i].amount + (if up { 8 } else { -8 }), 0, 127)
         .Mode => {
-            if list[i].kind == .Random { list[i].seed = (list[i].seed % 65535) + 1 }
+            if list[i].kind == .CcControl {
+                list[i].controller = .Some(match list[i].controller ?? .ModWheel {
+                    .ModWheel => .Expression, .Expression => .Sustain, .Sustain => .Pressure,
+                    .Pressure => .PitchBend, .PitchBend => .ModWheel
+                })
+            } else if list[i].kind == .NoteLength {
+                list[i].amount = next_division(list[i].amount.to_u32()).to_i32()
+            } else if list[i].kind == .Random { list[i].seed = (list[i].seed % 65535) + 1 }
             else { list[i].minor = !list[i].minor }
         }
         .Less | .More => {
             let step = if op == .Less { -1i32 } else { 1i32 }
             let x = list[i].amount + step
             list[i].amount = match list[i].kind {
+                .CcControl => std.num.clamp(x, 0, 127)
+                .NoteLength => std.num.clamp(x, 1, 7680)
                 .Scale => (x + 12) % 12
                 .Chord => if x == 0 { step } else { std.num.clamp(x,-24,24) }
                 .Velocity => std.num.clamp(x,-126,126)
@@ -65,23 +92,28 @@ priv fn fx_btn(mut v: ui.View<StudioMsg>, id: str, text: str, op: ChainOp, activ
     perform_button(mut v,id,text,active,ACCENT_CYAN,.Chain { op })
 }
 
-priv fn draw_midi_chain(mut v: ui.View<StudioMsg>, s: StudioState) {
+priv fn draw_midi_chain(mut v: ui.View<StudioMsg>, s: StudioState, width: f32) {
+    let cell = ui.Sizing.fixed((width - 18.0f32) / 4.0f32)
     let list = chain_devices(s.session.tracks[s.session.selected_track])
     let n = list.len()
     let i = if s.keys.stage < n { s.keys.stage } else { 0u64 }
     let label = studio_text(mut v,12.0,INK_TEXT)
     let hint = studio_text(mut v,11.0,INK_MUTED)
     let bright = studio_text(mut v,13.0,ACCENT_CYAN)
+    let mono = studio_text(mut v,12.0,INK_TEXT,true)
+    let button = pill_style(mut v,false,ACCENT_CYAN)
+    let selected = pill_style(mut v,true,ACCENT_CYAN)
     v.row("heading",ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.text("title","LIVE MIDI FX    /    $n of 8",bright)
-        fx_btn(mut v,"print","Print to notes",.Print)
+        v.text("title","Live MIDI FX    ·    $n of 8",bright)
+        fx_btn(mut v,"print","Print chain",.Print)
     }
     v.col("add",ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
         for row in 0..2u64 {
             v.row_ix(row,ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                for k in (row*3)..(row*3+3) {
-                    let kind = [MidiStageKind.Scale,.Chord,.Arp,.Velocity,.Random,.Pitch][k]
-                    fx_btn(mut v,"add$k","+ ${stage_title(kind)}",.Add { kind })
+                for k in (row*4)..(row*4+4) {
+                    let kind = [MidiStageKind.Scale,.Chord,.Arp,.Velocity,.Random,.Pitch,.NoteLength,.CcControl][k]
+                    v.button_box("add$k","+ ${stage_title(kind)}",cell,ui.Sizing.fixed(25.0),button,
+                        .Perform { action: .Chain { op: .Add { kind } } })
                 }
             }
         }
@@ -93,10 +125,11 @@ priv fn draw_midi_chain(mut v: ui.View<StudioMsg>, s: StudioState) {
     }
     v.col("order",ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
         for row in 0..((n+3)/4) {
-            v.row_ix(row,ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.row_ix(row,ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                 for j in (row*4)..std.num.min(n,row*4+4) {
                     let mark = if list[j].bypass { "×" } else { "${j+1}" }
-                    fx_btn(mut v,"stage$j","$mark  ${stage_title(list[j].kind)}",.Pick { slot: j },i == j)
+                    v.button_box("stage$j","$mark  ${stage_title(list[j].kind)}",cell,ui.Sizing.fixed(25.0),
+                        if i == j { selected } else { button },.Perform { action: .Chain { op: .Pick { slot: j } } })
                 }
             }
         }
@@ -111,6 +144,25 @@ priv fn draw_midi_chain(mut v: ui.View<StudioMsg>, s: StudioState) {
     v.row("amount",ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
         if d.kind == .Arp {
             perform_button(mut v,"arp","Edit arpeggiator",false,ACCENT_VIOLET,.ArpPanel)
+        } else if d.kind == .NoteLength {
+            fx_btn(mut v,"rate",division_text(d.amount.to_u32()),.Mode)
+            fx_btn(mut v,"less","−",.Less)
+            v.text("ticks","${d.amount} ticks",mono)
+            fx_btn(mut v,"more","+",.More)
+            fx_btn(mut v,"shorter","−",.Gate { up: false })
+            v.text("gate","Gate ${d.gate}%",mono)
+            fx_btn(mut v,"longer","+",.Gate { up: true })
+        } else if d.kind == .CcControl {
+            fx_btn(mut v,"target",controller_name(d.controller ?? .ModWheel),.Mode)
+            if d.controller == .Some(.Sustain) {
+                fx_btn(mut v,"pedal",if d.amount < 64 { "Pedal up" } else { "Pedal down" },.Pedal,d.amount >= 64)
+            } else {
+                fx_btn(mut v,"down","−8",.Jump { up: false })
+                fx_btn(mut v,"less","−",.Less)
+                v.text("value","${d.amount}",mono)
+                fx_btn(mut v,"more","+",.More)
+                fx_btn(mut v,"up","+8",.Jump { up: true })
+            }
         } else {
             let value = if d.kind == .Scale { pitch_label((60+d.amount).to_u8()) } else { "${d.amount}" }
             fx_btn(mut v,"less","−",.Less)
@@ -120,7 +172,12 @@ priv fn draw_midi_chain(mut v: ui.View<StudioMsg>, s: StudioState) {
             if d.kind == .Random { fx_btn(mut v,"seed","Seed ${d.seed}",.Mode) }
         }
     }
-    v.text("tip","Select a device and use < > to change its position.",hint)
+    let tip = match d.kind {
+        .NoteLength => "Gate sets duration. After Arp, notes fit inside each step."
+        .CcControl => "Automation and live input override this value."
+        _ => "Select a device and use < > to change its position."
+    }
+    v.text("tip",tip,hint)
 }
 
 @derive(Copy, Eq)

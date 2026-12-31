@@ -14,7 +14,7 @@ Studio remembers up to 256 note attacks from the last 30 seconds in memory. Play
 
 Choose **Perform → MIDI FX**. Add **Chord**, then **Arp**. Hold one note. The arpeggiator now alternates the original note and its fifth. Select Chord and move it right with **>**. Each arpeggiator step now plays both notes together. Click the selected device's **On** button to bypass it.
 
-The chain runs left to right with up to eight devices. **Print to notes** replaces the track's source notes with the output and clears the chain. Undo restores both. Printing refuses hidden material, an empty output or more than 4,096 notes. MIDI export renders the devices without changing the project.
+The chain runs left to right with up to eight devices. **Print chain** replaces source notes with the output, writes controller values to editable lanes and clears the devices. Undo restores all three together. Printing refuses hidden material, an empty output or more than 4,096 notes. MIDI export renders the devices without changing the project.
 
 | Device | What it does |
 | --- | --- |
@@ -24,8 +24,18 @@ The chain runs left to right with up to eight devices. **Print to notes** replac
 | Velocity | Adds a signed offset up to 126 and limits the result to 1–127. |
 | Random | Shifts each note within a radius of 0–24 semitones. The seed, pitch and onset determine the result. Live keys use the strike sequence. |
 | Pitch | Transposes up or down by up to 24 semitones. |
+| Note Length | Sets a fixed beat duration, scaled by a gate percentage. |
+| CC Control | Supplies a starting value for mod wheel, expression, sustain, channel pressure or pitch bend. |
 
 Transformed pitches outside 24–108 drop out. Kit tracks use 35–81. Devices before Arp shape the held chord at each step. Devices after it shape each generated note. Printing from either the Arp panel or the MIDI FX panel commits the whole chain.
+
+## Shape note length and controllers
+
+For short eighths, add **Note Length**, click the division until it reads **1/8** and set **Gate** to **50%**. A 240-tick eighth now sounds for 120 ticks. Use the first minus and plus buttons for single ticks. Gate changes in five-point steps. The device follows tempo changes. A short tap can ring out and a held key can stop early. Recording and Capture keep the actual key presses.
+
+Before **Arp**, Note Length determines how long an input belongs to the held chord. After **Arp**, it sets the output gate up to the next step. The last active Note Length on each side wins. When Arp is off, the last active length applies to the whole chain. This version triggers on note-on and uses beat time. Millisecond timing, release triggers and latch are outside this implementation.
+
+Click **CC Control** and cycle the destination with the leftmost parameter button. Fine adjustments change the value by one and coarse adjustments by eight. Sustain has a pedal toggle. Pitch bend is centered at 64. The last active device for a destination supplies its base value. An enabled automation lane overrides it during playback. A live controller takes priority over both. Print preserves enabled curves and refuses to overwrite a disabled curve. Export includes the resulting MIDI events. These controls feed Studio instruments and MIDI files. External hardware output and arbitrary CC assignments are outside this implementation.
 
 ## Customize a drum pad
 
@@ -37,7 +47,7 @@ Up to 16 of the 47 GM rows can have independent voices per kit. A custom pad def
 
 Read `get_midi_fx`, `get_drum_rack` or `get_capture_midi` with a zero-based `track_idx`. The capture read reports availability without returning the buffered performance. The four edits below support [Review](MCP.md) via `describe_edit` and `propose_edits`. The local model uses the same ordered entries in `performance` and can read `performance_help`.
 
-- `set_midi_fx` replaces `devices`. Each entry accepts `kind`, `amount`, `minor`, `seed` and `bypass`. Include an `arp` entry at the desired position to enable the clock. The optional top-level `arpeggiator` supplies its timing settings.
+- `set_midi_fx` replaces `devices`. Each entry accepts `kind`, `amount`, `minor`, `seed` and `bypass`. Use `{"kind":"note_length","amount":240,"gate":50}` for a duration of 1–7680 ticks scaled by 1–200% (default 100%). Use `{"kind":"cc_control","controller":"expression","amount":95}` for a value of 0–127. Destinations are `mod_wheel`, `expression`, `sustain`, `pressure` and `pitch_bend`. Include an `arp` entry at the desired position to enable the clock. The optional top-level `arpeggiator` supplies its timing settings.
 - `print_midi_fx` takes just `track_idx`.
 - `set_drum_pad` replaces one `pad`. Omit `preset` for the factory kit or use a zero-based `list_library` index. The optional `insert` accepts a native kind, bypass and four normalized parameters. Use `remove: true` with the pad pitch to reset it.
 - `capture_midi` accepts optional `seconds` from 1 to 30, `start_tick` to relocate the first note and `detect_tempo` to control estimation. Studio snapshots the buffered keys when it queues the proposal. The artist can keep playing during review.

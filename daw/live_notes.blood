@@ -5,6 +5,11 @@ namespace tympanic.daw
 priv struct LiveNotes {
     held: [u32; 128] = [0; 128]
     velocity: [u8; 128] = [0; 128]
+    // Physical key state stays available for recording even after the
+    // monitor gate expires. A short tap may also outlive the physical key.
+    gates: [u8; 128] = [0; 128]
+    remaining: [f64; 128] = [0.0; 128]
+    length: u32 = 0
     volume: Option<f32> = .None
     pan: Option<f32> = .None
     expression: Option<f32> = .None
@@ -31,10 +36,10 @@ priv fn release_input(mut tr: DawTrack) {
     if tr.arp.enabled { arp_silence(mut tr) }
     else {
         for i in 0..128 {
-            if tr.live.held[i] != 0 { end_live_gate(mut tr, i.to_u8()) }
+            if tr.live.gates[i] != 0 { end_live_gate(mut tr, i.to_u8()) }
         }
     }
-    tr.live = LiveNotes {}
+    tr.live = LiveNotes { length: input_length(tr.midi_chain.view_of(), tr.arp.enabled) }
 }
 
 priv fn clear_input(mut s: DawSession) {
@@ -78,6 +83,8 @@ priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latenc
         } else { take_live_gate(mut s.tracks[ti], pitch, velocity) }
         s.tracks[ti].live.held[i] = old | mask
         s.tracks[ti].live.velocity[i] = velocity
+        s.tracks[ti].live.gates[i] = velocity
+        s.tracks[ti].live.remaining[i] = s.tracks[ti].live.length.to_f64()
         if record {
             let tick = capture_tick(s, latency)
             capture_on(mut s.take, pitch, velocity, tick)
@@ -88,9 +95,12 @@ priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latenc
         if remaining != 0 { return }
         remember_key(mut s,ti,pitch,0,latency)
         s.tracks[ti].live.velocity[i] = 0
-        if s.tracks[ti].arp.enabled {
-            if !s.playing && !arp_has_input(s.tracks[ti]) { arp_silence(mut s.tracks[ti]) }
-        } else { end_live_gate(mut s.tracks[ti], pitch) }
+        if s.tracks[ti].live.length == 0 {
+            s.tracks[ti].live.gates[i] = 0
+            if s.tracks[ti].arp.enabled {
+                if !s.playing && !arp_has_input(s.tracks[ti]) { arp_silence(mut s.tracks[ti]) }
+            } else { end_live_gate(mut s.tracks[ti], pitch) }
+        }
         if record {
             let tick = capture_tick(s, latency)
             capture_off(mut s.take, pitch, tick)
@@ -163,5 +173,28 @@ priv fn midi_event(mut s: DawSession, packed: i32, filter: u8 = 0, latency: u64 
         0xD0 => live_control(mut s, .Pressure, a.to_f32() / 127.0f32, latency)
         0xE0 => live_control(mut s, .PitchBend, (a.to_f32() + b.to_f32() * 128.0) / 16384.0f32, latency)
         _ => ()
+    }
+}
+
+// Split the audio span at a timed note-off. The conductor already splits
+// tempo changes, so elapsed ticks also work across tempo boundaries.
+priv fn live_gate_span(live: LiveNotes, tpf: f64, limit: u64) -> u64 {
+    let frames = limit
+    for key in 24..109 {
+        if live.gates[key] == 0 { continue }
+        let due = std.f64.ceil((live.remaining[key] - 0.0000001) / tpf).to_u64()
+        frames = std.num.min(frames, std.num.max(1u64, due))
+    }
+    frames
+}
+
+priv fn advance_live_gates(mut tr: DawTrack, ticks: f64, playing: bool) {
+    for key in 24..109 {
+        if tr.live.gates[key] == 0 { continue }
+        tr.live.remaining[key] -= ticks
+        if tr.live.remaining[key] > 0.0000001 { continue }
+        tr.live.gates[key] = 0
+        if !tr.arp.enabled { end_live_gate(mut tr, key.to_u8()) }
+        else if !playing && !arp_has_input(tr) { arp_silence(mut tr) }
     }
 }

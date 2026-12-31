@@ -206,7 +206,12 @@ priv fn set_performance(mut d: DawInstrument, p: Performance) {
 }
 
 priv fn perform_at(mut tr: DawTrack, tick: f32, playing: bool) {
-    let p = Performance {}
+    let p = Performance {
+        bend: (device_value(tr, .PitchBend) ?? 0.5f32) * 2.0f32 - 1.0f32,
+        pressure: device_value(tr, .Pressure) ?? 0.0f32,
+        wheel: device_value(tr, .ModWheel) ?? 0.0f32,
+        sustain: (device_value(tr, .Sustain) ?? 0.0f32) >= 0.5f32
+    }
     if playing {
         for lane in tr.automation {
             if !lane.enabled || lane.points.is_empty() { continue }
@@ -295,9 +300,10 @@ priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64,
     let sequence = playing && !tr.muted && !replace
     let arpeggiate = tr.arp.enabled && !tr.muted && tr.arp.valid()
     let expected = SequenceGates {}
+    let length = input_length(tr.midi_chain.view_of(), arpeggiate)
     if sequence && !arpeggiate {
         for note in tr.notes {
-            let off = note.start_tick + note.dur_tick
+            let off = note.start_tick + (if length > 0 { length } else { note.dur_tick })
             // Reconcile active pitches at every block. Moving a sounding
             // note changes its future release immediately, even mid-drag.
             if note.start_tick < start && off > time.active {
@@ -340,18 +346,21 @@ priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64,
                     stop = std.num.min(stop, onset - frame)
                     break
                 }
-                play_tick(mut tr, tick)
+                play_tick(mut tr, tick, length)
             }
             tick += 1
         }
         if tr.preview_rem_frames > 0 {
             stop = std.num.min(stop, offset + tr.preview_rem_frames)
         }
+        let timed = tr.live.dirty && tr.live.length > 0
+        if timed { stop = offset + live_gate_span(tr.live, time.tpf, stop - offset) }
         let count = stop - offset
         if arpeggiate && !playing && tr.arp_player.last != std.u32.MAX { tr.arp_player.idle_frames += count }
         tr.inst.render_block(mut tr.source_l.slice_mut(offset, stop), mut tr.source_r.slice_mut(offset, stop), count)
         render_pads(mut tr,offset,stop,time.bpm)
         render_layers(mut tr, offset, stop, clock.to_f32(), sequence, time.bpm)
+        if timed { advance_live_gates(mut tr, time.tpf * count.to_f64(), playing) }
         if tr.preview_rem_frames > 0 {
             tr.preview_rem_frames -= count
             if tr.preview_rem_frames == 0 {
@@ -374,6 +383,7 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixe
     let volume = tr.lane_index(LaneId { control: .Volume })
     let pan = tr.lane_index(LaneId { control: .Pan })
     let expression = tr.lane_index(LaneId { control: .Expression })
+    let level = device_value(tr, .Expression) ?? 1.0f32
     let room: Option<u64> = if tr.live.sends[0].is_some() { .None } else { tr.lane_index(LaneId { control: .Send }) }
     let echo: Option<u64> = if tr.live.sends[1].is_some() { .None } else { tr.lane_index(LaneId { control: .Send, slot: 1 }) }
     let (pl, pr) = audio.equal_power_pan(tr.live.pan ?? tr.pan)
@@ -382,13 +392,14 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixe
     for i in 0..n {
         let tick = (origin + i.to_f64() * tpf).to_f32()
         let gain = tr.live.volume ?? tr.volume
+        let expr = tr.live.expression ?? level
         let a_send = tr.live.sends[0] ?? tr.send_room
         let b_send = tr.live.sends[1] ?? tr.send_echo
         let gl = pl
         let gr = pr
         if playing {
             if tr.live.volume.is_none() && volume is .Some(j) { gain = tr.automation[j].value_at(tick, tr.volume / 1.25f32) * 1.25f32 }
-            if tr.live.expression.is_none() && expression is .Some(j) { gain *= tr.automation[j].value_at(tick, 1.0) }
+            if tr.live.expression.is_none() && expression is .Some(j) { expr = tr.automation[j].value_at(tick, level) }
             if room is .Some(j) { a_send = tr.automation[j].value_at(tick, tr.send_room) }
             if echo is .Some(j) { b_send = tr.automation[j].value_at(tick, tr.send_echo) }
             if tr.live.pan.is_none() && pan is .Some(j) {
@@ -398,7 +409,7 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixe
                 gr = b
             }
         }
-        if tr.live.expression is .Some(x) { gain *= x }
+        gain *= expr
         let xl = tr.source_l[i] * gain * gl
         let xr = tr.source_r[i] * gain * gr
         l[i] += xl
