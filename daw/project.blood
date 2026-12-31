@@ -52,6 +52,11 @@ pub struct StudioSessionDoc {
     pub loop_start_bar: u32 = 0
     @std.Json(omit_empty)
     pub loop_end_bar: Option<u32> = .None
+    pub loop_enabled: bool = true
+    @std.Json(omit_empty)
+    pub loop_start_tick: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub loop_end_tick: Option<u32> = .None
     @std.Json(omit_empty)
     pub markers: Vec<tympanic.midi.MidiMarker> = []
     @std.Json(omit_empty)
@@ -101,6 +106,7 @@ pub fn StudioSessionDoc.from_session(s: DawSession) -> StudioSessionDoc {
         schema: "tympanic.studio.v1", title: s.title.clone(), bpm: s.bpm, loop_bars: s.song_bars,
         tempos: s.conductor.tempo_points().to_vec(), meters: s.conductor.meter_points().to_vec(),
         loop_start_bar: s.loop_start_bar, loop_end_bar: .Some(s.loop_end_bar),
+        loop_enabled: s.loop_enabled, loop_start_tick: s.loop_start_tick, loop_end_tick: s.loop_end_tick,
         markers: s.markers.clone(), chords: s.chords.clone(),
         drums_on: s.drums_on, drum_vol: s.drum_vol, selected_track: s.selected_track,
         returns: s.returns, master: s.master.clone(),
@@ -219,6 +225,14 @@ priv fn checked_settings(doc: StudioSessionDoc) -> (tympanic.theory.Mode, Conduc
     if loop_end > doc.loop_bars || doc.loop_start_bar >= loop_end {
         fail StudioError { detail: "Loop must be a nonempty bar range inside the song" }
     }
+    if doc.loop_start_tick.is_some() != doc.loop_end_tick.is_some() {
+        fail StudioError { detail: "Loop tick range requires both start and end" }
+    }
+    if doc.loop_start_tick is .Some(a) && doc.loop_end_tick is .Some(b) {
+        if a >= b || b > conductor.bar_start(doc.loop_bars) {
+            fail StudioError { detail: "Loop tick range must sit inside the song" }
+        }
+    }
     let .Some(mode) = tympanic.theory.parse_mode(doc.mode) else {
         fail StudioError { detail: "Unknown scale mode" }
     }
@@ -288,8 +302,13 @@ priv fn apply_settings(mut s: DawSession, doc: StudioSessionDoc, mode: tympanic.
     s.set_song_bars(doc.loop_bars)
     s.markers = doc.markers.clone()
     s.chords = doc.chords.clone()
+    s.loop_enabled = doc.loop_enabled
     let end_bar = doc.loop_end_bar ?? doc.loop_bars
-    if meter || s.loop_start_bar != doc.loop_start_bar || s.loop_end_bar != end_bar {
+    if doc.loop_start_tick is .Some(a) && doc.loop_end_tick is .Some(b) {
+        if meter || s.loop_start_tick != .Some(a) || s.loop_end_tick != .Some(b) {
+            s.set_loop_ticks(a, b)
+        }
+    } else if meter || s.loop_start_tick.is_some() || s.loop_start_bar != doc.loop_start_bar || s.loop_end_bar != end_bar {
         s.set_loop(doc.loop_start_bar, end_bar)
     }
     s.drums_on = doc.drums_on

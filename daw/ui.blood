@@ -26,7 +26,8 @@ priv const ACCENT_SOLO: u32   = 0xF5B731u32
 
 priv const KEY_GUTTER_W: f32  = 56.0f32
 priv const SIDEBAR_W: f32     = 252.0f32
-priv const RULER_H: f32       = 22.0f32
+priv const BRACE_H: f32       = 12.0f32
+priv const RULER_H: f32       = 28.0f32
 priv const OVERVIEW_H: f32    = 12.0f32
 priv const EQ_W: f32          = 212.0f32
 priv const EQ_H: f32          = 102.0f32
@@ -53,6 +54,18 @@ priv struct NoteGrip {
     note: DawNote
     mode: RollDragMode
     index: u64
+}
+
+@derive(Copy, Eq)
+priv enum BraceMode { Left, Right, Move, Sweep }
+
+@derive(Copy)
+priv struct BraceDrag {
+    mode: BraceMode
+    anchor_tick: u32
+    orig_start: u32
+    orig_end: u32
+    moved: bool
 }
 
 @derive(Eq)
@@ -89,9 +102,12 @@ pub enum StudioMsg {
     ZoomRows { delta: i32 }
     Pan { fraction: f32 }
     RulerDrag { ev: ui.DragEvent }
+    TempoLoop { ev: ui.DragEvent, start: u32, span: u32 }
     OverviewDrag { ev: ui.DragEvent }
     EqDrag { ev: ui.DragEvent }
     DisableBand { idx: u64 }
+    ToggleLoop
+    LoopSelection
     ResetLoop
     CycleRoot
     CycleMode
@@ -156,6 +172,7 @@ pub struct StudioState {
     pub view_span_ticks: f32 = 7680.0f32
     pub visible_rows: u64 = 20u64
     priv grip: Option<NoteGrip> = .None
+    priv brace_drag: Option<BraceDrag> = .None
     priv roll: RollPanel = RollPanel {}
     priv velocity_id: u64 = 0u64
     priv lane: LaneEditor = LaneEditor {}
@@ -559,23 +576,147 @@ priv fn paint_velocity(mut c: ui.canvas.Ctx, s: StudioState, w: f32, h: f32, fir
     }
 }
 
-priv fn paint_ruler(mut c: ui.canvas.Ctx, s: StudioState, w: f32) {
-    let cyan = ui.Color.from_rgb(ACCENT_CYAN, 1.0f32)
-    canvas_rect(mut c, 0.0f32, 0.0f32, w, RULER_H, ui.Color.from_rgb(BG_CARD, 1.0f32))
-    let left = std.num.max(KEY_GUTTER_W, tick_to_x(s, s.session.bar_start(s.session.loop_start_bar).to_f32(), w))
-    let right = std.num.min(w, tick_to_x(s, s.session.bar_start(s.session.loop_end_bar).to_f32(), w))
-    if right > left {
-        canvas_rect(mut c, left, 0.0f32, right - left, RULER_H, cyan.with_alpha(0.12f32))
-        canvas_rect(mut c, left, 0.0f32, right - left, 4.0f32, cyan.with_alpha(0.86f32))
-        if right - left > 8.0f32 {
-            canvas_rect(mut c, left, 4.0f32, 3.0f32, 4.0f32, cyan)
-            canvas_rect(mut c, right - 3.0f32, 4.0f32, 3.0f32, 4.0f32, cyan)
+priv fn loop_range_label(s: DawSession) -> str {
+    if s.loop_start_tick.is_none() && s.loop_end_tick.is_none() {
+        return "${s.loop_start_bar + 1u32}–${s.loop_end_bar}"
+    }
+    let a = s.loop_begin_tick()
+    let b = s.loop_finish_tick()
+    let ab = s.bar_index(a) + 1u32
+    let at = position_beat(s.conductor, a)
+    let end_bar = s.bar_index(b - 1u32) + 1u32
+    if b == s.bar_start(end_bar) {
+        return "$ab.$at–${end_bar + 1u32}.1"
+    }
+    let bt = position_beat(s.conductor, b)
+    "$ab.$at–$end_bar.$bt"
+}
+
+priv fn loop_snap_step(s: DawSession, span_ticks: f32, width: f32, min_px: f32) -> u32 {
+    let step = std.num.max(30u32, s.grid_ticks)
+    let px_per_tick = std.num.max(0.0001f32, width / std.num.max(1.0f32, span_ticks))
+    for cand in [step, 120u32, 240u32, 480u32, 960u32, BAR_TICKS] {
+        if cand >= step && cand.to_f32() * px_per_tick >= min_px { return cand }
+    }
+    BAR_TICKS
+}
+
+priv fn paint_loop_brace(mut c: ui.canvas.Ctx, x0: f32, x1: f32, min_x: f32, max_x: f32, ruler_h: f32, enabled: bool) {
+    canvas_rect(mut c, min_x, 0.0f32, max_x - min_x, BRACE_H, ui.Color.from_rgb(0x131620u32, 1.0f32))
+    canvas_rect(mut c, min_x, BRACE_H, max_x - min_x, 0.8f32, ui.Color.from_rgb(BORDER_DIM, 0.85f32))
+    let left = std.num.max(min_x, x0)
+    let right = std.num.min(max_x, x1)
+    if right <= left { return }
+    let col = ui.Color.from_rgb(if enabled { ACCENT_GOLD } else { BORDER_HI }, 1.0f32)
+    canvas_rect(mut c, left, BRACE_H, right - left, std.num.max(0.0f32, ruler_h - BRACE_H), col.with_alpha(if enabled { 0.10f32 } else { 0.04f32 }))
+    canvas_rect(mut c, left, 2.0f32, right - left, 7.0f32, col.with_alpha(if enabled { 0.88f32 } else { 0.42f32 }))
+    if x0 >= min_x - 1.0f32 && x0 <= max_x {
+        let lx = std.num.max(min_x, x0)
+        let hw = std.num.min(6.0f32, (right - lx) * 0.45f32)
+        c.tri_solid(ui.canvas.Pt.new(lx, 2.0f32), ui.canvas.Pt.new(lx + hw, 2.0f32), ui.canvas.Pt.new(lx, BRACE_H - 1.0f32), col, 0u32)
+    }
+    if x1 >= min_x && x1 <= max_x + 1.0f32 {
+        let rx = std.num.min(max_x, x1)
+        let hw = std.num.min(6.0f32, (rx - left) * 0.45f32)
+        c.tri_solid(ui.canvas.Pt.new(rx - hw, 2.0f32), ui.canvas.Pt.new(rx, 2.0f32), ui.canvas.Pt.new(rx, BRACE_H - 1.0f32), col, 0u32)
+    }
+}
+
+priv fn brace_x_to_tick(x: f32, view_start: f32, view_span: f32, min_x: f32, max_x: f32, max_tick: u32) -> u32 {
+    let w = std.num.max(1.0f32, max_x - min_x)
+    let ratio = audio.clamp_f32((x - min_x) / w, 0.0f32, 1.0f32)
+    std.num.min(std.f32.round(view_start + ratio * view_span).to_u32(), max_tick)
+}
+
+priv fn brace_tick_to_x(t: u32, view_start: f32, view_span: f32, min_x: f32, w: f32) -> f32 {
+    min_x + (t.to_f32() - view_start) / std.num.max(1.0f32, view_span) * w
+}
+
+priv fn brace_snap_near(v: u32, step: u32, max_t: u32) -> u32 {
+    std.num.min(((v + step / 2u32) / step) * step, max_t)
+}
+
+priv fn drag_loop_brace(mut s: StudioState, ev: ui.DragEvent, view_start: f32, view_span: f32, min_x: f32, max_x: f32, min_px: f32)
+    needs { LiveAudio }
+{
+    if ev.kind == .Cancel { s.brace_drag = .None; return }
+    let w = std.num.max(1.0f32, max_x - min_x)
+    let max_t = s.session.song_ticks()
+    let step = loop_snap_step(s.session, view_span, w, min_px)
+    let cur_a = s.session.loop_begin_tick()
+    let cur_b = s.session.loop_finish_tick()
+    let lx = brace_tick_to_x(cur_a, view_start, view_span, min_x, w)
+    let rx = brace_tick_to_x(cur_b, view_start, view_span, min_x, w)
+    if ev.kind == .Start {
+        let hit = std.num.min(10.0f32, std.num.max(4.0f32, (rx - lx) * 0.35f32))
+        let mode: BraceMode = if std.f32.abs(ev.start_x - lx) <= hit { .Left }
+            else if std.f32.abs(ev.start_x - rx) <= hit { .Right }
+            else if ev.start_x > lx && ev.start_x < rx { .Move }
+            else { .Sweep }
+        let anchor = brace_x_to_tick(ev.start_x, view_start, view_span, min_x, max_x, max_t)
+        s.brace_drag = .Some(BraceDrag { mode, anchor_tick: anchor, orig_start: cur_a, orig_end: cur_b, moved: false })
+        return
+    }
+    let drag = match s.brace_drag {
+        .Some(d) => d
+        .None => {
+            let anchor = brace_x_to_tick(ev.start_x, view_start, view_span, min_x, max_x, max_t)
+            BraceDrag { mode: .Sweep, anchor_tick: anchor, orig_start: cur_a, orig_end: cur_b, moved: false }
         }
     }
+    let moved = drag.moved || std.f32.abs(ev.x - ev.start_x) >= 2.0f32
+    if moved {
+        let t = brace_x_to_tick(ev.x, view_start, view_span, min_x, max_x, max_t)
+        let (na, nb) = match drag.mode {
+            .Left => {
+                let cap = if drag.orig_end > step { drag.orig_end - step } else { 0u32 }
+                (std.num.min(brace_snap_near(t, step, max_t), cap), drag.orig_end)
+            }
+            .Right => {
+                let floor = std.num.min(drag.orig_start + step, max_t)
+                (drag.orig_start, std.num.clamp(brace_snap_near(t, step, max_t), floor, max_t))
+            }
+            .Move => {
+                let len = drag.orig_end - drag.orig_start
+                let raw = t.to_i64() - drag.anchor_tick.to_i64()
+                let half = (step / 2u32).to_i64()
+                let snapped = if raw >= 0i64 { ((raw + half) / step.to_i64()) * step.to_i64() }
+                    else { -(((-raw + half) / step.to_i64()) * step.to_i64()) }
+                let hi = (max_t - len).to_i64()
+                let start_i = std.num.clamp(drag.orig_start.to_i64() + snapped, 0i64, hi)
+                (start_i.to_u32(), start_i.to_u32() + len)
+            }
+            .Sweep => {
+                let lo = std.num.min(drag.anchor_tick, t)
+                let hi = std.num.max(drag.anchor_tick, t)
+                let a = (lo / step) * step
+                let b = std.num.min(max_t, std.num.max(a + step, ((hi + step - 1u32) / step) * step))
+                (a, b)
+            }
+        }
+        s.session.set_loop_ticks(na, nb)
+        s.session.status_msg = "Loop  ${loop_range_label(s.session)}"
+        if s.audio_live { LiveAudio.clear() }
+        if ev.kind == .Move {
+            s.brace_drag = .Some(BraceDrag { mode: drag.mode, anchor_tick: drag.anchor_tick, orig_start: drag.orig_start, orig_end: drag.orig_end, moved: true })
+        }
+    } else if ev.kind == .End {
+        s.session.toggle_loop()
+        s.session.status_msg = if s.session.loop_enabled { "Loop ON  ${loop_range_label(s.session)}" } else { "Loop OFF" }
+        if s.audio_live { LiveAudio.clear() }
+    }
+    if ev.kind == .End { s.brace_drag = .None }
+}
+
+priv fn paint_ruler(mut c: ui.canvas.Ctx, s: StudioState, w: f32) {
+    canvas_rect(mut c, 0.0f32, 0.0f32, w, RULER_H, ui.Color.from_rgb(BG_CARD, 1.0f32))
+    let x0 = tick_to_x(s, s.session.loop_begin_tick().to_f32(), w)
+    let x1 = tick_to_x(s, s.session.loop_finish_tick().to_f32(), w)
+    paint_loop_brace(mut c, x0, x1, KEY_GUTTER_W, w, RULER_H, s.session.loop_enabled)
     for b in 0..s.session.song_bars.to_u64() {
         let x = tick_to_x(s, s.session.bar_start(b.to_u32()).to_f32(), w)
         if x >= KEY_GUTTER_W && x < w {
-            stroke_line(mut c, x, 7.0f32, x, RULER_H, 1.0f32, ui.Color.from_rgb(INK_MUTED, 1.0f32))
+            stroke_line(mut c, x, BRACE_H, x, RULER_H, 1.0f32, ui.Color.from_rgb(INK_MUTED, 1.0f32))
         }
     }
     paint_head(mut c, s, w, RULER_H)
@@ -715,7 +856,7 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
     let size = ui.Size.new(w, h)
     v.stack("ruler", ui.Box.fixed(w, RULER_H)) { mut v =>
         v.canvas_static("strip", ui.Size.new(w, RULER_H)) { mut c => paint_ruler(mut c, s, w) }
-        v.row("legend", ui.Box { pad: ui.Insets { left: 6.0f32, top: 5.0f32 } }) { mut v =>
+        v.row("legend", ui.Box { pad: ui.Insets { left: 6.0f32, top: 13.0f32 } }) { mut v =>
             v.text("bars", "BARS", label)
         }
         let next = KEY_GUTTER_W
@@ -726,7 +867,7 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
                 let width = s.session.bar_ticks(b.to_u32()).to_f32() * grid_w(w) / s.view_span_ticks
                 let meter = m.bar == b.to_u32() && (m.num != 4 || m.den != 4 || b > 0) && width >= 78.0 && x < w - 70.0
                 next = x + (if meter { 78.0f32 } else { 32.0f32 })
-                v.row_ix(b, ui.Box { pad: ui.Insets { left: x + 5.0f32, top: 5.0f32 } }) { mut v =>
+                v.row_ix(b, ui.Box { pad: ui.Insets { left: x + 5.0f32, top: 13.0f32 } }) { mut v =>
                     v.text("number", if meter { "${b + 1}  ${m.num}/${m.den}" } else { "${b + 1}" }, mono)
                 }
             }
@@ -940,6 +1081,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'y' }, mods, .Redo)
         v.key(.Char { ch: 'd' }, mods, .DuplicateSel)
         v.key(.Char { ch: 'u' }, mods, .QuantizeSel)
+        v.key(.Char { ch: 'l' }, mods, .LoopSelection)
         v.key(.Char { ch: 'a' }, mods, .SelectAll)
         v.key(.Char { ch: 'f' }, mods, .ToggleScaleFold)
         let closer = StudioMsg.Zoom { closer: true, anchor: 0.5f32 }
@@ -1021,6 +1163,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 pill_btn(mut v, "shorter", "-4", false, BORDER_HI, .LengthDelta { bars: -4i32 })
                 pill_btn(mut v, "bars", "${s.session.song_bars} BARS", false, ACCENT_CYAN, .CycleLoopBars)
                 pill_btn(mut v, "longer", "+4", false, BORDER_HI, .LengthDelta { bars: 4i32 })
+                pill_btn(mut v, "loop_on", "LOOP", s.session.loop_enabled, ACCENT_GOLD, .ToggleLoop)
             }
 
             v.row("scale_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
@@ -1164,7 +1307,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 v.row("pr_hdr", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0f32), align: .Center, justify: .SpaceBetween }) { mut v =>
                     roll_header(mut v, s, roll_w, st_mono)
                     v.row("pr_scroll", ui.Box { w: .Hug, align: .Center, gap: 4.0f32 }) { mut v =>
-                        pill_btn(mut v, "loop", "LOOP ${s.session.loop_start_bar + 1u32}–${s.session.loop_end_bar}", false, ACCENT_CYAN, .ResetLoop)
+                        pill_btn(mut v, "loop", "LOOP ${loop_range_label(s.session)}", s.session.loop_enabled, ACCENT_GOLD, .ToggleLoop)
                         pill_btn(mut v, "zoom_out", "Z-", false, BORDER_HI, .Zoom { closer: false, anchor: 0.5f32 })
                         pill_btn(mut v, "zoom_in", "Z+", false, BORDER_HI, .Zoom { closer: true, anchor: 0.5f32 })
                         pill_btn(mut v, "rows_out", "V-", false, BORDER_HI, .ZoomRows { delta: 4i32 })
@@ -1314,6 +1457,7 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Browse { action: .Load } | .Browse { action: .Add } => ("load instrument", .None)
         .Track { .. } => ("track", .None)
         .Arrange { action: .Edit { .. } } => ("arrangement", .None)
+        .Arrange { action: .Seek { ev } } => if ev.start_y < BRACE_H { ("loop", .Some(ev.kind)) } else { ("", .None) }
         .Clip { action: .Print { .. } } => ("print clips", .None)
         .Assist { action: .Chord { act: .Pin } } | .Assist { action: .Chord { act: .Rest } } |
         .Assist { action: .Chord { act: .Infer } } => ("chord chart", .None)
@@ -1333,6 +1477,8 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .RollDrag { ev } => ("note", .Some(ev.kind))
         .VelEdit { ev } => ("velocity", .Some(ev.kind))
         .RulerDrag { ev } => ("loop", .Some(ev.kind))
+        .TempoLoop { ev, .. } => ("loop", .Some(ev.kind))
+        .ToggleLoop | .LoopSelection => ("loop", .None)
         .EqDrag { ev } => ("EQ", .Some(ev.kind))
         .KnobDrag { ev, .. } => ("device knob", .Some(ev.kind))
         .TrackVolume { phase, .. } => ("volume", .Some(phase))
@@ -1478,23 +1624,49 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             let start = at - s.pan_offset
             set_view(mut s, start, span)
         }
-        .ResetLoop => {
-            s.session.set_loop(0u32, s.session.song_bars)
-            s.session.status_msg = "Loop entire song"
+        .ToggleLoop => {
+            s.session.toggle_loop()
+            s.session.status_msg = if s.session.loop_enabled { "Loop ON  ${loop_range_label(s.session)}" } else { "Loop OFF" }
+            if s.audio_live { LiveAudio.clear() }
         }
-        .RulerDrag { ev } => {
-            if ev.kind == .Cancel || ev.start_x < KEY_GUTTER_W { return }
-            let t = x_to_tick(s, ev.x, ev.rect.w)
-            if ev.start_y < 8.0f32 && std.f32.abs(ev.x - ev.start_x) >= 2.0f32 {
-                let a = s.session.bar_index(x_to_tick(s, ev.start_x, ev.rect.w))
-                let b = s.session.bar_index(t)
-                s.session.set_loop(std.num.min(a, b), std.num.max(a, b) + 1u32)
-                s.session.status_msg = "Loop  ${s.session.loop_start_bar + 1u32}–${s.session.loop_end_bar}"
-            } else if ev.kind != .End {
-                s.session.seek(t)
-                s.session.status_msg = "Bar ${s.session.bar_index(t) + 1u32}"
+        .LoopSelection => {
+            let lo = std.u32.MAX
+            let hi = 0u32
+            for n in s.session.tracks[ti].notes {
+                if !n.selected { continue }
+                if n.start_tick < lo { lo = n.start_tick }
+                let end_t = n.start_tick + n.dur_tick
+                if end_t > hi { hi = end_t }
+            }
+            if lo < hi {
+                s.session.loop_enabled = true
+                s.session.set_loop_ticks(lo, hi)
+                s.session.status_msg = "Loop selection  ${loop_range_label(s.session)}"
+            } else {
+                s.session.toggle_loop()
+                s.session.status_msg = if s.session.loop_enabled { "Loop ON  ${loop_range_label(s.session)}" } else { "Loop OFF" }
             }
             if s.audio_live { LiveAudio.clear() }
+        }
+        .ResetLoop => {
+            s.session.loop_enabled = true
+            s.session.set_loop(0u32, s.session.song_bars)
+            s.session.status_msg = "Loop entire song"
+            if s.audio_live { LiveAudio.clear() }
+        }
+        .RulerDrag { ev } => {
+            if ev.kind == .Cancel || ev.start_x < KEY_GUTTER_W { s.brace_drag = .None; return }
+            if ev.start_y < BRACE_H || s.brace_drag.is_some() {
+                drag_loop_brace(mut s, ev, s.view_start_tick, s.view_span_ticks, KEY_GUTTER_W, ev.rect.w, 5.0f32)
+            } else if ev.kind != .End {
+                let t = x_to_tick(s, ev.x, ev.rect.w)
+                s.session.seek(t)
+                s.session.status_msg = "Bar ${s.session.bar_index(t) + 1u32}"
+                if s.audio_live { LiveAudio.clear() }
+            }
+        }
+        .TempoLoop { ev, start, span } => {
+            drag_loop_brace(mut s, ev, start.to_f32(), span.to_f32(), 0.0f32, ev.rect.w, 8.0f32)
         }
         .EqDrag { ev } => edit_eq(mut s, ev)
         .DisableBand { idx } => {
@@ -2262,7 +2434,7 @@ test "Studio presented mixer, EQ, ruler, roll and velocity targets align at desk
             let .Some(e) = w.rect_of(fx.child("fx_body").child("eq_scope")) else { assert false; return }
             let .Some(f) = w.rect_of(center.child("sidebar").index(3u64).child("fader")) else { assert false; return }
             let .Some(master) = w.rect_of(rack.child("rack_master")) else { assert false; return }
-            assert r.h == 22.0f32 && o.h == 12.0f32 && g.x == r.x && r.x == v.x && v.x == o.x
+            assert r.h == RULER_H && o.h == 12.0f32 && g.x == r.x && r.x == v.x && v.x == o.x
             assert g.w == r.w && r.w == v.w && v.w == o.w && g.x + g.w <= size.w
             assert o.y + o.h <= master.y && a.x + a.w < e.x && b.x + b.w < master.x
             assert a.y + a.h <= size.h && b.y + b.h <= size.h

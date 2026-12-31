@@ -71,6 +71,7 @@ priv fn arrange_edit(mut s: StudioState, kind: RegionAction) needs { LiveAudio }
     if kind == .Mark || kind == .RemoveMarker { arg.bars = 1 }
     if kind == .Mark { arg.label = .Some(s.arrange.label.trim().clone()) }
     s.session.edit_region(arg)?
+    if kind == .Loop { s.session.loop_enabled = true }
     if s.audio_live { LiveAudio.clear() }
     if transferring {
         if !s.arrange.all { select_track(mut s, target) }
@@ -120,10 +121,14 @@ priv fn arrange_action(mut s: StudioState, move action: ArrangeAction) needs { L
             s.arrange.dest = std.num.clamp(s.arrange.dest.to_i32() + delta, 0i32, (STUDIO_MAX_BARS - bars).to_i32()).to_u32()
         }
         .Seek { ev } => {
-            let ratio = audio.clamp_f32(ev.x / std.num.max(1.0f32, ev.rect.w), 0.0, 1.0)
-            let tick = (ratio * s.session.song_ticks().to_f32()).to_u32()
-            s.session.seek(tick)
-            if s.audio_live { LiveAudio.clear() }
+            if ev.start_y < BRACE_H || s.brace_drag.is_some() {
+                drag_loop_brace(mut s, ev, 0.0f32, s.session.song_ticks().to_f32(), 0.0f32, ev.rect.w, 10.0f32)
+            } else if ev.kind != .End {
+                let ratio = audio.clamp_f32(ev.x / std.num.max(1.0f32, ev.rect.w), 0.0, 1.0)
+                let tick = (ratio * s.session.song_ticks().to_f32()).to_u32()
+                s.session.seek(tick)
+                if s.audio_live { LiveAudio.clear() }
+            }
         }
         .Cues { page } => s.arrange.cue_page = page
         .Cue { tick } => {

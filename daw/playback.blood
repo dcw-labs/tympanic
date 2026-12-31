@@ -106,8 +106,10 @@ priv fn render_mix_block(mut s: DawSession, n: u64) {
             }
             if prefix == n { return }
         }
-        let brace_end = s.frame_at(s.bar_start(s.loop_end_bar).to_f64())
-        let end = if s.playhead_frames >= brace_end { s.frame_at(s.song_ticks().to_f64()) } else { brace_end }
+        let song_end = s.frame_at(s.song_ticks().to_f64())
+        let brace_end = s.frame_at(s.loop_finish_tick().to_f64())
+        let looping = s.loop_enabled || s.take.active
+        let end = if !looping || s.playhead_frames >= brace_end { song_end } else { brace_end }
         let first = std.num.min(n - prefix, end - std.num.min(s.playhead_frames, end))
         if first > 0u64 { s.mix_span(prefix, first, any_solo) }
         if s.playhead_frames >= end {
@@ -115,12 +117,18 @@ priv fn render_mix_block(mut s: DawSession, n: u64) {
                 // The UI commits outside the render callback after this block.
                 s.take.done = true
                 s.playing = false
-            } else {
+            } else if s.loop_enabled {
                 // A loop wrap is continuous audio. The split block still
                 // needs its full limiter lookahead and monitor history.
-                position_transport(mut s, s.bar_start(s.loop_start_bar))
+                position_transport(mut s, s.loop_begin_tick())
+            } else {
+                // Loop is off: finish at song end and reset to the start cleanly.
+                s.playing = false
+                s.played_frames = 0u64
+                s.audio_latency_frames = 0u32
+                position_transport(mut s, 0u32)
             }
-            if prefix + first < n { s.mix_span(prefix + first, n - prefix - first, any_solo) }
+            if s.playing && prefix + first < n { s.mix_span(prefix + first, n - prefix - first, any_solo) }
         }
         s.playhead_tick = s.conductor.tick_at(s.playhead_frames).to_f32()
     } else {

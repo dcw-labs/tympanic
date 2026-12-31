@@ -217,3 +217,63 @@ test "Studio grouped workspaces remember sub-views and compact roll controls sta
         }
     }
 }
+
+test "Ableton-style Loop Brace drags handles, slides, loops sub-bar spans, toggles LOOP and saves cleanly" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        s.session.set_bpm(120.0f32) // 50 frames per tick
+        // Select 3 notes on track 3 and press Ctrl+L (.LoopSelection) -> tight 3-note loop!
+        for j in 0..s.session.tracks[3].notes.len() { s.session.tracks[3].notes[j].selected = j < 3u64 }
+        update_studio(mut s, .LoopSelection, mut cmds)
+        assert s.session.loop_enabled && s.session.loop_begin_tick() == 240u32 && s.session.loop_finish_tick() == 1680u32
+        assert s.session.playhead_tick == 240.0f32
+
+        // Playback wraps sample-accurately inside the 3-note sub-bar loop (1440 ticks = 72000 frames = 281.25 blocks).
+        s.session.toggle_play()
+        for _ in 0..285u64 { let _ = s.session.render_block_interleaved() }
+        assert s.session.playing && s.session.playhead_tick >= 240.0f32 && s.session.playhead_tick < 1680.0f32
+
+        // Turning LOOP off lets playback pass right through tick 1680 and stop cleanly at song end.
+        update_studio(mut s, .ToggleLoop, mut cmds)
+        assert !s.session.loop_enabled
+        s.session.seek(1600u32)
+        for _ in 0..30u64 { let _ = s.session.render_block_interleaved() }
+        assert s.session.playing && s.session.playhead_tick > 1680.0f32
+
+        // Save/load preserves loop_enabled and exact tick brace.
+        let doc = StudioSessionDoc.from_session(s.session)
+        let restored = doc.to_session()?
+        assert !restored.loop_enabled && restored.loop_begin_tick() == 240u32 && restored.loop_finish_tick() == 1680u32
+
+        // Dragging right handle and sliding middle bar in Piano Roll ruler (960 px grid across 7680 ticks -> 1 px = 8 ticks).
+        s.session.playing = false
+        let r = ui.Rect.new(276.0f32, 92.0f32, 1016.0f32, RULER_H)
+        // Right handle is at 56 + 1680/8 = 266 px -> drag right to 56 + 2400/8 = 356 px.
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Start, r, 266.0f32, 5.0f32, 266.0f32, 5.0f32)) }, mut cmds)
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Move, r, 266.0f32, 5.0f32, 356.0f32, 5.0f32)) }, mut cmds)
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.End, r, 266.0f32, 5.0f32, 356.0f32, 5.0f32)) }, mut cmds)
+        assert s.session.loop_begin_tick() == 240u32 && s.session.loop_finish_tick() == 2400u32
+
+        // Slide the middle of the brace right by 480 ticks (60 px: 200 -> 260 px) preserving its 2160-tick length.
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Start, r, 200.0f32, 5.0f32, 200.0f32, 5.0f32)) }, mut cmds)
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.End, r, 200.0f32, 5.0f32, 260.0f32, 5.0f32)) }, mut cmds)
+        assert s.session.loop_begin_tick() == 720u32 && s.session.loop_finish_tick() == 2880u32
+
+        // Click on the brace without dragging toggles LOOP back on!
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Start, r, 220.0f32, 5.0f32, 220.0f32, 5.0f32)) }, mut cmds)
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.End, r, 220.0f32, 5.0f32, 220.0f32, 5.0f32)) }, mut cmds)
+        assert s.session.loop_enabled
+
+        // Layout lint passes cleanly with transport LOOP button and expanded brace ruler at both sizes.
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            for page in [StudioPage.Roll, .Arrange, .Tempo] {
+                s.page = page
+                let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+                let shell = ui.FakeShell {}
+                let _ = scene.step(s, mut shell, ui.OutlineText {})
+                assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            }
+        }
+    }
+}

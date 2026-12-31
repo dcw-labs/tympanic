@@ -69,13 +69,16 @@ priv fn tempo_ruler(mut v: ui.View<StudioMsg>, s: StudioState, view: TempoWindow
         v.stack("strip", ui.Box.fixed(w, TEMPO_RULER)) { mut v =>
             v.canvas_static("background", ui.Size.new(w, TEMPO_RULER)) { mut c =>
                 canvas_rect(mut c, 0.0, 0.0, w, TEMPO_RULER, ui.Color.from_rgb(BG_PANEL, 1.0))
+                let bx0 = view.pos(s.session.loop_begin_tick(), w)
+                let bx1 = view.pos(s.session.loop_finish_tick(), w)
+                paint_loop_brace(mut c, bx0, bx1, 0.0, w, TEMPO_RULER, s.session.loop_enabled)
                 let from = view.pos(s.session.bar_start(active), w)
                 let to = view.pos(s.session.bar_start(active + 1), w)
-                canvas_rect(mut c, from, 0.0, to - from, TEMPO_RULER, ui.Color.from_rgb(ACCENT_CYAN, 0.14))
+                canvas_rect(mut c, from, BRACE_H, to - from, TEMPO_RULER - BRACE_H, ui.Color.from_rgb(ACCENT_CYAN, 0.14))
                 canvas_rect(mut c, from, TEMPO_RULER - 2.0, to - from, 2.0, ui.Color.from_rgb(ACCENT_CYAN, 1.0))
                 for bar in view.first.to_u64()..view.last.to_u64() {
                     let x = view.pos(s.session.bar_start(bar.to_u32()), w)
-                    stroke_line(mut c, x, 0.0, x, TEMPO_RULER, 1.0, ui.Color.from_rgb(BORDER_HI, 1.0))
+                    stroke_line(mut c, x, BRACE_H, x, TEMPO_RULER, 1.0, ui.Color.from_rgb(BORDER_HI, 1.0))
                 }
             }
             let next = 0.0f32
@@ -86,7 +89,7 @@ priv fn tempo_ruler(mut v: ui.View<StudioMsg>, s: StudioState, view: TempoWindow
                 if x < next || x >= w - 24.0 { continue }
                 let show = m.bar == b || b == view.first || b == active
                 next = x + (if show { 41.0f32 } else { 25.0f32 })
-                v.col_ix(bar, ui.Box { pad: ui.Insets { left: x + 6.0, top: 6.0 }, gap: 5.0 }) { mut v =>
+                v.col_ix(bar, ui.Box { pad: ui.Insets { left: x + 6.0, top: 14.0 }, gap: 2.0 }) { mut v =>
                     v.text("number", "${b + 1}", label)
                     if show && x < w - 31.0 { v.text("meter", "${m.num}/${m.den}", cyan) }
                 }
@@ -94,8 +97,12 @@ priv fn tempo_ruler(mut v: ui.View<StudioMsg>, s: StudioState, view: TempoWindow
         }
         v.on_drag { ev =>
             let d = local_drag(ev)
-            let tick = view.at(d.x, d.rect.w)
-            .Some(StudioMsg.Tempo { action: .Select { tick } })
+            if d.start_y < BRACE_H {
+                .Some(StudioMsg.TempoLoop { ev: d, start: view.start, span: view.end - view.start })
+            } else {
+                let tick = view.at(d.x, d.rect.w)
+                .Some(StudioMsg.Tempo { action: .Select { tick } })
+            }
         }
     }
 }
