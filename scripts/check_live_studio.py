@@ -131,6 +131,16 @@ def exercise(binary, work):
             assert "propose_edits" in {t["name"] for t in tools}
             info = observer.call("session_info")
             assert info["revision"] == 0
+            catalog = observer.call("get_clips")
+            assert len(catalog["columns"]) == info["loop_bars"] and not catalog["active"]["sources"]
+            launch = {"clip_bars": 1, "sources": [{"track_idx": 2, "start_bar": 3}, {"track_idx": 0}]}
+            before = observer.call("list_notes", track_idx=2)
+            clips = producer.call("launch_clips", mix=launch, quantize="now")
+            assert clips["playing"] and len(clips["active"]["sources"]) == 2
+            assert {"track_idx": 2, "start_bar": 3} in observer.call("get_clips")["active"]["sources"]
+            producer.call("launch_clips", mix={"sources": []}, quantize="now")
+            producer.call("transport", rewind=True, playing=False)
+            assert not observer.call("session_info")["modified"] and observer.call("list_notes", track_idx=2) == before
             assert not producer.call("list_user_sounds")["sounds"]
             saved = producer.call("save_user_sound", name="Studio copper", track_idx=1)
             assert saved["sounds"][0]["name"] == "Studio copper"
@@ -251,7 +261,7 @@ def exercise(binary, work):
         with process(binary, "mcp", "--connect", endpoint) as link:
             reviewer = Client(link)
             catalog = {t["name"]: t for t in reviewer.send("tools/list", {})["tools"]}
-            assert len(catalog) == 15 and {"analyze_master", "describe_edit", "propose_edits"} <= catalog.keys()
+            assert len(catalog) == 16 and {"analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
             assert not {"review_edits", "set_session", "load_user_sound", "save_session_json"} & catalog.keys()
             edits = catalog["propose_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]
             assert "load_user_sound" not in edits["tool"]["enum"]
@@ -274,6 +284,7 @@ def exercise(binary, work):
 
             refuse("set_session", bpm=205)
             refuse("record_midi", action="start")
+            refuse("launch_clips", mix=launch)
             refuse("transport", action="play")
             refuse("save_session_json", out_path=str(target))
             refuse("render_preview_wav", out_path=str(work / "blocked.wav"))

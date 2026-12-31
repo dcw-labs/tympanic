@@ -495,6 +495,13 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             s.edit_region(std.json.decode<RegionEdit>(json)?)?
             session_info(s)
         }
+        "get_clips" => clip_index(s, std.json.decode<ClipQuery>(json)?.clip_bars)?
+        "launch_clips" => fail StudioError { detail: "Connect to a Studio window to launch clips" }
+        "print_clips" => {
+            let args: PrintClips = std.json.decode(json)?
+            s.print_clips(args.mix, args.new_section)?
+            session_info(s)
+        }
         "edit_track" => {
             edit_track(mut s, std.json.decode<TrackEditArgs>(json)?)?
             session_info(s)
@@ -631,10 +638,10 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
     handle_session_tool(mut studio.session, name, args_json)
 }
 
-priv const EDIT_COMMANDS: [str; 22] = [
+priv const EDIT_COMMANDS: [str; 23] = [
     "edit_track", "edit_region", "edit_beats", "set_arpeggiator", "print_arpeggiator", "add_notes", "delete_notes", "clear_track",
     "edit_clip", "set_session", "set_conductor", "set_track_mix", "update_patch_json", "load_user_sound", "apply_midi_fx",
-    "set_automation", "draw_automation", "set_midi_mapping", "set_insert", "set_knob", "set_returns", "set_master"
+    "set_automation", "draw_automation", "set_midi_mapping", "set_insert", "set_knob", "set_returns", "set_master", "print_clips"
 ]
 
 priv fn is_edit_command(name: str, review_only: bool = false) -> bool {
@@ -671,7 +678,7 @@ priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool 
     errdefer { s.cancel_edit() }
     let reply = dispatch_studio_tool(mut s, name, json)?
     let _ = s.finish_edit()
-    if name == "edit_track" || name == "set_session" || name == "edit_region" { return session_info(s) }
+    if name == "edit_track" || name == "set_session" || name == "edit_region" || name == "print_clips" { return session_info(s) }
     if name == "set_master" { return master_status(s) }
     reply
 }
@@ -739,6 +746,9 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<NoArgs>("list_library", "List every synthesized preset with its identifier, plus insert kinds and MIDI effects.")?
         studio_tool<TrackEditArgs>("edit_track", "Add, select, duplicate, move, rename or remove a track. print_groove converts the starter beat to drum MIDI.")?
         studio_tool<RegionEdit>("edit_region", "Edit zero-based bars. Copy/move replace the destination. Omit track_idx for all. Time edits ripple notes, markers and automation. Mark sets a label at the bar.")?
+        studio_tool<ClipQuery>("get_clips", "Inspect arrangement clips by column, including note counts by track and the active and queued mixes. Choose 1–8 bars per clip.")?
+        studio_tool<LaunchClips>("launch_clips", "Linked Studio only. Audition a mix of looping MIDI cells, phase aligned to the loop brace. An empty sources list returns to the arrangement.")?
+        studio_tool<PrintClips>("print_clips", "Repeat clips over the loop with optional automation. Insert a section after the loop or replace it in one edit. Unlisted tracks follow the arrangement.")?
         studio_tool<BeatRow>("edit_beats", "Write one GM kit row as MIDI. Bar and step start at zero. Velocity zero clears the cell. Supports 1–4 repeats, 50–75% swing and straight or triplet grids.")?
         studio_tool<ArpArgs>("set_arpeggiator", "Set the non-destructive track arpeggiator. Existing settings are in session_info. Use enabled true to process chords and live input.")?
         studio_tool<TrackArgs>("print_arpeggiator", "Replace visible track chords with the arpeggiator output, then bypass it. Rejects hidden material and empty patterns. Undo restores the chords.")?
@@ -876,6 +886,9 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("list_library", [], [])
             ("edit_track", ["action"], ["track_idx", "position", "name", "preset_index"])
             ("edit_region", ["action", "start_bar"], ["bars", "track_idx", "to_bar", "to_track", "automation", "label"])
+            ("get_clips", [], ["clip_bars"])
+            ("launch_clips", ["mix"], ["quantize"])
+            ("print_clips", ["mix"], ["new_section"])
             ("edit_beats", ["track_idx", "bar", "pitch", "hits"], ["step_ticks", "swing", "replace"])
             ("get_conductor", [], [])
             ("set_conductor", [], ["bpm", "tempos", "meters", "merge"])

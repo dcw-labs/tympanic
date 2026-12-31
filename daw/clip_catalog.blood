@@ -1,0 +1,66 @@
+namespace tympanic.daw
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ClipQuery {
+    clip_bars: u32 = 1
+}
+
+@derive(std.Json)
+priv struct ClipColumn {
+    start_bar: u32
+    end_bar: u32
+    ticks: u32
+    name: str = ""
+    notes_by_track: Vec<u64> = []
+}
+
+@derive(std.Json)
+priv struct ClipIndex {
+    revision: u64
+    loop_start_bar: u32
+    loop_end_bar: u32
+    clip_bars: u32
+    columns: Vec<ClipColumn> = []
+    playing: bool
+    original: bool
+    active: ClipMix
+    queued: Option<ClipMix> = .None
+    frames_to_launch: u64 = 0
+}
+
+priv fn clip_label(s: DawSession, start: u32) -> str {
+    let tick = s.bar_start(start)
+    for m in s.markers {
+        if m.tick > tick { break }
+        if m.tick == tick { return m.name.clone() }
+    }
+    ""
+}
+
+priv fn clip_index(s: DawSession, bars: u32) -> str fails { StudioError } {
+    check_clip_bars(bars)?
+    let info = ClipIndex {
+        revision: s.revision(), loop_start_bar: s.loop_start_bar, loop_end_bar: s.loop_end_bar, clip_bars: bars,
+        playing: s.playing, original: s.clips.original, active: clip_mix(s.clips.active.pattern)
+    }
+    if s.clips.waiting {
+        info.queued = .Some(clip_mix(s.clips.prepared.pattern))
+        info.frames_to_launch = s.clips.remaining
+    }
+    let start = 0u32
+    while start < s.song_bars {
+        let end = std.num.min(start + bars, s.song_bars)
+        let first = s.bar_start(start)
+        let stop = s.bar_start(end)
+        let col = ClipColumn { start_bar: start, end_bar: end, ticks: stop - first, name: clip_label(s, start) }
+        for tr in s.tracks {
+            let count = 0u64
+            for n in tr.notes { if n.start_tick < stop && n.start_tick + n.dur_tick > first { count += 1 } }
+            col.notes_by_track.push(count)
+        }
+        info.columns.push(move col)
+        start = end
+    }
+    std.json.encode(info)
+}

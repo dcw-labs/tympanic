@@ -62,6 +62,7 @@ pub enum StudioMsg {
     Device { action: DeviceAction }
     Perform { action: PerformAction }
     Arrange { action: ArrangeAction }
+    Clip { action: LaunchAction }
     Tempo { action: TempoAction }
     Beat { action: BeatAction }
     Mixer { action: MixerAction }
@@ -128,6 +129,7 @@ pub struct StudioState {
     priv device: DeviceEditor = DeviceEditor {}
     priv keys: PerformPanel = PerformPanel {}
     priv arrange: ArrangePanel = ArrangePanel {}
+    priv launcher: ClipPanel = ClipPanel {}
     priv tempo: TempoPanel = TempoPanel {}
     priv beats: BeatPanel = BeatPanel {}
     priv insert_slot: u64 = 0
@@ -813,14 +815,15 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     let primary: [ui.Mods; 2] = [ui.Mods { cmd: true }, ui.Mods { ctrl: true }]
     for mods in primary {
         v.key(.Char { ch: 's' }, mods, .File { action: .QuickSave })
-        let save_as = mods
-        save_as.shift = true
-        v.key(.Char { ch: 's' }, save_as, .File { action: .SaveAs })
+        let shifted = mods
+        shifted.shift = true
+        v.key(.Char { ch: 's' }, shifted, .File { action: .SaveAs })
         v.key(.Char { ch: 'o' }, mods, .Page { page: .Project })
         v.key(.Char { ch: 'n' }, mods, .File { action: .New })
         v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
         v.key(.Char { ch: 'k' }, mods, .Assist { action: .Tab { tab: .Ask } })
         v.key(.Char { ch: 'g' }, mods, .Page { page: .Arrange })
+        v.key(.Char { ch: 'g' }, shifted, .Page { page: .Clips })
         v.key(.Char { ch: 't' }, mods, .Page { page: .Tempo })
         v.key(.Char { ch: 'b' }, mods, .Page { page: .Beats })
     }
@@ -844,6 +847,11 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: '3' }, plain, .Beat { action: .Tool { mode: .Erase } })
         v.key(.Char { ch: 'g' }, plain, .Beat { action: .Step })
     }
+    if s.page == .Clips {
+        v.key(.Char { ch: 'a' }, plain, .Clip { action: .Original { on: true } })
+        v.key(.Char { ch: 'b' }, plain, .Clip { action: .Original { on: false } })
+        v.key(.Backspace, plain, .Clip { action: .Return })
+    }
     if s.page == .Arrange {
         arrange_keys(mut v, s)
         if s.arrange.naming { return }
@@ -860,7 +868,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     v.key(.Char { ch: 'r' }, plain, .Perform { action: .Record })
     v.key(.Home, plain, .Rewind)
     if s.page != .Roll {
-        v.key(.Escape, plain, .Page { page: .Roll })
+        v.key(.Escape, plain, .Page { page: if s.page == .Clips { .Arrange } else { .Roll } })
         for mods in primary {
             v.key(.Char { ch: 'z' }, mods, .Undo)
             v.key(.Char { ch: 'y' }, mods, .Redo)
@@ -1002,6 +1010,10 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         }
         if s.page == .Beats {
             draw_beats(mut v, s, vw, vh)
+            return
+        }
+        if s.page == .Clips {
+            draw_clips(mut v, s, vw, vh)
             return
         }
         if s.page == .Arrange {
@@ -1265,6 +1277,7 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Browse { action: .Load } | .Browse { action: .Add } => ("load instrument", .None)
         .Track { .. } => ("track", .None)
         .Arrange { action: .Edit { .. } } => ("arrangement", .None)
+        .Clip { action: .Print { .. } } => ("print clips", .None)
         .Tempo { action } => tempo_identity(action)
         .Beat { action } => beat_identity(action)
         .Perform { action: .Arp { op: .Print } } => ("print arpeggio", .None)
@@ -1348,7 +1361,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
     match move msg {
         .AudioTick => {
             if s.audio_live && LiveAudio.is_open() != 0i32 {
-                let target = if s.session.take.active || s.keys.want_port || s.page == .Perform { 1024u32 }
+                let target = if s.session.take.active || s.keys.want_port || s.page == .Perform || s.page == .Clips { 1024u32 }
                     else if s.session.playing { 2560u32 } else { 1024u32 }
                 let pumped = 0u64
                 while LiveAudio.queued_frames() < target && pumped < 6u64 {
@@ -1472,6 +1485,9 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         }
         .Beat { action } => {
             beat_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
+        }
+        .Clip { action } => {
+            launcher_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
         }
         .Arrange { action } => {
             if action == .Name {
@@ -1771,6 +1787,7 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         state.roll.tool = .Box
         state.session.grid_ticks = 80
     }
+    if page == "clips" { clip_fixture_view(mut state) catch { StudioError { .. } => return false } }
     if page == "arrange" { arrangement_fixture(mut state) catch { StudioError { .. } => return false } }
     if page == "assistant" || page == "midi-fx" || page == "review" || page == "brief" {
         open_page(mut state, .Assistant)

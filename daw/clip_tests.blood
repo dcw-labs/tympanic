@@ -1,0 +1,156 @@
+namespace tympanic.daw
+
+priv fn clip_fixture() -> DawSession fails { StudioError } {
+    let s = DawSession.new_project()
+    s.set_song_bars(5)
+    s.edit_conductor(ConductorEdit {
+        bpm: .Some(173.0),
+        tempos: .Some([TempoPoint { tick: 1841, bpm: 211.0 }, TempoPoint { tick: 3681, bpm: 172.5 }]),
+        meters: .Some([MeterPoint { bar: 0, num: 7, den: 8 }, MeterPoint { bar: 1, num: 4, den: 4 },
+            MeterPoint { bar: 2, num: 6, den: 8 }, MeterPoint { bar: 3, num: 4, den: 4 }])
+    })?
+    let _ = s.add_note(0, 0, 660, 45, 110)
+    let _ = s.add_note(0, 1240, 720, 53, 70)
+    let _ = s.add_note(0, 2500, 1080, 67, 100)
+    let _ = s.add_note(0, 3600, 1440, 69, 98)
+    let _ = s.add_note(0, 5040, 1920, 72, 93)
+    s.tracks[0].replace_lane(AutomationLane { target: LaneId { control: .Expression }, points: [
+        ControlPoint { tick: 0, value: 0.2, curve: .Smooth },
+        ControlPoint { tick: 2240, value: 0.88, curve: .EaseOut },
+        ControlPoint { tick: 5040, value: 0.65 }
+    ] })?
+    s.markers = [tympanic.midi.MidiMarker { tick: 1680, name: "Bridge" }, tympanic.midi.MidiMarker { tick: 5040, name: "Outro" }]
+    s.set_loop(1, 3)
+    s
+}
+
+priv fn one_clip(bar: u32) -> ClipMix {
+    ClipMix { sources: [ClipChoice { track_idx: 0, start_bar: .Some(bar) }] }
+}
+
+test "Clips preserve the edit score and match printed MIDI and automation at mixed meters without pump allocations" {
+    let live = clip_fixture()?
+    let original = StudioSessionDoc.from_session(live)
+    let printed = original.to_session()?
+    printed.print_clips(one_clip(0), false)?
+    assert printed.tracks[0].notes.len() == 7 && printed.tracks[0].notes[1].dur_tick == 440
+    assert printed.tracks[0].notes[2].pitch == 45 && printed.tracks[0].notes[4].start_tick == 3360
+    printed.playing = true
+    live.launch_clips(one_clip(0))?
+    assert live.playing && !live.clips.waiting && live.clips.active.media[0].notes.len() == 4
+    let blocks = (live.frame_at(5040.0) - live.frame_at(1680.0)) / DAW_BLOCK + 13
+    let energy = 0.0f32
+    let error = 0.0f32
+    for _ in 0..blocks {
+        energy += playback_budget(mut live)
+        let _ = playback_budget(mut printed)
+        assert live.playhead_frames == printed.playhead_frames
+        for i in 0..DAW_BLOCK {
+            error = std.num.max(error, (live.mix_l[i] - printed.mix_l[i]).abs())
+            error = std.num.max(error, (live.mix_r[i] - printed.mix_r[i]).abs())
+        }
+    }
+    assert energy > 0.01 && error < 0.00001
+    assert std.json.encode(StudioSessionDoc.from_session(live)) == std.json.encode(original)
+    assert !live.modified() && live.revision() == 0
+}
+
+test "Clips quantize to exact beat, bar and loop frames and keep only the last requested scene" {
+    for grid in [LaunchGrid.Beat, .Bar, .Loop] {
+        let s = clip_fixture()?
+        s.playing = true
+        let tick = if grid == .Beat { 2160u32 } else if grid == .Bar { 3600u32 } else { 5040u32 }
+        let edge = s.frame_at(tick.to_f64())
+        s.playhead_frames = edge - DAW_BLOCK - 117
+        s.launch_clips(one_clip(0), grid)?
+        s.launch_clips(one_clip(3), grid)?
+        assert s.clips.waiting && s.clips.remaining == DAW_BLOCK + 117
+        assert !clip_enabled(s.clips.active.pattern) && requested_clips(s).picks[0] == 3
+        let _ = playback_budget(mut s)
+        assert s.clips.waiting && s.clips.remaining == 117
+        let _ = playback_budget(mut s)
+        assert !s.clips.waiting && s.clips.active.pattern.picks[0] == 3
+        assert s.playhead_frames == (if grid == .Loop { s.frame_at(1680.0) } else { edge }) + DAW_BLOCK - 117
+        assert s.tracks[0].sequence[72] == 93
+        s.launch_clips(ClipMix { sources: [ClipChoice { track_idx: 0 }] }, .Now)?
+        let _ = playback_budget(mut s)
+        assert s.tracks[0].sequence[72] == 0
+        s.launch_clips(ClipMix { sources: [] }, .Now)?
+        assert !clip_enabled(s.clips.active.pattern)
+    }
+}
+
+test "Clips insert a section, follow other tracks and shift the complete conductor, cues and tail in one undo" {
+    let s = clip_fixture()?
+    let other = s.add_track(.Modal { kind: .FeltPiano }, "Echo")?
+    let _ = s.add_note(other, 1800, 90, 61, 90)
+    let _ = s.add_note(other, 5200, 60, 74, 74)
+    let original = StudioSessionDoc.from_session(s)
+    s.launch_clips(one_clip(0))?
+    s.begin_edit("print")
+    s.print_clips(one_clip(0))?
+    assert s.finish_edit() && !clip_enabled(s.clips.active.pattern)
+    assert s.song_bars == 7 && s.loop_start_bar == 3 && s.loop_end_bar == 5
+    assert s.playhead_tick == 5040.0 && s.conductor.meter_at(4).num == 6
+    assert s.conductor.tempo_at(5040 + 161) == 211.0 && s.conductor.tempo_at(5040 + 2001) == 172.5
+    assert s.markers.len() == 3 && s.markers[1].tick == 5040 && s.markers[2].tick == 8400
+    assert s.tracks[1].notes.len() == 3 && s.tracks[1].notes[1].start_tick == 5160 && s.tracks[1].notes[2].start_tick == 8560
+    assert s.tracks[0].notes[4].start_tick == 5040 && s.tracks[0].notes[4].pitch == 45
+    assert s.tracks[0].automation[0].curve_at(5040.0) == 0.2
+    let _ = StudioSessionDoc.from_session(s).validate()?
+    assert s.history_step(false) && !s.modified() && s.song_bars == 5
+    assert s.markers == original.markers && s.tracks[0].notes == original.tracks[0].notes
+    assert s.tracks[0].automation == original.tracks[0].automation && s.tracks[1].notes == original.tracks[1].notes
+    assert s.history_step(true) && s.loop_end_bar == 5
+}
+
+test "Clips validate outside the pump and leave a live preview alone on invalid or oversized requests" {
+    let s = clip_fixture()?
+    s.launch_clips(one_clip(3))?
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    for mix in [one_clip(5), one_clip(std.u32.MAX), ClipMix { clip_bars: 9, sources: [] },
+            ClipMix { sources: [ClipChoice { track_idx: 5 }] },
+            ClipMix { sources: [ClipChoice { track_idx: 0 }, ClipChoice { track_idx: 0 }] }] {
+        assert (try s.launch_clips(mix)).is_err() && (try s.print_clips(mix)).is_err()
+        assert !s.clips.waiting && s.clips.active.pattern.picks[0] == 3
+        assert std.json.encode(StudioSessionDoc.from_session(s)) == before
+    }
+    let full = DawSession.new_project()
+    full.set_song_bars(64)
+    for i in 0..65 { let _ = full.add_note(0, i.to_u32() * 12, 45, 52, 64) }
+    assert (try full.print_clips(one_clip(0))).is_err()
+    assert (try full.print_clips(one_clip(0), false)).is_err()
+    assert (try full.launch_clips(one_clip(0))).is_err()
+    assert full.tracks[0].notes.len() == 65 && !full.playing && full.clips.active.media.is_empty()
+}
+
+test "Clips MCP inventory, approval and undo preserve the musician's loop and do not launch sound on the review bridge" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let state = StudioState.new(false)
+        state.session = clip_fixture()?
+        let .Ok(index) = handle_session_tool(mut state.session, "get_clips", "{}", true) else { assert false; return }
+        let info: ClipIndex = std.json.decode(index)?
+        assert info.columns.len() == 5 && info.columns[1].name == "Bridge" && info.columns[1].notes_by_track[0] == 2
+        assert info.columns[0].ticks == 1680 && info.columns[2].ticks == 1440
+        let args = LaunchClips { mix: one_clip(3), quantize: .Now }
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(std.json.encode(LinkCall { tool: "launch_clips", arguments: std.json.encode(args) }))
+        state.review_only = true
+        assert link_result(mut state, raw) is .Some(blocked) && !blocked.ok && !state.session.playing
+        state.review_only = false
+        assert link_result(mut state, raw) is .Some(live) && live.ok && state.session.playing
+        assert state.page == .Clips && state.session.clips.active.pattern.picks[0] == 3
+        open_page(mut state, .Assistant)
+        assert !clip_enabled(state.session.clips.active.pattern) && state.session.revision() == 0
+        let proposal = r#"{"title":"Variation","reason":"Give the phrase an answer","expected_revision":0,"edits":[{"tool":"print_clips","arguments":{"mix":{"clip_bars":1,"sources":[{"track_idx":0,"start_bar":0}]}}}]}"#
+        assert handle_session_tool(mut state.session, "propose_edits", proposal, true) is .Ok(_)
+        assert state.session.song_bars == 5
+        state.session.review(1, .Preview)?
+        assert state.session.song_bars == 7 && state.session.loop_start_bar == 3
+        state.session.review(1, .Original)?
+        assert state.session.song_bars == 5 && state.session.loop_start_bar == 1
+        state.session.review(1, .Apply)?
+        assert state.session.revision() == 1 && state.session.song_bars == 7
+        assert state.session.history_step(false) && state.session.song_bars == 5 && state.session.loop_end_bar == 3
+    }
+}

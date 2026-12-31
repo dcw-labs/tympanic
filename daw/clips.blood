@@ -1,0 +1,153 @@
+/// Each cell references a range on its own arrangement track. Prepare a
+/// complete loop from those ranges before changing any playback state.
+namespace tympanic.daw
+
+priv const CLIP_FOLLOW: i32 = -1
+priv const CLIP_STOP: i32 = -2
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum LaunchGrid { Now, Beat, Bar, Loop }
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ClipChoice {
+    pub track_idx: u64
+    /// Zero-based source bar. Omit to silence this track's sequenced notes.
+    pub start_bar: Option<u32> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ClipMix {
+    /// Source length from 1 to 8 bars. A partial last cell wraps at song end.
+    pub clip_bars: u32 = 1
+    /// Omitted tracks follow the arrangement. Supply at most one choice per track.
+    pub sources: Vec<ClipChoice>
+    pub automation: bool = true
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct LaunchClips {
+    mix: ClipMix
+    quantize: LaunchGrid = .Bar
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct PrintClips {
+    mix: ClipMix
+    /// Insert immediately after the current loop. False replaces the loop.
+    new_section: bool = true
+}
+
+@derive(Eq)
+priv struct ClipPattern {
+    bars: u32 = 1
+    picks: [i32; 16] = [CLIP_FOLLOW; 16]
+    automation: bool = true
+}
+
+priv fn check_clip_bars(bars: u32) fails { StudioError } {
+    if bars == 0 || bars > 8 { fail StudioError { detail: "Choose a clip length from 1 to 8 bars" } }
+}
+
+priv fn clip_pattern(s: DawSession, mix: ClipMix) -> ClipPattern fails { StudioError } {
+    check_clip_bars(mix.clip_bars)?
+    let pattern = ClipPattern { bars: mix.clip_bars, automation: mix.automation }
+    if mix.sources.len() > s.tracks.len() { fail StudioError { detail: "Choose at most one clip per track" } }
+    for item in mix.sources {
+        let ti = checked_track(s, item.track_idx)?
+        if pattern.picks[ti] != CLIP_FOLLOW { fail StudioError { detail: "Repeated track in clip mix" } }
+        if item.start_bar is .Some(bar) {
+            if bar >= s.song_bars { fail StudioError { detail: "Clip must start inside the song" } }
+            pattern.picks[ti] = bar.to_i32()
+        } else { pattern.picks[ti] = CLIP_STOP }
+    }
+    pattern
+}
+
+priv fn clip_mix(pattern: ClipPattern) -> ClipMix {
+    let mix = ClipMix { clip_bars: pattern.bars, automation: pattern.automation, sources: [] }
+    for ti in 0..STUDIO_MAX_TRACKS {
+        let pick = pattern.picks[ti]
+        if pick == CLIP_FOLLOW { continue }
+        mix.sources.push(ClipChoice { track_idx: ti, start_bar: if pick == CLIP_STOP { .None } else { .Some(pick.to_u32()) } })
+    }
+    mix
+}
+
+priv fn clip_enabled(pattern: ClipPattern) -> bool {
+    for i in 0..STUDIO_MAX_TRACKS { if pattern.picks[i] != CLIP_FOLLOW { return true } }
+    false
+}
+
+// Source duration is measured in ticks. Looping a 7/8 cell against a 4/4
+// track preserves its accents and lets the two patterns drift in phase.
+priv fn clip_pieces(s: DawSession, ti: u64, pick: i32, bars: u32, extend: bool, keep_edges: bool) -> Vec<RegionPiece> {
+    let a = s.bar_start(s.loop_start_bar)
+    let b = s.bar_start(s.loop_end_bar)
+    let first = if extend { b } else { a }
+    let stop = first + (b - a)
+    let pieces: Vec<RegionPiece> = []
+    if keep_edges && first > 0 { pieces.push(RegionPiece { track: ti, a: 0, b: first, dst: 0 }) }
+    if pick == CLIP_FOLLOW {
+        pieces.push(RegionPiece { track: ti, a, b, dst: first, copy_ids: extend })
+    } else if pick >= 0 {
+        let src = s.bar_start(pick.to_u32())
+        let end = s.bar_start(std.num.min(s.song_bars, pick.to_u32() + bars))
+        let at = first
+        while at < stop && src < end {
+            let count = std.num.min(end - src, stop - at)
+            pieces.push(RegionPiece { track: ti, a: src, b: src + count, dst: at, copy_ids: true })
+            at += count
+        }
+    }
+    if keep_edges {
+        pieces.push(RegionPiece { track: ti, a: b, b: s.bar_start(STUDIO_MAX_BARS) + 1, dst: stop })
+    }
+    pieces
+}
+
+/// Prepare all tracks using the same immutable sources. A rejected capacity
+/// check cannot leave a partial print, shifted markers or a changed conductor.
+priv fn print_pattern(mut s: DawSession, pattern: ClipPattern, extend: bool) fails { StudioError } {
+    if !clip_enabled(pattern) { fail StudioError { detail: "Launch a clip or scene before printing" } }
+    if s.take.active || s.auditioning() { fail StudioError { detail: "Finish previewing or recording first" } }
+    let span = s.loop_end_bar - s.loop_start_bar
+    let e = RegionEdit { action: .DuplicateTime, start_bar: s.loop_start_bar, bars: span }
+    if extend { check_region_edit(e, s)? }
+    let doc = StudioSessionDoc.from_session(s)
+    let limit = s.bar_start(STUDIO_MAX_BARS)
+    if extend {
+        let updated = s.conductor.edit_time(e)?
+        limit = updated.bar_start(STUDIO_MAX_BARS)
+        doc.tempos = updated.tempo_points().to_vec()
+        doc.meters = updated.meter_points().to_vec()
+        doc.markers = region_markers(s, e, updated)
+        doc.loop_bars += span
+        doc.loop_start_bar = s.loop_end_bar
+        doc.loop_end_bar = .Some(s.loop_end_bar + span)
+    }
+    for ti in 0..s.tracks.len() {
+        let pick = pattern.picks[ti]
+        if !extend && pick == CLIP_FOLLOW { continue }
+        let pieces = clip_pieces(s, ti, pick, pattern.bars, extend, true)
+        doc.tracks[ti].notes = region_notes(s, pieces.view_of(), limit, mut doc.next_note_id)?
+        if pattern.automation && pick >= 0 {
+            doc.tracks[ti].automation = region_lanes(s, ti, pieces.view_of(), limit)?
+        } else if extend {
+            let original = clip_pieces(s, ti, CLIP_FOLLOW, pattern.bars, true, true)
+            doc.tracks[ti].automation = region_lanes(s, ti, original.view_of(), limit)?
+        }
+    }
+    let _ = doc.validate()?
+    recall_edit(mut s, doc)?
+    s.rewind()
+}
+
+pub fn DawSession.print_clips(mut s: DawSession, mix: ClipMix, new_section: bool = true) fails { StudioError } {
+    let pattern = clip_pattern(s, mix)?
+    print_pattern(mut s, pattern, new_section)?
+}

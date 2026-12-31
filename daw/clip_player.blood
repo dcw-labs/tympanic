@@ -1,0 +1,113 @@
+/// Only the UI builds and frees media. The audio pump swaps prepared
+/// vectors at exact frame boundaries, retaining retired clips for reuse.
+namespace tympanic.daw
+
+priv struct ClipMedia {
+    notes: Vec<DawNote> = []
+    automation: Vec<AutomationLane> = []
+}
+
+priv struct ClipBank {
+    pattern: ClipPattern = ClipPattern {}
+    media: Vec<ClipMedia> = []
+}
+
+priv struct ClipPlayer {
+    active: ClipBank = ClipBank {}
+    prepared: ClipBank = ClipBank {}
+    waiting: bool = false
+    remaining: u64 = 0
+    original: bool = false
+}
+
+priv fn requested_clips(s: DawSession) -> ClipPattern {
+    if s.clips.waiting { s.clips.prepared.pattern.clone() } else { s.clips.active.pattern.clone() }
+}
+
+priv fn prepare_clips(s: DawSession, pattern: ClipPattern) -> ClipBank fails { StudioError } {
+    let bank = ClipBank { pattern: pattern.clone() }
+    if !clip_enabled(pattern) { return bank }
+    let next = 1u64
+    let limit = s.bar_start(s.loop_end_bar)
+    for ti in 0..s.tracks.len() {
+        let pick = pattern.picks[ti]
+        let part = ClipMedia {}
+        if pick >= 0 {
+            let pieces = clip_pieces(s, ti, pick, pattern.bars, false, false)
+            part.notes = region_notes(s, pieces.view_of(), limit, mut next)?
+            if pattern.automation { part.automation = region_lanes(s, ti, pieces.view_of(), limit)? }
+        }
+        bank.media.push(move part)
+    }
+    bank
+}
+
+priv fn clip_wait(s: DawSession, grid: LaunchGrid) -> u64 {
+    if !s.playing || grid == .Now { return 0 }
+    let frame = s.playhead_frames
+    let tick = s.conductor.next_tick(frame + 1) - 1
+    let bar = s.bar_index(tick)
+    let point = match grid {
+        .Now => return 0
+        .Beat => s.conductor.next_beat_tick(tick)
+        .Bar => s.bar_start(bar + 1)
+        .Loop => s.bar_start(s.loop_end_bar)
+    }
+    let end = s.frame_at(point.to_f64())
+    end - std.num.min(end, frame)
+}
+
+priv fn activate_clips(mut s: DawSession) {
+    if !s.clips.waiting { return }
+    for ti in 0..s.tracks.len() {
+        let old = s.clips.active.pattern.picks[ti]
+        let pick = s.clips.prepared.pattern.picks[ti]
+        if old != pick || (pick >= 0 && s.clips.active.pattern.bars != s.clips.prepared.pattern.bars) {
+            reset_track_voices(mut s.tracks[ti])
+        }
+    }
+    std.mem.swap(mut s.clips.active, mut s.clips.prepared)
+    s.clips.waiting = false
+    s.clips.remaining = 0
+    s.clips.original = false
+}
+
+priv fn reset_clips(mut s: DawSession) {
+    if !s.clips.active.media.is_empty() || s.clips.waiting || !s.clips.prepared.media.is_empty() || s.clips.original {
+        for ti in 0..s.tracks.len() {
+            if s.clips.active.pattern.picks[ti] != CLIP_FOLLOW { reset_track_voices(mut s.tracks[ti]) }
+        }
+        s.clips = ClipPlayer {}
+    }
+}
+
+pub fn DawSession.launch_clips(mut s: DawSession, mix: ClipMix, grid: LaunchGrid = .Bar) fails { StudioError } {
+    if s.auditioning() || s.in_gesture() || s.take.active {
+        fail StudioError { detail: "Finish the preview, recording or edit before launching clips" }
+    }
+    let pattern = clip_pattern(s, mix)?
+    let prepared = prepare_clips(s, pattern)?
+    let first = s.frame_at(s.bar_start(s.loop_start_bar).to_f64())
+    let end = s.frame_at(s.bar_start(s.loop_end_bar).to_f64())
+    let start = !s.playing || s.playhead_frames < first || s.playhead_frames >= end
+    if start && clip_enabled(pattern) { s.rewind() }
+    s.clips.prepared = move prepared
+    s.clips.remaining = if start { 0u64 } else { clip_wait(s, grid) }
+    s.clips.waiting = true
+    if s.clips.remaining == 0 { activate_clips(mut s) }
+    if clip_enabled(pattern) { s.playing = true }
+}
+
+// Exchange the score for this render span, then put the originals back
+// before any MIDI export, history, proposal, save or display can access it.
+priv fn exchange_clips(mut s: DawSession) {
+    if !s.playing || s.clips.original || s.clips.active.media.len() != s.tracks.len() { return }
+    for ti in 0..s.tracks.len() {
+        let pick = s.clips.active.pattern.picks[ti]
+        if pick == CLIP_FOLLOW { continue }
+        std.mem.swap(mut s.tracks[ti].notes, mut s.clips.active.media[ti].notes)
+        if pick >= 0 && s.clips.active.pattern.automation {
+            std.mem.swap(mut s.tracks[ti].automation, mut s.clips.active.media[ti].automation)
+        }
+    }
+}

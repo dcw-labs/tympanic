@@ -1,0 +1,130 @@
+/// Launcher selections are temporary. Only an explicit print changes MIDI.
+namespace tympanic.daw
+
+@derive(Copy)
+priv struct ClipPanel {
+    bars: u32 = 1
+    grid: LaunchGrid = .Bar
+    page: u64 = 0
+    automation: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum LaunchAction {
+    Cell { track: u64, bar: i32 }
+    Scene { bar: u32 }
+    Page { index: u64 }
+    Length
+    Grid
+    Automation
+    Original { on: bool }
+    Cancel
+    Return
+    Print { extend: bool }
+}
+
+priv fn launch_grid_name(grid: LaunchGrid) -> str {
+    match grid { .Now => "Now", .Beat => "Beat", .Bar => "Bar", .Loop => "Loop" }
+}
+
+priv fn preview_mix(mut s: StudioState, mix: ClipMix, grid: LaunchGrid) needs { LiveAudio } fails { StudioError } {
+    let start = !s.session.playing
+    s.session.launch_clips(mix, grid)?
+    s.launcher.bars = mix.clip_bars
+    s.launcher.automation = mix.automation
+    s.launcher.grid = grid
+    if s.audio_live && start { LiveAudio.clear() }
+    s.session.status_msg = if s.session.clips.waiting { "Queued  •  ${launch_grid_name(grid)}" }
+        else if mix.sources.is_empty() { "Following arrangement" } else { "Auditioning clips" }
+}
+
+priv fn launcher_action(mut s: StudioState, action: LaunchAction) needs { LiveAudio } fails { StudioError } {
+    let pattern = requested_clips(s.session)
+    pattern.bars = s.launcher.bars
+    pattern.automation = s.launcher.automation
+    match action {
+        .Page { index } => { s.launcher.page = index; return }
+        .Grid => {
+            s.launcher.grid = match s.launcher.grid { .Now => .Beat, .Beat => .Bar, .Bar => .Loop, .Loop => .Now }
+            return
+        }
+        .Cell { track, bar } => {
+            let _ = checked_track(s.session, track)?
+            if bar < CLIP_STOP || bar >= s.session.song_bars.to_i32() { fail StudioError { detail: "Clip no longer available" } }
+            pattern.picks[track] = bar
+            select_track(mut s, track)
+        }
+        .Scene { bar } => {
+            if bar >= s.session.song_bars { fail StudioError { detail: "Scene no longer available" } }
+            for i in 0..s.session.tracks.len() { pattern.picks[i] = bar.to_i32() }
+        }
+        .Length => {
+            pattern.bars = if pattern.bars == 1 { 2 } else if pattern.bars == 2 { 4 } else if pattern.bars == 4 { 8 } else { 1 }
+            for i in 0..s.session.tracks.len() {
+                let pick = pattern.picks[i]
+                if pick > 0 { pattern.picks[i] = (pick.to_u32() / pattern.bars * pattern.bars).to_i32() }
+            }
+        }
+        .Automation => pattern.automation = !pattern.automation
+        .Original { on } => {
+            if s.session.clips.original != on {
+                for i in 0..s.session.tracks.len() {
+                    if s.session.clips.active.pattern.picks[i] != CLIP_FOLLOW { reset_track_voices(mut s.session.tracks[i]) }
+                }
+                s.session.clips.original = on
+                if s.audio_live { LiveAudio.clear() }
+            }
+            s.session.status_msg = if on { "A  •  Arrangement" } else { "B  •  Clips" }
+            return
+        }
+        .Cancel => {
+            s.session.clips.waiting = false
+            s.session.clips.remaining = 0
+            s.launcher.bars = s.session.clips.active.pattern.bars
+            s.launcher.automation = s.session.clips.active.pattern.automation
+            s.session.status_msg = "Queued launch canceled"
+            return
+        }
+        .Return => {
+            reset_clips(mut s.session)
+            if s.audio_live { LiveAudio.clear() }
+            s.session.status_msg = "Following arrangement"
+            return
+        }
+        .Print { extend } => {
+            if s.session.clips.waiting { fail StudioError { detail: "Wait for the queued launch or cancel it before printing" } }
+            if s.session.clips.original { fail StudioError { detail: "Switch to B • Clips before printing" } }
+            print_pattern(mut s.session, pattern, extend)?
+            let start = s.session.loop_start_bar
+            let bars = s.session.loop_end_bar - start
+            select_region(mut s, start, bars)
+            s.arrange.all = true
+            s.lane.selected = .None
+            let tick = s.session.bar_start(start).to_f32()
+            let width = s.session.loop_ticks().to_f32()
+            set_view(mut s, tick, width)
+            open_page(mut s, .Arrange)
+            if s.audio_live { LiveAudio.clear() }
+            s.session.status_msg = "Printed clips to bars ${start + 1}–${start + bars}"
+            return
+        }
+    }
+    if !clip_enabled(pattern) && !clip_enabled(s.session.clips.active.pattern) {
+        reset_clips(mut s.session)
+        s.launcher.bars = pattern.bars
+        s.launcher.automation = pattern.automation
+        if action == .Length { s.launcher.page = 0 }
+        return
+    }
+    let grid = s.launcher.grid
+    preview_mix(mut s, clip_mix(pattern), grid)?
+    if action == .Length { s.launcher.page = 0 }
+}
+
+priv fn remote_launch(mut s: StudioState, json: str) -> str needs { LiveAudio } fails { StudioError, std.json.Bad } {
+    let args: LaunchClips = std.json.decode(json)?
+    preview_mix(mut s, args.mix, args.quantize)?
+    if s.page == .Perform { stop_computer_keys(mut s) }
+    open_page(mut s, .Clips)
+    clip_index(s.session, args.mix.clip_bars)?
+}

@@ -419,8 +419,15 @@ priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bo
                 if boundary > frame { count = std.num.min(count, boundary - frame) }
             }
         }
+        if s.playing && s.clips.waiting { count = std.num.min(count, s.clips.remaining) }
         let time = render_clock(s.conductor, frame, count)
+        exchange_clips(mut s)
         s.mix_segment(offset + pos, count, any_solo, time)
+        exchange_clips(mut s)
+        if s.playing && s.clips.waiting {
+            s.clips.remaining -= count
+            if s.clips.remaining == 0 { activate_clips(mut s) }
+        }
         pos += count
     }
 }

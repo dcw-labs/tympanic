@@ -189,6 +189,7 @@ pub struct DawSession {
     priv brief_seq: u64 = 0
     priv brief: Option<ArtistBrief> = .None
     priv take: MidiTake = MidiTake {}
+    priv clips: ClipPlayer = ClipPlayer {}
     priv last_take: Option<TakeClip> = .None
     priv click: bool = false
     priv click_audio: [f32; 256] = [0.0; 256]
@@ -223,6 +224,7 @@ pub fn DawSession.loop_ticks(s: DawSession) -> u32 {
 
 /// Shortening a song hides later notes without destroying them or their history.
 pub fn DawSession.set_song_bars(mut s: DawSession, bars: u32) {
+    if bars != s.song_bars { reset_clips(mut s) }
     let full = s.loop_start_bar == 0u32 && s.loop_end_bar == s.song_bars
     s.song_bars = std.num.clamp(bars, 1u32, 64u32)
     s.loop_end_bar = if full { s.song_bars } else { std.num.min(s.loop_end_bar, s.song_bars) }
@@ -231,6 +233,7 @@ pub fn DawSession.set_song_bars(mut s: DawSession, bars: u32) {
 }
 
 pub fn DawSession.set_loop(mut s: DawSession, start: u32, end: u32) {
+    if start != s.loop_start_bar || end != s.loop_end_bar { reset_clips(mut s) }
     s.loop_start_bar = std.num.min(start, s.song_bars - 1u32)
     s.loop_end_bar = std.num.clamp(end, s.loop_start_bar + 1u32, s.song_bars)
     let bar = s.bar_index(s.playhead_tick.to_u32())
@@ -522,7 +525,7 @@ pub fn DawSession.sync_tempo(mut s: DawSession, bpm: f32) {
 
 pub fn DawSession.toggle_play(mut s: DawSession) {
     s.playing = !s.playing
-    if !s.playing { s.release_voices() }
+    if !s.playing { activate_clips(mut s); s.release_voices() }
 }
 
 priv fn DawSession.release_voices(mut s: DawSession) {
@@ -537,6 +540,9 @@ pub fn DawSession.frame_at(s: DawSession, tick: f64) -> u64 {
 }
 
 pub fn DawSession.seek(mut s: DawSession, tick: u32) {
+    // A seek is a new downbeat for a pending launch. The old delay refers
+    // to the previous playhead position and must never survive a rewind.
+    if s.clips.waiting { activate_clips(mut s) }
     s.playhead_tick = std.num.min(tick, s.song_ticks() - 1u32).to_f32()
     s.playhead_frames = s.frame_at(s.playhead_tick.to_f64())
     s.sync_tempo(s.tempo_now())
