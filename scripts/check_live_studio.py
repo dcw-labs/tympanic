@@ -173,6 +173,14 @@ def exercise(binary, work):
             assert first["second_pinned"] and first["second_chord"] == "rest"
             producer.call("review_edits", id=chart["id"], action="reject")
             assert not observer.resource("arrangement")["timeline"][0]["first_pinned"]
+            feel = producer.call("propose_edits", expected_revision=0, title="Groove test",
+                                 reason="Transfer bass accents to the lead.", edits=[
+                                     {"tool": "apply_groove", "arguments": {"track_idx": 3, "guide": {"track_idx": 0}}}])
+            lead = observer.call("list_notes", track_idx=3)
+            producer.call("review_edits", id=feel["id"], action="preview")
+            assert lead != observer.call("list_notes", track_idx=3)
+            producer.call("review_edits", id=feel["id"], action="reject")
+            assert lead == observer.call("list_notes", track_idx=3)
             part = producer.call("suggest_part", kind="answer", expected_revision=0)
             assert part["changes"][0]["item"].endswith("New track")
             producer.call("review_edits", id=part["id"], action="preview")
@@ -284,12 +292,14 @@ def exercise(binary, work):
         with process(binary, "mcp", "--connect", endpoint) as link:
             reviewer = Client(link)
             catalog = {t["name"]: t for t in reviewer.send("tools/list", {})["tools"]}
-            assert len(catalog) == 17 and {"analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
+            assert len(catalog) == 18 and {"inspect_groove", "analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
             assert not {"review_edits", "set_session", "load_user_sound", "save_session_json"} & catalog.keys()
             edits = catalog["propose_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]
             assert "load_user_sound" not in edits["tool"]["enum"]
             assert "bpm" in reviewer.call("describe_edit", tool="set_session")["properties"]
             assert "changes" in reviewer.call("describe_edit", tool="edit_chords")["properties"]
+            assert "guide" in reviewer.call("describe_edit", tool="apply_groove")["properties"]
+            assert len(reviewer.call("inspect_groove", track_idx=0)["points"]) == 3
             reviewer.call("describe_edit", tool="load_user_sound", expect_error=True)
             info = reviewer.resource("session")
             assert info["status"] == "Review access"

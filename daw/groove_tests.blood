@@ -1,0 +1,193 @@
+namespace tympanic.daw
+
+priv fn feel_fixture() -> DawSession fails { StudioError } {
+    let s = mixed_take()?
+    let _ = s.add_track(.Drums { kind: .DeepCircuit }, "Guide")?
+    s.tracks[1].muted = true
+    s.selected_track = 0
+    let _ = s.add_note(1, 7, 65, 42, 120)
+    let _ = s.add_note(1, 150, 55, 42, 80)
+    let _ = s.add_note(1, 134, 45, 35, 110)
+    let _ = s.add_note(1, 1436, 45, 42, 127)
+    let _ = s.add_note(1, 1547, 45, 42, 100)
+    s
+}
+
+test "Groove measures cells once per chord, separates kit keys and ignores pickups" {
+    let s = feel_fixture()?
+    let g = GrooveGuide { track_idx: 1, bars: 2 }
+    let p = inspect_groove(s, g)?
+    assert p.points.len() == 3 && p.mean_velocity == 105.0
+    assert p.points[1].step == 1 && p.points[1].attacks == 2 && p.points[1].offset_ticks == 22 && p.points[1].velocity == 95
+    assert p.points[2].bar == 1 && p.points[2].offset_ticks == -13
+    g.pitch = .Some(42)
+    let hats = inspect_groove(s, g)?
+    assert hats.points.len() == 3 && hats.mean_velocity == 100.0 && hats.points[1].offset_ticks == 30
+    g.step_ticks = 160
+    let triplets = inspect_groove(s, g)?
+    assert triplets.points[1].step == 1 && triplets.points[1].offset_ticks == -10
+}
+
+test "Groove repeats relative to mixed meter bars and leaves empty cells, IDs and untouched notes intact" {
+    let s = feel_fixture()?
+    let guide = GrooveGuide { track_idx: 1, bars: 2, pitch: .Some(42) }
+    let _ = s.add_note(0, 0, 60, 60, 75)
+    let _ = s.add_note(0, 120, 60, 60, 75)
+    let _ = s.add_note(0, 120, 60, 64, 100)
+    let _ = s.add_note(0, 590, 60, 60, 100)
+    let _ = s.add_note(0, 1560, 60, 60, 95)
+    let _ = s.add_note(0, 3240, 60, 60, 95)
+    let _ = s.add_note(0, 5160, 60, 60, 95)
+    let before = s.tracks[0].notes.clone()
+    let src = s.tracks[1].notes.clone()
+    let next = s.next_note_id
+    s.begin_edit("groove")
+    let result = apply_groove(mut s, GrooveArgs { track_idx: 0, guide, timing: 100, accents: 100 })?
+    assert s.finish_edit() && result.matched == 6 && result.moved == 6 && result.accented == 4
+    let tr = s.tracks[0].notes
+    for i in 0..tr.len() {
+        assert tr[i].start_tick == [7u32, 150u32, 150u32, 590u32, 1547u32, 3270u32, 5147u32][i]
+        assert tr[i].velocity == [90u8, 60u8, 80u8, 100u8, 95u8, 76u8, 95u8][i]
+        assert tr[i].id == before[i].id && tr[i].selected == before[i].selected && tr[i].dur_tick == 60
+    }
+    assert s.tracks[1].notes == src && s.next_note_id == next && tr[3] == before[3]
+    let loaded = StudioSessionDoc.from_session(s).to_session()?
+    assert loaded.tracks[0].notes == tr
+    assert s.history_step(false) && s.tracks[0].notes == before
+    assert s.history_step(true) && s.tracks[0].notes == loaded.tracks[0].notes
+}
+
+test "Groove transfer protects same-key gates out of order, a held release across punch out and an unselected neighbor" {
+    let s = feel_fixture()?
+    let guide = GrooveGuide { track_idx: 1, pitch: .Some(42) }
+    let _ = s.add_note(0, 157, 73, 62, 90)
+    let a = s.add_note(0, 120, 37, 62, 90)
+    let b = s.add_note(0, 117, 1550, 64, 80)
+    let c = s.add_note(0, 124, 36, 72, 85)
+    let _ = s.add_note(0, 105, 80, 72, 110)
+    let before = s.tracks[0].notes.clone()
+    let args = GrooveArgs { track_idx: 0, guide, timing: 100, accents: 0, bars: .Some(1), ids: .Some([a, b, c]) }
+    let (notes, result) = groove_notes(s, args)?
+    assert result.protected == 1 && result.shortened == 2 && result.moved == 2
+    assert notes[0] == before[0] && notes[3] == before[3] && notes[4] == before[4]
+    assert notes[1].start_tick == 150 && notes[1].dur_tick == 7 && notes[1].velocity == 90
+    assert notes[2].start_tick == 150 && notes[2].start_tick + notes[2].dur_tick == 1667
+    args.timing = 50
+    let (half, _) = groove_notes(s, args)?
+    assert half[1].start_tick == 135 && half[1].dur_tick == 22
+    args.timing = 0
+    args.accents = 100
+    let (levels, _) = groove_notes(s, args)?
+    assert levels[1].start_tick == 120 && levels[1].dur_tick == 37 && levels[1].velocity == 72
+    assert s.tracks[0].notes == before
+}
+
+test "Groove validation is atomic on invalid ranges, keys, strengths and IDs" {
+    let s = feel_fixture()?
+    let x = s.add_note(0, 120, 73, 62, 90)
+    let y = s.add_note(0, 1560, 73, 62, 90)
+    let original = s.tracks[0].notes.clone()
+    let g = GrooveGuide { track_idx: 1 }
+    for guide in [GrooveGuide { track_idx: 9 }, GrooveGuide { track_idx: 1, bars: 0 },
+        GrooveGuide { track_idx: 1, start_bar: 1, bars: 4 }, GrooveGuide { track_idx: 1, step_ticks: 0 },
+        GrooveGuide { track_idx: 1, pitch: .Some(50) }, GrooveGuide { track_idx: 1, pitch: .Some(127) }] {
+        assert (try apply_groove(mut s, GrooveArgs { track_idx: 0, guide })).is_err()
+    }
+    let invalid: Vec<Vec<u64>> = [[], [x, x], [x, y], [9999u64]]
+    for ids in invalid {
+        let a = GrooveArgs { track_idx: 0, guide: g, bars: .Some(1), ids: .Some(ids.clone()) }
+        assert (try apply_groove(mut s, a)).is_err()
+    }
+    for (timing, accents) in [(0u32, 0u32), (101u32, 1u32), (1u32, 101u32)] {
+        let a = GrooveArgs { track_idx: 0, guide: g, timing, accents }
+        assert (try apply_groove(mut s, a)).is_err()
+    }
+    assert s.tracks[0].notes == original && s.revision() == 0
+}
+
+test "Groove model suggestions honor frozen selection, guide range and review" {
+    let s = feel_fixture()?
+    let _ = s.add_note(0, 0, 73, 62, 90)
+    let _ = s.add_note(0, 120, 73, 62, 90)
+    let original = s.tracks[0].notes.clone()
+    post_brief(mut s, "Follow the hats", MusicRange { bars: .Some(1) })?
+    for text in [r#"{"reply":"outside","groove":{"guide":{"track_idx":1,"start_bar":1}}}"#,
+        r#"{"reply":"bad","groove":{"guide":{"track_idx":1},"accents":101}}"#,
+        r#"{"reply":"combined","groove":{"guide":{"track_idx":1}},"fx":{"kind":"humanize"}}"#] {
+        let bytes = mock_model(text)
+        assert (try accept_model_reply(mut s, 1, 0, bytes.view_of())).is_err()
+        assert s.tracks[0].notes == original && s.proposal.is_none()
+    }
+    let ok = mock_model(r#"{"reply":"Hats","groove":{"guide":{"track_idx":1,"pitch":42},"timing":100,"accents":0}}"#)
+    accept_model_reply(mut s, 1, 0, ok.view_of())?
+    let .Some(info) = s.proposal_info() else { assert false; return }
+    assert info.changes.len() == 1 && s.tracks[0].notes == original
+    s.review(info.id, .Preview)?
+    assert s.tracks[0].notes[0] == original[0] && s.tracks[0].notes[1].start_tick == 150
+    s.review(info.id, .Reject)?
+    assert s.tracks[0].notes == original && !s.modified()
+}
+
+test "Groove controls stage from loop or selection with real hit boxes in both window sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            p.state.session = feel_fixture()?
+            let _ = p.state.session.add_note(0, 120, 45, 71, 80)
+            let _ = p.state.session.add_note(0, 1560, 45, 71, 80)
+            p.state.session.set_loop(1, 2)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'h' }, mods: ui.Mods { ctrl: true, shift: true } })
+            let root = ui.Id.root().child("root").child("assistant")
+            let local = root.child("body").child("local")
+            let review = root.child("body").child("review")
+            assert p.state.co.tab == .Groove && p.state.page == .Assistant
+            click_studio_control(mut scene, mut p, local.child("source").child("next"), size)
+            click_studio_control(mut scene, mut p, local.child("source").child("pitch"), size)
+            click_studio_control(mut scene, mut p, local.child("source").child("pitch"), size)
+            assert p.state.co.feel.guide.pitch == .Some(42)
+            click_studio_control(mut scene, mut p, local.child("pattern").child("length"), size)
+            assert p.state.co.feel.guide.bars == 2
+            for scope in [NoteRange.Selected, .Loop] {
+                click_studio_control(mut scene, mut p, root.child("toolbar").child("target"), size)
+                assert p.state.co.scope == scope
+                click_studio_control(mut scene, mut p, local.child("print").child("stage"), size)
+                let .Some(proposal) = p.state.session.proposal else { assert false; return }
+                let notes = proposal.proposed.tracks[0].notes
+                assert notes[0].start_tick == 120 && notes[1].start_tick == 1586
+                click_studio_control(mut scene, mut p, review.child("actions").child("reject"), size)
+                assert p.state.session.proposal.is_none() && !p.state.session.modified()
+            }
+        }
+    }
+}
+
+test "Groove reaches 256 cells without crossing track, bar or note limits at maximum density" {
+    let s = DawSession.new_project()
+    s.edit_conductor(ConductorEdit { meters: .Some([MeterPoint { bar: 0, num: 8, den: 4 }]) })?
+    let _ = s.add_track(.Modal { kind: .TineKeys }, "Keys")?
+    for i in 0..256u32 {
+        let push = if i % 2 == 0 { 27i32 } else { -29i32 }
+        s.tracks[0].notes.push(DawNote { id: s.next_note_id, pitch: 36, start_tick: (i.to_i32() * 60 + push).to_u32(),
+            dur_tick: 4, velocity: if i % 2 == 0 { 1 } else { 127 } })
+        s.next_note_id += 1
+    }
+    for i in 0..4096u32 {
+        s.tracks[1].notes.push(DawNote { id: s.next_note_id, pitch: (48 + i % 16).to_u8(),
+            start_tick: i / 16 * 60, dur_tick: 57, velocity: 108 })
+        s.next_note_id += 1
+    }
+    let guide = GrooveGuide { track_idx: 0, bars: 4, step_ticks: 60 }
+    let profile = inspect_groove(s, guide)?
+    assert profile.points.len() == 256 && profile.points[255].offset_ticks == -29
+    let (out, stats) = groove_notes(s, GrooveArgs { track_idx: 1, guide, timing: 100, accents: 100 })?
+    assert out.len() == 4096 && stats.matched == 4096 && stats.accented == 4096
+    for i in 0..out.len() {
+        let n = out[i]
+        assert s.bar_index(n.start_tick) == s.bar_index(s.tracks[1].notes[i].start_tick)
+        assert n.dur_tick > 0 && n.velocity > 0 && n.velocity <= 127 && n.id == s.tracks[1].notes[i].id
+        if i >= 16 { assert out[i - 16].start_tick + out[i - 16].dur_tick <= n.start_tick }
+    }
+}

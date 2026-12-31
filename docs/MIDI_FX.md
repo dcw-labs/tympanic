@@ -64,3 +64,24 @@ MCP `session_info` includes each track's `arpeggiator`. Pass a complete setting 
 ```
 
 The masks are 16-bit integers with bit zero on the downbeat. Gate is 5–100 percent of the swung step. Swing ranges from 50 to 75. Octaves range from 1 to 4, transpose from −24 to +24 semitones. Notes outside the playable range drop out. Overlapping notes of the same pitch use their highest velocity.
+
+## Groove transfer
+
+**Ctrl+Shift+H** opens **Co-producer → Groove**. Choose the destination in the top track selector. Choose a **Guide** at left. Muted MIDI tracks work. **All keys** cycles through the pitches in the source, useful for isolating the hi-hat in a kit.
+
+1. Choose the first guide bar with the arrows or **At cursor**. Choose one to four bars and a grid. Use 1/16 for sixteenths or 1/8T for eighth-note triplets.
+2. Read timing above the baseline for early attacks and below for late attacks. The violet bars show velocity. Each occupied step averages its attacks. A full chord and a single note each contribute one step to the average.
+3. Set **Timing** to pull the destination toward the measured attacks. Set **Accents** to scale its velocities relative to the guide’s average. At 100%, a guide velocity of 80 against an average of 100 multiplies the destination by 0.8. A flat guide preserves dynamics.
+4. Choose **Whole track**, **Selection** or **Loop starts**. The guide begins on the first target bar and repeats by bar through meter changes. With a selection, the first selected attack sets the starting bar. **Review groove** stages the edit. Compare and apply or reject.
+
+The tool uses the written notes before the live arpeggiator. Empty steps and pickups closer to the next downbeat stay untouched. Attacks stay in their original bars. A same-key neighbor can limit timing or shorten a gate. Existing overlaps retain their timing. A note held beyond the target range keeps its original release. IDs, pitches and selection stay intact.
+
+Use MCP `inspect_groove` with the inner `guide` object first. Then use `apply_groove` directly or inside a proposal. This example transfers two bars of closed hats on track 1 to four bars of track 0. Add `ids` to restrict the target to specific notes.
+
+```json
+{
+  "track_idx": 0, "start_bar": 4, "bars": 4,
+  "guide": {"track_idx": 1, "pitch": 42, "start_bar": 0, "bars": 2, "step_ticks": 120},
+  "timing": 85, "accents": 50
+}
+```

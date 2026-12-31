@@ -825,6 +825,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
         v.key(.Char { ch: 'k' }, mods, .Assist { action: .Tab { tab: .Ask } })
         v.key(.Char { ch: 'h' }, mods, .Assist { action: .Tab { tab: .Chords } })
+        v.key(.Char { ch: 'h' }, shifted, .Assist { action: .Tab { tab: .Groove } })
         v.key(.Char { ch: 'g' }, mods, .Page { page: .Arrange })
         v.key(.Char { ch: 'g' }, shifted, .Page { page: .Clips })
         v.key(.Char { ch: 'm' }, shifted, .Page { page: .Focus })
@@ -1524,7 +1525,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .Mixer { action } => mixer_action(mut s, action)
         .Scope { action } => scope_action(mut s, action)
         .Assist { action } => {
-            if action == (.Tab { tab: .Chords }) { open_page(mut s, .Assistant) }
+            if action == (.Tab { tab: .Chords }) || action == (.Tab { tab: .Groove }) { open_page(mut s, .Assistant) }
             if action == (.Tab { tab: .Ask }) {
                 open_page(mut s, .Assistant)
                 cmds.focus(ui.Id.root().child("root").child("assistant").child("body").child("local").child("request").child("brief"))
@@ -1811,6 +1812,16 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     }
     if page == "clips" { clip_fixture_view(mut state) catch { StudioError { .. } => return false } }
     if page == "arrange" { arrangement_fixture(mut state) catch { StudioError { .. } => return false } }
+    if page == "groove" {
+        for i in 0..6u64 {
+            state.session.tracks[1].notes[i].start_tick = [0u32, 387u32, 700u32, 965u32, 1340u32, 1666u32][i]
+            state.session.tracks[1].notes[i].velocity = [113u8, 73u8, 91u8, 110u8, 84u8, 78u8][i]
+        }
+        open_page(mut state, .Assistant)
+        state.co.tab = .Groove
+        state.co.feel.guide.track_idx = 1
+        state.session.status_msg = "Choose the guide and destination, then review the timing and accents"
+    }
     if page == "chords" {
         state.session.edit_chords([ChordEdit { bar: 0, symbol: "F#m7" }, ChordEdit { bar: 1, half: .Some(0), symbol: "A/E" },
             ChordEdit { bar: 1, half: .Some(1), symbol: "rest" }]) catch { StudioError { .. } => return false }

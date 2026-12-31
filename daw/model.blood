@@ -115,6 +115,14 @@ priv struct ModelCurve {
     points: Vec<ControlPoint>
 }
 
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ModelGroove {
+    guide: GrooveGuide
+    timing: u32 = 85
+    accents: u32 = 50
+}
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ModelPlan {
@@ -122,6 +130,7 @@ priv struct ModelPlan {
     title: str = "Local model suggestion"
     part: Option<PartIdea> = .None
     fx: Option<MidiFxConfig> = .None
+    groove: Option<ModelGroove> = .None
     mix: Vec<MixSuggestion> = []
     automation: Vec<ModelCurve> = []
     notes: Vec<NoteInput> = []
@@ -146,6 +155,7 @@ For requested changes include reply and title plus the relevant optional fields 
 - "shapes":[{"track_idx":0,"target":{"control":"expression"},"start_tick":0,"end_tick":1920,"form":"sine","from_value":0.4,"to_value":0.9,"cycles":2}] replaces a half-open range with a line, smooth, sine, triangle, saw, pulse or stairs shape. Cycles 1..64.
 - "inserts":[{"track_idx":0,"slot":1,"kind":"Chorus"}] adds an effect with defaults. Use free slots 0..3, matching the exact insert_catalog kind. Optional params are four 0..1 values in listed order, last is wet. To edit an existing device, omit kind and send params or bypass boolean.
 - "beats":[{"track_idx":0,"bar":0,"pitch":36,"step_ticks":120,"swing":55,"hits":[{"step":0,"velocity":99},{"step":4,"velocity":80,"repeat":2}]}] edits GM notes 35..81 on percussion tracks only. Bar and step zero-based. Steps restart at each bar. Swing 50..75. Repeat 1..4. Velocity 0 erases a step. Omitted steps stay unless replace is true.
+- "groove":{"guide":{"track_idx":1,"start_bar":0,"bars":1,"step_ticks":120},"timing":85,"accents":50} transfers relative timing and dynamics from 1..4 guide bars within the request to the focused notes. Optional guide.pitch isolates one MIDI key. Choose 60,80,120,160,240,320,480 ticks. Strengths are percentages. Use instead of fx.
 - "chords":[{"bar":0,"half":0,"symbol":"Dm7"}] pins harmony for future accompaniment. Omit half for both halves. Use zero-based bars, half 0 or 1, a chord symbol with optional slash bass or rest. Skip first_pinned and second_pinned cells. This guidance alone makes no sound.
 - "tempos":[{"tick":0,"bpm":110}] merges ascending absolute changes in range, 50..220 BPM. Max 32.
 - "arpeggiators":[{"track_idx":0,"config":{"enabled":true,"order":"up_down","step_ticks":120,"octaves":2,"gate":65,"swing":54}}] sets a live track effect without rewriting the chords. Order up, down, up_down, outside_in, random. Gate 5..100, swing 50..75, octaves 1..4.
@@ -295,7 +305,7 @@ priv fn model_curve_edit(mut trial: DawSession, b: TickRange, curve: ModelCurve)
 priv fn model_edit_count(plan: ModelPlan) -> u64 {
     plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.chords.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
         (if plan.tempos.is_empty() { 0u64 } else { 1u64 }) + (if plan.fx.is_some() { 1u64 } else { 0u64 }) +
-        (if plan.notes.is_empty() { 0u64 } else { 1u64 })
+        (if plan.groove.is_some() { 1u64 } else { 0u64 }) + (if plan.notes.is_empty() { 0u64 } else { 1u64 })
 }
 
 priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
@@ -392,6 +402,17 @@ priv fn prepare_model_batch(move original: StudioSessionDoc, brief: ArtistBrief,
     for lane in plan.automation {
         model_curve_edit(mut trial, b, lane)?
         steps.push("Merge automation on track ${lane.track_idx + 1}")
+    }
+    if plan.groove is .Some(feel) {
+        if plan.fx.is_some() { fail StudioError { detail: "Review groove and MIDI effects separately" } }
+        let g = feel.guide
+        let span = music_bounds(trial, MusicRange { start_bar: g.start_bar, bars: .Some(g.bars) })?
+        if span.start < b.start || span.end > b.end { fail StudioError { detail: "Guide outside the request" } }
+        let args = GrooveArgs { track_idx: brief.track_idx, guide: g, start_bar: brief.start_bar, bars: .Some(brief.bars),
+            ids: if brief.selected_ids.is_empty() { .None } else { .Some(brief.selected_ids.clone()) },
+            timing: feel.timing, accents: feel.accents }
+        let result = apply_groove(mut trial, args)?
+        steps.push("Groove from track ${g.track_idx + 1} to ${brief.track_idx + 1} · ${result.moved} moved, ${result.accented} accents")
     }
     if plan.fx is .Some(config) {
         let ids = brief.selected_ids.clone()

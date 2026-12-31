@@ -34,6 +34,7 @@ Use `tools/list` for current argument schemas. The four read-only resources are 
 
 - Call `session_info` and `get_brief`. Use zero-based tracks and bars, exclusive loop ends and 480 ticks per quarter note. For changing meters use `get_conductor` to look up exact bar ticks.
 - Read both halves of each bar with `inspect_arrangement`. Use [edit_chords](CHORDS.md) to guide new parts. Pinned rests protect space in the chart.
+- Measure a MIDI performance with [inspect_groove](MIDI_FX.md#groove-transfer), then stage `apply_groove` on target notes. A muted guide works.
 - Inspect notes, lane targets and controls before editing. In review mode, `describe_edit` with `{"tool":"draw_automation"}` returns the schema of the nested edit without running it.
 - Reply with `reply_to_artist` using the brief's `id` and `expected_revision`. Stage up to 32 validated edits on a private copy with `propose_edits`. Include `brief_id` when answering a specific request. Only one proposal can be pending. Refresh on a changed revision.
 - Inspect MIDI cells and [launch or propose a clip mix](CLIPS.md) with `get_clips`, `launch_clips` and `print_clips`.

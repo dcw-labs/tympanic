@@ -1,0 +1,212 @@
+/// Extract a reusable MIDI feel from one to four measures. The chart is
+/// measured from raw notes, so a muted guide is as useful as an audible one.
+namespace tympanic.daw
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct GrooveGuide {
+    /// Zero-based source strip. Set pitch to isolate e.g. a closed hi-hat.
+    pub track_idx: u64
+    pub start_bar: u32 = 0
+    pub bars: u32 = 1
+    pub step_ticks: u32 = 120
+    pub pitch: Option<u8> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct GrooveArgs {
+    /// Destination. The first guide bar lines up with start_bar.
+    pub track_idx: u64
+    pub guide: GrooveGuide
+    pub start_bar: u32 = 0
+    pub bars: Option<u32> = .None
+    pub ids: Option<Vec<u64>> = .None
+    /// Percent of the distance towards the guide's attack.
+    pub timing: u32 = 85
+    /// Percent of the guide's relative velocity contrast.
+    pub accents: u32 = 50
+}
+
+@derive(Copy)
+priv struct FeelCell {
+    attacks: u32 = 0
+    offset: i32 = 0
+    velocity: u32 = 0
+}
+
+priv struct GroovePattern {
+    // Four measures, each at most 8 quarters / 60 ticks per step.
+    cells: [FeelCell; 256] = [FeelCell {}; 256]
+    used: u32 = 0
+    mean: f32 = 0.0
+}
+
+@derive(Copy, std.Json)
+priv struct GroovePoint {
+    bar: u32, step: u32, offset_ticks: i32, velocity: u32, attacks: u32
+}
+
+@derive(std.Json)
+priv struct GrooveReading {
+    guide: GrooveGuide
+    mean_velocity: f32
+    points: Vec<GroovePoint>
+}
+
+@derive(Copy, std.Json)
+priv struct GrooveResult {
+    matched: u32 = 0
+    moved: u32 = 0
+    accented: u32 = 0
+    shortened: u32 = 0
+    protected: u32 = 0
+}
+
+// A pickup nearer the next downbeat belongs to neither the current groove
+// nor the next measure's edit. Leave it alone, including in a short last cell.
+priv fn feel_step(g: BeatSpan, tick: u32) -> Option<u32> {
+    let local = tick - g.first
+    let index = local / g.step
+    let left = g.first + index * g.step
+    let right = std.num.min(g.end, left + g.step)
+    if tick - left < right - tick { return .Some(index) }
+    if right == g.end { return .None }
+    .Some(index + 1)
+}
+
+priv fn measure_groove(s: DawSession, guide: GrooveGuide) -> GroovePattern fails { StudioError } {
+    let ti = checked_track(s, guide.track_idx)?
+    if !beat_grid_ticks(guide.step_ticks) || guide.bars == 0 || guide.bars > 4 {
+        fail StudioError { detail: "Use 1–4 guide bars and step_ticks 60, 80, 120, 160, 240, 320 or 480" }
+    }
+    if guide.pitch is .Some(key) && (key < 24 || key > 108) {
+        fail StudioError { detail: "Choose a guide key from 24 to 108" }
+    }
+    let span = music_bounds(s, MusicRange { start_bar: guide.start_bar, bars: .Some(guide.bars) })?
+    let p = GroovePattern {}
+    for n in s.tracks[ti].notes {
+        if n.start_tick < span.start || n.start_tick >= span.end || (guide.pitch ?? n.pitch) != n.pitch { continue }
+        let bar = s.bar_index(n.start_tick)
+        let g = beat_span(s, bar, guide.step_ticks)
+        let .Some(step) = feel_step(g, n.start_tick) else { continue }
+        let i = ((bar - guide.start_bar) * 64 + step).to_u64()
+        p.cells[i].attacks += 1
+        p.cells[i].offset += n.start_tick.to_i32() - (g.first + g.step * step).to_i32()
+        p.cells[i].velocity += n.velocity.to_u32()
+    }
+    // Each occupied cell gets one vote regardless of the chord size.
+    for i in 0..p.cells.len() {
+        let c = p.cells[i]
+        if c.attacks == 0 { continue }
+        p.cells[i].offset = std.f32.round(c.offset.to_f32() / c.attacks.to_f32()).to_i32()
+        p.cells[i].velocity = (c.velocity + c.attacks / 2) / c.attacks
+        p.mean += p.cells[i].velocity.to_f32()
+        p.used += 1
+    }
+    if p.used == 0 { fail StudioError { detail: "No guide attacks here. Try a different bar, key or division" } }
+    p.mean /= p.used.to_f32()
+    p
+}
+
+priv fn inspect_groove(s: DawSession, guide: GrooveGuide) -> GrooveReading fails { StudioError } {
+    let p = measure_groove(s, guide)?
+    let points: Vec<GroovePoint> = []
+    for i in 0..p.cells.len() {
+        let c = p.cells[i]
+        if c.attacks == 0 { continue }
+        points.push(GroovePoint { bar: guide.start_bar + i.to_u32() / 64, step: i.to_u32() % 64,
+            offset_ticks: c.offset, velocity: c.velocity, attacks: c.attacks })
+    }
+    GrooveReading { guide, mean_velocity: p.mean, points }
+}
+
+priv fn groove_notes(s: DawSession, a: GrooveArgs) -> (Vec<DawNote>, GrooveResult) fails { StudioError } {
+    let ti = checked_track(s, a.track_idx)?
+    let bounds = music_bounds(s, MusicRange { start_bar: a.start_bar, bars: a.bars })?
+    if a.timing > 100 || a.accents > 100 || (a.timing == 0 && a.accents == 0) {
+        fail StudioError { detail: "Use 0–100% timing and accents, with at least one above zero" }
+    }
+    let pattern = measure_groove(s, a.guide)?
+    let wanted: Set<u64> = Set.new()
+    if a.ids is .Some(ids) {
+        if ids.is_empty() { fail StudioError { detail: "Select some destination notes" } }
+        for id in ids {
+            if !wanted.insert(id) { fail StudioError { detail: "Duplicate groove note ID" } }
+        }
+    }
+    // Sort indices rather than rewriting the artist's track order or selection.
+    let original = s.tracks[ti].notes
+    let notes = original.clone()
+    let order: Vec<u64> = []
+    for i in 0..notes.len() { order.push(i) }
+    order.sort_by { x, y =>
+        if original[x].start_tick != original[y].start_tick { std.Ord.cmp(original[x].start_tick, original[y].start_tick) }
+        else { std.Ord.cmp(original[x].id, original[y].id) }
+    }
+    let next_tick: Vec<u32> = []
+    let next = [std.u32.MAX; 128]
+    for i in 0..order.len() {
+        let n = original[order[order.len() - 1 - i]]
+        next_tick.push(next[n.pitch.to_u64()])
+        next[n.pitch.to_u64()] = n.start_tick
+    }
+    let until = [0u32; 128]
+    let prior = [0u32; 128]
+    let stats = GrooveResult {}
+    for j in 0..order.len() {
+        let i = order[j]
+        let n = original[i]
+        let key = n.pitch.to_u64()
+        let end = n.start_tick + n.dur_tick
+        let right = next_tick[order.len() - 1 - j]
+        let left = until[key]
+        let overlap = prior[key] > n.start_tick || right < end
+        prior[key] = std.num.max(prior[key], end)
+        until[key] = std.num.max(left, end)
+        if n.start_tick < bounds.start || n.start_tick >= bounds.end || (a.ids.is_some() && !wanted.remove(n.id)) { continue }
+        let bar = s.bar_index(n.start_tick)
+        let g = beat_span(s, bar, a.guide.step_ticks)
+        let .Some(step) = feel_step(g, n.start_tick) else { continue }
+        let source_bar = (bar - a.start_bar) % a.guide.bars
+        let cell = pattern.cells[(64 * source_bar + step).to_u64()]
+        if cell.attacks == 0 { continue }
+        stats.matched += 1
+        // Scale the destination by the relative accent, preserving the balance
+        // inside a chord and leaving a flat or single-hit guide neutral.
+        let gain = 1.0f32 + (cell.velocity.to_f32() / pattern.mean - 1.0) * a.accents.to_f32() * 0.01
+        let vel = std.num.clamp(std.f32.round(n.velocity.to_f32() * gain).to_i32(), 1, 127).to_u8()
+        if vel != n.velocity { stats.accented += 1; notes[i].velocity = vel }
+        if a.timing == 0 { continue }
+        let target = (g.first + g.step * step).to_i32() + cell.offset
+        let delta = std.f32.round((target - n.start_tick.to_i32()).to_f32() * a.timing.to_f32() * 0.01).to_i32()
+        if delta == 0 { continue }
+        // Earlier notes on this key already have their final release. Never
+        // move through a protected gate or alter an existing overlap.
+        if overlap { stats.protected += 1; continue }
+        let lo = std.num.max(g.first, left)
+        let hi = std.num.min(g.end, right) - 1
+        let desired = n.start_tick.to_i32() + delta
+        let attack = std.num.clamp(desired, lo.to_i32(), hi.to_i32()).to_u32()
+        if attack.to_i32() != desired { stats.protected += 1 }
+        if attack == n.start_tick { continue }
+        let release = if end > bounds.end { end } else { std.num.min(attack + n.dur_tick, std.num.min(right, bounds.end)) }
+        notes[i].start_tick = attack
+        notes[i].dur_tick = release - attack
+        until[key] = release
+        stats.moved += 1
+        if notes[i].dur_tick < n.dur_tick { stats.shortened += 1 }
+    }
+    if !wanted.is_empty() { fail StudioError { detail: "Unknown groove note ID or attack outside the range" } }
+    if stats.matched == 0 { fail StudioError { detail: "No matching attacks. Try a wider grid or another source" } }
+    if stats.moved == 0 && stats.accented == 0 { fail StudioError { detail: "No change. Try another groove, key or division" } }
+    (move notes, stats)
+}
+
+priv fn apply_groove(mut s: DawSession, a: GrooveArgs) -> GrooveResult fails { StudioError } {
+    let (notes, stats) = groove_notes(s, a)?
+    s.tracks[a.track_idx].push_undo()
+    s.tracks[a.track_idx].notes = move notes
+    reset_track_voices(mut s.tracks[a.track_idx])
+    stats
+}

@@ -463,6 +463,8 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             brief_status(s)
         }
         "reply_to_artist" => reply_to_artist(mut s, std.json.decode<ReplyArgs>(json)?)?
+        "inspect_groove" => std.json.encode(inspect_groove(s, std.json.decode<GrooveGuide>(json)?)?)
+        "apply_groove" => std.json.encode(apply_groove(mut s, std.json.decode<GrooveArgs>(json)?)?)
         "edit_chords" => {
             let args: ChordEdits = std.json.decode(json)?
             s.edit_chords(args.changes.view_of())?
@@ -649,9 +651,9 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
     handle_session_tool(mut studio.session, name, args_json)
 }
 
-priv const EDIT_COMMANDS: [str; 24] = [
+priv const EDIT_COMMANDS: [str; 25] = [
     "edit_track", "edit_region", "edit_beats", "edit_chords", "set_arpeggiator", "print_arpeggiator", "add_notes", "delete_notes", "clear_track",
-    "edit_clip", "set_session", "set_conductor", "set_track_mix", "update_patch_json", "load_user_sound", "apply_midi_fx",
+    "edit_clip", "set_session", "set_conductor", "set_track_mix", "update_patch_json", "load_user_sound", "apply_midi_fx", "apply_groove",
     "set_automation", "draw_automation", "set_midi_mapping", "set_insert", "set_knob", "set_returns", "set_master", "print_clips"
 ]
 
@@ -666,7 +668,7 @@ priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool 
 {
     if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
     if s.take.active && name != "session_info" && name != "record_midi" && name != "transport" &&
-        !name.starts_with("get_") && !name.starts_with("list_") && name != "inspect_arrangement" {
+        !name.starts_with("get_") && !name.starts_with("list_") && name != "inspect_arrangement" && name != "inspect_groove" {
         fail StudioError { detail: "Finish recording before editing or replacing the session" }
     }
     if review_only && name == "session_info" {
@@ -748,6 +750,8 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<NoArgs>("get_brief", "Read the current artist request, selection, revision and last reply. No brief means no request is pending.")?
         studio_tool<ReplyArgs>("reply_to_artist", "Answer the current artist request in Studio. Only text is shown. Use propose_edits with brief_id for changes.")?
         studio_tool<MusicRange>("inspect_arrangement", "Read pinned chords, estimated harmony and key, count rests, check voice limits and overlaps. Bar indices start at zero.")?
+        studio_tool<GrooveGuide>("inspect_groove", "Measure MIDI timing offsets and velocities against a grid. Read 1–4 bars. Optionally isolate a pitch. Choose step_ticks 60, 80, 120, 160, 240, 320 or 480.")?
+        studio_tool<GrooveArgs>("apply_groove", "Transfer the guide's measured feel to destination notes. Start at start_bar, repeat by bar. Timing and relative accents are percentages. Inspect the guide first.")?
         studio_tool<ChordEdits>("edit_chords", "Guide future parts with symbols such as Dbmaj7, Am/C, rest or auto. Omit half for a whole bar. Inspect before editing. Does not rewrite notes.")?
         studio_tool<PartRequest>("suggest_part", "Stage an editable bass line, chord voicings, melodic answer or backing duo based on the sounding parts. Review with review_edits.")?
         propose_tool(review_only)?
@@ -890,6 +894,8 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("get_brief", [], [])
             ("reply_to_artist", ["id", "expected_revision", "message"], [])
             ("inspect_arrangement", [], ["start_bar", "bars"])
+            ("inspect_groove", ["track_idx"], ["start_bar", "bars", "step_ticks", "pitch"])
+            ("apply_groove", ["track_idx", "guide"], ["start_bar", "bars", "ids", "timing", "accents"])
             ("edit_chords", ["changes"], [])
             ("suggest_part", ["kind", "expected_revision"], ["track_idx", "start_bar", "bars", "seed", "preset_index"])
             ("propose_edits", ["title", "reason", "expected_revision", "edits"], ["brief_id"])
