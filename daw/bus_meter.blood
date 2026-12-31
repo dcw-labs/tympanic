@@ -1,0 +1,101 @@
+/// Allocation-free 48 kHz stereo monitor. Four or thirty 100 ms hops
+/// give momentary and short-term LUFS. Integrated readings come from the bounce.
+namespace tympanic.daw
+
+@derive(Copy)
+priv struct WeightState {
+    shelf_a: f64 = 0.0
+    shelf_b: f64 = 0.0
+    pass_a: f64 = 0.0
+    pass_b: f64 = 0.0
+}
+
+@inline
+priv fn k_weight(mut z: WeightState, x: f64) -> f64 {
+    // Same BS.1770-4 coefficients as pkg/audio.measure_lufs at 48 kHz.
+    let y = 1.53512485958697 * x + z.shelf_a
+    z.shelf_a = -2.69169618940638 * x + 1.69065929318241 * y + z.shelf_b
+    z.shelf_b = 1.19839281085285 * x - 0.73248077421585 * y
+    let w = y + z.pass_a
+    z.pass_a = -2.0 * y + 1.99004745483398 * w + z.pass_b
+    z.pass_b = y - 0.99007225036621 * w
+    w
+}
+
+pub struct BusMeter {
+    pub momentary: f32 = -120.0
+    pub short_term: f32 = -120.0
+    pub correlation: f32 = 0.0
+    pub hold_db: f32 = -120.0
+    pub clipped: bool = false
+    priv left: WeightState = WeightState {}
+    priv right: WeightState = WeightState {}
+    priv hops: [f64; 30] = [0.0; 30]
+    priv next: u64 = 0
+    priv count: u64 = 0
+    priv power: f64 = 0.0
+    priv ll: f64 = 0.0
+    priv lr: f64 = 0.0
+    priv rr: f64 = 0.0
+    priv peak: f32 = 0.0
+}
+
+priv fn hop_lufs(sum: f64, hops: u64) -> f32 {
+    if sum < 1.0e-12 { return -120.0 }
+    std.num.max(-120.0f32, (-0.691 + 10.0 * std.f64.log10(sum / (4800.0 * hops.to_f64()))).to_f32())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn BusMeter.push(mut meter: BusMeter, l: f32, r: f32) {
+    let a = l.to_f64()
+    let b = r.to_f64()
+    let kw_l = k_weight(mut meter.left, a)
+    let kw_r = k_weight(mut meter.right, b)
+    meter.power += kw_l * kw_l + kw_r * kw_r
+    meter.ll += a * a
+    meter.lr += a * b
+    meter.rr += b * b
+    meter.peak = std.num.max(meter.peak, std.num.max(l.abs(), r.abs()))
+    if meter.peak > 1.0 { meter.clipped = true }
+    meter.count += 1
+    if meter.count < 4800 { return }
+    meter.hops[meter.next] = meter.power
+    meter.next = (meter.next + 1) % 30
+    let short = 0.0
+    let moment = 0.0
+    for i in 0..30u64 {
+        let energy = meter.hops[(meter.next + 29 - i) % 30]
+        short += energy
+        if i < 4 { moment += energy }
+    }
+    meter.momentary = hop_lufs(moment, 4)
+    meter.short_term = hop_lufs(short, 30)
+    let denom = std.f64.sqrt(meter.ll * meter.rr)
+    meter.correlation = if denom > 1.0e-18 { audio.clamp_f64(meter.lr / denom, -1.0, 1.0).to_f32() } else { 0.0 }
+    meter.hold_db = std.num.max(meter.hold_db, audio.lin_to_db(meter.peak.to_f64()))
+    meter.count = 0
+    meter.power = 0.0
+    meter.peak = 0.0
+    meter.ll = 0.0
+    meter.rr = 0.0
+    meter.lr = 0.0
+}
+
+test "Studio bus meter tracks BS.1770 momentary and short-term windows, phase and clipping" {
+    let meter = BusMeter {}
+    let samples: Vec<f32> = []
+    for i in 0..144000u64 {
+        let x = (0.126 * std.f64.sin(i.to_f64() * std.f64.PI / 24.0)).to_f32()
+        meter.push(x, -x)
+        samples.push(x)
+        samples.push(-x)
+    }
+    let actual = audio.measure_lufs(samples.view_of(), audio.SR)
+    assert (meter.momentary - actual.integrated_lufs).abs() < 0.01
+    assert (meter.short_term - actual.integrated_lufs).abs() < 0.01
+    assert meter.correlation < -0.99 && meter.hold_db < -17.0 && !meter.clipped
+    for _ in 0..24000 { meter.push(0.0, 0.0) }
+    assert meter.momentary < -80.0 && meter.short_term > -30.0
+    meter.push(1.01, 0.1)
+    assert meter.clipped
+}

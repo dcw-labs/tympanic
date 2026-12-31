@@ -1,0 +1,236 @@
+/// The mix bus, monitor-only audition settings and finite project renders.
+/// Both the assistant and the exporter start at the same dry master input.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MasterMonitor {
+    /// Audition latency-aligned dry audio with the limiter still protecting peaks.
+    pub dry: bool = false
+    pub gain_match: bool = false
+    pub mono: bool = false
+    /// Listen to the latest analysis without changing the committed chain.
+    pub suggestion: bool = false
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum RenderMode { Preview, Project, Mix }
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct RenderArgs {
+    out_path: str
+    /// Number of bars. Omit to render to the end of the arrangement.
+    bars: Option<u32> = .None
+    /// Zero-based bar. Independent of the active loop brace.
+    start_bar: u32 = 0
+    /// Additional seconds of instrument releases and effects, 0..12.
+    tail_seconds: f32 = 0.0
+    /// Project prints the committed chain. Mix is pre-master. Preview normalizes if the chain is off.
+    mode: RenderMode = .Preview
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct AnalyzeArgs {
+    pub style: tympanic.synth.MasterStyle = .Balanced
+    pub target_lufs: f32 = -14.0
+    pub ceiling_dbtp: f32 = -1.2
+    pub strength: f32 = 0.75
+    pub start_bar: u32 = 0
+    pub bars: Option<u32> = .None
+}
+
+@derive(std.Json)
+pub struct MasterAnalysis {
+    pub revision: u64
+    pub style: tympanic.synth.MasterStyle
+    pub strength: f32
+    pub start_bar: u32
+    pub bars: u32
+    pub report: tympanic.synth.MasterReport
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MasterArgs {
+    /// Complete chain. Copy from get_master or analyze_master.report.config.
+    config: tympanic.synth.MasterConfig
+}
+
+@derive(std.Json)
+priv struct MasterStatus {
+    config: tympanic.synth.MasterConfig
+    monitor: MasterMonitor
+    latency_frames: u64
+    reduction_db: f32
+    momentary_lufs: f32
+    short_term_lufs: f32
+    hold_dbfs: f32
+    correlation: f32
+    clipped: bool
+    analysis_current: bool
+}
+
+priv fn check_master(cfg: tympanic.synth.MasterConfig) fails { StudioError } {
+    if !cfg.valid() { fail StudioError { detail: "Master parameter outside its range" } }
+    if cfg.bypass || cfg.gain_match { fail StudioError { detail: "Use monitor_master for dry or loudness-matched listening" } }
+}
+
+pub fn DawSession.current_analysis(s: DawSession) -> bool {
+    s.analysis is .Some(a) && a.revision == s.revision() && !s.auditioning()
+}
+
+pub fn DawSession.monitor_config(s: DawSession) -> tympanic.synth.MasterConfig {
+    let config = s.master
+    if s.monitor.suggestion && s.current_analysis() && s.analysis is .Some(a) && a.report.config.enabled {
+        config = a.report.config
+    }
+    config.bypass = s.monitor.dry
+    config.gain_match = s.monitor.gain_match
+    config
+}
+
+pub fn DawSession.monitor_master(mut s: DawSession, cfg: MasterMonitor) fails { StudioError } {
+    if cfg.suggestion && !(s.current_analysis() && s.analysis is .Some(a) && a.report.config.enabled) {
+        fail StudioError { detail: "Analyze this revision before auditioning a suggestion" }
+    }
+    s.monitor = cfg
+}
+
+priv fn master_status(s: DawSession) -> str {
+    let latency = if s.monitor_config().enabled { s.master_chain.latency_frames() } else { 0u64 }
+    std.json.encode(MasterStatus {
+        config: s.master, monitor: s.monitor, latency_frames: latency, reduction_db: s.master_chain.reduction_db(),
+        momentary_lufs: s.loudness.momentary, short_term_lufs: s.loudness.short_term,
+        hold_dbfs: s.loudness.hold_db, correlation: s.loudness.correlation,
+        clipped: s.loudness.clipped, analysis_current: s.current_analysis()
+    })
+}
+
+priv fn range_bars(doc: StudioSessionDoc, start: u32, bars: Option<u32>) -> u32 fails { StudioError } {
+    if start >= doc.loop_bars { fail StudioError { detail: "Start bar outside the song" } }
+    let count = bars ?? (doc.loop_bars - start)
+    if count == 0 || count > doc.loop_bars - start { fail StudioError { detail: "Render range must fit inside the song" } }
+    count
+}
+
+/// Preroll from the song origin, respecting sustained notes and feedback paths.
+/// Render a partial final block to avoid retriggering the beginning in the tail.
+priv fn raw_mix(doc: StudioSessionDoc, start: u32, bars: u32, tail_seconds: f32) -> audio.Buffer fails { StudioError } {
+    if !(tail_seconds >= 0.0 && tail_seconds <= 12.0) { fail StudioError { detail: "Tail must be 0..12 seconds" } }
+    let s = doc.to_session()?
+    s.set_loop(0, s.song_bars)
+    s.rewind()
+    s.playing = true
+    let per_bar = 240.0 * audio.SR_F64 / s.bpm.to_f64()
+    let offset = std.f64.round(start.to_f64() * per_bar).to_u64()
+    let end = std.f64.round((start + bars).to_f64() * per_bar).to_u64()
+    let length = end + std.f64.round(tail_seconds.to_f64() * audio.SR_F64).to_u64()
+    let samples: Vec<f32> = Vec.with_capacity(2 * (length - offset))
+    let frame = 0u64
+    while frame < length {
+        if frame == end { s.toggle_play() }
+        let boundary = if frame < end { end } else { length }
+        let n = std.num.min(DAW_BLOCK, boundary - frame)
+        render_mix_block(mut s, n)
+        for i in 0..n {
+            if frame + i < offset { continue }
+            if !std.f32.is_finite(s.mix_l[i]) || !std.f32.is_finite(s.mix_r[i]) {
+                fail StudioError { detail: "Non-finite sample in the mix" }
+            }
+            samples.push(s.mix_l[i])
+            samples.push(s.mix_r[i])
+        }
+        frame += n
+    }
+    audio.Buffer { sample_rate: audio.SR, samples }
+}
+
+priv fn analyze_doc(doc: StudioSessionDoc, revision: u64, args: AnalyzeArgs) -> MasterAnalysis fails { StudioError } {
+    let bars = range_bars(doc, args.start_bar, args.bars)?
+    let limits = tympanic.synth.MasterConfig { target_lufs: args.target_lufs, ceiling_dbtp: args.ceiling_dbtp }
+    check_master(limits)?
+    if !(args.strength >= 0.0 && args.strength <= 1.0) { fail StudioError { detail: "Strength must be in [0, 1]" } }
+    let raw = raw_mix(doc, args.start_bar, bars, 0.0)?
+    let report = tympanic.synth.suggest_master(raw, args.style, args.target_lufs, args.ceiling_dbtp, args.strength)
+    MasterAnalysis { revision, style: args.style, strength: args.strength, start_bar: args.start_bar, bars, report }
+}
+
+priv fn render_doc(doc: StudioSessionDoc, args: RenderArgs) -> PreviewInfo
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError, audio.Error }
+{
+    check_path(args.out_path)?
+    let bars = range_bars(doc, args.start_bar, args.bars)?
+    let raw = raw_mix(doc, args.start_bar, bars, args.tail_seconds)?
+    let mastered = if args.mode == .Mix { move raw }
+        else if doc.master.enabled { tympanic.synth.process_master(raw, doc.master) }
+        else if args.mode == .Preview { audio.master_buffer_lufs(raw, -14.0, -1.2) }
+        else { move raw }
+    let snap = tympanic.synth.analyze_interleaved(mastered.samples.view_of(), audio.SR)
+    let wav = audio.encode_wav_f32(mastered)?
+    std.sys.Fs.write_atomic(args.out_path, wav.view_of())?
+    PreviewInfo {
+        out_path: args.out_path.clone(), sample_rate: audio.SR, frames: mastered.frames(),
+        lufs_i: snap.lufs_i, true_peak_dbtp: snap.true_peak_dbtp, rms_db: snap.rms_db,
+        crest_db: snap.crest_db, correlation: snap.correlation,
+        band_names: tympanic.synth.METER_BAND_NAMES[0..6].to_vec(),
+        bands_db: snap.bands_db[0..6].to_vec(), spectrum_64: snap.spectrum_64,
+    }
+}
+
+test "Studio master analysis, monitoring and printing stay independent and reversible" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":2,"loop_start_bar":1,"bpm":160}"#)?
+        let original = StudioSessionDoc.from_session(studio.session)
+        let analysis: MasterAnalysis = std.json.decode(call_studio(mut studio, "analyze_master",
+            r#"{"bars":1,"style":"Warm","target_lufs":-16,"ceiling_dbtp":-1.6,"strength":0.7}"#)?)?
+        assert analysis.revision == 1 && analysis.report.config.enabled && analysis.report.reasons.len() >= 3
+        assert analysis.report.after.true_peak_dbtp <= -1.6
+        assert !studio.session.master.enabled && studio.session.current_analysis()
+        let _ = call_studio(mut studio, "monitor_master", r#"{"suggestion":true,"gain_match":true,"dry":true}"#)?
+        assert studio.session.monitor_config().gain_match && studio.session.monitor_config().bypass
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == std.json.encode(original)
+        let cfg = analysis.report.config
+        let result: MasterStatus = std.json.decode(call_studio(mut studio, "set_master", std.json.encode(MasterArgs { config: cfg }))?)?
+        assert result.latency_frames == 192 && !result.analysis_current && result.config == cfg
+        let _ = call_studio(mut studio, "monitor_master", r#"{"dry":true,"gain_match":true,"mono":true}"#)?
+        let _ = call_studio(mut studio, "save_session_json", r#"{"out_path":"master.json"}"#)?
+        let loaded = load_project("master.json")?
+        assert loaded.master == cfg && loaded.monitor == MasterMonitor {} && loaded.analysis.is_none()
+        studio.session.toggle_play()
+        for _ in 0..30 { let _ = playback_budget(mut studio.session) }
+        let cursor = studio.session.playhead_frames
+        let preview: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav",
+            r#"{"mode":"project","bars":1,"out_path":"master.wav"}"#)?)?
+        assert preview.frames == 72000 && preview.lufs_i == analysis.report.after.lufs_i
+        assert preview.true_peak_dbtp == analysis.report.after.true_peak_dbtp
+        assert studio.session.playhead_frames == cursor && studio.session.playing
+        assert studio.session.history_step(false) && !studio.session.master.enabled
+        assert handle_mcp_tool(mut studio, "monitor_master", r#"{"suggestion":true}"#) is .Err(_)
+        assert handle_mcp_tool(mut studio, "set_master", r#"{"config":{"trim_db":90}}"#) is .Err(_)
+        assert handle_mcp_tool(mut studio, "set_master", r#"{"config":{"gain_match":true}}"#) is .Err(_)
+        assert handle_mcp_tool(mut studio, "analyze_master", r#"{"start_bar":2}"#) is .Err(_)
+    }
+}
+
+test "Studio render starts at the arrangement origin, chases earlier bars, preserves tails and ignores live DSP" {
+    let s = DawSession.new_project()
+    s.set_song_bars(2)
+    s.set_loop(1, 2)
+    let _ = s.add_note(0, 0, 600, 61, 100)
+    let _ = s.add_note(0, BAR_TICKS - 120, 240, 66, 101)
+    let _ = s.add_note(0, BAR_TICKS * 2 - 120, 120, 58, 110)
+    let whole = raw_mix(StudioSessionDoc.from_session(s), 0, 2, 0.0)?
+    assert whole.frames() == 192000
+    s.toggle_play()
+    for _ in 0..150 { let _ = playback_budget(mut s) }
+    let tail = raw_mix(StudioSessionDoc.from_session(s), 1, 1, 0.125)?
+    assert tail.frames() == 102000
+    for i in 0..192000u64 { assert whole.samples[i + 192000] == tail.samples[i] }
+    let energy = 0.0f32
+    for i in 192000..tail.samples.len() { energy += tail.samples[i].abs() }
+    assert energy > 0.1
+}

@@ -23,17 +23,25 @@ pub fn analyze_stereo(l: [f32], r: [f32], sr: u32) -> AudioSnapshot {
     let n = std.num.min(l.len(), r.len())
     if n == 0u64 { return AudioSnapshot {} }
 
-    // Build interleaved stereo buffer for `audio.measure_lufs` + broadband RMS/crest/phase.
     let inter: Vec<f32> = Vec.with_capacity(n * 2u64)
+    for i in 0..n {
+        inter.push(l[i])
+        inter.push(r[i])
+    }
+    analyze_interleaved(inter.view_of(), sr)
+}
+
+/// Read stereo bounces directly. Keep analysis scratch independent of song length.
+pub fn analyze_interleaved(inter: [f32], sr: u32) -> AudioSnapshot {
+    let n = inter.len() / 2
+    if n == 0 || sr == 0 { return AudioSnapshot {} }
     let ll: f64 = 0.0
     let rr: f64 = 0.0
     let lr: f64 = 0.0
     let peak: f32 = 0.0f32
     for i in 0..n {
-        let a = l[i]
-        let b = r[i]
-        inter.push(a)
-        inter.push(b)
+        let a = inter[2 * i]
+        let b = inter[2 * i + 1]
         ll += (a * a).to_f64()
         rr += (b * b).to_f64()
         lr += (a * b).to_f64()
@@ -42,7 +50,7 @@ pub fn analyze_stereo(l: [f32], r: [f32], sr: u32) -> AudioSnapshot {
         if pa > peak { peak = pa }
         if pb > peak { peak = pb }
     }
-    let lufs = audio.measure_lufs(inter.view_of(), sr)
+    let lufs = audio.measure_lufs(inter[0..2 * n], sr)
     let rms = std.f64.sqrt((ll + rr) / (2.0 * n.to_f64()))
     let rms_db = if rms > 1.0e-12 { (20.0 * std.f64.log10(rms)).to_f32() } else { -120.0f32 }
     let crest_db = if rms > 1.0e-12 && peak > 1.0e-12f32 {
@@ -67,7 +75,7 @@ pub fn analyze_stereo(l: [f32], r: [f32], sr: u32) -> AudioSnapshot {
         // Left channel FFT
         for i in 0..fft_n {
             let idx = start + i
-            re[i] = if idx < n { l[idx] * win[i] } else { 0.0f32 }
+            re[i] = if idx < n { inter[idx * 2] * win[i] } else { 0.0f32 }
             im[i] = 0.0f32
         }
         audio.fft_radix2_inplace(mut re, mut im, fft_n)
@@ -78,7 +86,7 @@ pub fn analyze_stereo(l: [f32], r: [f32], sr: u32) -> AudioSnapshot {
         // Right channel FFT
         for i in 0..fft_n {
             let idx = start + i
-            re[i] = if idx < n { r[idx] * win[i] } else { 0.0f32 }
+            re[i] = if idx < n { inter[idx * 2 + 1] * win[i] } else { 0.0f32 }
             im[i] = 0.0f32
         }
         audio.fft_radix2_inplace(mut re, mut im, fft_n)

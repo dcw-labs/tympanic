@@ -9,10 +9,9 @@ priv fn next_tick(frame: u64, tpf: f64) -> u32 {
     ((frame - 1u64).to_f64() * tpf).to_u32() + 1u32
 }
 
-/// Render one `DAW_BLOCK`-frame stereo interleaved audio block from all active instruments and
-/// live drums, advancing the sequencer playhead and updating live track/master/scope meters.
-pub fn DawSession.render_block_interleaved(mut s: DawSession) -> [f32] {
-    let n = DAW_BLOCK
+/// Render a segment of at most DAW_BLOCK frames into the stereo mix bus.
+/// The live output and the offline renderer tap the same unprocessed signal.
+priv fn render_mix_block(mut s: DawSession, n: u64) {
     for i in 0..n { s.mix_l[i] = 0.0f32; s.mix_r[i] = 0.0f32 }
 
     let any_solo = for tr in s.tracks { if tr.soloed { break true } } else { false }
@@ -33,14 +32,23 @@ pub fn DawSession.render_block_interleaved(mut s: DawSession) -> [f32] {
         s.mix_span(0u64, n, any_solo)
     }
 
-    // Soft master safety saturation + live master peak + oscilloscope capture.
+}
+
+/// Stereo monitor. Comparison, loudness matching and mono never print to disk.
+pub fn DawSession.render_block_interleaved(mut s: DawSession) -> [f32] {
+    let n = DAW_BLOCK
+    render_mix_block(mut s, n)
+    let cfg = s.monitor_config()
+    s.master_chain.process_block(mut s.mix_l.items.slice_mut(0, n), mut s.mix_r.items.slice_mut(0, n), n, cfg)
     let mpk_l = 0.0f32
     let mpk_r = 0.0f32
     for i in 0..n {
-        let l = audio.tanh7(s.mix_l[i] * 0.85f32) * 0.96f32
-        let r = audio.tanh7(s.mix_r[i] * 0.85f32) * 0.96f32
-        s.out_lr[i * 2u64] = l
-        s.out_lr[i * 2u64 + 1u64] = r
+        let l = s.mix_l[i]
+        let r = s.mix_r[i]
+        if s.monitor.mono { l = (l + r) * 0.5; r = l }
+        s.loudness.push(l, r)
+        s.out_lr[i * 2u64] = audio.clamp_f32(l, -1.0, 1.0)
+        s.out_lr[i * 2u64 + 1u64] = audio.clamp_f32(r, -1.0, 1.0)
         let al = std.f32.abs(l)
         let ar = std.f32.abs(r)
         if al > mpk_l { mpk_l = al }

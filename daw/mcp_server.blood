@@ -414,14 +414,6 @@ priv struct LoadArgs {
     priv in_path: str
 }
 
-@derive(std.Json, std.JsonSchema)
-@std.Json(deny_unknown_fields)
-priv struct RenderArgs {
-    priv out_path: str
-    /// Preview length in 4/4 bars, 1 to 32. Defaults to one complete loop.
-    priv bars: Option<u32> = .None
-}
-
 @derive(std.Json)
 priv struct PreviewInfo {
     priv out_path: str
@@ -435,50 +427,6 @@ priv struct PreviewInfo {
     priv band_names: Vec<str>
     priv bands_db: Vec<f32>
     priv spectrum_64: Vec<f32>
-}
-
-// Pump an isolated copy through exactly the GUI sequencer, drums and FX.
-// No preview can leave active voices, reverb tails or transport changes behind.
-priv fn preview_mix(s: DawSession, frames: u64) -> audio.Buffer fails { StudioError } {
-    let playback = s.clone()
-    playback.rewind()
-    playback.playing = true
-    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
-    while samples.len() < frames * 2 {
-        let block = playback.render_block_interleaved()
-        let count = std.num.min(block.len(), frames * 2 - samples.len())
-        for i in 0..count {
-            if !std.f32.is_finite(block[i]) { fail StudioError { detail: "Non-finite sample in mix" } }
-            samples.push(block[i])
-        }
-    }
-    audio.Buffer { sample_rate: audio.SR, samples }
-}
-
-priv fn render_preview(s: DawSession, args: RenderArgs) -> str
-    needs { std.sys.Fs } fails { StudioError, std.sys.IoError, audio.Error }
-{
-    check_path(args.out_path)?
-    let bars = args.bars ?? s.song_bars
-    check_transport(s.bpm, bars)?
-    let frames = std.f64.round(bars.to_f64() * 240.0 * audio.SR_F64 / s.bpm.to_f64()).to_u64()
-    let mastered = audio.master_buffer_lufs(preview_mix(s, frames)?, -14.0, -1.2)
-    let l: Vec<f32> = Vec.with_capacity(frames)
-    let r: Vec<f32> = Vec.with_capacity(frames)
-    for i in 0..frames {
-        l.push(mastered.samples[2 * i])
-        r.push(mastered.samples[2 * i + 1])
-    }
-    let snap = tympanic.synth.analyze_stereo(l.view_of(), r.view_of(), audio.SR)
-    let wav = audio.encode_wav_f32(mastered)?
-    std.sys.Fs.write_atomic(args.out_path, wav.view_of())?
-    std.json.encode(PreviewInfo {
-        out_path: args.out_path.clone(), sample_rate: audio.SR, frames,
-        lufs_i: snap.lufs_i, true_peak_dbtp: snap.true_peak_dbtp, rms_db: snap.rms_db,
-        crest_db: snap.crest_db, correlation: snap.correlation,
-        band_names: tympanic.synth.METER_BAND_NAMES[0..6].to_vec(),
-        bands_db: snap.bands_db[0..6].to_vec(), spectrum_64: snap.spectrum_64,
-    })
 }
 
 priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
@@ -544,7 +492,31 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
         "set_session" => set_session(mut s, std.json.decode<SessionArgs>(json)?)?
         "set_track_mix" => set_mix(mut s, std.json.decode<MixArgs>(json)?)?
         "update_patch_json" => update_patch(mut s, std.json.decode<PatchArgs>(json)?)?
-        "render_preview_wav" => render_preview(s, std.json.decode<RenderArgs>(json)?)?
+        "get_master" => {
+            let _ = std.json.decode<NoArgs>(json)?
+            master_status(s)
+        }
+        "set_master" => {
+            let args: MasterArgs = std.json.decode(json)?
+            check_master(args.config)?
+            s.master = args.config
+            s.monitor = MasterMonitor {}
+            master_status(s)
+        }
+        "monitor_master" => {
+            s.monitor_master(std.json.decode<MasterMonitor>(json)?)?
+            master_status(s)
+        }
+        "analyze_master" => {
+            let result = analyze_doc(StudioSessionDoc.from_session(s), s.revision(), std.json.decode<AnalyzeArgs>(json)?)?
+            let reply = std.json.encode(result)
+            if !s.auditioning() {
+                s.monitor.suggestion = false
+                s.analysis = .Some(move result)
+            }
+            reply
+        }
+        "render_preview_wav" => std.json.encode(render_doc(StudioSessionDoc.from_session(s), std.json.decode<RenderArgs>(json)?)?)
         "export_midi" | "save_session_json" => {
             let args: OutputArgs = std.json.decode(json)?
             check_path(args.out_path)?
@@ -582,7 +554,7 @@ priv fn is_edit_command(name: str) -> bool {
     match name {
         "edit_track" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
         "set_session" | "set_track_mix" | "update_patch_json" | "apply_midi_fx" |
-        "set_automation" | "set_insert" | "set_knob" | "set_returns" => true
+        "set_automation" | "set_insert" | "set_knob" | "set_returns" | "set_master" => true
         _ => false
     }
 }
@@ -607,6 +579,7 @@ priv fn session_call(mut s: DawSession, name: str, json: str) -> str
     let reply = dispatch_studio_tool(mut s, name, json)?
     let _ = s.finish_edit()
     if name == "edit_track" || name == "set_session" { return session_info(s) }
+    if name == "set_master" { return master_status(s) }
     reply
 }
 
@@ -680,7 +653,11 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         mcp.Tool.new("set_track_mix", "Set gain, pan, sends, compressor key, mute, solo or load a preset from list_library.", move mix)
         studio_tool<TrackArgs>("get_patch_json", "Read the complete editable instrument patch, including modulation, OTT and EQ.")?
         mcp.Tool.new("update_patch_json", "Replace a complete instrument preset, including its device FX rack.", move patch)
-        studio_tool<RenderArgs>("render_preview_wav", "Write a stereo float WAV targeting -14 LUFS-I and -1.2 dBTP. Return loudness, crest, correlation, six bands and 64 FFT bins.")?
+        studio_tool<NoArgs>("get_master", "Read the mastering chain, A/B monitor, limiter reduction, live LUFS and phase correlation.")?
+        studio_tool<AnalyzeArgs>("analyze_master", "Measure a dry mix and audition a proposed chain offline. Inspect usable, before/after and reasons before applying report.config.")?
+        studio_tool<MasterArgs>("set_master", "Replace the mastering chain. Use the complete config from analyze_master or get_master. Consider propose_edits for review.")?
+        studio_tool<MasterMonitor>("monitor_master", "Set temporary dry, gain-matched, mono or suggestion listening. Omitted switches default off. Exports ignore them.")?
+        studio_tool<RenderArgs>("render_preview_wav", "Write a stereo 48 kHz float WAV with measured LUFS-I and dBTP. Preview uses the project master, or -14 LUFS and -1.2 dBTP normalization when disabled.")?
         studio_tool<OutputArgs>("export_midi", "Write all instrument tracks as a Standard MIDI file.")?
         studio_tool<OutputArgs>("save_session_json", "Save the editable session, including custom patches, as tympanic.studio.v1 JSON.")?
         studio_tool<LoadArgs>("load_session_json", "Replace this session from a tympanic.studio.v1 JSON file and return its summary.")?
@@ -767,7 +744,11 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("set_track_mix", ["track_idx"], ["volume", "pan", "muted", "soloed", "send_room", "send_echo", "sidechain", "preset", "daw_preset"])
             ("get_patch_json", ["track_idx"], [])
             ("update_patch_json", ["track_idx", "patch_json"], [])
-            ("render_preview_wav", ["out_path"], ["bars"])
+            ("get_master", [], [])
+            ("analyze_master", [], ["style", "target_lufs", "ceiling_dbtp", "strength", "start_bar", "bars"])
+            ("set_master", ["config"], [])
+            ("monitor_master", [], ["dry", "gain_match", "mono", "suggestion"])
+            ("render_preview_wav", ["out_path"], ["bars", "start_bar", "tail_seconds", "mode"])
             ("export_midi", ["out_path"], [])
             ("save_session_json", ["out_path"], [])
             ("load_session_json", ["in_path"], [])

@@ -48,6 +48,7 @@ pub struct StudioSessionDoc {
     pub drums_on: bool
     pub drum_vol: f32
     pub returns: ReturnSettings = ReturnSettings {}
+    pub master: tympanic.synth.MasterConfig = tympanic.synth.MasterConfig {}
     pub selected_track: u64
     pub root_pc: u8
     pub mode: str
@@ -87,7 +88,7 @@ pub fn StudioSessionDoc.from_session(s: DawSession) -> StudioSessionDoc {
         schema: "tympanic.studio.v1", title: s.title.clone(), bpm: s.bpm, loop_bars: s.song_bars,
         loop_start_bar: s.loop_start_bar, loop_end_bar: .Some(s.loop_end_bar),
         drums_on: s.drums_on, drum_vol: s.drum_vol, selected_track: s.selected_track,
-        returns: s.returns,
+        returns: s.returns, master: s.master,
         root_pc: s.root_pc, mode: studio_mode(s.mode), scale_fold: s.scale_fold,
         grid_ticks: s.grid_ticks, default_dur_ticks: s.default_dur_ticks,
         next_note_id: s.next_note_id, tracks,
@@ -147,12 +148,17 @@ priv fn restore_track(tr: StudioTrackDoc, bpm: f32) -> DawTrack fails { StudioEr
     let preset = tr.daw_preset ?? DawPresetId.Wt { kind: tr.preset }
     let inst = if tr.custom_patch_json is .Some(raw) {
         let built = DawInstrument.from_preset(preset, bpm, tr.max_voices)
+        let expected = built.kind
         built.apply_preset_json(raw, bpm, tr.max_voices) catch {
             std.json.Bad { .. } => fail StudioError { detail: "Invalid custom synth patch JSON on track ${tr.name}" }
         }
-        if built.preset != preset {
+        // FM and VA documents carry a free-form name rather than a factory
+        // key. Two DX7 banks can share a voice name. Trust the saved key
+        // within that engine. Modal and kit docs carry their own explicit key.
+        if built.kind != expected || (built.preset != preset && expected != .Fm && expected != .Analog) {
             fail StudioError { detail: "Instrument and patch identity disagree on track ${tr.name}" }
         }
+        built.preset = preset
         built
     } else if tr.daw_preset is .Some(dp) {
         DawInstrument.from_preset(dp, bpm, tr.max_voices)
@@ -195,9 +201,11 @@ pub fn StudioSessionDoc.validate(doc: StudioSessionDoc) -> tympanic.theory.Mode 
         fail StudioError { detail: "Invalid track selection, scale, drum level, grid, duration or next note ID" }
     }
     if !doc.returns.valid() { fail StudioError { detail: "Invalid effects return settings" } }
+    check_master(doc.master)?
     let seen: Set<u64> = Set.new()
     for i in 0..doc.tracks.len() {
         let tr = doc.tracks[i]
+        if tr.daw_preset is .Some(preset) { check_preset(preset)? }
         if tr.sidechain is .Some(key) && (key >= doc.tracks.len() || key == i) {
             fail StudioError { detail: "Compressor key must be another track" }
         }
@@ -248,6 +256,7 @@ priv fn apply_settings(mut s: DawSession, doc: StudioSessionDoc, mode: tympanic.
     s.drums_on = doc.drums_on
     s.drum_vol = doc.drum_vol
     s.returns = doc.returns
+    s.master = doc.master
     s.selected_track = doc.selected_track
     s.root_pc = doc.root_pc
     s.mode = mode
@@ -332,5 +341,19 @@ test "Studio projects retain nonzero loop, hidden automation and native patch th
         let duplicate = doc.tracks[1].automation[0].clone()
         doc.tracks[1].automation.push(move duplicate)
         assert (try doc.to_session()).is_err()
+    }
+}
+
+test "Studio library round-trips all 98 factory identities and exact parameters" {
+    let s = DawSession.new_project()
+    let library = factory_library()
+    assert library.len() == 98
+    for entry in library {
+        s.tracks[0].swap_daw_preset(entry.preset, s.bpm)
+        let patch = s.tracks[0].inst.to_compact_preset_json()
+        let doc = StudioSessionDoc.from_session(s)
+        let restored = StudioSessionDoc.decode_json(std.json.encode(doc))?.to_session()?
+        assert restored.tracks[0].preset == entry.preset && restored.tracks[0].inst.preset == entry.preset
+        assert restored.tracks[0].inst.to_compact_preset_json() == patch
     }
 }
