@@ -1,0 +1,130 @@
+/// Human-readable differences are derived from the actual validated documents.
+/// A model's title, rationale or command name cannot hide additional changes.
+namespace tympanic.daw
+
+@derive(std.Json)
+pub struct ProjectChange {
+    pub item: str
+    pub before: str
+    pub after: str
+}
+
+priv fn edit_line(mut rows: Vec<ProjectChange>, move item: str, move before: str, move after: str) {
+    rows.push(ProjectChange { item, before, after })
+}
+
+priv fn changes_in_notes(a: [DawNote], b: [DawNote]) -> (u64, u64, u64) {
+    let old = a.to_vec()
+    let fresh = b.to_vec()
+    old.sort_by { x, y => std.Ord.cmp(x.id, y.id) }
+    fresh.sort_by { x, y => std.Ord.cmp(x.id, y.id) }
+    let i = 0u64
+    let j = 0u64
+    let same_id = 0u64
+    let edited = 0u64
+    while i < old.len() && j < fresh.len() {
+        if old[i].id < fresh[j].id { i += 1; continue }
+        if fresh[j].id < old[i].id { j += 1; continue }
+        same_id += 1
+        if old[i].pitch != fresh[j].pitch || old[i].start_tick != fresh[j].start_tick ||
+            old[i].dur_tick != fresh[j].dur_tick || old[i].velocity != fresh[j].velocity {
+            edited += 1
+        }
+        i += 1
+        j += 1
+    }
+    (b.len() - same_id, a.len() - same_id, edited)
+}
+
+priv fn track_levels(t: StudioTrackDoc) -> str {
+    let mute = if t.muted { " M" } else { "" }
+    let solo = if t.soloed { " S" } else { "" }
+    "${audio.fmt_fixed(t.volume, 2)} / ${audio.fmt_fixed(t.pan, 2)}$mute$solo"
+}
+
+priv fn lane_totals(lanes: [AutomationLane]) -> str {
+    let points = 0u64
+    for lane in lanes { points += lane.points.len() }
+    "${lanes.len()} lanes, $points pts"
+}
+
+priv fn track_changes(mut rows: Vec<ProjectChange>, num: u64, a: StudioTrackDoc, b: StudioTrackDoc) {
+    if a.name != b.name { edit_line(mut rows, "$num  Name", a.name.clone(), b.name.clone()) }
+    if a.notes != b.notes {
+        let (added, removed, edited) = changes_in_notes(a.notes.view_of(), b.notes.view_of())
+        if added + removed + edited > 0 {
+            edit_line(mut rows, "$num  Notes", "${a.notes.len()} notes", "+$added  −$removed  $edited edited")
+        }
+    }
+    if a.daw_preset != b.daw_preset || a.preset != b.preset || a.custom_patch_json != b.custom_patch_json ||
+        std.json.encode(a.patch) != std.json.encode(b.patch) {
+        let x = a.daw_preset ?? DawPresetId.Wt { kind: a.preset }
+        let y = b.daw_preset ?? DawPresetId.Wt { kind: b.preset }
+        if x == y {
+            edit_line(mut rows, "$num  Instrument", "Current patch", "Edited patch")
+        } else {
+            let names = factory_library()
+            let left = for p in names { if p.preset == x { break p.name.clone() } } else { "Custom" }
+            let right = for p in names { if p.preset == y { break p.name.clone() } } else { "Custom" }
+            edit_line(mut rows, "$num  Instrument", left, right)
+        }
+    }
+    if a.volume != b.volume || a.pan != b.pan || a.muted != b.muted || a.soloed != b.soloed {
+        edit_line(mut rows, "$num  Level / Pan", track_levels(a), track_levels(b))
+    }
+    if a.send_room != b.send_room || a.send_echo != b.send_echo {
+        edit_line(mut rows, "$num  Room / Echo",
+            "${audio.fmt_fixed(a.send_room, 2)} / ${audio.fmt_fixed(a.send_echo, 2)}",
+            "${audio.fmt_fixed(b.send_room, 2)} / ${audio.fmt_fixed(b.send_echo, 2)}")
+    }
+    if a.sidechain != b.sidechain {
+        let x = if a.sidechain is .Some(i) { "Track ${i + 1}" } else { "Internal" }
+        let y = if b.sidechain is .Some(i) { "Track ${i + 1}" } else { "Internal" }
+        edit_line(mut rows, "$num  Sidechain", x, y)
+    }
+    for slot in 0..std.num.min(a.inserts.len(), b.inserts.len()) {
+        let left = a.inserts[slot]
+        let right = b.inserts[slot]
+        if left != right {
+            let off = if right.bypass { " (off)" } else if left.kind == right.kind { " (edited)" } else { "" }
+            edit_line(mut rows, "$num  Insert ${slot + 1}", left.kind.label(), "${right.kind.label()}$off")
+        }
+    }
+    if a.automation != b.automation {
+        edit_line(mut rows, "$num  Automation", lane_totals(a.automation.view_of()), lane_totals(b.automation.view_of()))
+    }
+}
+
+priv fn describe_master(cfg: tympanic.synth.MasterConfig) -> str {
+    if !cfg.enabled { return "Off" }
+    "${audio.fmt_fixed(cfg.trim_db, 1)} dB, ${audio.fmt_fixed(cfg.ceiling_dbtp, 1)} TP"
+}
+
+priv fn proposal_changes(a: StudioSessionDoc, b: StudioSessionDoc) -> Vec<ProjectChange> {
+    let rows: Vec<ProjectChange> = []
+    if a.title != b.title { edit_line(mut rows, "Project", a.title.clone(), b.title.clone()) }
+    if a.bpm != b.bpm { edit_line(mut rows, "Tempo", "${a.bpm} BPM", "${b.bpm} BPM") }
+    if a.mode != b.mode || a.root_pc != b.root_pc {
+        edit_line(mut rows, "Key", "${tympanic.theory.pitch_name(a.root_pc)} ${a.mode}", "${tympanic.theory.pitch_name(b.root_pc)} ${b.mode}")
+    }
+    if a.loop_bars != b.loop_bars { edit_line(mut rows, "Length", "${a.loop_bars} bars", "${b.loop_bars} bars") }
+    if a.loop_start_bar != b.loop_start_bar || a.loop_end_bar != b.loop_end_bar {
+        edit_line(mut rows, "Loop", "${a.loop_start_bar + 1}–${a.loop_end_bar ?? a.loop_bars}", "${b.loop_start_bar + 1}–${b.loop_end_bar ?? b.loop_bars}")
+    }
+    if a.drums_on != b.drums_on || a.drum_vol != b.drum_vol {
+        edit_line(mut rows, "Starter beat", if a.drums_on { "${a.drum_vol}" } else { "Off" }, if b.drums_on { "${b.drum_vol}" } else { "Off" })
+    }
+    if a.grid_ticks != b.grid_ticks || a.scale_fold != b.scale_fold {
+        edit_line(mut rows, "Grid / Fold", "${a.grid_ticks} / ${a.scale_fold}", "${b.grid_ticks} / ${b.scale_fold}")
+    }
+    if a.master != b.master { edit_line(mut rows, "Master chain", describe_master(a.master), describe_master(b.master)) }
+    if a.returns != b.returns { edit_line(mut rows, "FX returns", "Current", "Edited") }
+    for i in 0..std.num.max(a.tracks.len(), b.tracks.len()) {
+        if i >= a.tracks.len() {
+            edit_line(mut rows, "${i + 1}  New track", "–", "${b.tracks[i].name} • ${b.tracks[i].notes.len()}")
+        } else if i >= b.tracks.len() {
+            edit_line(mut rows, "${i + 1}  Remove track", a.tracks[i].name.clone(), "–")
+        } else { track_changes(mut rows, i + 1, a.tracks[i], b.tracks[i]) }
+    }
+    rows
+}

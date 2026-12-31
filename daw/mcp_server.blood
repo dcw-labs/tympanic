@@ -433,6 +433,11 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     match name {
+        "get_brief" => {
+            let _ = std.json.decode<NoArgs>(json)?
+            brief_status(s)
+        }
+        "reply_to_artist" => reply_to_artist(mut s, std.json.decode<ReplyArgs>(json)?)?
         "inspect_arrangement" => {
             let ctx = read_music(s, std.json.decode<MusicRange>(json)?)?
             std.json.encode(ctx.report)
@@ -634,8 +639,10 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
                 "oneOf":[{"type":"object"},{"type":"string"}]}
         }
     }"#)?
-    let catalog = mcp.Catalog.new(tools: [
+    let catalog = mcp.Catalog.new(resources: studio_resources(), prompts: studio_prompts(), tools: [
         studio_tool<NoArgs>("session_info", "Inspect tempo, key, loop, grid and zero-based instrument tracks.")?
+        studio_tool<NoArgs>("get_brief", "Read the current artist request, selection, revision and last reply. No brief means no request is pending.")?
+        studio_tool<ReplyArgs>("reply_to_artist", "Answer the current artist request in Studio. Only text is shown. Use propose_edits with brief_id for changes.")?
         studio_tool<MusicRange>("inspect_arrangement", "Estimate harmony and key, count rests, check voice limits and note overlaps in the selected bars. Bar indices start at zero.")?
         studio_tool<PartRequest>("suggest_part", "Stage an editable bass line, chord voicings, melodic answer or backing duo based on the sounding parts. Review with review_edits.")?
         propose_tool()?
@@ -691,7 +698,24 @@ priv fn serve_mcp(handle: |str, str| -> Result<str, str> from { handle })
             err => fail std.sys.IoError { kind: .Other(-1), path: "MCP stdio: ${err.message}" }
         }
         let .Some(ev) = move event else { break }
-        if move ev is .CallTool(call) {
+        if ev is .ReadResource(req) {
+            let .Some(name) = resource_for(req.uri) else {
+                let _ = protocol.reply_error(req.id, mcp.resource_not_found(req.uri))
+                continue
+            }
+            match handle(name, "{}") {
+                .Ok(text) => {
+                    let _ = protocol.reply_resource_contents(req.id, [
+                        .Text { uri: req.uri.clone(), mime_type: .Some("application/json"), text }
+                    ]) catch { err => fail std.sys.IoError { kind: .Invalid, path: "MCP resource: ${err.message}" } }
+                }
+                .Err(message) => { let _ = protocol.reply_error(req.id, mcp.resource_not_found(req.uri, message)) }
+            }
+        } else if ev is .GetPrompt(req) {
+            let _ = protocol.reply_prompt(req.id, mcp.Prompt.Result {
+                messages: [mcp.Prompt.Message { role: .User, content: .Text(prompt_text(req.name)) }]
+            })
+        } else if move ev is .CallTool(call) {
             let result = match handle(call.name, call.arguments_raw) {
                 .Ok(text) => {
                     let value = mcp.JsonValue.parse(text) catch {
@@ -729,9 +753,11 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
         let tools = std.json.Value.parse(lines[1])?.get("result")?.get("tools")?
         let expected: Vec<(str, Vec<str>, Vec<str>)> = [
             ("session_info", [], [])
+            ("get_brief", [], [])
+            ("reply_to_artist", ["id", "expected_revision", "message"], [])
             ("inspect_arrangement", [], ["start_bar", "bars"])
             ("suggest_part", ["kind", "expected_revision"], ["track_idx", "start_bar", "bars", "seed", "preset_index"])
-            ("propose_edits", ["title", "reason", "expected_revision", "edits"], [])
+            ("propose_edits", ["title", "reason", "expected_revision", "edits"], ["brief_id"])
             ("review_edits", ["id", "action"], [])
             ("list_library", [], [])
             ("edit_track", ["action"], ["track_idx", "position", "name", "preset_index"])

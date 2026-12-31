@@ -85,6 +85,12 @@ class Client:
         assert result["structuredContent"] == json.loads(result["content"][0]["text"])
         return result["structuredContent"]
 
+    def resource(self, name):
+        uri = f"tympanic://studio/{name}"
+        body, = self.send("resources/read", {"uri": uri})["contents"]
+        assert body["uri"] == uri and body["mimeType"] == "application/json"
+        return json.loads(body["text"])
+
 
 def studio_id():
     result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "Tympanic Studio"],
@@ -125,6 +131,17 @@ def exercise(binary, work):
             assert "propose_edits" in {t["name"] for t in tools}
             info = observer.call("session_info")
             assert info["revision"] == 0
+            assert len(producer.send("resources/list", {})["resources"]) == 4
+            assert observer.resource("session")["title"] == info["title"]
+            assert observer.resource("brief").get("brief") is None
+            assert len(observer.resource("arrangement")["timeline"]) == info["loop_bars"]
+            assert "get_brief" in producer.send("prompts/get", {"name": "co-produce"})["messages"][0]["content"]["text"]
+            part = producer.call("suggest_part", kind="answer", expected_revision=0)
+            assert part["changes"][0]["item"].endswith("New track")
+            producer.call("review_edits", id=part["id"], action="preview")
+            assert len(observer.resource("session")["tracks"]) == len(info["tracks"]) + 1
+            observer.call("review_edits", id=part["id"], action="reject")
+            assert producer.resource("session")["revision"] == 0
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as slow:
                 slow.connect(str(endpoint))
                 slow.sendall(b'{"tool":"unfinished')
@@ -134,6 +151,7 @@ def exercise(binary, work):
                     {"tool": "set_automation", "arguments": {"track_idx": 0, "target": {"control": "expression"},
                      "points": [{"tick": i, "value": (i % 100) / 100} for i in range(4096)]}}
                 ])
+                assert {c["item"] for c in proposal["changes"]} == {"Project", "Tempo", "1  Automation"}
                 assert observer.call("session_info")["bpm"] == info["bpm"]
             producer.call("review_edits", id=proposal["id"], action="preview")
             assert observer.call("session_info")["bpm"] == 137
@@ -151,6 +169,7 @@ def exercise(binary, work):
             assert analysis["report"]["config"]["enabled"]
             observer.call("monitor_master", suggestion=True, gain_match=True)
             producer.call("set_master", config=analysis["report"]["config"])
+            assert observer.resource("master")["config"] == analysis["report"]["config"]
             wav = work / "mix.wav"
             mix = observer.call("render_preview_wav", out_path=str(wav), mode="project", bars=2)
             assert wav.stat().st_size > 44 and mix["lufs_i"] == analysis["report"]["after"]["lufs_i"]

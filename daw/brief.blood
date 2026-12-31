@@ -1,0 +1,94 @@
+/// A musician can post a request to the local MCP session. The brief lives
+/// only in memory. Text replies never run a command or modify project data.
+namespace tympanic.daw
+
+@derive(std.Json)
+pub struct ArtistBrief {
+    pub id: u64
+    pub revision: u64
+    pub request: str
+    pub track_idx: u64
+    pub start_bar: u32
+    pub bars: u32
+    pub selected_ids: Vec<u64>
+    pub reply: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct BriefStatus {
+    revision: u64
+    brief: Option<ArtistBrief>
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ReplyArgs {
+    id: u64
+    expected_revision: u64
+    message: str
+}
+
+priv fn brief_status(s: DawSession) -> str {
+    std.json.encode(BriefStatus { revision: s.revision(), brief: s.brief.clone() })
+}
+
+priv fn post_brief(mut s: DawSession, request: str, span: MusicRange) fails { StudioError } {
+    check_proposal(s, s.revision())?
+    let b = music_bounds(s, span)?
+    let text = request.trim()
+    if text.is_empty() || text.len() > 1024 || text.contains("\0") {
+        fail StudioError { detail: "Write a request of 1–1024 bytes" }
+    }
+    let selected_ids: Vec<u64> = []
+    for n in s.tracks[s.selected_track].notes {
+        if n.selected && n.start_tick >= b.start && n.start_tick < b.end { selected_ids.push(n.id) }
+    }
+    s.brief_seq += 1
+    s.brief = .Some(ArtistBrief {
+        id: s.brief_seq, revision: s.revision(), request: text.clone(), track_idx: s.selected_track,
+        start_bar: span.start_bar, bars: (b.end - b.start) / BAR_TICKS, selected_ids
+    })
+    s.status_msg = "Request available to the connected MCP client"
+}
+
+priv fn require_brief(s: DawSession, id: u64, revision: u64) fails { StudioError } {
+    if revision != s.revision() || !(s.brief is .Some(b) && b.id == id && b.revision == revision) {
+        fail StudioError { detail: "The artist request changed. Read get_brief again" }
+    }
+}
+
+priv fn reply_to_artist(mut s: DawSession, move args: ReplyArgs) -> str fails { StudioError } {
+    require_brief(s, args.id, args.expected_revision)?
+    if args.message.trim().is_empty() || args.message.len() > 2048 || args.message.contains("\0") {
+        fail StudioError { detail: "Reply with 1–2048 bytes" }
+    }
+    let prior = std.mem.replace(mut s.brief, .None)
+    if move prior is .Some(b) {
+        b.reply = .Some(move args.message)
+        s.brief = .Some(move b)
+    }
+    s.status_msg = "Assistant replied  •  Open Co-producer"
+    brief_status(s)
+}
+
+test "An artist brief is local to a revision and never persists in project JSON" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let before = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        studio.session.tracks[3].notes[0].selected = true
+        let span = MusicRange { bars: .Some(1) }
+        post_brief(mut studio.session, "Keep the lead clear", span)?
+        let status: BriefStatus = std.json.decode(call_studio(mut studio, "get_brief", "{}")?)?
+        assert status.brief is .Some(active) && active.request == "Keep the lead clear" && active.selected_ids.len() == 1
+        post_brief(mut studio.session, "Try wider keys", span)?
+        let stale = r#"{"id":1,"expected_revision":0,"message":"Hello"}"#
+        assert handle_mcp_tool(mut studio, "reply_to_artist", stale) is .Err(_)
+        let _ = call_studio(mut studio, "reply_to_artist", r#"{"id":2,"expected_revision":0,"message":"Try 18% left."}"#)?
+        assert studio.session.brief is .Some(active) && active.reply == .Some("Try 18% left.")
+        studio.session.tracks[3].notes[0].selected = false
+        assert !studio.session.modified() && std.json.encode(StudioSessionDoc.from_session(studio.session)) == before
+        let _ = call_studio(mut studio, "set_session", r#"{"bpm":140}"#)?
+        assert studio.session.brief.is_none()
+        assert handle_mcp_tool(mut studio, "reply_to_artist", stale) is .Err(_)
+    }
+}

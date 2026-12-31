@@ -15,6 +15,7 @@ priv struct ProposalArgs {
     title: str
     reason: str
     expected_revision: u64
+    brief_id: Option<u64> = .None
     edits: Vec<ProposedEdit>
 }
 
@@ -36,6 +37,7 @@ pub struct ProposalInfo {
     pub title: str
     pub reason: str
     pub steps: Vec<str>
+    pub changes: Vec<ProjectChange> = []
     pub previewing: bool = false
 }
 
@@ -68,7 +70,9 @@ priv fn stage_proposal(mut s: DawSession, move title: str, move reason: str, mov
         fail StudioError { detail: "This proposal makes no project changes" }
     }
     s.proposal_seq += 1
-    let info = ProposalInfo { id: s.proposal_seq, base_revision: s.revision(), title, reason, steps }
+    let changes = proposal_changes(original, proposed)
+    if changes.is_empty() { fail StudioError { detail: "The proposal has no audible or project changes" } }
+    let info = ProposalInfo { id: s.proposal_seq, base_revision: s.revision(), title, reason, steps, changes }
     s.status_msg = "Review • ${info.title}"
     s.proposal = .Some(StudioProposal { info: info.clone(), original, proposed })
     info
@@ -78,6 +82,7 @@ priv fn propose_edits(mut s: DawSession, move args: ProposalArgs) -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     check_proposal(s, args.expected_revision)?
+    if args.brief_id is .Some(id) { require_brief(s, id, args.expected_revision)? }
     check_name(args.title)?
     if args.reason.trim().is_empty() || args.reason.len() > 512 || args.reason.contains("\0") {
         fail StudioError { detail: "Provide a short reason up to 512 bytes" }
@@ -148,6 +153,7 @@ priv fn propose_tool() -> mcp.Tool fails { mcp.Error } {
             "title":{"type":"string","maxLength":128},
             "reason":{"type":"string","maxLength":512},
             "expected_revision":{"type":"integer","minimum":0},
+            "brief_id":{"type":"integer","minimum":1,"description":"Include the request ID when responding to an artist brief."},
             "edits":{"type":"array","minItems":1,"maxItems":32,"items":{
                 "type":"object","additionalProperties":false,"required":["tool","arguments"],
                 "properties":{
