@@ -93,6 +93,8 @@ priv fn perform_at(mut tr: DawTrack, tick: f32, playing: bool) {
                 .ModWheel => p.wheel = lane.curve_at(tick)
                 .Pressure => p.pressure = lane.curve_at(tick)
                 .Sustain => p.sustain = lane.curve_at(tick) >= 0.5
+                .Synth => tr.inst.set_synth_knob(lane.target.slot.to_u64(), lane.curve_at(tick))
+                .Fx => tr.inst.set_fx_knob(lane.target.slot.to_u64(), lane.curve_at(tick))
                 _ => ()
             }
         }
@@ -190,6 +192,7 @@ priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: b
         }
     } else { false }
 
+    let base = tr.inst.snapshot_knobs()
     let offset = 0u64
     let tick = start
     while offset < n {
@@ -230,6 +233,8 @@ priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: b
         }
         offset = stop
     }
+    // Save and patch inspection must always see the authored knob positions.
+    if controlled { tr.inst.restore_knobs(base) }
 }
 
 priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixer,

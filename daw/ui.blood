@@ -89,6 +89,7 @@ pub enum StudioMsg {
     RollPointerDown { x: f32, y: f32, w: f32, h: f32, delete: bool }
     RollDrag { ev: ui.DragEvent }
     VelEdit { ev: ui.DragEvent }
+    Lane { action: LaneAction }
     KnobDrag { param: KnobParam, ev: ui.DragEvent }
     NudgeSel { steps: i32 }
     TransposeSel { semis: i32 }
@@ -113,6 +114,7 @@ pub struct StudioState {
     priv grip: Option<NoteGrip> = .None
     priv saved_drag: bool = false
     priv velocity_id: u64 = 0u64
+    priv lane: LaneEditor = LaneEditor {}
     priv pan_offset: f32 = 0.0f32
     priv eq_band: Option<u64> = .None
     priv eq_offset_x: f32 = 0.0f32
@@ -727,6 +729,11 @@ priv fn draw_knob(mut v: ui.View<StudioMsg>, key: str, label: str, param: KnobPa
         }
         v.text("val", val_txt, st_val)
     }
+    v.on_input { move ev =>
+        if ev.kind is .Down { button: .Right, .. } {
+            ui.Reply<StudioMsg>.Send(.Lane { action: .Choose { target: .Some(knob_target(param)) } })
+        } else { .Pass }
+    }
     v.on_drag { ev => .Some(StudioMsg.KnobDrag { param, ev }) }
 }
 
@@ -803,38 +810,69 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
     v.on_input { move ev => roll_input(move ev) }
     v.on_drag { ev => .Some(StudioMsg.RollDrag { ev: local_drag(ev) }) }
 
+    lane_toolbar(mut v, s, w, label, mono)
+    if s.lane.picker {
+        lane_picker(mut v, s, w, vel_h, label)
+    } else {
     v.stack("vel_lane", ui.Box.fixed(w, vel_h)) { mut v =>
         v.canvas_static("lane", ui.Size.new(w, vel_h)) { mut c =>
             canvas_rect(mut c, 0.0f32, 0.0f32, w, vel_h, ui.Color.from_rgb(BG_ROOT, 1.0f32))
             stroke_line(mut c, KEY_GUTTER_W, 0.0f32, KEY_GUTTER_W, vel_h, 1.2f32, ui.Color.from_rgb(BORDER_HI, 1.0f32))
             stroke_line(mut c, KEY_GUTTER_W, vel_h * 0.5f32, w, vel_h * 0.5f32, 0.8f32, ui.Color.from_rgb(BORDER_DIM, 1.0f32))
-            paint_head(mut c, s, w, vel_h)
+            if s.lane.target.is_none() { paint_head(mut c, s, w, vel_h) }
         }
-        v.row("legend", ui.Box { pad: ui.Insets { left: 6.0f32, top: 17.0f32 } }) { mut v => v.text("vel", "VEL", label) }
-        let first = 0u64
-        while first < s.session.tracks[ti].notes.len() {
-            v.canvas_static("vel-$first", ui.Size.new(w, vel_h)) { mut c => paint_velocity(mut c, s, w, vel_h, first) }
-            first += 128u64
+        if s.lane.target is .Some(id) {
+            draw_lane(mut v, s, id, w, vel_h, label)
+        } else {
+            v.row("legend", ui.Box { pad: ui.Insets { left: 6.0f32, top: 17.0f32 } }) { mut v => v.text("vel", "VEL", label) }
+            let first = 0u64
+            while first < s.session.tracks[ti].notes.len() {
+                v.canvas_static("vel-$first", ui.Size.new(w, vel_h)) { mut c => paint_velocity(mut c, s, w, vel_h, first) }
+                first += 128u64
+            }
         }
     }
-    v.on_drag { ev => .Some(StudioMsg.VelEdit { ev: local_drag(ev) }) }
+    if s.lane.target.is_some() {
+        v.on_input { move ev => lane_input(move ev) }
+        v.on_drag { ev => .Some(StudioMsg.Lane { action: .Drag { ev: local_drag(ev) } }) }
+    } else {
+        v.on_drag { ev => .Some(StudioMsg.VelEdit { ev: local_drag(ev) }) }
+    }
+    }
     v.canvas_static("overview", ui.Size.new(w, OVERVIEW_H)) { mut c => paint_overview(mut c, s, w) }
     v.on_drag { ev => .Some(StudioMsg.OverviewDrag { ev: local_drag(ev) }) }
 }
 
-priv fn studio_keys(mut v: ui.View<StudioMsg>) {
+priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     let plain = ui.Mods {}
     let shift = ui.Mods { shift: true }
     v.key(.Space, plain, .TogglePlay)
     v.key(.Home, plain, .Rewind)
-    v.key(.Delete, plain, .DeleteSel)
-    v.key(.Backspace, plain, .DeleteSel)
-    v.key(.Up, plain, .TransposeSel { semis: 1i32 })
-    v.key(.Down, plain, .TransposeSel { semis: -1i32 })
+    v.key(.Char { ch: 'a' }, plain, .Lane { action: .Toggle })
+    v.key(.Char { ch: 'b' }, plain, .Lane { action: .Pencil })
+    if s.lane.target.is_some() {
+        v.key(.Char { ch: ',' }, plain, .Lane { action: .SelectPoint { delta: -1 } })
+        v.key(.Char { ch: '.' }, plain, .Lane { action: .SelectPoint { delta: 1 } })
+        v.key(.Char { ch: 'p' }, plain, .Lane { action: .AddAtPlayhead })
+    }
+    if s.lane.selected.is_some() {
+        let step = if s.lane.snap { s.session.grid_ticks.to_i32() } else { 1i32 }
+        v.key(.Delete, plain, .Lane { action: .Delete })
+        v.key(.Backspace, plain, .Lane { action: .Delete })
+        v.key(.Up, plain, .Lane { action: .Nudge { ticks: 0, amount: 0.01 } })
+        v.key(.Down, plain, .Lane { action: .Nudge { ticks: 0, amount: -0.01 } })
+        v.key(.Left, plain, .Lane { action: .Nudge { ticks: -step, amount: 0.0 } })
+        v.key(.Right, plain, .Lane { action: .Nudge { ticks: step, amount: 0.0 } })
+    } else {
+        v.key(.Delete, plain, .DeleteSel)
+        v.key(.Backspace, plain, .DeleteSel)
+        v.key(.Up, plain, .TransposeSel { semis: 1i32 })
+        v.key(.Down, plain, .TransposeSel { semis: -1i32 })
+        v.key(.Left, plain, .NudgeSel { steps: -1i32 })
+        v.key(.Right, plain, .NudgeSel { steps: 1i32 })
+    }
     v.key(.Up, shift, .TransposeSel { semis: 12i32 })
     v.key(.Down, shift, .TransposeSel { semis: -12i32 })
-    v.key(.Left, plain, .NudgeSel { steps: -1i32 })
-    v.key(.Right, plain, .NudgeSel { steps: 1i32 })
     v.key(.Char { ch: 'f' }, plain, .ToggleScaleFold)
     // Linux Ctrl is MOD_PRIMARY, represented by cmd in ui.Mods.
     let primary: [ui.Mods; 2] = [ui.Mods { cmd: true }, ui.Mods { ctrl: true }]
@@ -890,7 +928,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
     })
 
     // No open container means window-wide bindings, including after clicking a control.
-    studio_keys(mut v)
+    studio_keys(mut v, s)
 
     let sel_ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
     let sel_tr = s.session.tracks[sel_ti]
@@ -993,9 +1031,9 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
             }
 
             let roll_w = std.num.max(400.0f32, vw - SIDEBAR_W - 40.0f32)
-            let vel_h = 50.0f32
+            let vel_h = lane_height(s, vh)
             // Transport, rack, panel padding, header, ruler, velocity and overview.
-            let roll_h = std.num.max(144.0f32, vh - 48.0f32 - 198.0f32 - 32.0f32 - 26.0f32 - RULER_H - vel_h - OVERVIEW_H - 16.0f32)
+            let roll_h = std.num.max(120.0f32, vh - 48.0f32 - 198.0f32 - 32.0f32 - 26.0f32 - RULER_H - vel_h - OVERVIEW_H - LANE_TOOLS_H - 20.0f32)
             let pitches = pitch_window(s)
             let n_rows = pitches.len()
             v.col("piano_panel", ui.Box { w: .Fill, h: .Fill, gap: 4.0f32, style: st_panel }) { mut v =>
@@ -1147,6 +1185,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 
 priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
     match msg {
+        .Lane { action } => lane_identity(action)
         .RollDrag { ev } => ("note", .Some(ev.kind))
         .VelEdit { ev } => ("velocity", .Some(ev.kind))
         .RulerDrag { ev } => ("loop", .Some(ev.kind))
@@ -1176,6 +1215,9 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds
         s.session.cancel_edit()
         s.grip = .None
         s.eq_band = .None
+        s.lane.grip = .None
+        s.lane.selected = .None
+        s.lane.previous = .None
         return
     }
     if phase.is_some() && !s.session.in_gesture() { return }
@@ -1311,6 +1353,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg)
                 s.grip = .None
                 s.eq_band = .None
                 s.session.selected_track = idx
+                s.lane.selected = .None
                 // Auto-frame the selected track's note register cleanly in the piano roll!
                 if !s.session.tracks[idx].notes.is_empty() {
                     let hi = 0u8
@@ -1383,9 +1426,14 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg)
                 }
             }
         }
-        .RollDrag { ev } => edit_roll(mut s, ev)
+        .RollDrag { ev } => {
+            s.lane.selected = .None
+            edit_roll(mut s, ev)
+        }
         .VelEdit { ev } => edit_velocity(mut s, ev)
+        .Lane { action } => edit_lane(mut s, action)
         .KnobDrag { param, ev } => {
+            s.lane.last = knob_target(param)
             if ev.kind == .Start { s.drag_knob_start = get_knob_norm(s, param) }
             else if ev.kind != .Cancel {
                 let next = s.drag_knob_start - ev.dy / 140.0f32
@@ -1449,6 +1497,7 @@ priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
     }
     s.grip = .None
     s.eq_band = .None
+    s.lane.selected = .None
     let span = s.view_span_ticks
     let start = s.view_start_tick
     set_view(mut s, start, span)
@@ -1487,9 +1536,29 @@ impl ui.App<StudioMsg> for StudioState {
     fn on(mut _s: StudioState, _msg: StudioMsg, mut _cmds: ui.Cmds<StudioMsg>) {}
 }
 
-/// Render a real offscreen GPU screenshot of `Tympanic Studio` to `out_png` (no window popup!).
-pub fn capture_studio_screenshot(out_png: str) -> bool needs { ui.WindowHost } {
+/// Render a UI fixture to a real offscreen GPU surface.
+pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool needs { ui.WindowHost } {
     let state = StudioState.new(true)
+    if page == "automation" || page == "lanes" {
+        let target = LaneId { control: .Expression }
+        choose_lane(mut state, .Some(target))
+        state.lane.picker = page == "lanes"
+        state.session.tracks[3].automation.push(AutomationLane { target, points: [
+            ControlPoint { tick: 0, value: 0.32, curve: .Smooth }
+            ControlPoint { tick: 840, value: 0.85, curve: .EaseIn }
+            ControlPoint { tick: 1680, value: 0.6 }
+            ControlPoint { tick: 1920, value: 0.45, curve: .Smooth }
+            ControlPoint { tick: 2640, value: 0.95, curve: .EaseOut }
+            ControlPoint { tick: 3360, value: 0.54, curve: .Hold }
+            ControlPoint { tick: 4320, value: 0.78, curve: .Smooth }
+            ControlPoint { tick: 5040, value: 0.97, curve: .EaseOut }
+            ControlPoint { tick: 6000, value: 0.26, curve: .Smooth }
+            ControlPoint { tick: 6720, value: 0.83, curve: .EaseIn }
+            ControlPoint { tick: 7680, value: 0.32 }
+        ] })
+        state.lane.selected = .Some(2640)
+        state.lane.shape = .EaseOut
+    }
     // Simulate a few live playback blocks so oscilloscope, peak meters, & playhead show real live energy!
     state.session.playing = true
     for _ in 0..140u64 { let _ = state.session.render_block_interleaved() }
@@ -1498,8 +1567,8 @@ pub fn capture_studio_screenshot(out_png: str) -> bool needs { ui.WindowHost } {
         state.session.tracks[3].notes[2].selected = true
     }
 
-    let w_pt = 1320.0f32
-    let h_pt = 820.0f32
+    let w_pt = if compact { 1024.0f32 } else { 1320.0f32 }
+    let h_pt = if compact { 720.0f32 } else { 820.0f32 }
     let sh = ui.Window.open(w_pt, h_pt, "Tympanic Studio", .Dark, ui.SurfaceMode.Headless {})
     if !sh.is_open() { return false }
     defer sh.close()

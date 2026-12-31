@@ -1,0 +1,324 @@
+/// The velocity and automation editors share the roll's logical coordinate
+/// system. Drag points are window-relative, button inputs already local.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum LaneAction {
+    Pick
+    Toggle
+    Choose { target: Option<LaneId> }
+    Step { delta: i32 }
+    Pencil
+    Snap
+    Shape
+    Bypass
+    Clear
+    Delete
+    Remove { x: f32, y: f32, w: f32, h: f32 }
+    Drag { ev: ui.DragEvent }
+    Nudge { ticks: i32, amount: f32 }
+    SelectPoint { delta: i32 }
+    AddAtPlayhead
+}
+
+@derive(Copy)
+priv struct LaneEditor {
+    target: Option<LaneId> = .None
+    last: LaneId = LaneId { control: .Volume }
+    picker: bool = false
+    pencil: bool = false
+    snap: bool = true
+    shape: Curve = .Linear
+    selected: Option<u32> = .None
+    grip: Option<ControlPoint> = .None
+    previous: Option<u32> = .None
+}
+
+priv fn lane_identity(action: LaneAction) -> (str, Option<ui.DragKind>) {
+    match action {
+        .Drag { ev } => ("automation gesture", .Some(ev.kind))
+        .Remove { .. } | .Delete | .Nudge { .. } | .Shape | .Bypass | .Clear | .AddAtPlayhead => ("automation", .None)
+        _ => ("", .None)
+    }
+}
+
+priv fn knob_target(param: KnobParam) -> LaneId {
+    match param {
+        .WtPos => LaneId { control: .Synth }
+        .WarpAmt => LaneId { control: .Synth, slot: 1 }
+        .Cutoff => LaneId { control: .Synth, slot: 2 }
+        .Resonance => LaneId { control: .Synth, slot: 3 }
+        .Drive => LaneId { control: .Synth, slot: 4 }
+        .OttDepth => LaneId { control: .Fx }
+        .CrunchMix => LaneId { control: .Fx, slot: 1 }
+        .EchoMix => LaneId { control: .Fx, slot: 2 }
+        .ReverbMix => LaneId { control: .Fx, slot: 3 }
+    }
+}
+
+pub fn DawTrack.lane_label(tr: DawTrack, id: LaneId) -> str {
+    let k = id.slot.to_u64()
+    match id.control {
+        .Volume => "Volume"
+        .Pan => "Pan"
+        .Expression => "Expression"
+        .PitchBend => "Pitch bend"
+        .ModWheel => "Mod wheel"
+        .Sustain => "Sustain"
+        .Pressure => "Pressure"
+        .Synth => tr.inst.synth_knob_labels()[k].clone()
+        .Fx => ["OTT", "Crunch", "Echo", "Reverb"][k].clone()
+        .Insert => "I${k / 4 + 1} ${tr.inserts[k / 4].kind.param_labels()[k % 4]}"
+        .Send => if k == 0 { "Room send" } else { "Echo send" }
+    }
+}
+
+pub fn DawTrack.lane_base(tr: DawTrack, id: LaneId) -> f32 {
+    let k = id.slot.to_u64()
+    match id.control {
+        .Volume => tr.volume / 1.25f32
+        .Pan => (tr.pan + 1.0f32) * 0.5f32
+        .PitchBend => 0.5
+        .Expression => 1.0
+        .ModWheel | .Sustain | .Pressure => 0.0
+        .Synth => tr.inst.get_synth_knob(k)
+        .Fx => tr.inst.get_fx_knob(k)
+        .Insert => tr.inserts[k / 4].params[k % 4]
+        .Send => if k == 0 { tr.send_room } else { tr.send_echo }
+    }
+}
+
+priv fn lane_value_text(id: LaneId, value: f32) -> str {
+    match id.control {
+        .Volume => if value <= 0.00001 { "-inf dB" } else { "${audio.fmt_fixed(audio.lin_to_db((value * 1.25f32).to_f64()), 1)} dB" }
+        .Pan => if (value - 0.5f32).abs() < 0.005 { "Center" }
+            else { "${if value < 0.5 { "L" } else { "R" }} ${std.f32.round((value - 0.5f32).abs() * 200.0f32).to_u32()}" }
+        .PitchBend => "${to_wire_value(id, value)}"
+        .Sustain => if value >= 0.5 { "Down" } else { "Up" }
+        .Expression | .ModWheel | .Pressure => "${to_wire_value(id, value)}"
+        _ => "${std.f32.round(value * 100.0f32).to_u32()}%"
+    }
+}
+
+pub fn DawTrack.lane_targets(tr: DawTrack) -> Vec<LaneId> {
+    let targets: Vec<LaneId> = []
+    for control in [Control.Volume, .Pan, .Expression, .PitchBend, .ModWheel, .Sustain, .Pressure] {
+        targets.push(LaneId { control })
+    }
+    for slot in 0..2u64 { targets.push(LaneId { control: .Send, slot: slot.to_u8() }) }
+    for slot in 0..5u64 { targets.push(LaneId { control: .Synth, slot: slot.to_u8() }) }
+    for slot in 0..4u64 { targets.push(LaneId { control: .Fx, slot: slot.to_u8() }) }
+    for j in 0..16u64 {
+        let id = LaneId { control: .Insert, slot: j.to_u8() }
+        if tr.inserts[j / 4].kind != .Off || tr.lane_index(id).is_some() { targets.push(id) }
+    }
+    targets
+}
+
+priv fn choose_lane(mut s: StudioState, target: Option<LaneId>) {
+    s.lane.target = target
+    s.lane.selected = .None
+    s.lane.grip = .None
+    s.lane.previous = .None
+    s.lane.picker = false
+    if target is .Some(id) {
+        s.lane.last = id
+        s.lane.shape = if id.control == .Sustain { .Hold } else { .Linear }
+        s.session.status_msg = "Drag a point or draw with B"
+    } else {
+        s.session.status_msg = "Drag velocity handles"
+    }
+}
+
+priv fn lane_y(value: f32, h: f32) -> f32 { h - 7.0f32 - value * (h - 14.0f32) }
+
+priv fn lane_tick(s: StudioState, x: f32, w: f32) -> u32 {
+    let raw = s.view_start_tick + grid_frac(x, w) * s.view_span_ticks
+    let grid = if s.lane.snap { s.session.grid_ticks.to_f32() } else { 1.0f32 }
+    let tick = std.f32.round(raw / grid) * grid
+    std.num.min(s.session.song_ticks(), tick.to_u32())
+}
+
+priv fn point_at(lane: AutomationLane, tick: u32) -> Option<u64> {
+    let i = lane.points.view_of().partition_point { p => p.tick < tick }
+    if i >= lane.points.len() || lane.points[i].tick != tick { return .None }
+    .Some(i)
+}
+
+priv fn hit_control_point(s: StudioState, x: f32, y: f32, w: f32, h: f32) -> Option<ControlPoint> {
+    if x < KEY_GUTTER_W { return .None }
+    let .Some(id) = s.lane.target else { return .None }
+    let tr = s.session.tracks[s.session.selected_track]
+    let .Some(slot) = tr.lane_index(id) else { return .None }
+    let dist = 81.0f32
+    let best: Option<ControlPoint> = .None
+    for p in tr.automation[slot].points {
+        let px = tick_to_x(s, p.tick.to_f32(), w)
+        if px < KEY_GUTTER_W || px > w { continue }
+        let dx = x - px
+        let dy = y - lane_y(p.value, h)
+        if dx * dx + dy * dy < dist {
+            best = .Some(p)
+            dist = dx * dx + dy * dy
+        }
+    }
+    best
+}
+
+priv fn drag_point(mut s: StudioState, id: LaneId, ev: ui.DragEvent) {
+    let ti = s.session.selected_track
+    if ev.kind == .Start {
+        s.lane.grip = .None
+        s.lane.previous = .None
+        s.lane.selected = .None
+    }
+    if ev.start_x < KEY_GUTTER_W { return }
+    let hit = hit_control_point(s, ev.x, ev.y, ev.rect.w, ev.rect.h)
+    if ev.kind == .Start && !s.lane.pencil && hit is .Some(p) {
+        s.lane.selected = .Some(p.tick)
+        s.lane.grip = .Some(p)
+        s.lane.shape = p.curve
+        return
+    }
+    let tick = lane_tick(s, ev.x, ev.rect.w)
+    let value = audio.clamp_f32((ev.rect.h - 7.0f32 - ev.y) / std.num.max(1.0f32, ev.rect.h - 14.0f32), 0.0, 1.0)
+    if id.control == .Sustain { value = if value >= 0.5 { 1.0 } else { 0.0 } }
+    if (id.control == .Pan || id.control == .PitchBend) && (value - 0.5f32).abs() <= 0.015 { value = 0.5 }
+    let points = s.session.tracks[ti].point_count()
+    let slot = if s.session.tracks[ti].lane_index(id) is .Some(k) { k } else {
+        if points >= MAX_TRACK_POINTS { s.session.status_msg = "Track point limit"; return }
+        s.session.tracks[ti].automation.push(AutomationLane { target: id })
+        s.session.tracks[ti].automation.len() - 1
+    }
+    let target = ControlPoint { tick, value, curve: s.lane.shape }
+    if !s.lane.pencil && ev.kind != .Start && s.lane.grip is .Some(grip) {
+        if ev.dx == 0.0 && ev.dy == 0.0 && s.lane.previous.is_none() { return }
+        let .Some(prev) = s.lane.selected else { return }
+        let .Some(index) = point_at(s.session.tracks[ti].automation[slot], prev) else { return }
+        let step = if s.lane.snap { s.session.grid_ticks.to_f32() } else { 1.0f32 }
+        let dt = std.f32.round(ev.dx * s.view_span_ticks / grid_w(ev.rect.w) / step) * step
+        let pts = s.session.tracks[ti].automation[slot].points
+        let lo = if index == 0 { 0u32 } else { pts[index - 1].tick + 1 }
+        let hi = if index + 1 == pts.len() { s.session.song_ticks() } else { std.num.min(s.session.song_ticks(), pts[index + 1].tick - 1) }
+        target.tick = std.num.clamp(grip.tick.to_i32() + dt.to_i32(), lo.to_i32(), hi.to_i32()).to_u32()
+        target.value = audio.clamp_f32(grip.value - ev.dy / (ev.rect.h - 14.0f32), 0.0, 1.0)
+        if id.control == .Sustain { target.value = value }
+        if (id.control == .Pan || id.control == .PitchBend) && (target.value - 0.5f32).abs() <= 0.015 { target.value = 0.5 }
+        s.session.tracks[ti].automation[slot].points[index] = target
+    } else {
+        let exists = point_at(s.session.tracks[ti].automation[slot], tick).is_some()
+        if !exists && (points >= MAX_TRACK_POINTS || s.session.tracks[ti].automation[slot].points.len() >= MAX_LANE_POINTS) {
+            s.session.status_msg = "Automation point limit"
+            return
+        }
+        if s.lane.pencil && s.lane.previous is .Some(prev) {
+            let a = std.num.min(prev, tick)
+            let b = std.num.max(prev, tick)
+            s.session.tracks[ti].automation[slot].points.retain { p => p.tick <= a || p.tick >= b }
+        }
+        let _ = s.session.tracks[ti].automation[slot].put(target)
+        if ev.kind == .Start { s.lane.grip = .Some(target) }
+    }
+    s.lane.previous = .Some(target.tick)
+    s.lane.selected = .Some(target.tick)
+    let label = s.session.tracks[ti].lane_label(id)
+    s.session.status_msg = "$label  ${target.tick}t  ${lane_value_text(id, target.value)}"
+}
+
+priv fn change_point(mut s: StudioState, id: LaneId, action: LaneAction) {
+    let ti = s.session.selected_track
+    if action == .AddAtPlayhead {
+        let tick = s.session.playhead_tick.to_u32()
+        let val = s.session.tracks[ti].control_at(id, tick.to_f32(), s.session.tracks[ti].lane_base(id))
+        if s.session.tracks[ti].point_count() >= MAX_TRACK_POINTS { return }
+        let p = ControlPoint { tick, value: val, curve: s.lane.shape }
+        if s.session.tracks[ti].lane_index(id) is .Some(i) {
+            if !s.session.tracks[ti].automation[i].put(p) && point_at(s.session.tracks[ti].automation[i], tick).is_none() { return }
+        } else {
+            s.session.tracks[ti].automation.push(AutomationLane { target: id, points: [p] })
+        }
+        s.lane.selected = .Some(tick)
+        return
+    }
+    if action == .Shape { s.lane.shape = s.lane.shape.next() }
+    let .Some(slot) = s.session.tracks[ti].lane_index(id) else { return }
+    if action == .Bypass {
+        s.session.tracks[ti].automation[slot].enabled = !s.session.tracks[ti].automation[slot].enabled
+        return
+    }
+    if action is .Remove { x, y, w, h } {
+        let .Some(p) = hit_control_point(s, x, y, w, h) else { return }
+        s.lane.selected = .Some(p.tick)
+    }
+    if action == .Clear {
+        let _ = s.session.tracks[ti].automation.remove(slot) catch { NotFound { .. } => return }
+        s.lane.selected = .None
+        return
+    }
+    if action is .SelectPoint { delta } {
+        let pts = s.session.tracks[ti].automation[slot].points
+        if pts.is_empty() { return }
+        let at = s.lane.selected ?? s.session.playhead_tick.to_u32()
+        let i = if delta >= 0 {
+            pts.view_of().partition_point { p => p.tick <= at } % pts.len()
+        } else {
+            let stop = pts.view_of().partition_point { p => p.tick < at }
+            (stop + pts.len() - 1) % pts.len()
+        }
+        s.lane.selected = .Some(pts[i].tick)
+        s.lane.shape = pts[i].curve
+        return
+    }
+    let .Some(tick) = s.lane.selected else { return }
+    let .Some(j) = point_at(s.session.tracks[ti].automation[slot], tick) else { return }
+    match action {
+        .Shape => s.session.tracks[ti].automation[slot].points[j].curve = s.lane.shape
+        .Delete | .Remove { .. } => {
+            let _ = s.session.tracks[ti].automation[slot].erase(tick)
+            if s.session.tracks[ti].automation[slot].points.is_empty() {
+                let _ = s.session.tracks[ti].automation.remove(slot) catch { NotFound { .. } => return }
+            }
+            s.lane.selected = .None
+        }
+        .Nudge { ticks, amount } => {
+            let pts = s.session.tracks[ti].automation[slot].points
+            let p = pts[j]
+            let lo = if j > 0 { pts[j - 1].tick + 1 } else { 0u32 }
+            let hi = if j + 1 < pts.len() { pts[j + 1].tick - 1 } else { s.session.song_ticks() }
+            if tick > s.session.song_ticks() { return }
+            p.tick = std.num.clamp(tick.to_i32() + ticks, lo.to_i32(), std.num.min(hi, s.session.song_ticks()).to_i32()).to_u32()
+            p.value = audio.clamp_f32(p.value + amount, 0.0, 1.0)
+            s.session.tracks[ti].automation[slot].points[j] = p
+            s.lane.selected = .Some(p.tick)
+        }
+        _ => ()
+    }
+}
+
+priv fn edit_lane(mut s: StudioState, action: LaneAction) {
+    match action {
+        .Pick => s.lane.picker = !s.lane.picker
+        .Toggle => {
+            let next: Option<LaneId> = if s.lane.target.is_some() { .None } else { .Some(s.lane.last) }
+            choose_lane(mut s, next)
+        }
+        .Choose { target } => choose_lane(mut s, target)
+        .Pencil => {
+            if s.lane.target.is_none() {
+                let id = s.lane.last
+                choose_lane(mut s, .Some(id))
+            }
+            s.lane.pencil = !s.lane.pencil
+        }
+        .Snap => s.lane.snap = !s.lane.snap
+        .Step { delta } => {
+            let ids = s.session.tracks[s.session.selected_track].lane_targets()
+            let current = for i in 0..ids.len() { if s.lane.target == .Some(ids[i]) { break i.to_i32() + 1 } } else { 0i32 }
+            let len = ids.len().to_i32() + 1
+            let next = (current + len + delta) % len
+            choose_lane(mut s, if next == 0 { .None } else { .Some(ids[(next - 1).to_u64()]) })
+        }
+        .Drag { ev } => if s.lane.target is .Some(id) { drag_point(mut s, id, ev) }
+        _ => if s.lane.target is .Some(id) { change_point(mut s, id, action) }
+    }
+}

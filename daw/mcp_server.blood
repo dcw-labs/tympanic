@@ -326,8 +326,11 @@ priv fn update_patch(mut s: DawSession, args: PatchArgs) -> str fails { StudioEr
     let i = checked_track(s, args.track_idx)?
     let raw = args.patch_json.as_str() ?? args.patch_json.encode()
     let voices = s.tracks[i].inst.max_voices()
-    if raw.contains("\"tympanic.fm.v1\"") || raw.contains("\"tympanic.va.v1\"") {
+    let schema = std.json.Cursor.new(raw).field("schema")?.as_str()?
+    if schema != "tympanic.wt.v1" {
         s.tracks[i].inst.apply_preset_json(raw, s.bpm, voices)?
+        s.tracks[i].preset = s.tracks[i].inst.preset
+        s.tracks[i].chase = true
         return std.json.encode(track_info(s.tracks[i], i))
     }
     require_patch_fields(std.json.Cursor.new(raw))?
@@ -335,6 +338,7 @@ priv fn update_patch(mut s: DawSession, args: PatchArgs) -> str fails { StudioEr
     check_patch(doc)?
     s.tracks[i].inst = studio_instrument(doc, .Wt { kind: s.tracks[i].preset_kind }, voices, s.bpm)
     s.tracks[i].preset = .Wt { kind: s.tracks[i].preset_kind }
+    s.tracks[i].chase = true
     std.json.encode(track_info(s.tracks[i], i))
 }
 
