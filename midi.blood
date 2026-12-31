@@ -119,6 +119,12 @@ pub struct MidiFile {
 // carrying the initial values. Keep explicit anchors that repeat a value.
 priv fn order_timing<T>(mut points: Vec<T>, tick: |T| -> u32) {
     if points.len() < 2 { return }
+    // The usual case is one already ordered conductor track. Avoid both
+    // reversing it and allocating sort scratch on read and re-export.
+    let ordered = for i in 1..points.len() {
+        if tick(points[i - 1]) >= tick(points[i]) { break false }
+    } else { true }
+    if ordered { return }
     points.reverse()
     points.sort_by_key { p => tick(p) }
     points.dedup_by { a, b => tick(a) == tick(b) }
@@ -997,6 +1003,36 @@ test "SMF conductor round trips unsorted tempo, meter, cues and channel data thr
         else { assert decoded.tracks == file.tracks }
         assert (if single { encode_smf_type0(decoded) } else { encode_smf(decoded) }) == raw
     }
+}
+
+test "SMF conductor wire bytes put simultaneous meter, tempo and cue before a Type 0 onset" {
+    // Independent byte fixture. In Type 0 the last delta is 127 ticks from
+    // the release. The Type 1 conductor rests 128 ticks from the cue.
+    let file = MidiFile {
+        title: "", has_key_signature: false, end_tick: 256,
+        tempo_changes: [MidiTempo { tick: 128, bpm: 100.0 }],
+        meter_changes: [MidiMeter { tick: 128, time_num: 6, time_den_pow2: 3, clocks_per_click: 36 }],
+        markers: [MidiMarker { tick: 128, name: "X" }],
+        tracks: [MidiTrack { name: "", notes: [MidiNote { start_tick: 128, dur_tick: 1, note: 60 }] }]
+    }
+    let single: Vec<u8> = [
+        77, 84, 104, 100, 0, 0, 0, 6, 0, 0, 0, 1, 1, 224,
+        77, 84, 114, 107, 0, 0, 0, 48,
+        0, 0xFF, 0x58, 4, 4, 2, 24, 8, 0, 0xFF, 0x51, 3, 7, 161, 32,
+        0x81, 0, 0xFF, 0x58, 4, 6, 3, 36, 8, 0, 0xFF, 0x51, 3, 9, 39, 192,
+        0, 0xFF, 0x06, 1, 88, 0, 0x90, 60, 100, 1, 0x80, 60, 0, 127, 0xFF, 0x2F, 0
+    ]
+    assert encode_smf_type0(file) == single
+    let multi = single.slice(0, 58)
+    multi[9] = 1
+    multi[11] = 2
+    multi[21] = 41
+    for byte in [
+        0x81u8, 0, 0xFF, 0x2F, 0,
+        77, 84, 114, 107, 0, 0, 0, 13,
+        0x81, 0, 0x90, 60, 100, 1, 0x80, 60, 0, 0, 0xFF, 0x2F, 0
+    ] { multi.push(byte) }
+    assert encode_smf(file) == multi
 }
 
 test "SMF conductor retains redundant anchors without flagging changes and keeps the tolerant reader" {

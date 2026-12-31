@@ -47,6 +47,22 @@ test "Conductor MIDI respects odd source divisions and rejects fractional overfl
     assert (try Conductor.from_midi(file)).is_err()
 }
 
+test "Conductor MIDI keeps bar-aligned anchors and ignores redundant mid-bar click metadata" {
+    let file = tympanic.midi.MidiFile { tracks: [], meter_changes: [
+        tympanic.midi.MidiMeter { tick: 1, time_num: 4, time_den_pow2: 2, clocks_per_click: 12 },
+        tympanic.midi.MidiMeter { tick: 1920, time_num: 4, time_den_pow2: 2 },
+        tympanic.midi.MidiMeter { tick: 3840, time_num: 3, time_den_pow2: 2 },
+        tympanic.midi.MidiMeter { tick: 5280, time_num: 3, time_den_pow2: 2 }
+    ] }
+    let c = Conductor.from_midi(file)?
+    assert c.meter_points().len() == 3 && c.meter_points()[0].bar == 1 && c.meter_points()[2].bar == 3
+    assert c.bar_start(4) == 6720
+    c.write_midi(mut file, 6720)
+    assert file.meter_changes.len() == 3 && file.meter_changes[2].tick == 5280
+    let copy = Conductor.from_midi(tympanic.midi.decode_smf(tympanic.midi.encode_smf(file))?)?
+    assert copy.meter_points().to_vec() == c.meter_points().to_vec()
+}
+
 test "Conductor MIDI clips hidden events and round trips upper endpoint and compound clicks in both formats" {
     let source = Conductor.new(220.0, [
         TempoPoint { tick: 1, bpm: 50.0 }, TempoPoint { tick: 137, bpm: 137.5 },

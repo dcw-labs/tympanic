@@ -24,7 +24,7 @@ pub struct MeterPoint {
 }
 
 pub fn MeterPoint.valid(m: MeterPoint) -> bool {
-    m.num > 0 && ((m.den == 4 && m.num <= 8) || (m.den == 8 && m.num <= 16))
+    m.bar < STUDIO_MAX_BARS && m.num > 0 && ((m.den == 4 && m.num <= 8) || (m.den == 8 && m.num <= 16))
 }
 
 pub fn MeterPoint.ticks_per_bar(m: MeterPoint) -> u32 {
@@ -76,7 +76,10 @@ priv fn TempoSpan.advance(s: TempoSpan, ticks: f64) -> (u64, f64) {
     let whole = std.f64.floor(scaled / s.bpm)
     let phase = (scaled - whole * s.bpm) / s.bpm - s.overshoot
     let frame = s.onset + whole.to_u64()
-    if phase > PHASE_EPSILON { return (frame + 1, 1.0 - phase) }
+    // With no incoming fraction there can be no cancellation error. Even
+    // a tiny positive fractional tick belongs after the current sample.
+    let tolerance = if s.overshoot == 0.0 { 0.0f64 } else { PHASE_EPSILON }
+    if phase > tolerance { return (frame + 1, 1.0 - phase) }
     (frame, if phase < -PHASE_EPSILON { -phase } else { 0.0f64 })
 }
 
@@ -109,10 +112,10 @@ pub fn Conductor.new(bpm: f32, tempos: [TempoPoint], meters: [MeterPoint]) -> Co
     }
     for i in 0..meters.len() {
         let m = meters[i]
-        if !m.valid() { fail StudioError { detail: "Unsupported meter ${m.num}/${m.den}. Use 1–8 over 4 or 1–16 over 8." } }
         if m.bar >= STUDIO_MAX_BARS || (i > 0 && m.bar <= meters[i - 1].bar) {
             fail StudioError { detail: "Keep meter changes in strictly increasing bars 0–63" }
         }
+        if !m.valid() { fail StudioError { detail: "Unsupported meter ${m.num}/${m.den}. Use 1–8 over 4 or 1–16 over 8." } }
     }
     let c = Conductor { meters: meters.to_vec() }
     if !meters.is_empty() {

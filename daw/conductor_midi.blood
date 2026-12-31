@@ -43,15 +43,18 @@ priv fn midi_conductor_meters(file: tympanic.midi.MidiFile) -> Vec<MeterPoint> f
             fail StudioError { detail: "Unsupported MIDI meter at tick ${point.tick}. Use 1–8 over 4 or 1–16 over 8." }
         }
         let scaled = point.tick.to_u64() * DAW_PPQN.to_u64()
-        if scaled > CONDUCTOR_END.to_u64() * ppqn {
+        let width = previous.ticks_per_bar()
+        let terminal = start + (STUDIO_MAX_BARS - previous.bar) * width
+        if scaled > terminal.to_u64() * ppqn {
             fail StudioError { detail: "MIDI meter at tick ${point.tick} exceeds 64 bars" }
         }
-        // A repeated signature, including an auxiliary click-byte update,
-        // does not change the bar grid or force a new downbeat.
-        if m.num == previous.num && m.den == previous.den { continue }
         let tick = (scaled / ppqn).to_u32()
-        let width = previous.ticks_per_bar()
-        if scaled % ppqn != 0 || (tick - start) % width != 0 {
+        let aligned = scaled % ppqn == 0 && (tick - start) % width == 0
+        // Keep editable bar-aligned repeats. A repeated signature between
+        // bars (e.g. a click-byte update) never forces an extra downbeat.
+        let same = m.num == previous.num && m.den == previous.den
+        if same && (point.tick == 0 || !aligned || tick == terminal) { continue }
+        if !aligned {
             fail StudioError { detail: "Invalid MIDI tempo or meter map. Move the meter change at tick ${point.tick} to an exact bar boundary." }
         }
         m.bar = previous.bar + (tick - start) / width
