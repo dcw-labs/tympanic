@@ -421,7 +421,12 @@ priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bo
         if s.playing && s.clips.waiting { count = std.num.min(count, s.clips.remaining) }
         let time = render_clock(s.conductor, frame, count)
         exchange_clips(mut s)
-        s.mix_segment(offset + pos, count, any_solo, time)
+        if s.ride_monitor is .Some(ride) && ride.track < s.tracks.len() {
+            let monitor = ride
+            swap_ride(mut s.tracks[ride.track].live, mut monitor)
+            s.mix_segment(offset + pos, count, any_solo, time)
+            swap_ride(mut s.tracks[ride.track].live, mut monitor)
+        } else { s.mix_segment(offset + pos, count, any_solo, time) }
         exchange_clips(mut s)
         if s.playing && s.clips.waiting {
             s.clips.remaining -= count

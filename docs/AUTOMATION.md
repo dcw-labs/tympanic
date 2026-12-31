@@ -10,6 +10,20 @@ Press **A** in Roll, pick a lane or right-click a knob. **X** expands the roll. 
 
 Times are absolute 480 PPQN ticks. Ranges include their start and exclude their end. Drawing a shape or pasting punches back into the previous envelope at the end. New lanes use the underlying knob value outside the drawn range. Cutting a nonlinear segment approximates only the cut part with up to 32 straight segments. Zooming out hides crowded handles without removing points.
 
+## Record a mixer pass
+
+In **Mixer**, click **Automation** or press **T** to cycle through **Read**, **Touch** and **Latch**. Start playback and drag a strip's fader, pan, Room, Echo or an insert knob. These modes work on one control at a time. Stopped edits and the shared returns adjust base values.
+
+| Mode | What happens |
+| --- | --- |
+| Read | Play existing automation. Drag to change the underlying setting. |
+| Touch | Write while dragging. Release to return to the old curve over 30 ms. |
+| Latch | Keep writing the last value after release. Grab it again or choose **Finish**. |
+
+**Esc** cancels the current pass. Stop, the loop boundary or a new edit finishes it. Leaving Mixer returns to Read. Right-click the control to see its lane in Roll. Previously disabled lanes must be enabled before recording. A full lane rejects the entire pass. **Ctrl+Z** restores the previous envelope.
+
+The visible playhead follows Studio’s render clock. The monitor borrows the touched control for each audio block and gives it back to live MIDI afterward. Recording MIDI controllers in **Perform** uses the separate [MIDI input path](MIDI_PORT.md).
+
 ## MCP
 
 Use `get_automation` to inspect a track. `set_automation` replaces one lane or merges explicit points. `draw_automation` writes a shape. Both work inside `propose_edits` for A/B review. The same shape format is available to the optional [local model](LOCAL_MODEL.md).

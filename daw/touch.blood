@@ -1,0 +1,175 @@
+/// Touch and latch passes live outside the project until punch-out. The pump
+/// borrows one monitor value for a render span. Only the UI owns the points.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+priv enum RideMode { Read, Touch, Latch }
+
+@derive(Copy)
+priv struct RideMonitor {
+    track: u64
+    target: LaneId
+    value: Option<f32>
+    inserts: bool = true
+}
+
+// Use the same playback route as a learned MIDI control. Swap back before
+// accepting the next MIDI packet so an on-screen ride cannot erase a CC.
+priv fn swap_ride(mut live: LiveNotes, mut monitor: RideMonitor) {
+    let i = monitor.target.slot.to_u64()
+    match monitor.target.control {
+        .Volume => std.mem.swap(mut live.volume, mut monitor.value)
+        .Pan => std.mem.swap(mut live.pan, mut monitor.value)
+        .Send => std.mem.swap(mut live.sends[i], mut monitor.value)
+        .Insert => {
+            std.mem.swap(mut live.inserts[i], mut monitor.value)
+            std.mem.swap(mut live.has_inserts, mut monitor.inserts)
+        }
+        _ => ()
+    }
+}
+
+priv struct MixerRide {
+    mode: RideMode = .Read
+    active: bool = false
+    track: u64 = 0
+    target: LaneId = LaneId { control: .Volume }
+    limit: u32 = 0
+    points: Vec<ControlPoint> = []
+}
+
+priv fn ride_label(pass: MixerRide) -> str {
+    if pass.active { return "Finish" }
+    match pass.mode { .Read => "Read", .Touch => "Touch", .Latch => "Latch" }
+}
+
+priv fn cycle_ride(mut s: StudioState) {
+    s.ride.mode = match s.ride.mode { .Read => .Touch, .Touch => .Latch, .Latch => .Read }
+    s.session.status_msg = match s.ride.mode {
+        .Read => "Read  •  Edit base values"
+        .Touch => "Touch  •  Write while dragging during playback"
+        .Latch => "Latch  •  Hold until Finish, stop or loop"
+    }
+}
+
+priv fn ride_sample(mut pass: MixerRide, tick: u32, value: f32) fails { StudioError } {
+    let n = pass.points.len()
+    if n > 0 {
+        let last = pass.points[n - 1]
+        if tick < last.tick { fail StudioError { detail: "Playhead moved during the pass" } }
+        if tick == last.tick { pass.points[n - 1].value = value; return }
+        if last.value == value { return }
+        // A stationary fader holds its value. Avoid turning a pause or a
+        // re-grab in latch mode into a long diagonal ramp on replay.
+        if tick - last.tick > 48 {
+            pass.points.push(ControlPoint { tick: tick - 12, value: last.value })
+        }
+    }
+    if pass.points.len() >= MAX_LANE_POINTS - 2 { fail StudioError { detail: "Pass too long. Write a shorter section" } }
+    pass.points.push(ControlPoint { tick, value })
+}
+
+priv fn write_ride(mut s: DawSession, move pass: MixerRide, wrap: bool) fails { StudioError } {
+    let n = pass.points.len()
+    if n == 0 || pass.track >= s.tracks.len() { fail StudioError { detail: "No mixer pass to keep" } }
+    let last = pass.points[n - 1]
+    let at = std.num.max(s.playhead_tick.to_u32(), last.tick)
+    let end = pass.limit
+    if wrap || at >= pass.limit - 1 {
+        pass.points[n - 1].curve = .Hold
+    } else {
+        // Thirty milliseconds back to the underlying curve. Never write
+        // beyond the loop, even with a tempo change during the return.
+        if at > last.tick { pass.points.push(ControlPoint { tick: at, value: last.value }) }
+        end = std.num.min(pass.limit, std.num.max(at + 1, s.conductor.next_tick(s.playhead_frames + 1440)))
+        pass.points[pass.points.len() - 1].curve = .Smooth
+    }
+    let source = AutomationLane { target: pass.target, points: move pass.points }
+    let lane = punched_lane(s.tracks[pass.track], source, end)?
+    s.tracks[pass.track].replace_lane(move lane)?
+}
+
+priv fn finish_ride(mut s: StudioState, cancel: bool = false, wrap: bool = false) {
+    if !s.ride.active { return }
+    s.session.ride_monitor = .None
+    let mode = s.ride.mode
+    let pass = std.mem.replace(mut s.ride, MixerRide { mode })
+    let tag = s.session.tracks[pass.track].lane_label(pass.target)
+    let count = pass.points.len()
+    if cancel {
+        s.session.status_msg = "Pass cancelled"
+    } else {
+        s.lane.last = pass.target
+        s.lane.selected = .None
+        s.session.status_msg = "$tag  •  $count readings"
+        write_ride(mut s.session, move pass, wrap) catch { StudioError { detail } => s.session.status_msg = detail }
+    }
+    // No project data changed on cancellation or a failed splice.
+    let _ = s.session.finish_edit()
+}
+
+priv fn ride_drag(mut s: StudioState, index: u64, target: LaneId, axis: SliderAxis, ev: ui.DragEvent) fails { StudioError } {
+    let id = StudioParam.Strip { index, target }
+    if ev.kind == .Cancel { finish_ride(mut s, true); return }
+    if ev.kind == .Start {
+        if s.ride.active && (s.ride.track != index || s.ride.target != target) { finish_ride(mut s) }
+        if index >= s.session.tracks.len() || !target.valid() || !(target.control is .Volume | .Pan | .Insert | .Send) {
+            fail StudioError { detail: "Choose a mixer strip control" }
+        }
+        if !s.ride.active {
+            if s.session.in_gesture() || s.session.auditioning() || s.session.take.active {
+                fail StudioError { detail: "Finish the current gesture, take or preview" }
+            }
+            if s.session.tracks[index].lane_index(target) is .Some(j) && !s.session.tracks[index].automation[j].enabled {
+                fail StudioError { detail: "Enable this lane in Roll before writing" }
+            }
+            let brace = s.session.bar_start(s.session.loop_end_bar)
+            let limit = if s.session.playhead_tick.to_u32() < brace { brace } else { s.session.song_ticks() }
+            s.session.begin_edit("mixer automation")
+            s.ride.active = true
+            s.ride.track = index
+            s.ride.target = target
+            s.ride.limit = limit
+            s.keys.learn = .None
+        }
+        s.drag_knob_start = param_value(s, id, true)
+    }
+    if !s.ride.active || index != s.ride.track || target != s.ride.target { return }
+    let value = strip_snap(target, drag_value(s.drag_knob_start, axis, ev))
+    let tick = std.num.min(s.session.playhead_tick.to_u32(), s.ride.limit - 1)
+    ride_sample(mut s.ride, tick, value)?
+    let raw = match target.control {
+        .Volume => value * 1.25
+        .Pan => value * 2.0 - 1.0
+        _ => value
+    }
+    s.session.ride_monitor = .Some(RideMonitor { track: index, target, value: .Some(raw) })
+    s.session.status_msg = "Writing  ${s.session.tracks[index].lane_label(target)}  •  Esc cancels"
+    if ev.kind == .End && s.ride.mode == .Touch { finish_ride(mut s) }
+}
+
+priv fn route_ride(mut s: StudioState, msg: StudioMsg) -> bool {
+    if s.ride.active && s.session.ride_monitor.is_none() { finish_ride(mut s, false, true) }
+    if msg == .RideMode {
+        if s.ride.active { finish_ride(mut s) } else { cycle_ride(mut s) }
+        return true
+    }
+    if msg == .RideCancel {
+        if s.ride.active { finish_ride(mut s, true) } else { open_page(mut s, .Roll) }
+        return true
+    }
+    if s.page == .Mixer && s.ride.mode != .Read && s.session.playing &&
+        msg is .Param { id: .Strip { index, target }, axis, ev } {
+        ride_drag(mut s, index, target, axis, ev) catch {
+            StudioError { detail } => { finish_ride(mut s, true); s.session.status_msg = detail }
+        }
+        return true
+    }
+    if s.ride.active {
+        if msg == .AudioTick || msg is .SelectTrack { .. } { return false }
+        // Finish before any action that can replace tracks, move the
+        // playhead, snapshot the project, navigate, or start another edit.
+        finish_ride(mut s)
+    }
+    false
+}

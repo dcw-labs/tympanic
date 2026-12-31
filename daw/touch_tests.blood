@@ -1,0 +1,161 @@
+namespace tympanic.daw
+
+priv fn ride_at(mut s: StudioState, target: LaneId, kind: ui.DragKind, value: f32) needs { LiveAudio, std.sys.Fs } {
+    let rect = ui.Rect.new(124.0, 312.0, 200.0, 18.0)
+    let ev = drag_at(kind, rect, 100.0, 9.0, value * 200.0, 9.0)
+    let cmds = ui.Cmds.new<StudioMsg>()
+    update_studio(mut s, .Param { id: .Strip { index: 3, target }, axis: .Horizontal, ev }, mut cmds)
+}
+
+priv fn ride_run(mut s: StudioState, blocks: u64) {
+    for _ in 0..blocks { let _ = playback_budget(mut s.session) }
+}
+
+test "Mixer touch writes at playback ticks and returns to the previous curve with one undo" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        mixer_fixture(mut s)
+        let ctl = LaneId { control: .Insert }
+        let base = s.session.tracks[3].inserts[0].params[0]
+        let old = track_envelope(s.session.tracks[3], ctl)
+        s.session.seek(480)
+        s.session.playing = true
+        cycle_ride(mut s)
+        let at = s.session.playhead_tick.to_u32()
+        ride_at(mut s, ctl, .Start, 0.25)
+        assert s.ride.active && s.session.in_gesture()
+        assert param_value(s, .Strip { index: 3, target: ctl }, true) == 0.25
+        ride_run(mut s, 4)
+        ride_at(mut s, ctl, .Move, 0.75)
+        let middle = s.session.playhead_tick.to_u32()
+        assert track_envelope(s.session.tracks[3], ctl) == old
+        ride_run(mut s, 32)
+        ride_at(mut s, ctl, .End, 0.875)
+        let end = s.session.playhead_tick.to_u32()
+        assert !s.ride.active && !s.session.in_gesture() && s.session.ride_monitor.is_none()
+        assert s.session.tracks[3].inserts[0].params[0] == base && s.session.revision() == 1
+        let lane = track_envelope(s.session.tracks[3], ctl)
+        assert lane.curve_at(at.to_f32()) == 0.25 && lane.curve_at(middle.to_f32()) == 0.75
+        assert lane.curve_at((end - 40).to_f32()) == 0.75 && lane.curve_at(end.to_f32()) == 0.875
+        for t in [20.0f32, 478.0f32, end.to_f32() + 36.0, 2800.0f32] {
+            assert (lane.curve_at(t) - old.curve_at(t)).abs() < 0.0001
+        }
+        assert s.session.history_step(false) && track_envelope(s.session.tracks[3], ctl) == old
+        assert !s.session.modified() && s.session.history_step(true)
+        assert track_envelope(s.session.tracks[3], ctl) == lane
+    }
+}
+
+test "Mixer latch holds a released fader over MIDI input until stop or Finish without overwriting controller state" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        mixer_fixture(mut s)
+        let ctl = LaneId { control: .Volume }
+        let base = s.session.tracks[3].volume
+        let cmds = ui.Cmds.new<StudioMsg>()
+        s.session.seek(310)
+        s.session.playing = true
+        s.session.tracks[3].soloed = true
+        s.ride.mode = .Latch
+        live_target(mut s.session, ctl, 0.75, 0)
+        ride_at(mut s, ctl, .Start, 0.5)
+        ride_at(mut s, ctl, .End, 0.0)
+        assert s.ride.active && s.ride.points.len() == 1
+        for _ in 0..8 { assert playback_budget(mut s.session) < 1.0e-18f32 }
+        assert s.session.tracks[3].live.volume == .Some(0.9375)
+        live_target(mut s.session, ctl, 0.625, 0)
+        ride_run(mut s, 22)
+        let again = s.session.playhead_tick
+        ride_at(mut s, ctl, .Start, 0.5)
+        ride_at(mut s, ctl, .End, 0.5)
+        ride_run(mut s, 12)
+        assert s.session.tracks[3].live.volume == .Some(0.78125)
+        let stop = s.session.playhead_tick
+        update_studio(mut s, .TogglePlay, mut cmds)
+        assert !s.session.playing && !s.ride.active && s.session.revision() == 1
+        let lane = track_envelope(s.session.tracks[3], ctl)
+        assert lane.curve_at(again - 40.0) == 0.0 && lane.curve_at(again) == 0.5
+        assert lane.curve_at(stop - 1.0) == 0.5
+        assert (lane.curve_at(stop + 48.0) * 1.25 - base).abs() < 0.0001
+        assert s.session.tracks[3].volume == base && s.session.history_step(false)
+    }
+}
+
+test "Mixer latch stops at loop wrap and rejects an overfull or disabled envelope atomically" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        mixer_fixture(mut s)
+        let ctl = LaneId { control: .Send, slot: 1 }
+        let cmds = ui.Cmds.new<StudioMsg>()
+        s.session.set_loop(0, 1)
+        s.session.seek(1904)
+        s.session.playing = true
+        s.ride.mode = .Latch
+        ride_at(mut s, ctl, .Start, 0.625)
+        ride_at(mut s, ctl, .End, 0.625)
+        ride_run(mut s, 6)
+        assert s.session.ride_monitor.is_none() && s.session.playhead_tick < 48.0
+        update_studio(mut s, .AudioTick, mut cmds)
+        assert !s.ride.active && s.session.revision() == 1
+        let lane = track_envelope(s.session.tracks[3], ctl)
+        assert lane.curve_at(1919.0) == 0.625 && lane.curve_at(1920.0) == 0.12 && lane.curve_at(2.0) == 0.12
+        let full = AutomationLane { target: ctl, enabled: false }
+        for i in 0..MAX_LANE_POINTS { full.points.push(ControlPoint { tick: 3000 + i.to_u32(), value: i.to_f32() / 5000.0 }) }
+        s.session.tracks[3].replace_lane(full.clone())?
+        ride_at(mut s, ctl, .Start, 0.25)
+        assert !s.ride.active && !s.session.in_gesture()
+        full.enabled = true
+        s.session.tracks[3].replace_lane(full.clone())?
+        ride_at(mut s, ctl, .Start, 0.375)
+        ride_run(mut s, 20)
+        update_studio(mut s, .RideMode, mut cmds)
+        assert !s.ride.active && !s.session.in_gesture() && s.session.revision() == 1
+        assert track_envelope(s.session.tracks[3], ctl) == full
+    }
+}
+
+test "Mixer touch fader and latch pan respond to presented drags at both window sizes, Escape cancels" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            mixer_fixture(mut p.state)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root").child("mixer")
+            let strip = root.child("console").child("strips").index(0)
+            let mode = root.child("toolbar").child("ride")
+            click_studio_control(mut scene, mut p, mode, size)
+            assert p.state.ride.mode == .Touch
+            studio_input(mut scene, mut p, .Key { key: .Space, mods: ui.Mods {} })
+            ride_run(mut p.state, 6)
+            let base = p.state.session.tracks[0].volume
+            let .Some(f) = scene.rect_of(strip.child("fader")) else { assert false; return }
+            let x = f.x + 0.37 * f.w
+            let y = f.y + 0.5 * f.h
+            studio_input(mut scene, mut p, .Down { x, y: y + 20.0 })
+            studio_input(mut scene, mut p, .Move { x, y: y + 8.0 })
+            assert p.state.ride.active && p.state.ride.track == 0
+            ride_run(mut p.state, 12)
+            let end = p.state.session.playhead_tick.to_u32()
+            studio_input(mut scene, mut p, .Up { x, y })
+            assert !p.state.ride.active && p.state.session.revision() == 1
+            let lane = track_envelope(p.state.session.tracks[0], LaneId { control: .Volume })
+            assert (lane.curve_at(end.to_f32()) - 0.5).abs() < 0.001 && p.state.session.tracks[0].volume == base
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 't' }, mods: ui.Mods {} })
+            assert p.state.ride.mode == .Latch
+            let .Some(pan) = scene.rect_of(strip.child("mix0").child("slider")) else { assert false; return }
+            let sx = pan.x + 0.7 * pan.w
+            let sy = pan.y + 0.5 * pan.h
+            studio_input(mut scene, mut p, .Down { x: sx, y: sy })
+            studio_input(mut scene, mut p, .Up { x: sx, y: sy })
+            assert p.state.ride.active
+            ride_run(mut p.state, 10)
+            studio_input(mut scene, mut p, .Key { key: .Escape, mods: ui.Mods {} })
+            assert !p.state.ride.active
+            assert p.state.page == .Mixer
+            assert p.state.session.revision() == 1
+            assert p.state.session.tracks[0].lane_index(LaneId { control: .Pan }).is_none()
+        }
+    }
+}

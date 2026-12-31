@@ -66,6 +66,7 @@ pub enum StudioMsg {
     Tempo { action: TempoAction }
     Beat { action: BeatAction }
     Mixer { action: MixerAction }
+    RideMode, RideCancel
     Focus { action: FocusAction }
     Master { action: MasterAction }
     Scope { action: ScopeAction }
@@ -135,6 +136,7 @@ pub struct StudioState {
     priv beats: BeatPanel = BeatPanel {}
     priv spotlight: FocusDesk = FocusDesk {}
     priv insert_slot: u64 = 0
+    priv ride: MixerRide = MixerRide {}
     priv desk: MasterForm = MasterForm {}
     priv co: AssistPanel = AssistPanel {}
     priv model: ModelPanel = ModelPanel {}
@@ -878,8 +880,12 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     v.key(.Space, plain, .TogglePlay)
     v.key(.Char { ch: 'r' }, plain, .Perform { action: .Record })
     v.key(.Home, plain, .Rewind)
+    if s.page == .Mixer {
+        v.key(.Char { ch: 't' }, plain, .RideMode)
+        v.key(.Escape, plain, .RideCancel)
+    }
     if s.page != .Roll {
-        v.key(.Escape, plain, .Page { page: if s.page == .Clips { .Arrange } else if s.page == .Focus { .Mixer } else { .Roll } })
+        if s.page != .Mixer { v.key(.Escape, plain, .Page { page: if s.page == .Clips { .Arrange } else if s.page == .Focus { .Mixer } else { .Roll } }) }
         for mods in primary {
             v.key(.Char { ch: 'z' }, mods, .Undo)
             v.key(.Char { ch: 'y' }, mods, .Redo)
@@ -1341,6 +1347,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
             _ => { s.session.status_msg = "Finish recording with Space or cancel with Esc"; return }
         }
     }
+    if route_ride(mut s, msg) { return }
     let (label, phase) = ui_edit(msg)
     if !label.is_empty() || msg == .Undo || msg == .Redo || msg is .Perform { action: .Record } {
         s.keys.learn = .None
@@ -1366,6 +1373,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     }
     if phase.is_some() && !s.session.in_gesture() { return }
     apply_studio_message(mut s, move msg, mut cmds)
+    if s.ride.active && s.session.ride_monitor.is_none() { finish_ride(mut s, false, true) }
     if !label.is_empty() && (phase is .None || phase == .Some(.End)) {
         if s.session.finish_edit() && s.page == .Assistant && s.co.tab == .Chords { refresh_report(mut s) }
     }
@@ -1378,7 +1386,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
     match move msg {
         .AudioTick => {
             if s.audio_live && LiveAudio.is_open() != 0i32 {
-                let target = if s.session.take.active || s.keys.want_port || s.page == .Perform || s.page == .Clips { 1024u32 }
+                let target = if s.session.take.active || s.keys.want_port || s.page == .Perform || s.page == .Clips || (s.page == .Mixer && s.ride.mode != .Read) { 1024u32 }
                     else if s.session.playing { 2560u32 } else { 1024u32 }
                 let pumped = 0u64
                 while LiveAudio.queued_frames() < target && pumped < 6u64 {
@@ -1522,6 +1530,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .Focus { action } => {
             focus_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
         }
+        .RideMode | .RideCancel => ()
         .Mixer { action } => mixer_action(mut s, action)
         .Scope { action } => scope_action(mut s, action)
         .Assist { action } => {

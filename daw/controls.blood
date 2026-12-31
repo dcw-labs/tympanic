@@ -55,6 +55,9 @@ priv fn param_value(s: StudioState, id: StudioParam, follow: bool) -> f32 {
     match id {
         .Strip { index, target } => {
             if index >= s.session.tracks.len() || !target.valid() { return 0.0 }
+            if follow && s.ride.active && s.ride.track == index && s.ride.target == target && !s.ride.points.is_empty() {
+                return s.ride.points[s.ride.points.len() - 1].value
+            }
             let tr = s.session.tracks[index]
             let base = tr.lane_base(target)
             if follow && live_value(tr, target) is .Some(x) { x }
@@ -73,18 +76,27 @@ priv fn param_automated(s: StudioState, id: StudioParam) -> bool {
     false
 }
 
-priv fn param_drag(mut s: StudioState, id: StudioParam, axis: SliderAxis, ev: ui.DragEvent) {
-    if ev.kind == .Start { s.drag_knob_start = param_value(s, id, false) }
+priv fn drag_value(start: f32, axis: SliderAxis, ev: ui.DragEvent) -> f32 {
     let t = match axis {
-        .Dial => s.drag_knob_start + (ev.start_y - ev.y) / 145.0
+        .Dial => start + (ev.start_y - ev.y) / 145.0
         .Horizontal => (ev.x - ev.rect.x) / std.num.max(ev.rect.w, 1.0f32)
         .Vertical => 1.0f32 - (ev.y - ev.rect.y - 6.0) / std.num.max(ev.rect.h - 12.0, 1.0f32)
     }
-    let value = audio.clamp_f32(t, 0.0, 1.0)
+    audio.clamp_f32(t, 0.0, 1.0)
+}
+
+priv fn strip_snap(target: LaneId, value: f32) -> f32 {
+    if target.control == .Pan && (value - 0.5).abs() < 0.025 { 0.5 }
+    else if target.control == .Volume && (value - 0.8).abs() < 0.015 { 0.8 }
+    else { value }
+}
+
+priv fn param_drag(mut s: StudioState, id: StudioParam, axis: SliderAxis, ev: ui.DragEvent) {
+    if ev.kind == .Start { s.drag_knob_start = param_value(s, id, false) }
+    let value = drag_value(s.drag_knob_start, axis, ev)
     match id {
         .Strip { index, target } => {
-            if target.control == .Pan && (value - 0.5).abs() < 0.025 { value = 0.5 }
-            if target.control == .Volume && (value - 0.8).abs() < 0.015 { value = 0.8 }
+            value = strip_snap(target, value)
             apply_control(mut s.session, SetKnobArgs { track_idx: index, target, value }) catch {
                 StudioError { detail } => { s.session.status_msg = detail; return }
             }

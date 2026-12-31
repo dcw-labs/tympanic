@@ -159,6 +159,31 @@ def exercise(binary, work):
                 undo()
                 assert not call("get_automation", track_idx=3)["mappings"]
                 print("Verified private ALSA, mapped macro, pedal, wheel, pressure, bend and disconnect.")
+            # Native 1320x820 window. Record a move on an unselected strip,
+            # then check the project from an independent MCP connection.
+            call("transport", playing=False, rewind=True)
+            send("mousemove", "--window", wid, 565, 68, "click", 1)
+            time.sleep(0.16)
+            send("key", "t", "key", "space")
+            until(lambda: call("session_info")["playing"])
+            first = call("session_info")["tracks"][0]["volume"]
+            send("mousemove", "--window", wid, 77, 474, "mousedown", 1)
+            time.sleep(0.1)
+            send("mousemove", "--window", wid, 77, 384)
+            time.sleep(0.16)
+            send("mouseup", 1)
+            time.sleep(0.25)
+            send("key", "space")
+            until(lambda: not call("session_info")["playing"])
+            lane, = call("get_automation", track_idx=0)["lanes"]
+            assert lane["target"]["control"] == "volume"
+            points = lane["points"]
+            assert len(points) >= 3 and max(p["value"] for p in points) > 0.65, points
+            assert call("session_info")["tracks"][0]["volume"] == first
+            assert abs(points[-1]["value"] * 1.25 - first) < 1e-5
+            undo()
+            assert not call("get_automation", track_idx=0)["lanes"]
+            print("Verified native mixer Touch, fader release and single-step undo.")
             request_close(wid)
             assert gui.wait(timeout=8) == 0
 
