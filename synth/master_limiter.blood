@@ -1,0 +1,116 @@
+/// Fixed-size stereo delay, intersample peak detector and gain envelope for MasterChain.
+namespace tympanic.synth
+
+// The three fractional phases match audio.measure_lufs in Blood 0.0.28
+// (audio/dsp/dynamics.blood, TP_FIR_P1..3). That package exposes its complete
+// offline pass, but keeps the individual streaming phases private. Rows are
+// ordered newest sample first. Phase zero is the actual sample.
+priv const MASTER_TP_1: [f32; 12] = [
+    -0.001222644522, 0.006816039766, -0.021591465532, 0.055688593945,
+    -0.144771881999, 0.879320459384, 0.304509200873, -0.116300742968,
+    0.056051316162, -0.025776200864, 0.009960170894, -0.002682845139,
+]
+priv const MASTER_TP_2: [f32; 12] = [
+    -0.000877961502, 0.006791864312, -0.023533827844, 0.062718685021,
+    -0.158411792641, 0.601494718666, 0.649321430256, -0.200498239555,
+    0.095047075585, -0.044799060729, 0.018304088323, -0.005556979892,
+]
+priv const MASTER_TP_3: [f32; 12] = [
+    0.0, 0.003248952176, -0.012621257018, 0.035163408029,
+    -0.088115830511, 0.271476819982, 0.913892583989, -0.175934354797,
+    0.080460957033, -0.038569045286, 0.016517717384, -0.005519950981,
+]
+
+priv const MASTER_LOOKAHEAD: u64 = 181
+
+priv struct MasterLimiter {
+    left: [f32; 256] = [0.0; 256]
+    right: [f32; 256] = [0.0; 256]
+    head: u64 = 0
+    hot: u64 = 0
+    peak: f32 = 0.0
+    held: f32 = 0.0
+    history: [f32; 4] = [0.0; 4]
+    bucket: u64 = 0
+    elapsed: u64 = 0
+    envelope: f64 = 1.0
+    first: [f64; 84] = [1.0; 84]
+    second: [f64; 84] = [1.0; 84]
+    sum1: f64 = 84.0
+    sum2: f64 = 84.0
+    pos: u64 = 0
+    gain: f32 = 1.0
+}
+
+@inline
+priv fn master_intersample(x: [f32; 256], head: u64) -> f32 {
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    let c: f32 = 0.0
+    for i in 0..12u64 {
+        let s = x[(head + 256 - i) & 255]
+        a += MASTER_TP_1[i] * s
+        b += MASTER_TP_2[i] * s
+        c += MASTER_TP_3[i] * s
+    }
+    std.num.max(a.abs(), std.num.max(b.abs(), c.abs()))
+}
+
+// Current millisecond plus the previous four complete milliseconds. This holds
+// every event for 192..239 samples, with bounded work even for a rising ramp.
+priv fn MasterLimiter.observe(mut lim: MasterLimiter, peak: f32) -> f32 {
+    if lim.elapsed == 48 {
+        lim.history[lim.bucket] = lim.peak
+        lim.bucket = (lim.bucket + 1) & 3
+        lim.held = 0.0
+        for k in 0..4u64 { lim.held = std.num.max(lim.held, lim.history[k]) }
+        lim.peak = 0.0
+        lim.elapsed = 0
+    }
+    lim.elapsed += 1
+    lim.peak = std.num.max(lim.peak, peak)
+    std.num.max(lim.held, lim.peak)
+}
+
+// Two cascaded moving averages give a 166-sample rounded attack. Even a peak
+// detected 11 samples late reaches full reduction before its first contributing
+// sample leaves the delay. Release slows from about 55 to 130 ms on deep hits.
+priv fn MasterLimiter.smooth(mut lim: MasterLimiter, target: f64) -> f32 {
+    if target < lim.envelope {
+        lim.envelope = target
+    } else {
+        lim.envelope += (target - lim.envelope) / (2640.0 + 3600.0 * (1.0 - lim.envelope))
+    }
+    let p = lim.pos
+    lim.sum1 += lim.envelope - lim.first[p]
+    lim.first[p] = lim.envelope
+    let avg = lim.sum1 / 84.0
+    lim.sum2 += avg - lim.second[p]
+    lim.second[p] = avg
+    lim.pos = if p == 83 { 0 } else { p + 1 }
+    audio.clamp_f64(lim.sum2 / 84.0, 0.0, 1.0).to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn master_limit(mut lim: MasterLimiter, l: f32, r: f32, ceiling: f32) -> (f32, f32) {
+    let h = lim.head
+    lim.left[h] = l
+    lim.right[h] = r
+    lim.head = (h + 1) & 255
+    let peak = std.num.max(l.abs(), r.abs())
+    // Maximum absolute FIR row sum < 1.87. A sample below half the ceiling
+    // cannot cause a crossing if its eleven neighbours also meet this bound.
+    if peak > ceiling * 0.5 { lim.hot = 12 }
+    if lim.hot > 0 {
+        lim.hot -= 1
+        peak = std.num.max(peak, master_intersample(lim.left, h))
+        peak = std.num.max(peak, master_intersample(lim.right, h))
+    }
+    // Hold peak-to-ceiling ratios, so each sample keeps the threshold it
+    // entered with. A lower ceiling gets the same lookahead as a new peak
+    // instead of hard clipping samples already waiting in the delay.
+    let ahead = lim.observe(if peak > ceiling { peak / ceiling } else { 1.0f32 })
+    lim.gain = lim.smooth(1.0 / ahead.to_f64())
+    let read = (h + 256 - MASTER_LOOKAHEAD) & 255
+    (lim.left[read] * lim.gain, lim.right[read] * lim.gain)
+}

@@ -1,0 +1,430 @@
+namespace tympanic.synth
+
+priv fn master_test_sine(i: u64, hz: f64) -> f32 {
+    std.f64.sin(std.f64.TAU * hz * i.to_f64() / audio.SR_F64).to_f32()
+}
+
+priv fn master_test_tone(hz: f64, level: f32, ratio: f32) -> audio.Buffer {
+    let raw = audio.Buffer.silent(audio.SR, 24000)
+    for i in 0..raw.frames() {
+        let x = master_test_sine(i, hz) * level
+        raw.samples[2 * i] = x
+        raw.samples[2 * i + 1] = ratio * x
+    }
+    raw
+}
+
+priv fn master_test_bus(level: f32) -> audio.Buffer {
+    let raw = audio.Buffer.silent(audio.SR, 48001)
+    for i in 0..raw.frames() {
+        let pulse = 1.0f32 - (i % 6000).to_f32() / 6000.0
+        let bass = master_test_sine(i, 55.0) * 0.5
+        let center = bass + master_test_sine(i, 320.0) * 0.31 + master_test_sine(i, 960.0) * 0.25
+        let hit = master_test_sine(i, 3300.0) + master_test_sine(i, 8500.0) * 0.6
+        let mid = center + hit * pulse * pulse * pulse * pulse
+        let side = master_test_sine(i, 660.0) * 0.23 + master_test_sine(i, 88.0) * 0.16
+        raw.samples[2 * i] = (mid + side) * level
+        raw.samples[2 * i + 1] = (mid - side) * level
+    }
+    raw
+}
+
+// Independent live host. Exercise every block length and check the leading
+// latency, output bounds and meter without allocating even for reset/drain.
+@budget(max_heap_allocs: 0)
+priv fn master_test_stream(raw: audio.Buffer, cfg: MasterConfig, mut output: audio.Buffer) -> f32 {
+    let chain = MasterChain.new()
+    let delay = chain.latency_frames()
+    assert delay == 192
+    let l: [f32; 256] = [0.0; 256]
+    let r: [f32; 256] = [0.0; 256]
+    let t = 0u64
+    let block = 1u64
+    let reduction = 0.0f32
+    while t < raw.frames() + delay {
+        let n = std.num.min(block, raw.frames() + delay - t)
+        for i in 0..n {
+            l[i] = if t + i < raw.frames() { raw.samples[2 * (t + i)] } else { 0.0 }
+            r[i] = if t + i < raw.frames() { raw.samples[2 * (t + i) + 1] } else { 0.0 }
+        }
+        if n < 256 { l[n] = 42.0; r[n] = 13.0 }
+        chain.process_block(mut l, mut r, n, cfg)
+        if n < 256 { assert l[n] == 42.0 && r[n] == 13.0 }
+        for i in 0..n {
+            if t + i >= delay {
+                let j = (t + i - delay) * 2
+                output.samples[j] = l[i]
+                output.samples[j + 1] = r[i]
+            } else {
+                assert l[i] == 0.0 && r[i] == 0.0
+            }
+        }
+        reduction = std.num.max(reduction, chain.reduction_db())
+        block = (block % 256) + 1
+        t += n
+    }
+    chain.reset()
+    assert chain.reduction_db() == 0.0
+    reduction
+}
+
+test "master config and styles round trip and reject out of range or non-finite controls" {
+    let flat = MasterConfig {}
+    assert flat.valid() && !flat.enabled && flat.target_lufs == -14.0 && flat.ceiling_dbtp == -1.2
+    let defaults: MasterConfig = std.json.decode("{}")?
+    assert defaults == flat
+    let cfg = MasterConfig {
+        enabled: true, trim_db: 24.0, target_lufs: -30.0, ceiling_dbtp: -12.0,
+        low_db: -4.0, body_db: 4.0, presence_db: -1.7, air_db: 0.75,
+        glue: 1.0, excite: 0.9, width: 1.5, mono_bass_hz: 200.0,
+        bypass: true, gain_match: true, match_offset_db: -2.2, match_source_dbtp: 1.25,
+    }
+    let read: MasterConfig = std.json.decode(std.json.encode(cfg))?
+    assert read == cfg && read.valid()
+    let styles: [MasterStyle; 4] = [.Balanced, .Warm, .Punch, .Open]
+    for style in styles {
+        let decoded: MasterStyle = std.json.decode(std.json.encode(style))?
+        assert decoded == style && decoded.label().len() > 0
+    }
+    assert !MasterConfig { target_lufs: -5.9 }.valid()
+    assert !MasterConfig { ceiling_dbtp: 0.01 }.valid()
+    assert !MasterConfig { trim_db: -36.1 }.valid()
+    assert !MasterConfig { low_db: 4.01 }.valid()
+    assert !MasterConfig { body_db: -4.1 }.valid()
+    assert !MasterConfig { presence_db: std.f32.NAN }.valid()
+    assert !MasterConfig { air_db: 4.1 }.valid()
+    assert !MasterConfig { excite: -0.1 }.valid()
+    assert !MasterConfig { glue: 1.1 }.valid()
+    assert !MasterConfig { width: 1.501 }.valid()
+    assert !MasterConfig { mono_bass_hz: 201.0 }.valid()
+    assert !MasterConfig { match_offset_db: std.f32.NAN }.valid()
+    assert !MasterConfig { match_source_dbtp: 61.0 }.valid()
+}
+
+test "master hard bypass and flat enabled renders preserve onset, tail, level and exact length" {
+    let lengths: [u64; 11] = [0, 1, 2, 11, 191, 192, 193, 255, 256, 257, 3777]
+    for n in lengths {
+        let raw = audio.Buffer.silent(audio.SR, n)
+        if n > 0 { raw.samples[0] = 0.25; raw.samples[n * 2 - 1] = -0.1875 }
+        let flat = process_master(raw, MasterConfig { enabled: true, target_lufs: -6.0 })
+        assert flat.frames() == n && flat.samples == raw.samples
+        let dry = process_master(raw, MasterConfig { trim_db: 24.0, width: 0.0 })
+        assert dry.samples == raw.samples
+        let invalid = process_master(raw, MasterConfig { enabled: true, trim_db: 30.0 })
+        assert invalid.samples == raw.samples
+    }
+    let chain = MasterChain.new()
+    let l: [f32; 4] = [2.0; 4]
+    let r: [f32; 4] = [-3.0; 4]
+    chain.process_block(mut l, mut r, 4, MasterConfig {})
+    assert l[0] == 2.0 && r[3] == -3.0
+    chain.process_block(mut l, mut r, 4, MasterConfig { enabled: true })
+    assert l[0] == 0.0 && r[3] == 0.0
+    chain.process_block(mut l, mut r, 4, MasterConfig {})
+    for _ in 0..100u64 {
+        chain.process_block(mut l, mut r, 4, MasterConfig { enabled: true })
+        for i in 0..4u64 { assert l[i] == 0.0 && r[i] == 0.0 }
+    }
+}
+
+test "master zero allocation streaming matches offline with every block length and all stages active" {
+    let raw = master_test_bus(0.5)
+    let cfg = MasterConfig {
+        enabled: true, trim_db: 5.0, low_db: 1.5, body_db: -1.3, presence_db: 0.9, air_db: -0.8,
+        glue: 0.65, excite: 0.45, width: 1.1, mono_bass_hz: 88.0,
+    }
+    let out = audio.Buffer.silent(audio.SR, raw.frames())
+    let start = std.perf.now_ns()
+    let reduction = master_test_stream(raw, cfg, mut out)
+    let elapsed = std.perf.now_ns() - start
+    provide { std.sys.Host } { std.sys.Stdio.write_out("MasterChain 48001 stereo frames in $elapsed ns\n")? }
+    assert elapsed < 1_000_000_000u64
+    assert reduction > 1.0 && out.all_finite()
+    assert audio.measure_lufs(out.samples.view_of(), audio.SR).true_peak_dbtp <= cfg.ceiling_dbtp
+    assert out.samples == process_master(raw, cfg).samples
+}
+
+test "master anticipates intersample overs, links channels and releases after an isolated peak" {
+    let cfg = MasterConfig { enabled: true }
+    let raw = audio.Buffer.silent(audio.SR, 24000)
+    for i in 0..raw.frames() {
+        let x = if i % 4 < 2 { 0.80f32 } else { -0.80f32 }
+        raw.samples[2 * i] = x
+        raw.samples[2 * i + 1] = -0.25 * x
+    }
+    assert audio.lin_to_db(0.8) < cfg.ceiling_dbtp
+    assert audio.measure_lufs(raw.samples.view_of(), audio.SR).true_peak_dbtp > 0.5
+    let wet = audio.Buffer.silent(audio.SR, raw.frames())
+    let reduction = master_test_stream(raw, cfg, mut wet)
+    assert reduction > 2.0
+    let peak = audio.measure_lufs(wet.samples.view_of(), audio.SR).true_peak_dbtp
+    assert peak <= cfg.ceiling_dbtp && peak > cfg.ceiling_dbtp - 0.2
+    for i in 0..raw.frames() { assert wet.samples[2 * i + 1] == -0.25 * wet.samples[2 * i] }
+
+    for x in mut raw.samples { x = 0.05 }
+    raw.samples[2000] = 2.4
+    let limited = process_master(raw, cfg)
+    assert limited.samples[1200] == 0.05 && limited.samples[1900] < 0.03
+    assert limited.samples[2000] < 0.88 && limited.samples[2001] < 0.02
+    assert limited.samples[47999] > 0.049
+}
+
+// Last 250 ms of an integer-cycle fixture, after filter and envelope startup.
+priv fn master_test_level(buf: audio.Buffer) -> f32 {
+    let sum = 0.0
+    for i in 12000..24000u64 {
+        let x = buf.samples[2 * i].to_f64()
+        sum += x * x
+    }
+    audio.lin_to_db(std.f64.sqrt(sum / 12000.0))
+}
+
+test "master tone controls move the intended bands and side bass filtering preserves mono" {
+    let settings: [MasterConfig; 4] = [
+        MasterConfig { enabled: true, low_db: 3.0 },
+        MasterConfig { enabled: true, body_db: -3.0 },
+        MasterConfig { enabled: true, presence_db: 3.0 },
+        MasterConfig { enabled: true, air_db: -3.0 },
+    ]
+    let freqs: [f64; 4] = [24.0, 360.0, 3200.0, 16000.0]
+    for i in 0..4u64 {
+        let raw = master_test_tone(freqs[i], 0.2, 1.0)
+        let wet = process_master(raw, settings[i])
+        let actual = master_test_level(wet) - master_test_level(raw)
+        let desired = if i % 2 == 0 { 3.0f32 } else { -3.0f32 }
+        assert (actual - desired).abs() < 0.20
+    }
+    let mono = master_test_tone(44.0, 0.2, 1.0)
+    let cut = MasterConfig { enabled: true, mono_bass_hz: 125.0 }
+    assert process_master(mono, cut).samples == mono.samples
+    let low = master_test_tone(32.0, 0.2, -1.0)
+    let high = master_test_tone(1000.0, 0.2, -1.0)
+    assert master_test_level(process_master(low, cut)) < master_test_level(low) - 22.0
+    assert (master_test_level(process_master(high, cut)) - master_test_level(high)).abs() < 0.02
+    let narrow = process_master(high, MasterConfig { enabled: true, width: 0.5 })
+    assert (master_test_level(narrow) - master_test_level(high) + 6.0206).abs() < 0.01
+}
+
+priv fn master_test_bin(raw: audio.Buffer, hz: f64) -> f32 {
+    let sum = 0.0
+    for i in 12000..23952u64 {
+        sum += (master_test_sine(i, hz) * raw.samples[2 * i]).to_f64()
+    }
+    (2.0 * sum.abs() / 11952.0).to_f32()
+}
+
+test "master glue links stereo gain, excitation adds gentle harmonics and suppresses foldback" {
+    let raw = master_test_tone(1000.0, 0.66, 0.5)
+    let compressed = process_master(raw, MasterConfig { enabled: true, glue: 1.0 })
+    let change = master_test_level(compressed) - master_test_level(raw)
+    assert change < -2.0 && change > -6.0
+    for i in 0..raw.frames() {
+        assert (compressed.samples[2 * i] * 0.5 - compressed.samples[2 * i + 1]).abs() < 1.0e-6
+    }
+    let excite = MasterConfig { enabled: true, excite: 1.0 }
+    let saturated = process_master(raw, excite)
+    assert master_test_bin(raw, 3000.0) < 1.0e-5
+    assert master_test_bin(saturated, 3000.0) > 0.008
+    assert master_test_bin(saturated, 1000.0) > 0.55
+    // At 11 kHz, the third harmonic would fold down from 33 to 15 kHz.
+    let treble = process_master(master_test_tone(11000.0, 0.66, 1.0), excite)
+    assert master_test_bin(treble, 15000.0) < 0.002
+}
+
+test "master analysis agrees with Studio meters, fits a measured target and reproduces the exact preview" {
+    let raw = master_test_bus(0.13)
+    let report = suggest_master(raw, .Punch, -13.0, -1.2, 0.90)
+    let json = std.json.encode(report)
+    assert report.usable && report.config.enabled && report.config.valid()
+    assert report.reasons.len() >= 3 && report.before.bands_db.len() == 6
+    assert report.config.glue > 0.0 && report.config.excite > 0.0 && report.config.mono_bass_hz > 0.0
+    assert (report.after.lufs_i + 13.0).abs() < 0.15
+    assert report.after.true_peak_dbtp <= -1.2
+    assert json == std.json.encode(suggest_master(raw, .Punch, -13.0, -1.2, 0.90))
+    let parsed: MasterReport = std.json.decode(json)?
+    assert parsed.config == report.config
+    let out = process_master(raw, parsed.config)
+    let l: Vec<f32> = Vec.with_capacity(out.frames())
+    let r: Vec<f32> = Vec.with_capacity(out.frames())
+    for i in 0..out.frames() {
+        l.push(out.samples[2 * i])
+        r.push(out.samples[2 * i + 1])
+    }
+    let check = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+    assert check.lufs_i == report.after.lufs_i && check.true_peak_dbtp == report.after.true_peak_dbtp
+    assert (check.correlation - report.after.correlation).abs() < 1.0e-5
+    assert (check.crest_db - report.after.crest_db).abs() < 1.0e-4
+    for i in 0..6u64 { assert (check.bands_db[i] - report.after.bands_db[i]).abs() < 0.001 }
+}
+
+test "master suggestions adapt to different sources, styles and strength independent of target" {
+    let bass = master_test_tone(52.0, 0.20, 1.0)
+    let treble = master_test_tone(10000.0, 0.20, 1.0)
+    let dark = suggest_master(bass, .Balanced, -16.0, -1.2, 1.0)
+    let bright = suggest_master(treble, .Balanced, -16.0, -1.2, 1.0)
+    assert dark.usable && bright.usable
+    assert dark.config.low_db < -0.5 && dark.config.air_db == 0.0
+    assert bright.config.air_db < -1.0 && bright.config.low_db == 0.0
+    let raw = master_test_bus(0.11)
+    let warm = suggest_master(raw, .Warm, -17.0, -2.0, 1.0)
+    let open = suggest_master(raw, .Open, -17.0, -2.0, 1.0)
+    assert warm.usable && open.usable
+    assert warm.config.low_db > open.config.low_db && warm.config.excite > open.config.excite
+    assert warm.config.width < open.config.width && warm.config.air_db < open.config.air_db
+    let neutral = suggest_master(raw, .Punch, -18.0, -1.2, 0.0)
+    let c = neutral.config
+    assert c.low_db == 0.0 && c.body_db == 0.0 && c.presence_db == 0.0 && c.air_db == 0.0
+    assert c.glue == 0.0 && c.excite == 0.0 && c.width == 1.0 && c.mono_bass_hz == 0.0
+    assert neutral.usable && (neutral.after.lufs_i + 18.0).abs() < 0.10
+}
+
+test "master gain matching attenuates the louder audition and protects both paths" {
+    let levels: [f32; 3] = [0.05, 0.33, 1.25]
+    for level in levels {
+        let raw = master_test_bus(level)
+        let report = suggest_master(raw, .Warm, -14.0, -1.2, 0.9)
+        assert report.usable
+        let cfg = report.config
+        cfg.gain_match = true
+        let wet = process_master(raw, cfg)
+        cfg.bypass = true
+        let dry = process_master(raw, cfg)
+        let a = audio.measure_lufs(wet.samples.view_of(), audio.SR)
+        let b = audio.measure_lufs(dry.samples.view_of(), audio.SR)
+        assert a.true_peak_dbtp <= cfg.ceiling_dbtp && b.true_peak_dbtp <= cfg.ceiling_dbtp
+        assert (a.integrated_lufs - b.integrated_lufs).abs() < 0.025
+        assert a.integrated_lufs <= report.after.lufs_i + 0.01
+        assert b.integrated_lufs <= report.before.lufs_i + 0.01
+    }
+}
+
+test "master advice declines silence, corrupt input, incompatible rates and anti-phase audio" {
+    let empty = audio.Buffer.silent(audio.SR, 0)
+    let silence = audio.Buffer.silent(audio.SR, 24000)
+    let silent = suggest_master(silence, .Balanced, -14.0, -1.2, 1.0)
+    assert !silent.usable && !silent.config.enabled && silent.before.lufs_i == -120.0
+    assert silent.after.true_peak_dbtp == -120.0 && silent.reasons[0].contains("Silence")
+    assert !suggest_master(empty, .Warm, -14.0, -1.2, 1.0).usable
+    let anti = suggest_master(master_test_tone(440.0, 0.1, -1.0), .Open, -14.0, -1.2, 1.0)
+    assert !anti.usable && !anti.config.enabled && anti.before.correlation < -0.99
+    assert anti.reasons[0].contains("polarity")
+    let raw = master_test_tone(440.0, 0.1, 1.0)
+    assert !suggest_master(raw, .Open, -14.0, -1.2, std.f32.NAN).usable
+    assert !suggest_master(raw, .Open, -14.0, -1.2, 1.01).usable
+    assert !suggest_master(raw, .Open, -14.0, 1.2, 1.0).usable
+    raw.sample_rate = 44100
+    assert !suggest_master(raw, .Balanced, -14.0, -1.2, 1.0).usable
+    assert process_master(raw, MasterConfig { enabled: true, trim_db: 3.0 }).samples == raw.samples
+    raw.sample_rate = audio.SR
+    raw.samples[3] = std.f32.NAN
+    assert !suggest_master(raw, .Balanced, -14.0, -1.2, 1.0).usable
+    assert process_master(raw, MasterConfig { enabled: true, body_db: -2.0 }).all_finite()
+    raw.samples[3] = 0.0
+    raw.samples.push(0.0)
+    assert !suggest_master(raw, .Open, -14.0, -1.2, 1.0).usable
+    assert process_master(raw, MasterConfig { enabled: true, trim_db: 3.0 }).samples == raw.samples
+}
+
+test "master advice reports an unreachable target honestly and limits drive on isolated transients" {
+    let raw = audio.Buffer.silent(audio.SR, 48000)
+    raw.samples[48000] = 1.0
+    raw.samples[48001] = 1.0
+    let report = suggest_master(raw, .Punch, -10.0, -1.2, 1.0)
+    assert report.before.crest_db > 40.0 && report.config.trim_db < 3.0
+    assert !report.usable && report.after.lufs_i < -25.0 && report.after.true_peak_dbtp <= -1.2
+    assert report.reasons[report.reasons.len() - 1].contains("Target missed")
+    let check = process_master(raw, report.config)
+    assert audio.measure_lufs(check.samples.view_of(), audio.SR).integrated_lufs == report.after.lufs_i
+}
+
+test "master finite file guard catches the intersample peak exposed by truncating an EQ tail" {
+    let cfg = MasterConfig { enabled: true, trim_db: 10.0, air_db: -4.0, presence_db: -4.0, low_db: 4.0 }
+    let live = audio.Buffer.silent(audio.SR, 512)
+    let raw = audio.Buffer.silent(audio.SR, 512)
+    for i in 0..raw.frames() {
+        let value = master_test_sine(i, 1200.0)
+        raw.samples[i * 2] = value
+        raw.samples[i * 2 + 1] = value
+    }
+    let _ = master_test_stream(raw, cfg, mut live)
+    let unguarded = audio.measure_lufs(live.samples.view_of(), audio.SR).true_peak_dbtp
+    assert unguarded > cfg.ceiling_dbtp + 0.1
+    let file = process_master(raw, cfg)
+    let guarded = audio.measure_lufs(file.samples.view_of(), audio.SR).true_peak_dbtp
+    assert file.frames() == 512 && guarded <= cfg.ceiling_dbtp && guarded > cfg.ceiling_dbtp - 0.03
+}
+
+test "master matched A/B switches keep level and latency stable while the live graph stays warm" {
+    let chain = MasterChain.new()
+    let cfg = MasterConfig { enabled: true, trim_db: 12.0, gain_match: true }
+    for i in 0..10u64 {
+        let l: [f32; 256] = [0.10; 256]
+        let r: [f32; 256] = [0.04; 256]
+        cfg.bypass = i % 2 == 1
+        chain.process_block(mut l, mut r, 256, cfg)
+        for j in 0..256u64 {
+            if i == 0 && j < chain.latency_frames() { continue }
+            assert (l[j] - 0.10).abs() < 1.0e-5 && (r[j] - 0.04).abs() < 1.0e-5
+        }
+    }
+}
+
+test "master low-end side analysis detects polarity trouble masked by centered mids" {
+    let raw = audio.Buffer.silent(audio.SR, 24000)
+    for i in 0..raw.frames() {
+        let center = master_test_sine(i, 960.0) * 0.23
+        let side = master_test_sine(i, 55.0) * 0.12
+        raw.samples[i * 2] = center + side
+        raw.samples[i * 2 + 1] = center - side
+    }
+    let report = suggest_master(raw, .Open, -14.0, -1.2, 1.0)
+    assert report.before.correlation > 0.5 && report.before.bass_side_share > 0.99
+    assert report.config.mono_bass_hz == 0.0 && report.config.width == 1.0
+    assert report.reasons[2].contains("polarity")
+}
+
+test "master live ceiling edit uses lookahead instead of clipping pending audio" {
+    let cfg = MasterConfig { enabled: true }
+    let chain = MasterChain.new()
+    let previous = 0.0f32
+    let prior = 0.0f32
+    let bend = 0.0f32
+    for block in 0..8u64 {
+        let l: [f32; 256] = [0.0; 256]
+        let r: [f32; 256] = [0.0; 256]
+        for i in 0..256u64 {
+            l[i] = 0.8 * master_test_sine(block * 256 + i, 1000.0)
+            r[i] = l[i]
+        }
+        if block == 4 { cfg.ceiling_dbtp = -12.0 }
+        chain.process_block(mut l, mut r, 256, cfg)
+        for i in 0..256u64 {
+            if block >= 2 { bend = std.num.max(bend, (l[i] - 2.0 * previous + prior).abs()) }
+            if block >= 5 { assert l[i].abs() <= 0.252 }
+            prior = previous
+            previous = l[i]
+        }
+    }
+    // A 0.8-amplitude 1 kHz sine has a maximum second difference of 0.0137.
+    assert bend < 0.017
+}
+
+test "master matched comparison reserves headroom for a dry transient above the ceiling" {
+    let raw = master_test_bus(0.085)
+    raw.samples[64000] = 1.02
+    raw.samples[64001] = 1.02
+    let source = audio.measure_lufs(raw.samples.view_of(), audio.SR)
+    let report = suggest_master(raw, .Balanced, source.integrated_lufs + 1.0, -1.2, 0.0)
+    assert report.usable && report.before.true_peak_dbtp > 0.0
+    assert report.after.lufs_i > report.before.lufs_i + 0.9
+    let cfg = report.config
+    cfg.gain_match = true
+    let wet = process_master(raw, cfg)
+    cfg.bypass = true
+    let dry = process_master(raw, cfg)
+    let a = audio.measure_lufs(wet.samples.view_of(), audio.SR)
+    let b = audio.measure_lufs(dry.samples.view_of(), audio.SR)
+    assert b.integrated_lufs < report.before.lufs_i - 1.0
+    assert (a.integrated_lufs - b.integrated_lufs).abs() < 0.025
+    assert b.true_peak_dbtp <= cfg.ceiling_dbtp && a.true_peak_dbtp <= cfg.ceiling_dbtp
+}

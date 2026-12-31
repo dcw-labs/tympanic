@@ -1,0 +1,304 @@
+/// Finite 48 kHz stereo renders and deterministic, source-dependent starting points.
+namespace tympanic.synth
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+pub enum MasterStyle { Balanced, Warm, Punch, Open }
+
+pub fn MasterStyle.label(style: MasterStyle) -> str {
+    match style {
+        .Balanced => "Balanced"
+        .Warm => "Warm"
+        .Punch => "Punch"
+        .Open => "Open"
+    }
+}
+
+@derive(std.Json)
+pub struct MasterMetrics {
+    pub lufs_i: f32 = -120.0
+    pub true_peak_dbtp: f32 = -120.0
+    pub correlation: f32 = 0.0
+    pub crest_db: f32 = 0.0
+    /// Energy relative to total power, in METER_BAND_NAMES order.
+    pub bands_db: Vec<f32> = Vec.filled(6, -120.0f32)
+    /// Fraction of energy below 120 Hz carried by the difference channel.
+    pub bass_side_share: f32 = 0.0
+}
+
+@derive(std.Json)
+pub struct MasterReport {
+    pub config: MasterConfig
+    pub before: MasterMetrics
+    pub after: MasterMetrics
+    pub reasons: Vec<str>
+    /// False means do not auto-apply, even if a conservative preview is available.
+    pub usable: bool
+}
+
+// Discard initial delay, drain with zeros and retain precisely the original
+// timeline. The last measurement includes finite-file boundaries. In particular,
+// trimming the EQ tail can uncover a new intersample peak at the last frame.
+priv fn master_render_into(raw: audio.Buffer, cfg: MasterConfig, mut out: audio.Buffer) -> audio.LufsStats {
+    let chain = MasterChain.new()
+    let delay = chain.latency_frames()
+    let n = raw.frames()
+    let l: [f32; 256] = [0.0; 256]
+    let r: [f32; 256] = [0.0; 256]
+    let start = 0u64
+    while start < n + delay {
+        let count = std.num.min(256u64, n + delay - start)
+        for i in 0..count {
+            let t = start + i
+            l[i] = if t < n { raw.samples[t * 2] } else { 0.0 }
+            r[i] = if t < n { raw.samples[t * 2 + 1] } else { 0.0 }
+        }
+        chain.process_block(mut l, mut r, count, cfg)
+        for i in 0..count {
+            let t = start + i
+            if t < delay { continue }
+            let j = (t - delay) * 2
+            out.samples[j] = l[i]
+            out.samples[j + 1] = r[i]
+        }
+        start += count
+    }
+    let stats = audio.measure_lufs(out.samples.view_of(), audio.SR)
+    if stats.true_peak_dbtp <= cfg.ceiling_dbtp { return stats }
+    let guard = audio.db_to_lin(cfg.ceiling_dbtp - stats.true_peak_dbtp - 0.02)
+    for x in mut out.samples { x *= guard }
+    audio.measure_lufs(out.samples.view_of(), audio.SR)
+}
+
+/// The live chain with delay compensation and a measured final peak guard.
+/// Disabled or invalid configs, incomplete stereo frames and non-48 kHz
+/// buffers pass through unchanged. Active DSP silences non-finite samples.
+/// No loudness normalization is performed here.
+pub fn process_master(raw: audio.Buffer, cfg: MasterConfig) -> audio.Buffer {
+    if !cfg.enabled || !cfg.valid() || raw.sample_rate != audio.SR || raw.samples.len() % 2 != 0 {
+        return audio.Buffer { sample_rate: raw.sample_rate, samples: raw.samples.clone() }
+    }
+    let out = audio.Buffer.silent(audio.SR, raw.frames())
+    let _ = master_render_into(raw, cfg, mut out)
+    out
+}
+
+// Same Hann windows, bins and band edges as analyze_stereo, using bounded
+// scratch space directly on interleaved audio. Pack Z = L + iR into one FFT.
+// Together k and N-k give the sum of both real spectra. Im(Z[k] Z[N-k])
+// gives 2 Re(L[k] conj(R[k])), also exposing low-end mono compatibility.
+priv fn master_spectrum(raw: audio.Buffer, mut metrics: MasterMetrics) {
+    let n = 4096u64
+    let win = audio.hann_window(n)
+    let re: Vec<f32> = Vec.filled(n, 0.0f32)
+    let im: Vec<f32> = Vec.filled(n, 0.0f32)
+    let power: Vec<f64> = Vec.filled(n / 2 + 1, 0.0)
+    let bass_cross = 0.0
+    let start = 0u64
+    while start < raw.frames() {
+        for i in 0..n {
+            let j = 2 * (start + i)
+            re[i] = if j < raw.samples.len() { raw.samples[j] * win[i] } else { 0.0 }
+            im[i] = if j < raw.samples.len() { raw.samples[j + 1] * win[i] } else { 0.0 }
+        }
+        audio.fft_radix2_inplace(mut re, mut im, n)
+        for k in 0..n {
+            let mirror = (n - k) % n
+            let bin = std.num.min(k, n - k)
+            power[bin] += (re[k] * re[k] + im[k] * im[k]).to_f64()
+            if bin * 48000 < 120 * n {
+                bass_cross += (re[k] * im[mirror] + im[k] * re[mirror]).to_f64()
+            }
+        }
+        start += n / 2
+    }
+    let total = 0.0
+    let bass = 0.0
+    for k in 0..power.len() {
+        total += power[k]
+        if k * 48000 < 120 * n { bass += power[k] }
+    }
+    if bass > 1.0e-24 { metrics.bass_side_share = audio.clamp_f64(0.5 - 0.5 * bass_cross / bass, 0.0, 1.0).to_f32() }
+    if total <= 1.0e-24 { return }
+    let edges: [u64; 7] = [0, 80, 250, 800, 2500, 6000, 16000]
+    for i in 0..6u64 {
+        let lo = edges[i] * n / 48000
+        let hi = edges[i + 1] * n / 48000
+        let band = 0.0
+        for k in lo..hi { band += power[k] }
+        metrics.bands_db[i] = audio.lin_to_db(std.f64.sqrt(band / total))
+    }
+}
+
+priv fn master_metrics(raw: audio.Buffer, stats: audio.LufsStats) -> MasterMetrics {
+    let result = MasterMetrics { lufs_i: stats.integrated_lufs, true_peak_dbtp: stats.true_peak_dbtp }
+    if raw.frames() == 0 { return result }
+    let ll = 0.0
+    let rr = 0.0
+    let lr = 0.0
+    let peak = 0.0
+    for i in 0..raw.frames() {
+        let a = raw.samples[2 * i].to_f64()
+        let b = raw.samples[2 * i + 1].to_f64()
+        ll += a * a
+        rr += b * b
+        lr += a * b
+        peak = std.num.max(peak, std.num.max(a.abs(), b.abs()))
+    }
+    let denom = std.f64.sqrt(ll * rr)
+    if denom > 1.0e-18 { result.correlation = audio.clamp_f64(lr / denom, -1.0, 1.0).to_f32() }
+    let rms = std.f64.sqrt((ll + rr) / raw.samples.len().to_f64())
+    if rms > 1.0e-12 { result.crest_db = audio.lin_to_db(peak / rms) }
+    master_spectrum(raw, mut result)
+    result
+}
+
+// Broad musical preferences, not reference-matching. Ignore small deviations,
+// taper boosts out on nearly absent bands, and give cuts more range than boosts.
+priv fn master_tone_delta(db: f32, center: f32, color: f32) -> f32 {
+    let distance = center - db
+    let outside = distance - audio.clamp_f32(distance, -1.5, 1.5)
+    let amount = audio.clamp_f32(outside * 0.23 + color, -2.0, 1.4)
+    amount * audio.clamp_f32((db + 45.0) / 20.0, 0.0, 1.0)
+}
+
+priv fn choose_master_color(mut cfg: MasterConfig, source: MasterMetrics, style: MasterStyle, strength: f32, mut reasons: Vec<str>) {
+    let (weight, body, edge, air, glue, excite, width) = match style {
+        .Balanced => (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.38f32, 0.0f32, 0.02f32)
+        .Warm => (0.55f32, 0.35f32, -0.35f32, -0.6f32, 0.48f32, 0.62f32, 0.0f32)
+        .Punch => (0.65f32, -0.4f32, 0.5f32, 0.1f32, 0.70f32, 0.32f32, 0.03f32)
+        .Open => (-0.3f32, -0.3f32, 0.3f32, 0.85f32, 0.24f32, 0.10f32, 0.12f32)
+    }
+    let b = source.bands_db.view_of()
+    let low_power = audio.db_to_lin(b[0] * 2.0) + audio.db_to_lin(b[1] * 2.0)
+    let low_db = audio.lin_to_db(std.f64.sqrt(low_power.to_f64()))
+    // Shift the body and presence anchors a little with the source midrange.
+    let mid = audio.clamp_f32((b[3] + 8.0) * 0.25, -1.5, 1.5)
+    cfg.low_db = strength * master_tone_delta(low_db, -5.5, weight)
+    cfg.body_db = strength * master_tone_delta(b[2], -6.5 + mid, body)
+    cfg.presence_db = strength * master_tone_delta(b[4], -11.5 + mid, edge)
+    cfg.air_db = strength * master_tone_delta(b[5], -17.0, air)
+    let tone = style.label()
+    let bass = audio.fmt_fixed(low_db, 1)
+    let top = audio.fmt_fixed(b[5], 1)
+    let low_gain = audio.fmt_fixed(cfg.low_db, 1)
+    let high_gain = audio.fmt_fixed(cfg.air_db, 1)
+    reasons.push("Bass and air measured $bass and $top dB relative to total power. $tone sets the shelves to $low_gain and $high_gain dB.")
+
+    // Leave dense mixes alone. Never widen mono, weakly correlated or
+    // near-opposite channels. Avoid erasing bass that mostly lives in Side.
+    let dynamic = audio.clamp_f32((source.crest_db - 5.0) / 8.0, 0.0, 1.0)
+    cfg.glue = strength * glue * dynamic
+    cfg.excite = strength * excite * audio.clamp_f32((source.crest_db - 4.0) / 5.0, 0.0, 1.0)
+    let crest = audio.fmt_fixed(source.crest_db, 1)
+    let compression = audio.fmt_fixed(cfg.glue * 100.0, 0)
+    let color = audio.fmt_fixed(cfg.excite * 100.0, 0)
+    reasons.push("$crest dB crest factor led to $compression% glue and $color% excitation.")
+    if source.correlation > 0.30 && source.correlation < 0.98 {
+        cfg.width += strength * width
+    }
+    if source.correlation < 0.10 {
+        cfg.width -= strength * 0.08
+        reasons.push("Weak stereo correlation. Check the mix in mono before adding width.")
+    } else if low_db > -18.0 && source.bass_side_share > 0.40 {
+        cfg.width = 1.0
+        reasons.push("Much of the bass is in the side channel. Check polarity before folding it down.")
+    } else if low_db > -18.0 && source.bass_side_share > 0.015 && strength > 0.0 {
+        cfg.mono_bass_hz = strength * (if style == .Punch { 105.0f32 } else { 80.0f32 })
+        let hz = audio.fmt_fixed(cfg.mono_bass_hz, 0)
+        reasons.push("Stereo bass detected. Roll off the side signal below $hz Hz.")
+    }
+}
+
+// Each trial rerenders from the untouched source through the live processor.
+// Use the measured response to trim for the next bounded secant step. Keep
+// the closest measured result if gating or a limiter plateau breaks monotonicity.
+priv fn fit_master_trim(raw: audio.Buffer, mut cfg: MasterConfig, source: MasterMetrics, limit: f32) -> MasterMetrics {
+    let out = audio.Buffer.silent(audio.SR, raw.frames())
+    cfg.trim_db = audio.clamp_f32(cfg.target_lufs - source.lufs_i, -36.0, limit)
+    let best = cfg.trim_db
+    let closest = 1000.0f32
+    let previous_lufs = source.lufs_i
+    let previous_trim = 0.0f32
+    let stats = master_render_into(raw, cfg, mut out)
+    for pass in 0..5u64 {
+        let error = cfg.target_lufs - stats.integrated_lufs
+        if error.abs() < closest {
+            closest = error.abs()
+            best = cfg.trim_db
+        }
+        if closest <= 0.08 || pass == 4 { break }
+        let change = cfg.trim_db - previous_trim
+        let measured = stats.integrated_lufs - previous_lufs
+        if pass > 0 && measured.abs() < 0.015 { break }
+        let slope = if pass == 0 || change.abs() < 0.01 {
+            1.0f32
+        } else {
+            audio.clamp_f32(measured / change, 0.4, 1.5)
+        }
+        previous_lufs = stats.integrated_lufs
+        previous_trim = cfg.trim_db
+        cfg.trim_db = audio.clamp_f32(cfg.trim_db + audio.clamp_f32(error / slope, -4.0, 4.0), -36.0, limit)
+        if cfg.trim_db == previous_trim { break }
+        stats = master_render_into(raw, cfg, mut out)
+    }
+    if best != cfg.trim_db {
+        cfg.trim_db = best
+        stats = master_render_into(raw, cfg, mut out)
+    }
+    master_metrics(out, stats)
+}
+
+priv fn master_unavailable(move reason: str) -> MasterReport {
+    MasterReport {
+        config: MasterConfig {}, before: MasterMetrics {}, after: MasterMetrics {},
+        reasons: [reason], usable: false
+    }
+}
+
+/// Analyze and audition a conservative starting point. Strength (0..1) controls
+/// tone, compression, excitation and stereo shaping. Loudness is fitted separately.
+/// No machine learning or external model is involved.
+pub fn suggest_master(raw: audio.Buffer, style: MasterStyle, target_lufs: f32, ceiling_dbtp: f32, strength: f32) -> MasterReport {
+    let config = MasterConfig { target_lufs, ceiling_dbtp }
+    if !config.valid() || !(strength >= 0.0 && strength <= 1.0) {
+        return master_unavailable("Use -30 to -6 LUFS, -12 to 0 dBTP and strength 0 to 1.")
+    }
+    if raw.sample_rate != audio.SR || raw.samples.len() % 2 != 0 || !raw.all_finite() {
+        return master_unavailable("Analysis requires finite, complete 48 kHz stereo frames.")
+    }
+    let stats = audio.measure_lufs(raw.samples.view_of(), audio.SR)
+    if stats.true_peak_dbtp > 36.0 {
+        return master_unavailable("Extreme input overload. Reduce the mix bus level before analysis.")
+    }
+    let before = master_metrics(raw, stats)
+    if before.lufs_i <= -70.0 || before.correlation < -0.25 {
+        let reason = if before.lufs_i <= -70.0 {
+            "Silence or no material above the loudness gate. No gain applied."
+        } else {
+            "Negative stereo correlation. Check polarity and mono cancellation at the source."
+        }
+        return MasterReport { config, after: before.clone(), before, reasons: [reason], usable: false }
+    }
+    let reasons: Vec<str> = []
+    config.enabled = true
+    choose_master_color(mut config, before, style, strength, mut reasons)
+    let sparse = before.crest_db > 24.0 || before.true_peak_dbtp - before.lufs_i > 21.0
+    let push = if sparse { 4.0f32 } else if style == .Punch { 6.0f32 + 2.0 * strength } else { 6.0f32 }
+    // Cap drive relative to measured input peaks. A single transient must
+    // never trigger an unbounded search for loudness underneath a limiter.
+    let limit = audio.clamp_f32(ceiling_dbtp - before.true_peak_dbtp + push, -36.0, 24.0)
+    let after = fit_master_trim(raw, mut config, before, limit)
+    config.match_source_dbtp = before.true_peak_dbtp
+    config.match_offset_db = audio.clamp_f32(after.lufs_i - before.lufs_i - config.trim_db, -60.0, 60.0)
+    let trim = audio.fmt_fixed(config.trim_db, 2)
+    let loudness = audio.fmt_fixed(after.lufs_i, 2)
+    let peak = audio.fmt_fixed(after.true_peak_dbtp, 2)
+    reasons.push("Measured $loudness LUFS-I and $peak dBTP with $trim dB trim.")
+    if raw.frames() < 19200 { reasons.push("Less than one 400 ms window. Treat loudness as an estimate.") }
+    if sparse { reasons.push("Wide peak-to-average range. Trim is capped to protect transients.") }
+    let close = (target_lufs - after.lufs_i).abs() <= 1.0
+    if !close { reasons.push("Target missed by over 1 LU. Check dynamics and headroom before applying.") }
+    if after.correlation < -0.25 { reasons.push("Check the processed signal for mono cancellation.") }
+    let usable = close && after.true_peak_dbtp <= ceiling_dbtp && after.correlation >= -0.25
+    MasterReport { config, before, after, reasons, usable }
+}
