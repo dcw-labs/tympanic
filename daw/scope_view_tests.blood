@@ -1,0 +1,222 @@
+namespace tympanic.daw
+
+// Exercise the production pump with the tap on and off. This comparison
+// renders two independent, deterministic sessions only in the test.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn scope_test_blocks(mut reference: DawSession, mut monitored: DawSession, count: u64) {
+    for _ in 0..count {
+        let before = reference.render_block_interleaved()
+        let after = monitored.render_block_interleaved()
+        assert before.len() == DAW_BLOCK * 2 && after.len() == before.len()
+        for i in 0..before.len() { assert before[i] == after[i] }
+    }
+}
+
+test "Scope observes post-master and mono samples without affecting playback or offline mix" {
+    let a = starter_session()
+    let b = starter_session()
+    a.master.enabled = true
+    b.master.enabled = true
+    a.tracks[1].pan = -0.7
+    b.tracks[1].pan = -0.7
+    a.playing = true
+    b.playing = true
+    assert !a.meter_scope.active && !b.meter_scope.active
+    scope_listen(mut b.meter_scope, true)
+    scope_test_blocks(mut a, mut b, 80)
+    assert a.meter_scope.valid == 0 && a.meter_scope.count == 0
+    assert b.meter_scope.valid == SCOPE_N && b.meter_scope.count == 4
+    assert b.meter_scope.peak_hz > 0.0 && b.meter_scope.bus.correlation < 1.0
+    assert scope_reading(b.meter_scope, 0).momentary == b.loudness.momentary
+    assert b.meter_scope.bus.correlation == b.loudness.correlation
+    assert a.playhead_frames == 80 * DAW_BLOCK && b.playhead_frames == a.playhead_frames
+    for i in 0..DAW_BLOCK {
+        let sample = scope_recent(b.meter_scope, DAW_BLOCK - 1 - i)
+        assert sample.l == b.out_lr[2 * i] && sample.r == b.out_lr[2 * i + 1]
+    }
+    a.monitor.mono = true
+    b.monitor.mono = true
+    scope_test_blocks(mut a, mut b, 40)
+    assert b.meter_scope.bus.correlation > 0.999
+    for i in 0..SCOPE_N {
+        let sample = scope_recent(b.meter_scope, i)
+        assert sample.l == sample.r
+    }
+    let write = b.meter_scope.write
+    render_mix_block(mut b, DAW_BLOCK)
+    assert b.meter_scope.write == write
+}
+
+test "Scope goniometer separates mid and side, bounds extreme zoom and remains finite at silence" {
+    let origin = ui.canvas.Pt.new(150.0, 120.0)
+    let mono = scope_point(ScopePair { l: 0.5, r: 0.5 }, origin, 100.0, 1.0)
+    let side = scope_point(ScopePair { l: 0.5, r: -0.5 }, origin, 100.0, 1.0)
+    let left = scope_point(ScopePair { l: 1.0 }, origin, 100.0, 1.0)
+    assert mono.x == 150.0 && mono.y == 70.0
+    assert side.x == 100.0 && side.y == 120.0
+    assert left.x == 100.0 && left.y == 70.0
+    let hot = scope_point(ScopePair { l: -3.0, r: 4.0 }, origin, 100.0, 4.0)
+    assert (origin.dist(hot) - 100.0).abs() < 0.001
+    let m = new_scope()
+    for _ in 0..SCOPE_N { scope_push(mut m, 0.0, 0.0) }
+    assert std.f32.is_finite(scope_trace_gain(m)) && scope_trace_gain(m) <= 16.0
+    assert scope_point(scope_recent(m, 0), origin, 100.0, scope_trace_gain(m)) == origin
+}
+
+test "Scope holds every trace, clears peaks independently and starts clean windows after a gap" {
+    let m = new_scope()
+    scope_listen(mut m, true)
+    scope_test_tone(mut m, 750.0, 24100, 0.25, 0.25)
+    let peak = m.peak_db
+    let count = m.count
+    let write = m.write
+    let pos = m.bus.count
+    scope_control(mut m, .Freeze)
+    scope_test_tone(mut m, 3000.0, 19200, 1.1, -1.1)
+    assert m.frozen && m.count == count && m.write == write && m.bus.count == pos
+    assert m.peak_db == peak && m.held.l == 0.25 && m.bus.correlation > 0.999
+    scope_listen(mut m, false)
+    scope_listen(mut m, true)
+    assert m.write == write && m.frozen
+    scope_control(mut m, .ClearPeaks)
+    assert m.held.l == 0.0 && m.held.r == 0.0 && m.peak_db == peak && m.count == count
+    for b in m.bands { assert b.maximum == -120.0 }
+    scope_control(mut m, .Freeze)
+    assert !m.frozen && m.count == count && m.valid == 0 && m.peak_hz == 0.0
+    scope_test_tone(mut m, 1000.0, 4800, 0.5, -0.5)
+    assert m.peak_hz == 0.0 && scope_reading(m, 0).momentary == -120.0
+    assert m.bus.correlation < -0.999 && m.phase_valid
+    scope_listen(mut m, false)
+    scope_listen(mut m, true)
+    assert m.valid == 0 && m.held.l == 0.5 && m.count == count + 1
+    scope_control(mut m, .Freeze)
+    scope_control(mut m, .Reset)
+    assert m.active && !m.frozen && m.count == 0 && m.held.l == 0.0 && !m.phase_valid
+}
+
+test "Scope screen routes the transport-independent controls and spectrum pointer at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let before = std.json.encode(StudioSessionDoc.from_session(p.state.session))
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root")
+            let nav = root.child("nav").child("pages")
+            let view = root.child("scope")
+            let spectrum = view.child("top").child("spectrum")
+            let stereo = view.child("top").child("stereo")
+            let history = view.child("bottom").child("history")
+            let levels = view.child("bottom").child("levels")
+            let toolbar = view.child("toolbar").child("controls")
+            let controls = spectrum.child("header").child("controls")
+            let span = history.child("header").child("span")
+            studio_input(mut scene, mut p, .Activate { id: nav.child("scope") })
+            assert p.state.page == .Scope && p.state.session.meter_scope.active
+            scope_test_tone(mut p.state.session.meter_scope, 930.0, 19200, 0.25, -0.25)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(g) = scene.rect_of(spectrum.child("graph")) else { assert false; return }
+            let .Some(field) = scene.rect_of(stereo.child("graph")) else { assert false; return }
+            let .Some(older) = scene.rect_of(history.child("graph")) else { assert false; return }
+            let .Some(readout) = scene.rect_of(levels.child("peaks").child("R").child("held")) else { assert false; return }
+            assert g.x > 0.0 && g.y > 86.0 && g.right() < field.x && g.bottom() < older.y
+            assert field.right() < size.w && older.bottom() < size.h && older.right() < readout.x
+            assert readout.right() < size.w && readout.bottom() < size.h
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            studio_input(mut scene, mut p, .Activate { id: toolbar.child("freeze") })
+            studio_input(mut scene, mut p, .Activate { id: controls.child("db96") })
+            studio_input(mut scene, mut p, .Activate { id: controls.child("peaks") })
+            studio_input(mut scene, mut p, .Activate { id: stereo.child("header").child("gain").child("x4") })
+            studio_input(mut scene, mut p, .Activate { id: span.child("focus") })
+            studio_input(mut scene, mut p, .Activate { id: span.child("s60") })
+            assert p.state.session.meter_scope.frozen && p.state.session.meter_scope.range_db == 96
+            assert !p.state.session.meter_scope.peaks && p.state.session.meter_scope.magnify == 4
+            assert p.state.session.meter_scope.focus && p.state.session.meter_scope.seconds == 60
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let plot = scope_plot(g.w, g.h)
+            let x = g.x + plot.x + plot.w * 0.5
+            let y = g.y + g.h * 0.5
+            studio_input(mut scene, mut p, .Down { x: x - 50.0, y })
+            studio_input(mut scene, mut p, .Move { x, y })
+            studio_input(mut scene, mut p, .Up { x, y })
+            assert p.state.session.meter_scope.probe == .Some(128)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            studio_input(mut scene, mut p, .Activate { id: spectrum.child("readout").child("follow") })
+            assert p.state.session.meter_scope.probe.is_none()
+            // A click in either label margin pins the nearest endpoint.
+            for edge in [g.x + 1.0f32, g.right() - 1.0f32] {
+                studio_input(mut scene, mut p, .Down { x: edge, y })
+                studio_input(mut scene, mut p, .Up { x: edge, y })
+                assert p.state.session.meter_scope.probe == .Some(if edge < x { 0u64 } else { SCOPE_STEPS })
+            }
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let right_click = ui.engine.HostEvent {
+                kind: ui.engine.EV_DOWN, mods: 1u32 << ui.engine.BUTTON_SHIFT,
+                a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 1u64
+            }
+            p.pending = .None
+            assert ui.engine.dispatch_host_event_with(right_click, mut scene, mut p,
+                |probe, mut v| draw_studio(probe.state, mut v),
+                |mut probe, move msg, move cmds| { probe.pending = .Some(msg); cmds })
+            assert p.pending == .Some(StudioMsg.Scope { action: .Follow })
+            studio_input(mut scene, mut p, .Activate { id: toolbar.child("clear") })
+            assert p.state.session.meter_scope.held.l == 0.0 && p.state.session.meter_scope.count == 4
+            studio_input(mut scene, mut p, .Activate { id: toolbar.child("reset") })
+            assert p.state.session.meter_scope.count == 0 && !p.state.session.meter_scope.frozen
+            assert p.state.session.meter_scope.range_db == 96 && p.state.session.meter_scope.focus
+            studio_input(mut scene, mut p, .Activate { id: nav.child("master") })
+            assert p.state.page == .Master && !p.state.session.meter_scope.active
+            assert !p.state.session.modified() && !p.state.session.can_undo()
+            assert before == std.json.encode(StudioSessionDoc.from_session(p.state.session))
+        }
+    }
+}
+
+test "Scope draws a full minute, a dense stereo trail and spectral peaks without dropping canvas primitives" {
+    let s = StudioState.new(false)
+    open_page(mut s, .Scope)
+    scope_test_tone(mut s.session.meter_scope, 625.0, SCOPE_N, 0.45, -0.85)
+    for i in 0..SCOPE_HISTORY {
+        s.session.meter_scope.history[i] = ScopeReading { momentary: -14.0 + (i % 3).to_f32(), short_term: -13.5 }
+    }
+    s.session.meter_scope.count = SCOPE_HISTORY
+    for b in mut s.session.meter_scope.bands { b.db = -35.0; b.maximum = -18.0 }
+    s.session.meter_scope.probe = .Some(256)
+    s.session.meter_scope.seconds = 60
+    s.session.meter_scope.focus = true
+    for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+        let v = ui.View.new<StudioMsg>(1024, size.w, size.h)
+        v.begin()
+        draw_studio(s, mut v)
+        assert v.decl.canvases.len() >= SCOPE_TRAIL / SCOPE_TRACE_CHUNK
+        for rec in v.decl.canvases { assert rec.dropped == 0 }
+    }
+    // Account for both analytic strokes and the long-segment triangle path.
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 300.0, 300.0), 0)
+    for i in 0..SCOPE_TRAIL / SCOPE_TRACE_CHUNK {
+        c.begin()
+        scope_phase_trace(mut c, s.session.meter_scope, ui.canvas.Pt.new(150.0, 150.0), 128.0, 1.0, i * SCOPE_TRACE_CHUNK)
+        assert c.dropped() == 0 && 2 * c.len() + c.tri_len() == 2 * SCOPE_TRACE_CHUNK
+    }
+}
+
+test "Scope latches monitor overloads before the device clamp" {
+    let s = starter_session()
+    s.drum_vol = 8.0
+    s.playing = true
+    scope_listen(mut s.meter_scope, true)
+    let block = s.render_block_interleaved()
+    for x in block { assert x.abs() <= 1.0 }
+    assert s.meter_scope.valid == DAW_BLOCK && s.meter_scope.held.l > 1.0 && s.loudness.clipped
+    let observed = false
+    for i in 0..DAW_BLOCK {
+        let a = scope_recent(s.meter_scope, DAW_BLOCK - i - 1)
+        if a.l.abs() > 1.0 {
+            assert s.out_lr[2 * i].abs() == 1.0
+            observed = true
+        }
+    }
+    assert observed
+}

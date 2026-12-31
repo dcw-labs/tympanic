@@ -1,0 +1,135 @@
+namespace tympanic.daw
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn scope_test_tone(mut m: StudioScope, hz: f64, frames: u64, left: f32, right: f32) {
+    for i in 0..frames {
+        let wave = std.f64.sin(2.0 * std.f64.PI * hz * i.to_f64() / audio.SR_F64).to_f32()
+        scope_push(mut m, wave * left, wave * right)
+    }
+}
+
+test "Scope calibrates coherent, off-bin, stereo, single-channel and anti-phase tones" {
+    let m = new_scope()
+    assert m.bands.len() == SCOPE_STEPS + 1 && m.bands[0].hz == 20.0 && m.bands[SCOPE_STEPS].hz == 20000.0
+    for i in 1..=SCOPE_STEPS {
+        assert m.bands[i].first == m.bands[i - 1].end && m.bands[i].hz > m.bands[i - 1].hz
+        assert (m.bands[i].hz / m.bands[i - 1].hz - 1.0273508).abs() < 0.00001
+    }
+    for hz in [20.0f64, 46.875, 440.0, 937.5, 1000.0, 1502.9296875, 11000.0, 20000.0] {
+        scope_reset(mut m)
+        scope_test_tone(mut m, hz, SCOPE_N, 0.5, -0.5)
+        assert (m.peak_hz - hz.to_f32()).abs() < 0.15
+        assert (m.peak_db + 6.0206).abs() < 0.11
+        let highest = -120.0f32
+        for band in m.bands {
+            highest = std.num.max(highest, band.db)
+            assert band.db == band.maximum && std.f32.is_finite(band.db)
+        }
+        assert (highest + 6.0206).abs() < 0.11
+    }
+    scope_reset(mut m)
+    scope_test_tone(mut m, 1500.0, SCOPE_N, 1.0, 1.0)
+    assert m.peak_db.abs() < 0.01 && (m.peak_hz - 1500.0).abs() < 0.01
+    assert m.phase_valid && m.bus.correlation > 0.999
+    scope_reset(mut m)
+    scope_test_tone(mut m, 1500.0, SCOPE_N, 0.0, 1.0)
+    assert (m.peak_db + 3.0103).abs() < 0.01 && !m.phase_valid
+    assert m.held.l == 0.0 && m.held.r == 1.0
+}
+
+test "Scope stays finite at silence, rejects invalid samples and flushes stale FFT input on reset" {
+    let m = new_scope()
+    scope_test_tone(mut m, 440.0, SCOPE_N + 3, 1.2, -1.2)
+    assert m.held.l > 1.0 && m.held.r > 1.0 && m.bus.correlation < -0.999
+    scope_reset(mut m)
+    assert m.valid == 0 && m.count == 0 && m.held.l == 0.0 && m.peak_db == -120.0
+    scope_push(mut m, std.f32.NAN, std.f32.INFINITY)
+    scope_push(mut m, std.f32.NEG_INFINITY, 0.0)
+    for _ in 2..19200u64 { scope_push(mut m, 0.0, 0.0) }
+    assert m.peak_db == -120.0 && m.peak_hz == 0.0 && m.bus.correlation == 0.0 && !m.phase_valid
+    assert m.count == 4 && scope_reading(m, 0).momentary == -120.0
+    for band in m.bands { assert band.db == -120.0 && band.maximum == -120.0 }
+    scope_test_tone(mut m, 1000.0, 19200, 0.5, -0.5)
+    assert scope_reading(m, 0).momentary > -10.0 && m.bus.correlation < -0.999
+    assert m.phase_valid && (m.peak_db + 6.0206).abs() < 0.11
+    for _ in 0..SCOPE_N + SCOPE_HOP { scope_push(mut m, 0.0, 0.0) }
+    assert m.peak_db == -120.0 && m.held.r == 0.5
+    let retained = for b in m.bands { if b.maximum > -7.0 { break true } } else { false }
+    assert retained
+    scope_clear_peaks(mut m)
+    assert m.held.r == 0.0 && m.held.l == 0.0
+    for b in m.bands { assert b.db == -120.0 && b.maximum == -120.0 }
+}
+
+test "Scope records only complete K-weighted windows and wraps the history in capture order" {
+    let m = new_scope()
+    let stereo: Vec<f32> = Vec.with_capacity(288000)
+    for i in 0..144000u64 {
+        let x = (0.126 * std.f64.sin(i.to_f64() * std.f64.PI / 24.0)).to_f32()
+        scope_push(mut m, x, -x)
+        stereo.push(x)
+        stereo.push(-x)
+    }
+    let ref = audio.measure_lufs(stereo.view_of(), audio.SR)
+    assert m.count == 30 && m.bus.correlation < -0.999
+    assert (scope_reading(m, 0).momentary - ref.integrated_lufs).abs() < 0.01
+    assert (scope_reading(m, 0).short_term - ref.integrated_lufs).abs() < 0.01
+    assert scope_reading(m, 1).short_term == -120.0
+    assert scope_reading(m, 26).momentary > -20.0 && scope_reading(m, 27).momentary == -120.0
+    // Exercise every address and an extra wrap independently of FFT timing.
+    for i in 0..SCOPE_HISTORY + 47 {
+        m.bus.momentary = i.to_f32()
+        scope_history_push(mut m)
+    }
+    assert m.count == SCOPE_HISTORY && m.next == 77
+    for age in 0..SCOPE_HISTORY { assert scope_reading(m, age).momentary == (SCOPE_HISTORY + 46 - age).to_f32() }
+    assert scope_reading(m, SCOPE_HISTORY).momentary == -120.0
+}
+
+test "Scope preserves two independent spectral lines across circular FFT boundaries" {
+    let m = new_scope()
+    for i in 0..SCOPE_N + 3 * SCOPE_HOP {
+        let t = 2.0 * std.f64.PI * i.to_f64() / audio.SR_F64
+        scope_push(mut m, (0.8 * std.f64.sin(t * 375.0)).to_f32(), (0.4 * std.f64.cos(t * 9000.0)).to_f32())
+    }
+    let bass = -120.0f32
+    let high = -120.0f32
+    for b in m.bands {
+        if b.first <= 64 && b.end > 64 { bass = b.db }
+        if b.first <= 1536 && b.end > 1536 { high = b.db }
+    }
+    assert m.write == SCOPE_HOP * 3 && m.until_fft == SCOPE_HOP
+    assert (bass + 4.9485).abs() < 0.02 && (high + 10.9691).abs() < 0.02
+    assert (m.peak_hz - 375.0).abs() < 0.02 && (m.peak_db - bass).abs() < 0.01
+    assert m.phase_valid && m.bus.correlation.abs() < 0.001
+}
+
+test "Scope packed powers match independent stereo DFT bins after wrap" {
+    let m = new_scope()
+    let seed = 7321u64
+    for _ in 0..SCOPE_N + SCOPE_HOP {
+        let l = audio.rng_bipolar(mut seed)
+        let r = audio.rng_bipolar(mut seed)
+        scope_push(mut m, l, r)
+    }
+    let n = SCOPE_N.to_f64()
+    for k in [3u64, 7, 37, 169, 1024, 3000, 3413] {
+        let lr = 0.0f64
+        let li = 0.0f64
+        let rr = 0.0f64
+        let ri = 0.0f64
+        for i in 0..SCOPE_N {
+            let p = m.samples[(m.write + i) % SCOPE_N]
+            let angle = 2.0 * std.f64.PI * i.to_f64() / n
+            let window = 0.5 - 0.5 * std.f64.cos(angle)
+            let re = std.f64.cos(angle * k.to_f64()) * window
+            let im = -std.f64.sin(angle * k.to_f64()) * window
+            lr += re * p.l.to_f64()
+            li += im * p.l.to_f64()
+            rr += re * p.r.to_f64()
+            ri += im * p.r.to_f64()
+        }
+        let expected = 8.0 * (lr * lr + li * li + rr * rr + ri * ri) / (n * n)
+        assert (m.re[k].to_f64() - expected).abs() < expected * 0.001 + 1.0e-9
+    }
+}

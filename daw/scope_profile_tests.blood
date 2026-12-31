@@ -1,0 +1,36 @@
+namespace tympanic.daw
+
+// Timings are descriptive so the test can run on any CPU.
+// The allocation and copy counters cover the whole run, including ring wrap.
+test "Scope processes 64 seconds with fixed storage and at most one FFT per block" {
+    let m = new_scope()
+    let x: [f32; 256] = [0.0; 256]
+    for i in 0..256u64 { x[i] = (0.35 * std.f64.sin(2.0 * std.f64.PI * i.to_f64() * 5.0 / 256.0)).to_f32() }
+    let normal: Vec<u64> = Vec.with_capacity(12000)
+    let transform: Vec<u64> = Vec.with_capacity(2000)
+    let t0 = std.perf.now_ns()
+    let old = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    for _ in 0..12000u64 {
+        let fft = m.until_fft <= DAW_BLOCK
+        let remaining = m.until_fft
+        let before = std.perf.now_ns()
+        for j in 0..DAW_BLOCK { scope_push(mut m, x[j], x[(j + 21) % DAW_BLOCK]) }
+        let t = std.perf.now_ns() - before
+        assert m.until_fft == remaining + (if fft { SCOPE_HOP } else { 0u64 }) - DAW_BLOCK
+        if fft { transform.push(t) } else { normal.push(t) }
+    }
+    let total = std.perf.now_ns() - t0
+    let allocations = std.perf.heap_allocs() - old
+    let duplications = std.perf.buffer_copies() - copies
+    assert allocations == 0 && duplications == 0
+    transform.sort()
+    normal.sort()
+    let n = transform.len()
+    assert n == (12000 * DAW_BLOCK - SCOPE_N) / SCOPE_HOP + 1
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("64 s / 12,000 blocks in $total ns, $allocations allocations, $duplications copies\n")?
+        std.sys.Stdio.write_out("Ordinary block median ${normal[normal.len() / 2]} ns, $n FFT blocks, median ${transform[n / 2]} ns, p99 ${transform[n * 99 / 100]} ns, max ${transform[n - 1]} ns\n")?
+    }
+    assert m.count == SCOPE_HISTORY && m.phase_valid && m.peak_db > -10.0
+}
