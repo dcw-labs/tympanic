@@ -540,7 +540,7 @@ priv fn paint_notes(mut c: ui.canvas.Ctx, s: StudioState, pitches: [u8], w: f32,
 }
 
 priv fn paint_head(mut c: ui.canvas.Ctx, s: StudioState, w: f32, h: f32) {
-    let x = tick_to_x(s, s.session.playhead_tick, w)
+    let x = tick_to_x(s, s.session.visual_playhead_tick(), w)
     if x < KEY_GUTTER_W || x > w { return }
     let col = ui.Color.from_rgb(ACCENT_PLAY, if s.session.playing { 1.0f32 } else { 0.65f32 })
     stroke_line(mut c, x, 0.0f32, x, h, 1.8f32, col)
@@ -592,7 +592,7 @@ priv fn paint_overview(mut c: ui.canvas.Ctx, s: StudioState, w: f32) {
         let gx = mid + (i.to_f32() - 1.0f32) * 3.0f32
         stroke_line(mut c, gx, 4.0f32, gx, 8.0f32, 1.0f32, ui.Color.from_rgb(INK_MUTED, 1.0f32))
     }
-    let pos = KEY_GUTTER_W + s.session.playhead_tick * px
+    let pos = KEY_GUTTER_W + s.session.visual_playhead_tick() * px
     stroke_line(mut c, pos, 1.0f32, pos, 11.0f32, 1.8f32, ui.Color.from_rgb(ACCENT_PLAY, 1.0f32))
 }
 
@@ -1011,7 +1011,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 pill_btn(mut v, "rec", if s.session.take.active { "KEEP" } else { "REC" }, s.session.take.active, ACCENT_MUTE, .Perform { action: .Record })
                 pill_btn(mut v, "play", if s.session.playing { "STOP" } else { "PLAY" }, s.session.playing, ACCENT_PLAY, .TogglePlay)
                 pill_btn(mut v, "rew", "|<", false, BORDER_HI, .Rewind)
-                let tick = std.num.min(s.session.playhead_tick.to_u32(), s.session.song_ticks() - 1)
+                let tick = std.num.min(s.session.visual_playhead_tick().to_u32(), s.session.song_ticks() - 1)
                 let bar_num = s.session.bar_index(tick) + 1
                 let beat_num = position_beat(s.session.conductor, tick)
                 v.text("pos", "BAR $bar_num.$beat_num", st_mono)
@@ -1402,8 +1402,8 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
     match move msg {
         .AudioTick => {
             if s.audio_live && LiveAudio.is_open() != 0i32 {
-                let target = if s.session.take.active || s.keys.want_port || s.page == .Perform || s.page == .Clips || (s.page == .Mixer && s.ride.mode != .Read) { 1024u32 }
-                    else if s.session.playing { 2560u32 } else { 1024u32 }
+                let target = if s.session.take.active || s.keys.want_port || s.page == .Perform || s.page == .Clips || (s.page == .Mixer && s.ride.mode != .Read) { 512u32 }
+                    else if s.session.playing { 1024u32 } else { 512u32 }
                 let pumped = 0u64
                 while LiveAudio.queued_frames() < target && pumped < 6u64 && LiveAudio.free_frames().to_u64() >= DAW_BLOCK {
                     let blk = s.session.render_block_interleaved()
@@ -1411,6 +1411,9 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
                     if written == 0u32 || s.session.take.done { break }
                     pumped += 1u64
                 }
+                s.session.audio_latency_frames = if s.session.playing { LiveAudio.latency_frames() } else { 0u32 }
+            } else {
+                s.session.audio_latency_frames = 0u32
             }
         }
         .TogglePlay => {
@@ -1762,7 +1765,7 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
             sh.window_with(ui.app.MAIN, "Tympanic Studio — ${s.session.title}", spec)
             sh.on_close(.File { action: .Quit })
             sh.on_quit(.File { action: .Quit })
-            sh.every("audio", std.time.Duration { ns: 8_000_000i64 }, StudioMsg.AudioTick)
+            sh.every("audio", std.time.Duration { ns: 4_000_000i64 }, StudioMsg.AudioTick)
             if s.session.playing { sh.frame() }
         },
         |_wid, s, mut v| draw_studio(s, mut v),

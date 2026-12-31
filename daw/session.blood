@@ -184,6 +184,8 @@ pub struct DawSession {
     // Playback transport & live meter telemetry (read by 60 FPS GPU UI!)
     pub playhead_tick: f32 = 0.0f32
     pub playhead_frames: u64 = 0u64
+    pub audio_latency_frames: u32 = 0u32
+    priv played_frames: u64 = 0u64
     pub master_peak_l: f32 = 0.0f32
     pub master_peak_r: f32 = 0.0f32
     pub scope: Vec<f32> = []
@@ -507,7 +509,40 @@ pub fn DawSession.sync_tempo(mut s: DawSession, bpm: f32) {
 
 pub fn DawSession.toggle_play(mut s: DawSession) {
     s.playing = !s.playing
+    s.played_frames = 0u64
+    s.audio_latency_frames = 0u32
     if !s.playing { activate_clips(mut s); s.release_voices() }
+}
+
+/// Compensated audio-output playhead position in frames so visual cursors track
+/// what is actually reaching the speakers rather than the lookahead render cursor.
+pub fn DawSession.visual_playhead_frames(s: DawSession) -> u64 {
+    if !s.playing || s.audio_latency_frames == 0u32 || s.played_frames == 0u64 {
+        return s.playhead_frames
+    }
+    let delay = std.num.min(s.audio_latency_frames.to_u64(), s.played_frames)
+    let loop_start = s.frame_at(s.bar_start(s.loop_start_bar).to_f64())
+    let loop_end = s.frame_at(s.bar_start(s.loop_end_bar).to_f64())
+    if s.playhead_frames >= loop_start && s.playhead_frames < loop_end && loop_end > loop_start {
+        let offset = s.playhead_frames - loop_start
+        if delay <= offset {
+            return s.playhead_frames - delay
+        }
+        let loop_len = loop_end - loop_start
+        let rem = (delay - offset) % loop_len
+        return if rem == 0u64 { loop_start } else { loop_end - rem }
+    }
+    if delay <= s.playhead_frames { s.playhead_frames - delay } else { 0u64 }
+}
+
+/// Latency-compensated playhead tick for UI cursors, transport readouts, and step highlights.
+pub fn DawSession.visual_playhead_tick(s: DawSession) -> f32 {
+    if !s.playing || s.audio_latency_frames == 0u32 || s.played_frames == 0u64 {
+        return s.playhead_tick
+    }
+    let frame = s.visual_playhead_frames()
+    let max_tick = (std.num.max(1u32, s.song_ticks()) - 1u32).to_f32()
+    audio.clamp_f32(s.conductor.tick_at(frame).to_f32(), 0.0f32, max_tick)
 }
 
 priv fn DawSession.release_voices(mut s: DawSession) {
@@ -526,6 +561,8 @@ pub fn DawSession.seek(mut s: DawSession, tick: u32) {
     // together. Keep the meter history and allow instrument tails to ring.
     s.master_chain.reset()
     s.monitor_path = MonitorPath {}
+    s.played_frames = 0u64
+    s.audio_latency_frames = 0u32
     position_transport(mut s, tick)
 }
 
@@ -725,4 +762,37 @@ test "DawTrack preset swap updates matching defaults and preserves custom track 
     tr.name = ""
     tr.swap_daw_preset(.Drums { kind: .DustRoom }, 126.0f32)
     assert tr.name == tr.inst.patch_name() && !tr.name.is_empty()
+}
+
+test "DawSession visual playhead compensates output latency across startup, mid-bar, loop wrap and seek" {
+    let s = starter_session()
+    s.set_bpm(120.0f32) // 48000 / (120/60 * 480) = 50 frames per tick
+    s.seek(1920u32) // Bar 2 downbeat (frame 96000)
+    assert s.visual_playhead_tick() == 1920.0f32
+
+    s.toggle_play()
+    // Render 4 blocks = 1024 frames; backend reports 1500 frames total delay.
+    for _ in 0..4u64 { let _ = s.render_block_interleaved() }
+    s.audio_latency_frames = 1500u32
+    // Startup clamp: delay cannot rewind before the playback start frame (96000).
+    assert s.visual_playhead_frames() == 96000u64
+    assert std.f32.abs(s.visual_playhead_tick() - 1920.0f32) < 0.01f32
+
+    // Render 40 more blocks (10240 frames) -> played_frames > delay; visual trails by 1500 frames (30 ticks).
+    for _ in 0..40u64 { let _ = s.render_block_interleaved() }
+    assert s.visual_playhead_frames() == s.playhead_frames - 1500u64
+    assert std.f32.abs(s.playhead_tick - s.visual_playhead_tick() - 30.0f32) < 0.05f32
+
+    // Loop wrap: seek near end of bar 4, render across wrap back into bar 1.
+    let loop_end = s.frame_at(s.bar_start(s.loop_end_bar).to_f64())
+    s.seek(s.bar_start(s.loop_end_bar) - 40u32) // 2000 frames before loop end
+    for _ in 0..10u64 { let _ = s.render_block_interleaved() } // 2560 frames -> wraps 560 frames into bar 1
+    assert s.playhead_frames == 560u64
+    s.audio_latency_frames = 1500u32
+    // Visual playhead should still be 940 frames before loop end (not clamped to 0).
+    assert s.visual_playhead_frames() == loop_end - 940u64
+
+    // Explicit seek clears latency state so stopped/sought cursor snaps immediately.
+    s.seek(480u32)
+    assert s.audio_latency_frames == 0u32 && s.visual_playhead_tick() == 480.0f32
 }
