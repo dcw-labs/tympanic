@@ -202,26 +202,20 @@ priv fn library_button(mut v: ui.View<StudioMsg>, key: str, label: str, on: bool
 }
 
 priv fn browser_pad(mut v: ui.View<StudioMsg>, key: str, pitch: u8, name: str, accent: u32, active: bool) {
-    let st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(if active { accent } else { BG_CARD_HI }, 1.0)),
-        hover_bg: .Some(ui.Color.from_rgb(accent, 0.32)),
-        color: .Some(ui.Color.from_rgb(if active { BG_ROOT } else { INK_TEXT }, 1.0)),
-        border: .Some(ui.Color.from_rgb(accent, 0.4)), border_w: 1.0, radius: 4.0,
-        font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
-    })
+    let st = v.style(control_style(active, accent, true))
     v.button_box(key, name, .Fill, ui.Sizing.fixed(32.0), st, .Browse { action: .Play { pitch } })
 }
 
 priv fn draw_browser_keys(mut v: ui.View<StudioMsg>, s: StudioState, item: FactoryEntry, color: u32) {
     let kit = item.preset is .Drums { .. }
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
     let active = if s.session.preview is .Some(temp) && temp.inst.preset == item.preset &&
             (temp.index.is_none() || temp.index == .Some(s.browser.selected)) &&
             temp.frames < 30720 { temp.pitch } else { 0u8 }
     if kit {
         let pitches: [u8; 12] = [48, 50, 49, 51, 42, 46, 45, 47, 36, 38, 39, 37]
         let names: [str; 12] = ["Tom 3", "Tom 4", "Crash", "Ride", "Hat", "Open", "Tom 1", "Tom 2", "Kick", "Snare", "Clap", "Rim"]
-        v.text("pads_title", "GENERAL MIDI    /    KEYS 35–81", caption)
+        v.text("pads_title", "General MIDI  ·  Keys 35–81", caption)
         for row in 0..3u64 {
             v.row_ix(row, ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
                 for col in 0..4u64 {
@@ -233,7 +227,7 @@ priv fn draw_browser_keys(mut v: ui.View<StudioMsg>, s: StudioState, item: Facto
     } else {
         let root = (s.browser.octave + 1) * 12u8
         v.row("octave", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-            v.text("name", "AUDITION    /    OCTAVE ${s.browser.octave}", caption)
+            v.text("name", "Audition  ·  Octave ${s.browser.octave}", caption)
             library_button(mut v, "lower", "-", false, color, .Octave { up: false })
             library_button(mut v, "higher", "+", false, color, .Octave { up: true })
         }
@@ -277,10 +271,10 @@ priv fn draw_browser_wave(mut v: ui.View<StudioMsg>, s: StudioState, item: Facto
 
 priv fn draw_library(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     let side_width = if w < 1160.0 { 324.0f32 } else { 380.0f32 }
-    let title = studio_text(mut v, 17.0, INK_TEXT)
-    let name = studio_text(mut v, 12.5, INK_TEXT)
-    let muted = studio_text(mut v, 11.0, INK_MUTED)
-    let number = studio_text(mut v, 11.0, INK_MUTED, true)
+    let title = studio_text(mut v, .Title, INK_TEXT)
+    let name = studio_text(mut v, .Body, INK_TEXT)
+    let muted = studio_text(mut v, .Caption, INK_MUTED)
+    let number = studio_text(mut v, .Caption, INK_MUTED, true)
     let card = studio_card(mut v)
     let browser = s.browser
     let total = browser.matches.len()
@@ -300,7 +294,7 @@ priv fn draw_library(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 }
             }
             v.row("titles", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-                v.text("matches", "$total MATCHES    /    ${browser.factory_count} FACTORY    ${browser.user.sounds.len()} USER", muted)
+                v.text("matches", "$total matches  ·  ${browser.factory_count} factory    ${browser.user.sounds.len()} user", muted)
                 v.row("pages", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                     library_button(mut v, "sync", "Refresh", false, BORDER_HI, .Refresh)
                     library_button(mut v, "prev", "<", false, BORDER_HI, .Page { back: true })
@@ -322,12 +316,12 @@ priv fn draw_library(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                         let entry = browser.entries[i]
                         let color = browser_color(bank_index(entry.bank))
                         let chosen = i == browser.selected
-                        let chip = studio_text(mut v, 11.0, color)
+                        let chip = studio_text(mut v, .Caption, color)
                         let st = v.style(ui.Style {
                             bg: .Some(if chosen { ui.Color.from_rgb(color, 0.11) } else { ui.Color.from_rgb(BG_CARD, 1.0) }),
                             hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
                             border: .Some(ui.Color.from_rgb(if chosen { color } else { BORDER_DIM }, 1.0)),
-                            border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(10.0, 5.0)
+                            border_w: 1.0, radius: CONTROL_RADIUS, pad: ui.Insets.xy(10.0, 5.0)
                         })
                         v.row_ix(i, ui.Box { w: .Fill, h: ui.Sizing.fixed(44.0), gap: 9.0, style: st, align: .Center }) { mut v =>
                             let favorite = browser_favorite(browser, i)
@@ -347,13 +341,13 @@ priv fn draw_library(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
             if total > 0 {
                 let item = browser.entries[browser.selected]
                 let color = browser_color(bank_index(item.bank))
-                let patch = studio_text(mut v, 17.0, color)
+                let patch = studio_text(mut v, .Title, color)
                 v.row("choice", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
                     v.text("sound", short_text(item.name, if w < 1160.0 { 20 } else { 25 }), patch)
                     let fav = browser_favorite(browser, browser.selected)
                     library_button(mut v, "star", if fav { "★ Saved" } else { "☆ Favorite" }, fav, ACCENT_GOLD, .Favorite)
                 }
-                draw_browser_wave(mut v, s, item, side_width - 28.0, color)
+                draw_browser_wave(mut v, s, item, side_width - 2.0f32 * PANEL_PAD, color)
                 v.row("audition", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
                     library_button(mut v, "auto", "Auto", browser.auto, color, .Auto)
                     library_button(mut v, "listen", "Preview", false, color, .Play { pitch: default_audition(item) })
@@ -362,11 +356,11 @@ priv fn draw_library(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 }
                 draw_browser_keys(mut v, s, item, color)
                 v.row("apply", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                    library_button(mut v, "load", "Load on track", true, color, .Load)
+                    pill_btn(mut v, "load", "Load on track", true, color, .Browse { action: .Load }, true)
                     library_button(mut v, "add", "+ New track", false, color, .Add)
                 }
             }
-            v.text("save_title", "SAVE TRACK INSTRUMENT   /   USER BANK", muted)
+            v.text("save_title", "Save track instrument  ·  User bank", muted)
             v.row("store", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
                 project_field(mut v, "name", "New sound name", browser.sound_name, .SoundName)
                 library_button(mut v, "save", "Save copy", false, ACCENT_PLAY, .Save)

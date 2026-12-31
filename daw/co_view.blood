@@ -6,11 +6,11 @@ priv fn co_button(mut v: ui.View<StudioMsg>, key: str, label: str, on: bool, acc
 }
 
 priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
-    let label = studio_text(mut v, 11.0, INK_MUTED)
-    let text = studio_text(mut v, 12.0, INK_TEXT)
-    let title = studio_text(mut v, 14.0, INK_TEXT)
-    let chord = studio_text(mut v, 12.0, ACCENT_CYAN)
-    let readout = studio_text(mut v, 11.5, ACCENT_GOLD, true)
+    let label = studio_text(mut v, .Caption, INK_MUTED)
+    let text = studio_text(mut v, .Body, INK_TEXT)
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let chord = studio_text(mut v, .Body, ACCENT_CYAN)
+    let readout = studio_text(mut v, .Body, ACCENT_GOLD, true)
     let idx = s.session.selected_track
     v.row("header", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
         v.text("title", "Arrangement check", title)
@@ -31,7 +31,7 @@ priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     }
     v.col("chart", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
         v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-            v.text("name", if s.co.tab == .Chords { "CHORDS    /    FIRST & SECOND" } else { "CHORDS   /   MIDI ATTACKS" }, label)
+            v.text("name", if s.co.tab == .Chords { "Chords  ·  First and second halves" } else { "Chords  ·  MIDI attacks" }, label)
             if n > 8 { co_button(mut v, "next", "Next bars", false, ACCENT_CYAN, .NextBars) }
         }
         let highest = 1u64
@@ -68,7 +68,7 @@ priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     }
     let tr = report.tracks[idx]
     v.col("track", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-        v.text("name", "TRACK ${idx + 1}    /    ${short_text(tr.name, 35)}", text)
+        v.text("name", "Track ${idx + 1}  ·  ${short_text(tr.name, 35)}", text)
         let pitches = if tr.low is .Some(low) && tr.high is .Some(high) { "${pitch_label(low)}–${pitch_label(high)}" } else { "–" }
         let quiet = audio.fmt_fixed(tr.rest_ticks.to_f32() * 100.0 / (report.timeline[n - 1].end_tick - report.timeline[0].start_tick).to_f32(), 0)
         v.row("metrics", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
@@ -88,7 +88,7 @@ priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
         let count = report.findings.len()
         let j = if count > 0 { s.co.finding % count } else { 0u64 }
         v.row("header", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("title", "LISTEN FOR", label)
+            v.text("title", "Listen for", label)
             if count > 1 { co_button(mut v, "next", "Next    ${j + 1} / $count", false, ACCENT_CYAN, .NextFinding) }
         }
         let detail = if count == 0 { "No overlapping keys, crowded bass parts or voice-limit issues detected." } else { report.findings[j] }
@@ -132,12 +132,12 @@ priv fn render_note_strip(mut v: ui.View<StudioMsg>, key: str, notes: [DawNote],
 
 priv fn co_ideas(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let tr = s.session.tracks[s.session.selected_track]
-    let title = studio_text(mut v, 14.0, INK_TEXT)
-    let note = studio_text(mut v, 11.5, INK_MUTED)
-    let data = studio_text(mut v, 11.0, tr.color_rgb)
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let note = studio_text(mut v, .Body, INK_MUTED)
+    let data = studio_text(mut v, .Caption, tr.color_rgb)
     v.text("title", "Arrange from the music", title)
     v.col("source", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-        v.text("name", "SOURCE    /    ${short_text(tr.name, 30)}", data)
+        v.text("name", "Source  ·  ${short_text(tr.name, 30)}", data)
         let grid = meter_starts(s.session.conductor.meter_points())
         render_note_strip(mut v, "phrase", tr.notes.view_of(), tr.color_rgb, s.session.song_ticks(), grid, s.session.visual_playhead_tick(), w,
             std.num.clamp(h - 694.0f32, 58.0f32, 170.0f32))
@@ -148,12 +148,7 @@ priv fn co_ideas(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
             "Connect nearby inversions on electric piano.", "Pair upright bass with electric piano."]
         for i in 0..4u64 {
             let idea = ideas[i]
-            let st = v.style(ui.Style {
-                bg: .Some(ui.Color.from_rgb(BG_CARD, 1.0)), hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
-                border: .Some(ui.Color.from_rgb(BORDER_HI, 1.0)), border_w: 1.0, radius: 5.0,
-                color: .Some(ui.Color.from_rgb(ACCENT_VIOLET, 1.0)),
-                font: ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
-            })
+            let st = v.style(control_style(false, ACCENT_VIOLET))
             v.row_ix(i, ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
                 v.button_box("stage", idea.label(), ui.Sizing.fixed(122.0), ui.Sizing.fixed(32.0), st,
                     .Assist { action: .Part { idea } })
@@ -168,7 +163,7 @@ priv fn co_ideas(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let span = assist_range(s)
     let last = span.start_bar + std.num.min(8u32, span.bars ?? s.session.song_bars)
     v.col("game", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-        v.text("label", "GAME MUSIC    /    BARS ${span.start_bar + 1}–$last", data)
+        v.text("label", "Game music  ·  Bars ${span.start_bar + 1}–$last", data)
         v.row("styles", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
             co_button(mut v, "field", "Field", false, ACCENT_CYAN, .Game { style: .Field })
             co_button(mut v, "town", "Town", false, ACCENT_CYAN, .Game { style: .Town })
@@ -182,9 +177,9 @@ priv fn co_ideas(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
 
 priv fn co_midi_fx(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     let fx = s.co.fx
-    let title = studio_text(mut v, 14.0, INK_TEXT)
-    let note = studio_text(mut v, 11.5, INK_MUTED)
-    let data = studio_text(mut v, 11.5, ACCENT_CYAN)
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let note = studio_text(mut v, .Body, INK_MUTED)
+    let data = studio_text(mut v, .Body, ACCENT_CYAN)
     let options = midi_fx_kinds()
     let kind = fx.kind
     let division = kind is .ArpUp | .ArpDown | .ArpUpDown | .ArpRandom | .Swing | .StrumUp | .StrumDown | .Repeat | .Humanize
@@ -201,12 +196,7 @@ priv fn co_midi_fx(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                         continue
                     }
                     let chosen = options[i] == kind
-                    let style = v.style(ui.Style {
-                        bg: .Some(ui.Color.from_rgb(if chosen { ACCENT_VIOLET } else { BG_CARD }, 1.0)),
-                        hover_bg: .Some(ui.Color.from_rgb(if chosen { ACCENT_VIOLET } else { BG_CARD_HI }, 1.0)),
-                        color: .Some(ui.Color.from_rgb(if chosen { BG_ROOT } else { INK_TEXT }, 1.0)),
-                        radius: 4.0, font: ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
-                    })
+                    let style = v.style(control_style(chosen, ACCENT_VIOLET))
                     v.button_box("fx$i", options[i].label(), .Fill, ui.Sizing.fixed(30.0), style, .Assist { action: .Effect { kind: options[i] } })
                 }
             }
@@ -262,10 +252,10 @@ priv fn co_midi_fx(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
 }
 
 priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
-    let title = studio_text(mut v, 14.0, INK_TEXT)
-    let note = studio_text(mut v, 11.0, INK_MUTED)
-    let command = studio_text(mut v, 11.0, ACCENT_CYAN, true)
-    let body = studio_text(mut v, 11.5, INK_TEXT)
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let note = studio_text(mut v, .Caption, INK_MUTED)
+    let command = studio_text(mut v, .Caption, ACCENT_CYAN, true)
+    let body = studio_text(mut v, .Body, INK_TEXT)
     let model = !s.model.name.is_empty()
     v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
         v.text("title", "Artist brief", title)
@@ -277,7 +267,7 @@ priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
         project_field(mut v, "brief", "What would you like to change?", s.co.request, .Request)
         v.row("controls", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
             if model && !s.model.busy {
-                co_button(mut v, "model", "Ask    Ctrl ↵", true, ACCENT_VIOLET, .AskModel)
+                pill_btn(mut v, "model", "Ask    Ctrl ↵", true, ACCENT_VIOLET, .Assist { action: .AskModel }, true)
                 co_button(mut v, "advice", "Advice only", s.model.advice, ACCENT_CYAN, .Advice)
             }
             if s.mcp_live && !s.model.busy { co_button(mut v, "post", "Post to MCP", !model, ACCENT_CYAN, .Post) }
@@ -286,7 +276,7 @@ priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     }
     if s.session.brief is .Some(b) {
         v.col("messages", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-            v.text("id", "REQUEST ${b.id}   /   REVISION ${b.revision}", note)
+            v.text("id", "Request ${b.id}  ·  Revision ${b.revision}", note)
             studio_lines(mut v, "brief", b.request, body, w, 3)
             if b.reply is .Some(reply) {
                 let per_page = 300u64
@@ -295,7 +285,7 @@ priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 let first = reply.floor_char_boundary(page * per_page)
                 let end = reply.floor_char_boundary(std.num.min(reply.len(), (page + 1) * per_page))
                 v.row("reply", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-                    v.text("label", "ASSISTANT", command)
+                    v.text("label", "Assistant", command)
                     if pages > 1 { co_button(mut v, "next", "Next    ${page + 1} / $pages", false, BORDER_HI, .NextReply) }
                 }
                 studio_lines(mut v, "line", reply[first..end], body, w, 6)
@@ -342,11 +332,11 @@ priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
 
 priv fn co_review(mut v: ui.View<StudioMsg>, s: StudioState, p: StudioProposal, w: f32, h: f32) {
     let info = p.info
-    let title = studio_text(mut v, 14.0, ACCENT_VIOLET)
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
-    let text = studio_text(mut v, 11.5, INK_TEXT)
-    let before = studio_text(mut v, 11.0, ACCENT_CYAN)
-    let after = studio_text(mut v, 11.0, ACCENT_GOLD)
+    let title = studio_text(mut v, .Heading, ACCENT_VIOLET)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let text = studio_text(mut v, .Body, INK_TEXT)
+    let before = studio_text(mut v, .Caption, ACCENT_CYAN)
+    let after = studio_text(mut v, .Caption, ACCENT_GOLD)
     let id = info.id
     let count = info.changes.len()
     let per_page = if h >= 795.0 { 6u64 } else { 4u64 }
@@ -357,13 +347,13 @@ priv fn co_review(mut v: ui.View<StudioMsg>, s: StudioState, p: StudioProposal, 
     let col = (w - 14.0f32) / 3.0
     let cap = (col / 7.0).to_u64()
     v.col("summary", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
-        v.text("label", "PROPOSAL  $id    /    REVISION ${info.base_revision}", caption)
+        v.text("label", "Proposal  $id  ·  Revision ${info.base_revision}", caption)
         v.text("title", short_text(info.title, (w / 9.0).to_u64()), title)
         studio_lines(mut v, "reason", info.reason, text, w, 3)
     }
     v.col("changes", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
         v.row("header", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("label", "CHANGES    /    $count", caption)
+            v.text("label", "Changes  ·  $count", caption)
             if pages > 1 { co_button(mut v, "next", "Next    ${page + 1} / $pages", false, ACCENT_GOLD, .NextChanges) }
         }
         for i in first..end {
@@ -395,17 +385,17 @@ priv fn co_review(mut v: ui.View<StudioMsg>, s: StudioState, p: StudioProposal, 
     v.row("actions", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
         co_button(mut v, "original", "A    Original", !info.previewing, ACCENT_CYAN, .Review { id, action: .Original })
         co_button(mut v, "preview", "B    Preview", info.previewing, ACCENT_GOLD, .Review { id, action: .Preview })
-        pill_btn(mut v, "play", if s.session.playing { "Stop" } else { "Play" }, false, ACCENT_PLAY, .TogglePlay)
+        pill_btn(mut v, "play", if s.session.playing { "Stop" } else { "Play" }, s.session.playing, ACCENT_PLAY, .TogglePlay, true)
         co_button(mut v, "reject", "Reject", false, ACCENT_MUTE, .Review { id, action: .Reject })
-        co_button(mut v, "apply", "Apply", true, ACCENT_PLAY, .Review { id, action: .Apply })
+        pill_btn(mut v, "apply", "Apply", true, ACCENT_PLAY, .Assist { action: .Review { id, action: .Apply } }, true)
     }
 }
 
 priv fn draw_assistant(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let width = (w - 30.0f32) * 0.5
-    let inner = width - 28.0f32
+    let inner = width - 2.0f32 * PANEL_PAD
     let shell = studio_card(mut v)
-    let caption = studio_text(mut v, 11.5, INK_MUTED)
+    let caption = studio_text(mut v, .Body, INK_MUTED)
     let tab = s.co.tab
     v.col("assistant", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), gap: 10.0 }) { mut v =>
         v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), align: .Center, justify: .SpaceBetween }) { mut v =>

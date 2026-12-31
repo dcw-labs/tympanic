@@ -8,9 +8,9 @@ priv fn launch_button(mut v: ui.View<StudioMsg>, key: str, label: str, cmd: Laun
 }
 
 priv fn clip_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
-    let accent = studio_text(mut v, 13.0, ACCENT_PLAY)
-    let weak = studio_text(mut v, 11.0, INK_MUTED)
-    let header = studio_text(mut v, 11.0, ACCENT_CYAN, true)
+    let accent = studio_text(mut v, .Heading, ACCENT_PLAY)
+    let weak = studio_text(mut v, .Caption, INK_MUTED)
+    let header = studio_text(mut v, .Caption, ACCENT_CYAN, true)
     let bars = s.launcher.bars
     let current = s.session.clips.active.pattern
     let original = s.session.clips.original || !clip_enabled(current)
@@ -26,7 +26,7 @@ priv fn clip_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
         v.row("listen", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
             let start = s.session.loop_start_bar + 1
             let end = s.session.loop_end_bar
-            v.text("target", if start == end { "LOOP  $start" } else { "LOOP  $start–$end" }, header)
+            v.text("target", if start == end { "Loop  $start" } else { "Loop  $start–$end" }, header)
             launch_button(mut v, "a", "A   Song", .Original { on: true }, ACCENT_CYAN, original)
             launch_button(mut v, "b", "B   Clips", .Original { on: false }, ACCENT_PLAY, !original)
             launch_button(mut v, "reset", "Reset", .Return)
@@ -92,7 +92,7 @@ priv fn clip_cell(mut v: ui.View<StudioMsg>, s: StudioState, track: u64, source:
     let style = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(if active { 0x163128u32 } else if queued { 0x342C22u32 } else { BG_CARD }, 1.0)),
         hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
-        border: .Some(ui.Color.from_rgb(color, if queued || active { 0.95 } else { 0.23 })), border_w: 1.0, radius: 5.0
+        border: .Some(ui.Color.from_rgb(color, if queued || active { 0.95 } else { 0.23 })), border_w: 1.0, radius: CONTROL_RADIUS
     })
     let size = ui.Size.new(w, h)
     v.stack("cell$source", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), style }) { mut v =>
@@ -129,8 +129,8 @@ priv fn clip_cell(mut v: ui.View<StudioMsg>, s: StudioState, track: u64, source:
 
 priv fn clip_track_head(mut v: ui.View<StudioMsg>, s: StudioState, ti: u64, h: f32) {
     let tr = s.session.tracks[ti]
-    let ink = studio_text(mut v, 11.5, tr.color_rgb)
-    let small = studio_text(mut v, 10.0, INK_MUTED)
+    let ink = studio_text(mut v, .Body, tr.color_rgb)
+    let small = studio_text(mut v, .Caption, INK_MUTED)
     let live = s.session.clips.active.pattern.picks[ti]
     let pick = if s.session.clips.waiting { s.session.clips.prepared.pattern.picks[ti] } else { live }
     let state = if pick == CLIP_STOP { "Stop" } else if pick == CLIP_FOLLOW { "Song" } else { "Bar ${pick + 1}" }
@@ -149,23 +149,23 @@ priv fn clip_track_head(mut v: ui.View<StudioMsg>, s: StudioState, ti: u64, h: f
 }
 
 priv fn clip_footer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
-    let title = studio_text(mut v, 11.5, INK_TEXT)
-    let small = studio_text(mut v, 11.0, INK_MUTED)
-    let gold = studio_text(mut v, 11.0, ACCENT_GOLD, true)
+    let title = studio_text(mut v, .Body, INK_TEXT)
+    let small = studio_text(mut v, .Caption, INK_MUTED)
+    let gold = studio_text(mut v, .Caption, ACCENT_GOLD, true)
     let free = STUDIO_MAX_BARS - s.session.song_bars
     let span = s.session.loop_end_bar - s.session.loop_start_bar
     v.row("capture", ui.Box { w: .Fill, h: ui.Sizing.fixed(42.0), justify: .SpaceBetween, align: .Center }) { mut v =>
         v.row("state", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
             if s.session.clips.waiting {
                 let remain = audio.fmt_fixed(s.session.clips.remaining.to_f32() / 48000.0, 2)
-                v.text("wait", "QUEUED    $remain s", gold)
+                v.text("wait", "Queued    $remain s", gold)
                 launch_button(mut v, "cancel", "Cancel", .Cancel)
             } else {
                 v.text("status", short_text(s.session.status_msg, if w < 1150.0 { 50u64} else { 78u64 }), title)
             }
         }
         v.row("print", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-            v.text("title", "PRINT MIDI", small)
+            v.text("title", "Print MIDI", small)
             launch_button(mut v, "overwrite", "Replace loop", .Print { extend: false })
             if free >= span {
                 launch_button(mut v, "insert", "Insert after loop", .Print { extend: true }, ACCENT_PLAY,
@@ -179,7 +179,7 @@ priv fn clip_footer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
         let r = rule_at(s.session.tracks[ti],bar)
         if !s.session.tracks[ti].bus {
             v.row("settings",ui.Box { w: .Hug,gap: 8.0,align: .Center }) { mut v =>
-                v.text("target","TRACK  ${ti+1}    /    BAR  ${bar+1}",small)
+                v.text("target","Track  ${ti+1}  ·  Bar  ${bar+1}",small)
                 launch_button(mut v,"mode",mode_title(r.mode),.Mode)
                 launch_button(mut v,"follow","Follow   /   ${follow_title(r.action)}",.Follow,ACCENT_PLAY,r.action != .Off)
                 launch_button(mut v,"after",if r.after_bars == 1 { "After 1 bar" } else { "After ${r.after_bars} bars" },.Interval)
@@ -203,7 +203,7 @@ priv fn draw_clips(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height
     let first = s.session.selected_track / shown * shown
     let last = std.num.min(first + shown, s.session.tracks.len())
     let h = std.num.min(99.0f32, (area + CLIP_GAP) / std.num.min(shown, s.session.tracks.len()).to_f32() - CLIP_GAP)
-    let caption = studio_text(mut v, 11.5, INK_MUTED)
+    let caption = studio_text(mut v, .Body, INK_MUTED)
     v.col("clips", ui.Box { w: .Fill, h: .Fill, gap: CLIP_GAP, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
         clip_toolbar(mut v, s, width)
         v.row("scenes", ui.Box { w: .Fill, h: ui.Sizing.fixed(43.0), align: .Center, gap: CLIP_GAP }) { mut v =>
@@ -218,7 +218,7 @@ priv fn draw_clips(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height
                     launch_button(mut v, "left", "‹", .Page { index: (page + pages - 1) % pages })
                     v.text("page", "${page + 1} / $pages", caption)
                     launch_button(mut v, "right", "›", .Page { index: (page + 1) % pages })
-                } else { v.text("legend", "SCENES   →", caption) }
+                } else { v.text("legend", "Scenes   →", caption) }
             }
             for col in start..end {
                 let source = col.to_u32() * bars

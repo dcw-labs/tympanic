@@ -119,8 +119,8 @@ priv fn draw_take(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let settings = s.keys.settings
     let session = s.session
     let active = session.take.active
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
-    let label = studio_text(mut v, 13.0, if active { ACCENT_MUTE } else { INK_TEXT })
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let label = studio_text(mut v, .Heading, if active { ACCENT_MUTE } else { INK_TEXT })
     let bar = session.loop_start_bar + 1
     let end = session.loop_end_bar
     let remaining = session.count_beats_left()
@@ -128,7 +128,7 @@ priv fn draw_take(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     v.row("state", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
         v.text("title", state, label)
         perform_button(mut v,"passes",if settings.passes == 1 { "1 pass" } else { "${settings.passes} passes" },settings.passes>1,ACCENT_CYAN,.Passes)
-        v.text("range", "BARS   $bar – $end", caption)
+        v.text("range", "Bars   $bar – $end", caption)
     }
     v.stack("plot", ui.Box.fixed(w, h)) { mut v =>
         v.canvas_static("grid", ui.Size.new(w, h)) { mut c => take_plot_grid(mut c, s.session, w, h) }
@@ -147,9 +147,9 @@ priv fn draw_take(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
         else { "Replace attacks during the pass. An empty take keeps the original." }
     studio_lines(mut v, "hint", help, caption, w)
     v.row("recording", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-        perform_button(mut v, "record", if active { "Keep take" } else { "Record    R" }, true, ACCENT_MUTE, .Record)
+        pill_btn(mut v, "record", if active { "Keep take" } else { "Record    R" }, true, ACCENT_MUTE, .Perform { action: .Record }, true)
         if active { perform_button(mut v, "discard", "Discard    Esc", false, BORDER_HI, .Discard) }
-        else { pill_btn(mut v, "play", if session.playing { "Stop" } else { "Play" }, session.playing, ACCENT_PLAY, .TogglePlay) }
+        else { pill_btn(mut v, "play", if session.playing { "Stop" } else { "Play" }, session.playing, ACCENT_PLAY, .TogglePlay, true) }
         if !active && session.last_take is .Some(last) {
             perform_button(mut v, "last", "Paste last take", false, ACCENT_CYAN, .LastTake)
             v.text("mode", "${last.notes.len()} notes   •   ${last.lanes.len()} lanes", caption)
@@ -161,13 +161,13 @@ priv fn draw_take(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
 
 priv fn draw_input_panel(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     let on = s.keys.port_id >= 0
-    let label = studio_text(mut v, 13.0, INK_TEXT)
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
-    let live = studio_text(mut v, 12.0, ACCENT_PLAY, true)
+    let label = studio_text(mut v, .Heading, INK_TEXT)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let live = studio_text(mut v, .Body, ACCENT_PLAY, true)
     let tr = s.session.tracks[s.session.selected_track]
     v.row("heading", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
         v.text("input", "MIDI input", label)
-        v.text("port", if on { "ALSA  ${s.keys.port_id}:0    /    ${s.keys.received} events" } else { "Virtual keys" }, live)
+        v.text("port", if on { "ALSA  ${s.keys.port_id}:0  ·  ${s.keys.received} events" } else { "Virtual keys" }, live)
     }
     v.row("external", ui.Box { w: .Fill, gap: 7.0, align: .Center }) { mut v =>
         perform_button(mut v, "link", if on { "Close port" } else { "Open ALSA" }, on, ACCENT_PLAY, .Port)
@@ -212,12 +212,12 @@ priv fn draw_input_panel(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
 
 priv fn draw_perform(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let tr = s.session.tracks[s.session.selected_track]
-    let name = studio_text(mut v, 14.0, tr.color_rgb)
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
-    let ink = studio_text(mut v, 12.0, INK_TEXT, true)
-    let panel = studio_card(mut v, BG_PANEL, 14.0)
+    let name = studio_text(mut v, .Heading, tr.color_rgb)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let ink = studio_text(mut v, .Body, INK_TEXT, true)
+    let panel = studio_card(mut v)
     let width = (w - 30.0f32) * 0.5
-    let inner = width - 28.0
+    let inner = width - 2.0f32 * PANEL_PAD
     let base = notes_base(s)
     let key_w = w - 20.0
     let key_h = audio.clamp_f32(133.0f32 + (h - 720.0) * 0.38, 113.0, 238.0)

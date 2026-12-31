@@ -6,14 +6,9 @@ priv fn chord_btn(mut v: ui.View<StudioMsg>, key: str, label: str, act: ChordAct
 
 priv fn chord_pad(mut v: ui.View<StudioMsg>, key: str, name: str, act: ChordAction, color: u32,
     selected: bool, w: f32, h: f32) {
-    let st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(if selected { color } else { BG_CARD_HI }, 1.0)),
-        hover_bg: .Some(ui.Color.from_rgb(if selected { color } else { BORDER_HI }, 1.0)),
-        border: .Some(ui.Color.from_rgb(if selected { color } else { BORDER_HI }, 1.0)),
-        border_w: 1.0, radius: 4.0,
-        color: .Some(ui.Color.from_rgb(if selected { BG_ROOT } else { color }, 1.0)),
-        font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
-    })
+    let pad = control_style(selected, color, true)
+    if !selected { pad.color = .Some(ui.Color.from_rgb(color, 1.0)) }
+    let st = v.style(pad)
     v.button_box(key, name, ui.Sizing.fixed(w), ui.Sizing.fixed(h), st, .Assist { action: .Chord { act } })
 }
 
@@ -29,10 +24,10 @@ priv fn chord_cells(mut v: ui.View<StudioMsg>, s: StudioState, b: BarReading, w:
 }
 
 priv fn pitch_pad_row(mut v: ui.View<StudioMsg>, bass: bool, current: u8, names: [str; 12], w: f32) {
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
     let width = (w - 44.0) / 12.0f32
     v.col(if bass { "bass" } else { "root" }, ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
-        v.text("label", if bass { "BASS    /    SELECT THE ROOT TO REMOVE A SLASH BASS" } else { "ROOT" }, caption)
+        v.text("label", if bass { "Bass  ·  Select the root to remove a slash bass" } else { "Root" }, caption)
         v.row("pitches", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
             for i in 0..12u64 {
                 let pc = i.to_u8()
@@ -48,9 +43,9 @@ priv fn chord_composer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     let pad = s.co.pad
     let c = pad.chord
     let names = tympanic.theory.key_names(s.session.root_pc, s.session.mode)
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
-    let bright = studio_text(mut v, 13.0, INK_TEXT, true)
-    let symbol = studio_text(mut v, 21.0, ACCENT_GOLD, true)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let bright = studio_text(mut v, .Heading, INK_TEXT, true)
+    let symbol = studio_text(mut v, .Readout, ACCENT_GOLD, true)
     let line = ui.Box { w: .Fill, gap: 6.0, align: .Center }
     v.row("symbol", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
         v.text("chord", pad.spelling ?? c.spelled(names), symbol)
@@ -72,7 +67,7 @@ priv fn chord_composer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     v.col("scale", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
         v.row("title", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
             let key = "${tympanic.theory.pitch_name(s.session.root_pc)} ${studio_mode(s.session.mode)}"
-            v.text("label", "IN KEY    /    $key", caption)
+            v.text("label", "In key  ·  $key", caption)
             chord_btn(mut v, "quality", if pad.sevenths { "Sevenths" } else { "Triads" }, .Sevenths, pad.sevenths, ACCENT_VIOLET)
         }
         v.row("degrees", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
@@ -84,7 +79,7 @@ priv fn chord_composer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     }
     pitch_pad_row(mut v, false, c.root, names, w)
     v.col("shape", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
-        v.text("title", "QUALITY", caption)
+        v.text("title", "Quality", caption)
         for row in 0..2u64 {
             v.row_ix(row, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
                 for i in (row * 8)..(row * 8 + 8) {
@@ -104,7 +99,7 @@ priv fn chord_composer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
         v.text("help", "Gold = pinned    •    Cyan = inferred", caption)
     }
     v.row("create", line) { mut v =>
-        v.text("guide", "STAGE MIDI", caption)
+        v.text("guide", "Stage MIDI", caption)
         co_button(mut v, "bass", "Bass", false, ACCENT_PLAY, .Part { idea: .Bass })
         co_button(mut v, "chords", "Keys", false, ACCENT_PLAY, .Part { idea: .Voicings })
         co_button(mut v, "duo", "Bass + keys", true, ACCENT_PLAY, .Part { idea: .Ensemble })

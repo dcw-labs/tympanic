@@ -46,7 +46,9 @@ def exercise(binary, work):
                 time.sleep(0.35)
                 for zoom, expected_tick in [("0", 0), ("ctrl+equal", 1920)]:
                     key(zoom)
-                    send("mousemove", "--window", wid, 335, 163, "click", 1)
+                    # Transport + two navigation rows + panel insets + tools
+                    # + loop ruler put the first pitch row at y=182.
+                    send("mousemove", "--window", wid, 335, 187, "click", 1)
                     until(changed, 3)
                     events = notes()
                     assert len(events) == len(initial) + 1

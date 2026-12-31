@@ -186,8 +186,8 @@ priv fn goal_slider(mut v: ui.View<StudioMsg>, args: AnalyzeArgs, goal: MasterGo
         .Limit => ("limit", "Ceiling", "${audio.fmt_fixed(args.ceiling_dbtp, 1)} dBTP")
         .Strength => ("strength", "Amount", "${audio.fmt_fixed(args.strength * 100.0, 0)}%")
     }
-    let caption = studio_text(mut v, 10.5, INK_MUTED)
-    let data = studio_text(mut v, 10.5, INK_TEXT, true)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let data = studio_text(mut v, .Caption, INK_TEXT, true)
     let norm = goal_norm(args, goal)
     v.col(key, ui.Box { w: ui.Sizing.fixed(width), gap: 3.0 }) { mut v =>
         v.row("readout", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
@@ -209,9 +209,9 @@ priv fn meter_text(db: f32, digits: u32 = 1) -> str {
 
 priv fn master_meters(mut v: ui.View<StudioMsg>, s: StudioState, width: f32) {
     let meter = s.session.loudness
-    let text = studio_text(mut v, 11.0, INK_MUTED)
-    let reading = studio_text(mut v, 13.0, ACCENT_PLAY, true)
-    let other = studio_text(mut v, 12.0, INK_TEXT, true)
+    let text = studio_text(mut v, .Caption, INK_MUTED)
+    let reading = studio_text(mut v, .Heading, ACCENT_PLAY, true)
+    let other = studio_text(mut v, .Body, INK_TEXT, true)
     let cfg = s.session.monitor_config()
     let limited = if cfg.enabled { s.session.master_chain.reduction_db() } else { 0.0f32 }
     let hold = meter_text(meter.hold_db)
@@ -252,17 +252,17 @@ priv fn master_meters(mut v: ui.View<StudioMsg>, s: StudioState, width: f32) {
 
 priv fn rack_row(mut v: ui.View<StudioMsg>, s: StudioState, key: str, label: str, color: u32,
     knobs: [MasterKnob], width: f32) {
-    let title = studio_text(mut v, 11.0, color)
+    let title = studio_text(mut v, .Caption, color)
     let dial_w = (width - 18.0) / 4.0f32
     v.col(key, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
         v.text("label", label, title)
         v.row("knobs", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
             for k in knobs { master_dial(mut v, s, k, color, dial_w) }
             if knobs.len() == 3 {
-                let data = studio_text(mut v, 10.5, INK_TEXT, true)
-                let label_st = studio_text(mut v, 10.5, INK_MUTED)
+                let data = studio_text(mut v, .Caption, INK_TEXT, true)
+                let label_st = studio_text(mut v, .Caption, INK_MUTED)
                 v.col("reduction", ui.Box { w: .Fill, gap: 5.0, align: .Center }) { mut v =>
-                    v.text("label", "GAIN CUT", label_st)
+                    v.text("label", "Gain cut", label_st)
                     for i in 0..3u64 {
                         let db = s.session.master_chain.band_reduction_db(i)
                         let band = ["L", "M", "H"][i]
@@ -270,11 +270,11 @@ priv fn rack_row(mut v: ui.View<StudioMsg>, s: StudioState, key: str, label: str
                     }
                 }
             } else if knobs.len() == 2 {
-                let text = studio_text(mut v, 11.0, INK_MUTED)
-                let value = studio_text(mut v, 15.0, INK_TEXT, true)
+                let text = studio_text(mut v, .Caption, INK_MUTED)
+                let value = studio_text(mut v, .Title, INK_TEXT, true)
                 let c = s.session.monitor_config()
                 v.col("calibration", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                    v.text("label", "MATCH OFFSET", text)
+                    v.text("label", "Match offset", text)
                     v.text("value", "${audio.fmt_fixed(c.match_offset_db + c.trim_db, 1)} dB", value)
                     v.text("ref", if c.match_source_dbtp < -119.0 { "Trim estimate" } else { "From analysis" }, text)
                 }
@@ -285,13 +285,13 @@ priv fn rack_row(mut v: ui.View<StudioMsg>, s: StudioState, key: str, label: str
 
 priv fn draw_chain(mut v: ui.View<StudioMsg>, s: StudioState, width: f32) {
     let panel = studio_card(mut v)
-    let title = studio_text(mut v, 14.0, INK_TEXT)
-    let label = studio_text(mut v, 11.0, if s.session.monitor.suggestion { ACCENT_CYAN } else { INK_MUTED })
-    let inner = width - 28.0f32
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let label = studio_text(mut v, .Caption, if s.session.monitor.suggestion { ACCENT_CYAN } else { INK_MUTED })
+    let inner = width - 2.0f32 * PANEL_PAD
     v.col("chain", ui.Box { w: ui.Sizing.fixed(width), h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
         v.row("name", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.text("title", "Master bus", title)
-            v.text("source", if s.session.monitor.suggestion { "PREVIEW    /    READ ONLY" } else { "PROJECT" }, label)
+            v.text("source", if s.session.monitor.suggestion { "Preview  ·  Read only" } else { "Project" }, label)
             master_button(mut v, "reset", "Reset", false, BORDER_HI, .Reset)
         }
         rack_row(mut v, s, "tone", "TONE    /    LOW SHELF     •     BODY     •     PRESENCE     •     AIR", ACCENT_CYAN,
@@ -306,9 +306,9 @@ priv fn draw_chain(mut v: ui.View<StudioMsg>, s: StudioState, width: f32) {
 }
 
 priv fn master_compare(mut v: ui.View<StudioMsg>, a: MasterAnalysis, width: f32, h: f32) {
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
-    let dry = studio_text(mut v, 11.5, ACCENT_CYAN, true)
-    let wet = studio_text(mut v, 11.5, ACCENT_GOLD, true)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let dry = studio_text(mut v, .Body, ACCENT_CYAN, true)
+    let wet = studio_text(mut v, .Body, ACCENT_GOLD, true)
     let before = a.report.before
     let after = a.report.after
     let n = width / 6.0f32
@@ -338,9 +338,9 @@ priv fn master_compare(mut v: ui.View<StudioMsg>, a: MasterAnalysis, width: f32,
     }
     v.row("measurements", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
         v.col("metric", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
-            v.text("header", "BARS   ${a.start_bar + 1}–${a.start_bar + a.bars}", caption)
-            v.text("lufs", "Integrated  /  LUFS", caption)
-            v.text("peak", "True peak  /  dBTP", caption)
+            v.text("header", "Bars   ${a.start_bar + 1}–${a.start_bar + a.bars}", caption)
+            v.text("lufs", "Integrated  ·  LUFS", caption)
+            v.text("peak", "True peak  ·  dBTP", caption)
             v.text("crest", "Crest  /  dB", caption)
             v.text("phase", "Correlation", caption)
         }
@@ -361,9 +361,9 @@ priv fn master_compare(mut v: ui.View<StudioMsg>, a: MasterAnalysis, width: f32,
 priv fn draw_master_report(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, h: f32) {
     let current = s.session.current_analysis()
     let can_preview = selected_master(s)
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
-    let note = studio_text(mut v, 11.0, INK_TEXT)
-    let warn = studio_text(mut v, 11.0, ACCENT_GOLD)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let note = studio_text(mut v, .Caption, INK_TEXT)
+    let warn = studio_text(mut v, .Caption, ACCENT_GOLD)
     if s.session.analysis is .Some(a) {
         if s.desk.by_bar { master_bar_compare(mut v, s, a, width, h) }
         else { master_compare(mut v, a, width, h) }
@@ -392,7 +392,7 @@ priv fn draw_master_report(mut v: ui.View<StudioMsg>, s: StudioState, width: f32
         }
     } else {
         v.col("empty", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 18.0 }) { mut v =>
-            v.text("title", if s.offline.busy { "MEASURING THE MIX…" } else { "BEFORE AND AFTER" }, caption)
+            v.text("title", if s.offline.busy { "Measuring the mix…" } else { "Before and after" }, caption)
             studio_lines(mut v, "measure", "Analyze a section or the full mix to compare loudness, true peak, dynamics and stereo balance.", note, width)
             studio_lines(mut v, "listen", "Play the suggestion and switch between Wet and Dry with Match enabled. Apply saves the chain to this project.", note, width)
             studio_lines(mut v, "scope", "Click a listening mode again for full range. Delta isolates the chain’s changes. All monitor switches stay out of exports.", caption, width)
@@ -402,8 +402,8 @@ priv fn draw_master_report(mut v: ui.View<StudioMsg>, s: StudioState, width: f32
 
 priv fn draw_master_assist(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, h: f32) {
     let panel = studio_card(mut v)
-    let title = studio_text(mut v, 14.0, INK_TEXT)
-    let inner = width - 28.0f32
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let inner = width - 2.0f32 * PANEL_PAD
     let args = s.desk.args
     let slot_w = (inner - 28.0) / 3.0f32
     v.col("assistant", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, gap: 12.0, style: panel }) { mut v =>
@@ -432,14 +432,14 @@ priv fn draw_master_assist(mut v: ui.View<StudioMsg>, s: StudioState, width: f32
 
 priv fn draw_master(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let width = (w - 30.0f32) * 0.5
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
     let mon = s.session.monitor
     let on = s.session.master.enabled
     v.col("master", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(10.0) }) { mut v =>
         v.row("toolbar", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, h: ui.Sizing.fixed(26.0) }) { mut v =>
             v.row("switches", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                 master_button(mut v, "enable", if on { "Master on" } else { "Master off" }, on, ACCENT_PLAY, .Enable)
-                v.text("monitor", "MONITOR", caption)
+                v.text("monitor", "Monitor", caption)
                 master_button(mut v, "dry", if mon.dry { "Dry" } else { "Wet" }, mon.dry, ACCENT_GOLD, .Dry)
                 master_button(mut v, "match", "Match", mon.gain_match, ACCENT_GOLD, .Match)
                 master_button(mut v, "mono", "Mono", mon.mono, ACCENT_GOLD, .Mono)

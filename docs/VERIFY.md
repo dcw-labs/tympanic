@@ -65,6 +65,14 @@ do
 done
 ```
 
+### Studio control styles
+
+Use [studio_style.blood](../daw/studio_style.blood) for the shared palette, typography, buttons, fields and panels. Use `studio_text` with `.Caption` for hints, `.Body` for ordinary text, `.Heading` for sections and `.Title` for a page or selected sound. Reserve `.Dial` for small knob labels and `.Readout` or `.Meter` for prominent numbers. Pass `mono: true` for numeric readouts.
+
+Use `pill_btn` for the 24-point toolbar controls. Use `control_style` when the grid owns the button dimensions. Active settings have an outline. Solid fills identify the active workspace, live signals, audition pads and primary actions. Track and meter colors still carry musical information. Keep the focus border visible and check the text against every interactive background.
+
+Run `blood test -k "Studio shared"` to check the shared text contrast floor of 4.5 to 1 and the default layouts of all 14 pages at both sizes. The layout test checks four common targets per page. Also exercise the changed view in the running application and inspect the GPU captures for clipped labels, canvas alignment and state changes.
+
 ## Rack and local model checks
 
 Use a fresh starter session. Open Sound → Device → Rack and add an instrument. Check for Dry plus the new layer. Map M1 to gain, save a named variation, move M1 and save another variation. Check recall, undo and the right-click Morph lane during playback.

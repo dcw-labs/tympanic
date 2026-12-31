@@ -278,11 +278,11 @@ priv fn project_error(mut s: StudioState, move text: str) {
 }
 
 priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
-    let title = studio_text(mut v, 16.0, INK_TEXT)
-    let caption = studio_text(mut v, 11.0, INK_MUTED)
-    let note = studio_text(mut v, 12.0, 0xB3BDD3)
-    let good = studio_text(mut v, 12.0, ACCENT_PLAY)
-    let warn = studio_text(mut v, 12.0, ACCENT_MUTE)
+    let title = studio_text(mut v, .Title, INK_TEXT)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let note = studio_text(mut v, .Body, INK_SECONDARY)
+    let good = studio_text(mut v, .Body, ACCENT_PLAY)
+    let warn = studio_text(mut v, .Body, ACCENT_MUTE)
     let panel = studio_card(mut v, BG_PANEL, 18.0)
     let group = studio_card(mut v, BG_CARD, 12.0)
     let confirm = studio_card(mut v, 0x291D29, 12.0)
@@ -312,16 +312,16 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                     }
                 }
                 if s.recovery.visible { draw_recovery(mut v, s, w); return }
-                v.text("title_hdr", "PROJECT TITLE", caption)
+                v.text("title_hdr", "Project title", caption)
                 v.row("title", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                     project_field(mut v, "name", "Project title", s.files.title, .Title)
                     pill_btn(mut v, "rename", "Rename", false, BORDER_HI, .File { action: .Rename })
                 }
-                v.text("file_hdr", "STUDIO PROJECT    /    .tympanic.json", caption)
+                v.text("file_hdr", "Studio project  ·  .tympanic.json", caption)
                 project_field(mut v, "path", "Project path", s.files.path, .Path)
                 v.row("file_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     pill_btn(mut v, "open", "Open", false, BORDER_HI, .File { action: .Open })
-                    pill_btn(mut v, "save", "Save project", true, ACCENT_GOLD, .File { action: .Save })
+                    pill_btn(mut v, "save", "Save project", true, ACCENT_GOLD, .File { action: .Save }, true)
                     v.text("saved", if s.session.modified() { "Unsaved" } else if s.files.saved_path.is_empty() { "New project" } else { "Saved" }, caption)
                     v.text("safety", if s.recovery.error.is_empty() { s.recovery.status } else { "Recovery failed" }, if s.recovery.error.is_empty() { caption } else { warn })
                 }
@@ -348,7 +348,7 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
             }
             v.col("export", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: panel }) { mut v =>
                 v.text("title", "MIDI and audio", title)
-                v.text("midi_hdr", "STANDARD MIDI    /    480 PPQN", caption)
+                v.text("midi_hdr", "Standard MIDI  ·  480 PPQN", caption)
                 project_field(mut v, "midi_path", "MIDI file path", s.files.midi, .MidiPath)
                 v.row("midi_actions", ui.Box { w: .Fill, gap: 9.0, align: .Center }) { mut v =>
                     pill_btn(mut v, "import", "Import MIDI", false, BORDER_HI, .File { action: .ImportMidi })
@@ -362,7 +362,7 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 v.row("audio_hdr", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     pill_btn(mut v, "type", if stems { "Stems" } else { "Stereo" }, stems, ACCENT_CYAN, .File { action: .ToggleStems })
                     pill_btn(mut v, "codec", format, false, BORDER_HI, .File { action: .ToggleFormat })
-                    v.text("depth", if lossless { "48 kHz    /    24-bit PCM" } else { "48 kHz    /    32-bit float" }, caption)
+                    v.text("depth", if lossless { "48 kHz  ·  24-bit PCM" } else { "48 kHz  ·  32-bit float" }, caption)
                 }
                 if stems { project_field(mut v, "folder", "New folder", s.files.folder, .StemFolder) }
                 else if lossless { project_field(mut v, "flac_path", "New FLAC file", s.files.flac, .FlacPath) }
@@ -373,7 +373,7 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                     pill_btn(mut v, "range", if s.files.loop_only { "Loop" } else { "Full song" }, s.files.loop_only, ACCENT_GOLD, .File { action: .ToggleRange })
                     pill_btn(mut v, "tail", "Tail  ${s.files.tail_seconds.to_u32()}s", false, BORDER_HI, .File { action: .CycleTail })
                     let render = if stems { "Print stems" } else { "Render $format" }
-                    pill_btn(mut v, "render", if s.offline.busy { "Working…" } else { render }, true, ACCENT_PLAY, .File { action: .Render })
+                    pill_btn(mut v, "render", if s.offline.busy { "Working…" } else { render }, true, ACCENT_PLAY, .File { action: .Render }, true)
                 }
                 v.text("print_rules", if stems { "New folder with pre-master tracks and separate wet returns." }
                 else { match s.files.render_mode {
@@ -383,7 +383,7 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 } }, note)
                 if s.offline.bounce is .Some(info) {
                     v.col("result", ui.Box { w: .Fill, gap: 8.0, style: group }) { mut v =>
-                        v.text("header", "LAST RENDER", caption)
+                        v.text("header", "Last render", caption)
                         v.text("path", short_text(info.out_path, 48), note)
                         let lufs = audio.fmt_fixed(info.lufs_i, 2)
                         let peak = audio.fmt_fixed(info.true_peak_dbtp, 2)
@@ -391,7 +391,7 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                     }
                 } else if s.offline.stems is .Some(report) {
                     v.col("result", ui.Box { w: .Fill, gap: 8.0, style: group }) { mut v =>
-                        v.text("header", "LAST STEM EXPORT", caption)
+                        v.text("header", "Last stem export", caption)
                         v.text("path", short_text(report.out_dir, 48), note)
                         v.text("metrics", "${report.files.len()} stems   •   ${report.bars} bars   •   ${report.frames} frames", good)
                     }

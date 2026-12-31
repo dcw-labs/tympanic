@@ -5,24 +5,8 @@
 namespace tympanic.daw
 
 // =============================================================================
-// STUDIO PALETTE & LAYOUT CONSTANTS
+// STUDIO LAYOUT CONSTANTS
 // =============================================================================
-
-priv const BG_ROOT: u32       = 0x111319u32
-priv const BG_PANEL: u32      = 0x171A23u32
-priv const BG_CARD: u32       = 0x1E2230u32
-priv const BG_CARD_HI: u32    = 0x262B3Du32
-priv const BG_GRID_IN: u32    = 0x191D29u32
-priv const BG_GRID_OUT: u32   = 0x12151Eu32
-priv const BORDER_DIM: u32    = 0x2B3144u32
-priv const BORDER_HI: u32     = 0x454E6Au32
-priv const INK_TEXT: u32      = 0xEAEFF7u32
-priv const INK_MUTED: u32     = 0x8A94ACu32
-priv const ACCENT_PLAY: u32   = 0x4AD69Du32
-priv const ACCENT_GOLD: u32   = 0xF6BD60u32
-priv const ACCENT_CYAN: u32   = 0x4CC9F0u32
-priv const ACCENT_MUTE: u32   = 0xE85D75u32
-priv const ACCENT_SOLO: u32   = 0xF5B731u32
 
 priv const KEY_GUTTER_W: f32  = 56.0f32
 priv const SIDEBAR_W: f32     = 252.0f32
@@ -812,15 +796,15 @@ priv fn pct_str(v: f32) -> str {
 // =============================================================================
 
 priv fn dial_face(mut v: ui.View<StudioMsg>, key: str, label: str, val: f32, val_txt: str, accent: ui.Color, width: f32) {
-    let f_lbl = ui.Font { size_pt: 9.5f32, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
-    let f_val = ui.Font { size_pt: 9.5f32, face: ui.FACE_TABULAR_MONO, explicit_face: true, align: .Center }
+    let f_lbl = studio_font(.Dial, false, .Center)
+    let f_val = studio_font(.Dial, true, .Center)
     let st_lbl = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_MUTED, 1.0f32)), font: f_lbl })
     let st_val = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_TEXT, 1.0f32)), font: f_val })
     let st_box = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(BG_CARD, 1.0f32))
         hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0f32))
         border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0f32))
-        border_w: 1.0f32, radius: 6.0f32, pad: ui.Insets.xy(4.0f32, 5.0f32),
+        border_w: 1.0f32, radius: CONTROL_RADIUS, pad: ui.Insets.xy(4.0f32, 5.0f32),
     })
     v.col(key, ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(82.0f32), align: .Center, justify: .SpaceBetween, style: st_box }) { mut v =>
         v.text("lbl", label, st_lbl)
@@ -849,23 +833,6 @@ priv fn draw_knob(mut v: ui.View<StudioMsg>, key: str, label: str, param: KnobPa
     v.on_drag { ev => .Some(StudioMsg.KnobDrag { param, ev }) }
 }
 
-priv fn pill_btn(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, accent_rgb: u32, move msg: StudioMsg) {
-    let st = pill_style(mut v, active, accent_rgb)
-    v.button_styled(key, label, st, move msg)
-}
-
-priv fn pill_style(mut v: ui.View<StudioMsg>, active: bool, accent_rgb: u32) -> ui.StyleId {
-    let f = ui.Font { size_pt: 11.0f32, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
-    let bg = if active { ui.Color.from_rgb(accent_rgb, 1.0f32) } else { ui.Color.from_rgb(BG_CARD, 1.0f32) }
-    let hbg = if active { ui.Color.from_rgb(accent_rgb, 0.85f32) } else { ui.Color.from_rgb(BG_CARD_HI, 1.0f32) }
-    let fg = if active { ui.Color.from_rgb(0x101319u32, 1.0f32) } else { ui.Color.from_rgb(INK_TEXT, 1.0f32) }
-    let st = v.style(ui.Style {
-        bg: .Some(bg), hover_bg: .Some(hbg), border: .Some(ui.Color.from_rgb(if active { accent_rgb } else { BORDER_DIM }, 1.0f32)),
-        border_w: 1.0f32, radius: 4.0f32, pad: ui.Insets.xy(7.0f32, 4.0f32), color: .Some(fg), font: f,
-    })
-    st
-}
-
 // =============================================================================
 // TOP-LEVEL STUDIO VIEW (`draw_studio`)
 // =============================================================================
@@ -877,7 +844,7 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
     v.stack("ruler", ui.Box.fixed(w, RULER_H)) { mut v =>
         v.canvas_static("strip", ui.Size.new(w, RULER_H)) { mut c => paint_ruler(mut c, s, w) }
         v.row("legend", ui.Box { pad: ui.Insets { left: 6.0f32, top: 13.0f32 } }) { mut v =>
-            v.text("bars", "BARS", label)
+            v.text("bars", "Bars", label)
         }
         let next = KEY_GUTTER_W
         for b in 0..s.session.song_bars.to_u64() {
@@ -1128,21 +1095,17 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0f32))
         border_w: 1.0f32, pad: ui.Insets.xy(12.0f32, 8.0f32),
     })
-    let st_panel = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(BG_PANEL, 1.0f32))
-        border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0f32))
-        border_w: 1.0f32, radius: 8.0f32, pad: ui.Insets.all(8.0f32),
-    })
-    let f_brand = ui.Font { size_pt: 13.0f32, face: ui.FACE_BOLD, explicit_face: true }
-    let f_sec = ui.Font { size_pt: 10.5f32, face: ui.FACE_BOLD, explicit_face: true }
-    let f_mono = ui.Font { size_pt: 11.5f32, face: ui.FACE_TABULAR_MONO, explicit_face: true }
+    let st_panel = studio_card(mut v, BG_PANEL, PANEL_GAP)
+    let f_brand = studio_font(.Heading)
+    let f_sec = studio_font(.Caption)
+    let f_mono = studio_font(.Body, true)
     let st_brand = v.style(ui.Style { color: .Some(ui.Color.from_rgb(ACCENT_GOLD, 1.0f32)), font: f_brand })
     let st_sec = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_MUTED, 1.0f32)), font: f_sec })
     let st_mono = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_TEXT, 1.0f32)), font: f_mono })
     let st_live = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(if s.audio_live { 0x173B2Eu32 } else { 0x262934u32 }, 1.0f32))
         border: .Some(ui.Color.from_rgb(if s.audio_live { ACCENT_PLAY } else { BORDER_DIM }, 1.0f32))
-        border_w: 1.0f32, radius: 4.0f32, pad: ui.Insets.xy(7.0f32, 3.0f32),
+        border_w: 1.0f32, radius: CONTROL_RADIUS, pad: ui.Insets.xy(7.0f32, 3.0f32),
         color: .Some(ui.Color.from_rgb(if s.audio_live { ACCENT_PLAY } else { INK_MUTED }, 1.0f32)),
         font: f_sec,
     })
@@ -1167,34 +1130,34 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         v.row("topbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(48.0f32), align: .Center, justify: .SpaceBetween, gap: 8.0f32, style: st_topbar }) { mut v =>
             v.row("brand_grp", ui.Box { w: .Hug, align: .Center, gap: 10.0f32 }) { mut v =>
                 v.text("brand", if vw >= 1220.0f32 { "TYMPANIC STUDIO" } else { "TYMPANIC" }, st_brand)
-                if vw >= 1180.0f32 { v.text("live", if s.audio_live { "PIPEWIRE LIVE" } else { "OFFLINE AUDIO" }, st_live) }
+                if vw >= 1180.0f32 { v.text("live", if s.audio_live { "PipeWire live" } else { "Offline audio" }, st_live) }
             }
 
-            v.row("transport_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
-                pill_btn(mut v, "rec", if s.session.take.active { "KEEP" } else { "REC" }, s.session.take.active, ACCENT_MUTE, .Perform { action: .Record })
-                pill_btn(mut v, "play", if s.session.playing { "STOP" } else { "PLAY" }, s.session.playing, ACCENT_PLAY, .TogglePlay)
+            v.row("transport_grp", ui.Box { w: .Hug, align: .Center, gap: CONTROL_GAP }) { mut v =>
+                pill_btn(mut v, "rec", if s.session.take.active { "Keep" } else { "Rec" }, s.session.take.active, ACCENT_MUTE, .Perform { action: .Record }, true)
+                pill_btn(mut v, "play", if s.session.playing { "Stop" } else { "Play" }, s.session.playing, ACCENT_PLAY, .TogglePlay, true)
                 pill_btn(mut v, "rew", "|<", false, BORDER_HI, .Rewind)
                 let tick = std.num.min(s.session.visual_playhead_tick().to_u32(), s.session.song_ticks() - 1)
                 let bar_num = s.session.bar_index(tick) + 1
                 let beat_num = position_beat(s.session.conductor, tick)
-                v.text("pos", "BAR $bar_num.$beat_num", st_mono)
+                v.text("pos", "Bar $bar_num.$beat_num", st_mono)
                 pill_btn(mut v, "bpm_m", "-", false, BORDER_HI, .BpmDelta { delta: -2i32 })
                 v.text("bpm", "${std.f32.round(s.session.tempo_now()).to_u32()} BPM", st_mono)
                 pill_btn(mut v, "bpm_p", "+", false, BORDER_HI, .BpmDelta { delta: 2i32 })
                 pill_btn(mut v, "shorter", "-4", false, BORDER_HI, .LengthDelta { bars: -4i32 })
-                pill_btn(mut v, "bars", "${s.session.song_bars} BARS", false, ACCENT_CYAN, .CycleLoopBars)
+                pill_btn(mut v, "bars", "${s.session.song_bars} bars", false, ACCENT_CYAN, .CycleLoopBars)
                 pill_btn(mut v, "longer", "+4", false, BORDER_HI, .LengthDelta { bars: 4i32 })
-                pill_btn(mut v, "loop_on", "LOOP", s.session.loop_enabled, ACCENT_GOLD, .ToggleLoop)
+                pill_btn(mut v, "loop_on", "Loop", s.session.loop_enabled, ACCENT_GOLD, .ToggleLoop)
             }
 
             v.row("scale_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
                 pill_btn(mut v, "root_pc", tympanic.theory.pitch_name(s.session.root_pc), false, ACCENT_CYAN, .CycleRoot)
                 pill_btn(mut v, "mode", s.session.mode.label(), false, ACCENT_CYAN, .CycleMode)
-                pill_btn(mut v, "fold", "F  FOLD", s.session.scale_fold, ACCENT_CYAN, .ToggleScaleFold)
+                pill_btn(mut v, "fold", "Fold  F", s.session.scale_fold, ACCENT_CYAN, .ToggleScaleFold)
                 pill_btn(mut v, "grid", grid_label(s.session.grid_ticks), false, ACCENT_GOLD, .CycleGrid)
-                pill_btn(mut v, "undo", "UNDO", false, BORDER_HI, .Undo)
-                pill_btn(mut v, "redo", "REDO", false, BORDER_HI, .Redo)
-                pill_btn(mut v, "exp", "EXPORT", false, ACCENT_GOLD, .Page { page: .Project })
+                pill_btn(mut v, "undo", "Undo", false, BORDER_HI, .Undo)
+                pill_btn(mut v, "redo", "Redo", false, BORDER_HI, .Redo)
+                pill_btn(mut v, "exp", "Export", false, ACCENT_GOLD, .Page { page: .Project })
             }
         }
 
@@ -1254,7 +1217,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         }
         // 2. TRACKS AND PIANO ROLL
         // ---------------------------------------------------------------------
-        v.row("center", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, pad: ui.Insets.all(8.0f32) }) { mut v =>
+        v.row("center", ui.Box { w: .Fill, h: .Fill, gap: PANEL_GAP, pad: ui.Insets.all(PANEL_GAP) }) { mut v =>
             // LEFT SIDEBAR: TRACK MIXER & CLIP TOOLS
             v.col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: 5.0f32, style: st_panel }) { mut v =>
                 let rack_h = if s.roll.expanded { 0.0f32 } else { 198.0f32 }
@@ -1271,10 +1234,10 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                         hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0f32))
                         border: .Some(ui.Color.from_rgb(if is_sel { tr.color_rgb } else { BORDER_DIM }, 1.0f32))
                         border_w: if is_sel { 1.5f32 } else { 1.0f32 }
-                        radius: 6.0f32, pad: ui.Insets.xy(8.0f32, 4.0f32),
+                        radius: CONTROL_RADIUS, pad: ui.Insets.xy(8.0f32, 4.0f32),
                     })
-                    let f_tr = ui.Font { size_pt: 11.5f32, face: ui.FACE_SEMIBOLD, explicit_face: true }
-                    let st_tr_name = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if is_sel { INK_TEXT } else { 0xC8D0E2u32 }, 1.0f32)), font: f_tr })
+                    let f_tr = studio_font(.Body)
+                    let st_tr_name = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if is_sel { INK_TEXT } else { INK_SECONDARY }, 1.0f32)), font: f_tr })
                     let tr_color = ui.Color.from_rgb(tr.color_rgb, 1.0f32)
                     let tr_vol = tr.volume
                     let tr_pk = std.num.max(tr.peak_l, tr.peak_r)
@@ -1283,8 +1246,8 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                         v.row("top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0f32 }) { mut v =>
                             v.text("nm", short_text(tr.name, 23), st_tr_name)
                             v.row("ms", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
-                                pill_btn(mut v, "m", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: ti })
-                                pill_btn(mut v, "s", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: ti })
+                                pill_btn(mut v, "m", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: ti }, true)
+                                pill_btn(mut v, "s", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: ti }, true)
                             }
                         }
                         v.canvas_static("fader", ui.Size.new(216.0f32, 12.0f32)) { mut c =>
@@ -1300,18 +1263,18 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                     v.on_click(.SelectTrack { idx: ti })
                 }
 
-                v.text("clip_hdr", "CLIP ACTIONS", st_sec)
+                v.text("clip_hdr", "Clip actions", st_sec)
                 v.row("act1", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
-                    pill_btn(mut v, "leg", "LEGATO", false, ACCENT_CYAN, .LegatoSel)
-                    pill_btn(mut v, "qnt", "QUANT", false, ACCENT_CYAN, .QuantizeSel)
-                    pill_btn(mut v, "dup", "DUP", false, ACCENT_GOLD, .DuplicateSel)
+                    pill_btn(mut v, "leg", "Legato", false, ACCENT_CYAN, .LegatoSel)
+                    pill_btn(mut v, "qnt", "Quantize", false, ACCENT_CYAN, .QuantizeSel)
+                    pill_btn(mut v, "dup", "Dup", false, ACCENT_GOLD, .DuplicateSel)
                     pill_btn(mut v, "snap", "Snap", s.roll.snap, ACCENT_CYAN, .Roll { action: .Snap })
                 }
                 v.row("act2", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
                     pill_btn(mut v, "oct_d", "-12", false, BORDER_HI, .TransposeSel { semis: -12i32 })
                     pill_btn(mut v, "oct_u", "+12", false, BORDER_HI, .TransposeSel { semis: 12i32 })
-                    pill_btn(mut v, "del", "DEL", false, ACCENT_MUTE, .DeleteSel)
-                    pill_btn(mut v, "clr", "CLEAR", false, ACCENT_MUTE, .ClearTrack)
+                    pill_btn(mut v, "del", "Delete", false, ACCENT_MUTE, .DeleteSel)
+                    pill_btn(mut v, "clr", "Clear", false, ACCENT_MUTE, .ClearTrack)
                     pill_btn(mut v, "family", grid_family(s.session.grid_ticks), false, ACCENT_VIOLET, .Roll { action: .Family })
                 }
                 roll_clip_panel(mut v, s, st_sec)
@@ -1328,14 +1291,14 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 v.row("pr_hdr", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0f32), align: .Center, justify: .SpaceBetween }) { mut v =>
                     roll_header(mut v, s, roll_w, st_mono)
                     v.row("pr_scroll", ui.Box { w: .Hug, align: .Center, gap: 4.0f32 }) { mut v =>
-                        pill_btn(mut v, "loop", "LOOP ${loop_range_label(s.session)}", s.session.loop_enabled, ACCENT_GOLD, .ToggleLoop)
+                        pill_btn(mut v, "loop", "Loop ${loop_range_label(s.session)}", s.session.loop_enabled, ACCENT_GOLD, .ToggleLoop)
                         pill_btn(mut v, "zoom_out", "Z-", false, BORDER_HI, .Zoom { closer: false, anchor: 0.5f32 })
                         pill_btn(mut v, "zoom_in", "Z+", false, BORDER_HI, .Zoom { closer: true, anchor: 0.5f32 })
                         pill_btn(mut v, "rows_out", "V-", false, BORDER_HI, .ZoomRows { delta: 4i32 })
                         pill_btn(mut v, "rows_in", "V+", false, BORDER_HI, .ZoomRows { delta: -4i32 })
-                        pill_btn(mut v, "sc_up", "UP", false, BORDER_HI, .ScrollPitch { delta_rows: -4i32 })
-                        pill_btn(mut v, "sc_dn", "DOWN", false, BORDER_HI, .ScrollPitch { delta_rows: 4i32 })
-                        pill_btn(mut v, "sel_all", "ALL", false, BORDER_HI, .SelectAll)
+                        pill_btn(mut v, "sc_up", "Up", false, BORDER_HI, .ScrollPitch { delta_rows: -4i32 })
+                        pill_btn(mut v, "sc_dn", "Down", false, BORDER_HI, .ScrollPitch { delta_rows: 4i32 })
+                        pill_btn(mut v, "sel_all", "All", false, BORDER_HI, .SelectAll)
                     }
                 }
                 draw_timeline(mut v, s, pitches.view_of(), roll_w, roll_h, vel_h, st_sec, st_mono, sel_accent)
@@ -1410,7 +1373,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 
             // PANEL B: VISUAL 8-BAND PARAMETRIC EQ + 3-BAND OTT + FX
             v.col("rack_fx", ui.Box { w: .Fill, h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
-                v.text("fx_t", "8-BAND EQ   •   Click to add, drag to tune, right-click to remove", st_sec)
+                v.text("fx_t", "8-band EQ   •   Click to add, drag to tune, right-click to remove", st_sec)
                 v.row("fx_body", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0f32 }) { mut v =>
                     v.canvas_static("eq_scope", ui.Size.new(eq_w, EQ_H)) { mut c =>
                         paint_eq(mut c, eq_w, eq_cfg, eq_curve.view_of(), fx_tel, s.eq_band)
@@ -1436,7 +1399,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 
             // PANEL C: LIVE MASTER OSCILLOSCOPE & PEAK METERS
             v.col("rack_master", ui.Box { w: ui.Sizing.fixed(220.0f32), h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
-                v.text("m_t", "MASTER SCOPE & METER", st_sec)
+                v.text("m_t", "Master scope & meter", st_sec)
                 v.canvas_static("m_scope", ui.Size.new(200.0f32, 94.0f32)) { mut c =>
                     canvas_rect(mut c, 0.0f32, 0.0f32, 200.0f32, 94.0f32, ui.Color.from_rgb(0x0E1118u32, 1.0f32))
                     stroke_line(mut c, 0.0f32, 47.0f32, 168.0f32, 47.0f32, 0.7f32, ui.Color.from_rgb(0x252B3Bu32, 1.0f32))

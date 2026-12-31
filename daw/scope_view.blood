@@ -44,7 +44,7 @@ priv fn scope_button(mut v: ui.View<StudioMsg>, key: str, text: str, lit: bool, 
 }
 
 priv fn scope_heading(mut v: ui.View<StudioMsg>, name: str) {
-    let title = studio_text(mut v, 14.0, INK_TEXT)
+    let title = studio_text(mut v, .Heading, INK_TEXT)
     v.text("title", name, title)
 }
 
@@ -56,16 +56,16 @@ priv fn scope_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, m: StudioScope)
     let listen = s.session.monitor.listen
     let channels = if listen == .Full { if s.session.monitor.mono { "Mono" } else { "Stereo" } }
         else if listen == .Delta && s.session.monitor.mono { "Delta mono" } else { listen_name(listen) }
-    let label = studio_text(mut v, 11.0, INK_MUTED)
-    let status = studio_text(mut v, 11.0, if m.frozen { ACCENT_GOLD } else { ACCENT_PLAY })
-    let text = studio_text(mut v, 11.5, INK_TEXT)
+    let label = studio_text(mut v, .Caption, INK_MUTED)
+    let status = studio_text(mut v, .Caption, if m.frozen { ACCENT_GOLD } else { ACCENT_PLAY })
+    let text = studio_text(mut v, .Body, INK_TEXT)
     v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), align: .Center, justify: .SpaceBetween }) { mut v =>
         v.row("source", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-            v.text("label", "MASTER OUT", label)
+            v.text("label", "Master out", label)
             v.text("state", "$source$match_gain  /  $channels  /  48 kHz", text)
         }
         v.row("controls", ui.Box { w: .Hug, gap: 7.0, align: .Center }) { mut v =>
-            v.text("state", if m.frozen { "FROZEN" } else if !s.audio_live { "OFFLINE" } else { "LIVE" }, status)
+            v.text("state", if m.frozen { "Frozen" } else if !s.audio_live { "Offline" } else { "Live" }, status)
             scope_button(mut v, "freeze", if m.frozen { "Resume" } else { "Freeze" }, m.frozen, ACCENT_GOLD, .Freeze)
             scope_button(mut v, "clear", "Clear peaks", false, ACCENT_GOLD, .ClearPeaks)
             scope_button(mut v, "reset", "Reset", false, BORDER_HI, .Reset)
@@ -74,8 +74,8 @@ priv fn scope_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, m: StudioScope)
 }
 
 priv fn scope_lufs(mut v: ui.View<StudioMsg>, key: str, name: str, value: f32, rgb: u32, big: bool) {
-    let label = studio_text(mut v, 10.5, INK_MUTED)
-    let number = studio_text(mut v, if big { 28.0f32 } else { 23.0f32 }, rgb, true)
+    let label = studio_text(mut v, .Caption, INK_MUTED)
+    let number = studio_text(mut v, if big { .Meter } else { .Readout }, rgb, true)
     v.col(key, ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
         v.text("name", name, label)
         v.text("value", meter_text(value), number)
@@ -93,9 +93,9 @@ priv fn scope_peak_column(mut v: ui.View<StudioMsg>, key: str, value: str, style
 }
 
 priv fn scope_level(mut v: ui.View<StudioMsg>, key: str, peak: f32, held: f32, width: f32) {
-    let label = studio_text(mut v, 11.0, INK_TEXT, true)
-    let current = studio_text(mut v, 12.0, if peak > 1.0 { ACCENT_MUTE } else { INK_TEXT }, true)
-    let readout = studio_text(mut v, 12.0, if held > 1.0 { ACCENT_MUTE } else { INK_TEXT }, true)
+    let label = studio_text(mut v, .Caption, INK_TEXT, true)
+    let current = studio_text(mut v, .Body, if peak > 1.0 { ACCENT_MUTE } else { INK_TEXT }, true)
+    let readout = studio_text(mut v, .Body, if held > 1.0 { ACCENT_MUTE } else { INK_TEXT }, true)
     let db = audio.lin_to_db(peak.to_f64())
     let high = audio.lin_to_db(held.to_f64())
     let w = width - 125.0f32
@@ -125,8 +125,8 @@ priv fn scope_level(mut v: ui.View<StudioMsg>, key: str, peak: f32, held: f32, w
 
 priv fn scope_levels(mut v: ui.View<StudioMsg>, m: StudioScope, w: f32, h: f32) {
     let panel = studio_card(mut v)
-    let caption = studio_text(mut v, 10.5, INK_MUTED)
-    let warning = studio_text(mut v, 11.0, ACCENT_MUTE)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let warning = studio_text(mut v, .Caption, ACCENT_MUTE)
     let now = if m.hops == 0 { ScopeReading {} } else { scope_reading(m, 0) }
     let clipped = m.held.l > 1.0 || m.held.r > 1.0
     v.col("levels", ui.Box { w: ui.Sizing.fixed(w), h: .Fill, style: panel, justify: .SpaceBetween }) { mut v =>
@@ -145,8 +145,8 @@ priv fn scope_levels(mut v: ui.View<StudioMsg>, m: StudioScope, w: f32, h: f32) 
                 scope_peak_column(mut v, "now", "NOW", caption)
                 scope_peak_column(mut v, "held", "MAX", caption)
             }
-            scope_level(mut v, "L", std.num.max(m.hop.l, m.recent.l), m.held.l, w - 28.0)
-            scope_level(mut v, "R", std.num.max(m.hop.r, m.recent.r), m.held.r, w - 28.0)
+            scope_level(mut v, "L", std.num.max(m.hop.l, m.recent.l), m.held.l, w - 2.0f32 * PANEL_PAD)
+            scope_level(mut v, "R", std.num.max(m.hop.r, m.recent.r), m.held.r, w - 2.0f32 * PANEL_PAD)
             v.stack("scale", ui.Box { w: .Fill, h: ui.Sizing.fixed(14.0) }) { mut v =>
                 for i in 0..=4u64 {
                     let label = if i == 0 { "0" } else { "-${i * 12}" }
