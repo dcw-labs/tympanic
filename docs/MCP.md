@@ -32,7 +32,7 @@ Use `tools/list` for current argument schemas. The four read-only resources are 
 
 ## Client workflow
 
-- Call `session_info` and `get_brief`. Use zero-based tracks and bars, exclusive loop ends and 480 ticks per quarter note. For changing meters use `get_conductor` to look up exact bar ticks.
+- Call `session_info` and `get_brief`. Use zero-based tracks and bars, exclusive loop ends and 480 ticks per quarter note. `loop_bars` is the song length. `loop_start_bar` and `loop_end_bar` set playback boundaries within it. For changing meters use `get_conductor` to look up exact bar ticks.
 - Read both halves of each bar with `inspect_arrangement`. Use [edit_chords](CHORDS.md) to guide new parts. Pinned rests protect space in the chart.
 - Measure a MIDI performance with [inspect_groove](MIDI_FX.md#groove-transfer), then stage `apply_groove` on target notes. A muted guide works.
 - Inspect notes, lane targets and controls before editing. In review mode, `describe_edit` with `{"tool":"draw_automation"}` returns the schema of the nested edit without running it.
