@@ -1,0 +1,215 @@
+/// A stdio MCP client can control the *open* project over an opt-in local
+/// socket. One bounded request per connection, terminated by shutdown_write.
+/// The UI owns the session. Socket work stays outside the audio block.
+namespace tympanic.daw
+
+priv const LINK_REQUEST_LIMIT: u64 = 2_097_152
+priv const LINK_REPLY_LIMIT: u64 = 16_777_216
+priv const LINK_CHUNK: u64 = 65536
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LinkCall { tool: str, arguments: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LinkReply { ok: bool, text: str }
+
+priv linear struct LinkPeer {
+    socket: std.os.Fd
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    sent: u64 = 0
+    started: u64
+}
+
+priv linear struct StudioLink {
+    listener: Option<std.os.Fd>
+    clients: Vec<LinkPeer>
+    path: str
+    identity: Option<std.sys.FileId>
+}
+
+priv fn close_socket(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn check_peer(fd: std.os.Fd) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let identity = std.sys.Unix.peer(fd)?
+    if std.os.current_euid() != .Some(identity.uid()) {
+        fail std.sys.IoError { kind: .Denied, path: "Tympanic local socket owner" }
+    }
+}
+
+priv fn remove_socket(path: str, id: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    if id.is_none() { return }
+    let now = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return }
+    if now.file_id() != id { return }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn studio_link(path: str) -> StudioLink
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError }
+{
+    if path.is_empty() {
+        return StudioLink { path: "", identity: .None, clients: Vec.new_linear<LinkPeer>(), listener: .None }
+    }
+    let socket = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+    errdefer close_socket(move socket)
+    let id = std.sys.Fs.stat(path)?.file_id()
+    errdefer remove_socket(path, id)
+    std.sys.Net.set_nonblocking(socket, true)?
+    StudioLink { path: path.clone(), identity: id, clients: Vec.new_linear<LinkPeer>(), listener: .Some(move socket) }
+}
+
+priv fn close_peer(move peer: LinkPeer) needs { std.sys.Net } {
+    let LinkPeer { socket, .. } = move peer
+    close_socket(move socket)
+}
+
+priv fn close_link(move link: StudioLink) needs { std.sys.Fs, std.sys.Net } {
+    let StudioLink { listener, clients, path, identity } = move link
+    if move listener is .Some(fd) { close_socket(move fd) }
+    for peer in move clients { close_peer(move peer) }
+    remove_socket(path, identity)
+}
+
+priv fn new_peer(fd: std.os.Fd) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    check_peer(fd)?
+    std.sys.Net.set_nonblocking(fd, true)?
+}
+
+priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> LinkReply
+    needs { std.sys.Fs, LiveAudio }
+{
+    let call: LinkCall = std.json.decode_bytes(bytes.view_of()) catch {
+        std.json.Bad { .. } => return LinkReply { ok: false, text: "Invalid Studio request" }
+    }
+    let revision = state.session.revision()
+    let selected = state.session.selected_track
+    if call.tool == "load_session_json" && state.session.modified() {
+        return LinkReply { ok: false, text: "Save the open Studio project before replacing it" }
+    }
+    match handle_session_tool(mut state.session, call.tool, call.arguments) {
+        .Err(text) => LinkReply { ok: false, text }
+        .Ok(text) => {
+            if revision != state.session.revision() || selected != state.session.selected_track ||
+                call.tool == "review_edits" || call.tool == "transport" {
+                state.grip = .None
+                state.lane.selected = .None
+                state.eq_band = .None
+                let start = state.view_start_tick
+                let span = state.view_span_ticks
+                set_view(mut state, start, span)
+                if state.audio_live { LiveAudio.clear() }
+            }
+            if revision != state.session.revision() && call.tool != "review_edits" {
+                state.session.status_msg = "MCP  •  ${call.tool}"
+            }
+            LinkReply { ok: true, text }
+        }
+    }
+}
+
+priv fn pump_peer(mut state: StudioState, mut p: LinkPeer) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, LiveAudio } fails { std.sys.IoError }
+{
+    if p.output.is_empty() {
+        let n = std.sys.Net.recv_upto(p.socket, mut p.input, LINK_CHUNK)?
+        if p.input.len() > LINK_REQUEST_LIMIT { return false }
+        if n > 0 { return true }
+        if p.input.is_empty() { return false }
+        let result = link_result(mut state, p.input)
+        p.output.push_str(std.json.encode(result))
+        if p.output.len() > LINK_REPLY_LIMIT { return false }
+        p.started = std.sys.Clock.now()
+    }
+    let n = std.sys.Net.send_from(p.socket, p.output, p.sent)?
+    p.sent += n
+    n > 0 && p.sent < p.output.len()
+}
+
+priv fn pump_link(mut link: StudioLink, mut state: StudioState)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, LiveAudio }
+{
+    let .Some(listener) = link.listener else { return }
+    if link.clients.len_linear() < 8 {
+        let incoming: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(listener)?) }
+            catch { std.sys.IoError { .. } => .None }
+        if move incoming is .Some(fd) {
+            let valid = try { new_peer(fd)?; true } catch { std.sys.IoError { .. } => false }
+            if valid {
+                link.clients.push_linear(LinkPeer { socket: move fd, started: std.sys.Clock.now(),
+                    input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new() })
+            } else { close_socket(move fd) }
+        }
+    }
+    if link.clients.is_empty_linear() { return }
+    let clients = std.mem.replace(mut link.clients, Vec.new_linear<LinkPeer>())
+    for peer in move clients {
+        let keep = if std.sys.Clock.now() - peer.started > 10_000_000_000u64 { false }
+            else { pump_peer(mut state, mut peer) catch { std.sys.IoError { kind, .. } => kind == .WouldBlock } }
+        if keep { link.clients.push_linear(move peer) } else { close_peer(move peer) }
+    }
+}
+
+priv fn wait_socket(fd: std.os.Fd, events: i16, until: u64) needs { std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= until || std.os.term_poll(fd.borrow().raw_fd(), events, ((until - now) / 1_000_000 + 1).to_i32()) <= 0 {
+        fail std.sys.IoError { kind: .TimedOut, path: "Studio did not respond" }
+    }
+}
+
+priv fn proxy_request(path: str, name: str, args: str) -> LinkReply
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, std.json.Bad }
+{
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(std.json.encode(LinkCall { tool: name.clone(), arguments: args.clone() }))
+    if tx.len() > LINK_REQUEST_LIMIT {
+        return LinkReply { ok: false, text: "Request exceeds the 2 MiB Studio bridge limit" }
+    }
+    let fd = std.os.unix_connect_nonblocking(path) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path)
+    }
+    defer close_socket(move fd)
+    check_peer(fd)?
+    let deadline = std.sys.Clock.now() + 120_000_000_000u64
+    let sent = 0u64
+    while sent < tx.len() {
+        wait_socket(fd, std.os.POLLOUT, deadline)?
+        let n = std.sys.Net.send_from(fd, tx, sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            err => fail err
+        }
+        if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: path.clone() } }
+        sent += n
+    }
+    std.sys.Net.shutdown_write(fd)?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        wait_socket(fd, std.os.POLLIN, deadline)?
+        let n = std.sys.Net.recv_upto(fd, mut rx, LINK_CHUNK) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            err => fail err
+        }
+        if n == 0 { break }
+        if rx.len() > LINK_REPLY_LIMIT { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    }
+    std.json.decode_bytes<LinkReply>(rx.view_of())?
+}
+
+priv fn proxy_tool(path: str, name: str, args: str) -> Result<str, str>
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock }
+{
+    let reply = proxy_request(path, name, args) catch {
+        std.json.Bad { .. } => return .Err("Invalid response from Tympanic Studio")
+        err => return .Err("Studio link failed ($path): $err")
+    }
+    if reply.ok { .Ok(move reply.text) } else { .Err(move reply.text) }
+}
+
+pub fn run_mcp_proxy(path: str)
+    needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
+{
+    serve_mcp(|name, args| proxy_tool(path, name, args))?
+}

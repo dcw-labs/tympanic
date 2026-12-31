@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Exercise an actual Studio window and two independent MCP clients on Xvfb.
+
+Usage: python3 scripts/check_live_studio.py out/tympanic-studio
+Requires Xvfb, xdotool and a Vulkan driver (Mesa lavapipe works). No desktop
+events or sound reach the host session.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes as ct
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+
+
+def until(predicate, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.03)
+    raise TimeoutError(f"timed out waiting for {predicate}")
+
+
+@contextmanager
+def process(*argv):
+    child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        yield child
+    finally:
+        child.stdin.close()
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        child.stdout.close()
+
+
+class Client:
+    def __init__(self, proc):
+        self.proc, self.serial = proc, 0
+        self.send("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                 "clientInfo": {"name": "live-test", "version": "1"}})
+        self.send("notifications/initialized", {}, notify=True)
+
+    def send(self, method, params, notify=False):
+        self.serial += 1
+        request = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notify:
+            request["id"] = self.serial
+        self.proc.stdin.write(json.dumps(request).encode() + b"\n")
+        self.proc.stdin.flush()
+        if notify:
+            return None
+        if not select.select([self.proc.stdout], [], [], 30)[0]:
+            raise TimeoutError(f"MCP call stalled: {method} {params.get('name')}")
+        line = self.proc.stdout.readline()
+        assert line, f"server exited early: {self.proc.poll()}"
+        reply = json.loads(line)
+        assert reply["id"] == self.serial and "result" in reply, reply
+        return reply["result"]
+
+    def call(self, name, expect_error=False, **args):
+        result = self.send("tools/call", {"name": name, "arguments": args})
+        if expect_error:
+            assert result.get("isError"), result
+            return result["content"][0]["text"]
+        assert not result.get("isError"), result
+        assert result["structuredContent"] == json.loads(result["content"][0]["text"])
+        return result["structuredContent"]
+
+
+def studio_id():
+    result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "Tympanic Studio"],
+                            capture_output=True, text=True, check=False)
+    return int(result.stdout.splitlines()[0]) if result.stdout else None
+
+
+def request_close(window):
+    """Send WM_DELETE_WINDOW, since a bare Xvfb has no window manager."""
+    class ClientMessage(ct.Structure):
+        _fields_ = [("type", ct.c_int), ("serial", ct.c_ulong), ("send_event", ct.c_int),
+                    ("display", ct.c_void_p), ("window", ct.c_ulong), ("message_type", ct.c_ulong),
+                    ("format", ct.c_int), ("data", ct.c_long * 5), ("pad", ct.c_long * 24)]
+    x = ct.CDLL("libX11.so.6")
+    x.XOpenDisplay.restype = ct.c_void_p
+    x.XInternAtom.restype = ct.c_ulong
+    display = ct.c_void_p(x.XOpenDisplay(None))
+    assert display.value
+    msg = ClientMessage(type=33, window=window, display=display, format=32)
+    msg.message_type = x.XInternAtom(display, b"WM_PROTOCOLS", 0)
+    msg.data[0] = x.XInternAtom(display, b"WM_DELETE_WINDOW", 0)
+    x.XSendEvent(display, ct.c_ulong(window), 0, ct.c_long(0), ct.byref(msg))
+    x.XCloseDisplay(display)
+
+
+def exercise(binary, work):
+    endpoint = work / "studio.sock"
+    project = work / "draft.json"
+    with process(binary, "studio", "--mcp", endpoint) as gui:
+        def ready():
+            assert gui.poll() is None, f"Studio exited {gui.returncode}"
+            return endpoint.exists() and studio_id()
+        wid = until(ready)
+        assert stat.S_IMODE(endpoint.stat().st_mode) == 0o600
+        with process(binary, "mcp", "--connect", endpoint) as a, process(binary, "mcp", "--connect", endpoint) as b:
+            producer, observer = Client(a), Client(b)
+            tools = producer.send("tools/list", {})["tools"]
+            assert "propose_edits" in {t["name"] for t in tools}
+            info = observer.call("session_info")
+            assert info["revision"] == 0
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as slow:
+                slow.connect(str(endpoint))
+                slow.sendall(b'{"tool":"unfinished')
+                proposal = producer.call("propose_edits", title="Session check", reason="Test live editing.",
+                                         expected_revision=0, edits=[
+                    {"tool": "set_session", "arguments": {"bpm": 137, "title": "Live — Δ"}},
+                    {"tool": "set_automation", "arguments": {"track_idx": 0, "target": {"control": "expression"},
+                     "points": [{"tick": i, "value": (i % 100) / 100} for i in range(4096)]}}
+                ])
+                assert observer.call("session_info")["bpm"] == info["bpm"]
+            producer.call("review_edits", id=proposal["id"], action="preview")
+            assert observer.call("session_info")["bpm"] == 137
+            observer.call("set_session", expect_error=True, bpm=159)
+            producer.call("review_edits", id=proposal["id"], action="apply")
+            assert len(observer.call("get_automation", track_idx=0)["lanes"][0]["points"]) == 4096
+            observer.call("history", action="undo")
+            assert producer.call("session_info")["bpm"] == info["bpm"]
+            observer.call("history", action="redo")
+            assert producer.call("session_info")["title"] == "Live — Δ"
+            observer.call("save_session_json", out_path=str(project))
+            assert json.loads(project.read_text())["bpm"] == 137
+            producer.call("set_track_mix", track_idx=2, pan=0.73)
+            observer.call("load_session_json", expect_error=True, in_path=str(project))
+            observer.call("history", action="undo")
+            assert not producer.call("session_info")["modified"]
+            request_close(wid)
+            assert gui.wait(timeout=12) == 0
+            assert not endpoint.exists()
+            producer.call("session_info", expect_error=True)
+            print(f"Verified {len(tools)} tools, two clients, partial frames, A/B, undo, save, cleanup and disconnect.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not args.isolated:
+        env = dict(os.environ, XDG_SESSION_TYPE="x11", PULSE_SERVER="unix:/nonexistent/tympanic-test")
+        env.pop("WAYLAND_DISPLAY", None)
+        software = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
+        if software.exists():
+            env["VK_DRIVER_FILES"] = str(software)
+        subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1600x1000x24", sys.executable,
+                        __file__, args.binary.resolve(), "--isolated"], env=env, check=True, timeout=100)
+    else:
+        with tempfile.TemporaryDirectory(prefix="tympanic-link-") as work:
+            exercise(args.binary.resolve(), Path(work))
+
+
+if __name__ == "__main__":
+    main()

@@ -107,6 +107,7 @@ pub enum StudioMsg {
 pub struct StudioState {
     pub session: DawSession
     pub audio_live: bool = false
+    pub mcp_live: bool = false
     pub scroll_top_midi: u8 = 84u8 // C6 top -> ~20 rows down to ~F4 / C4
     pub view_start_tick: f32 = 0.0f32
     pub view_span_ticks: f32 = 7680.0f32
@@ -1514,11 +1515,17 @@ priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
 // =============================================================================
 
 /// Launch the interactive Vulkan/Metal/D3D12 `Tympanic Studio` desktop window with live PipeWire audio.
-pub fn run_studio_app() -> u8 needs { ui.WindowHost, LiveAudio, std.sys.Fs } {
+pub fn run_studio_app(socket_path: str = "") -> u8
+    needs { ui.WindowHost, LiveAudio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let link = studio_link(socket_path)?
+    defer close_link(move link)
     let audio_live = LiveAudio.open(audio.SR) != 0i32
     defer { if audio_live { LiveAudio.close() } }
 
     let state = StudioState.new(audio_live)
+    state.mcp_live = !socket_path.is_empty()
     let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
     defer r.close()
     let spec = ui.app.WindowSpec.standard(1320.0f32, 820.0f32)
@@ -1532,7 +1539,9 @@ pub fn run_studio_app() -> u8 needs { ui.WindowHost, LiveAudio, std.sys.Fs } {
         },
         |_wid, s, mut v| draw_studio(s, mut v),
         |mut s, move msg, mut cmds| update_studio(mut s, move msg, mut cmds),
-    ) {}
+    ) {
+        if state.mcp_live { pump_link(mut link, mut state) }
+    }
     0u8
 }
 

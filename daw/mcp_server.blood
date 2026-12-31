@@ -691,10 +691,16 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
 /// The first-party runner owns framing, handshake, discovery, ping and EOF.
 /// Only application calls reach the mutable studio. Never log to stdout.
 pub fn run_mcp_server() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let studio = McpStudio.new()
+    serve_mcp(|name, args| handle_mcp_tool(mut studio, name, args))?
+}
+
+priv fn serve_mcp(handle: |str, str| -> Result<str, str> from { handle })
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
     let protocol = studio_protocol() catch {
         err => fail std.sys.IoError { kind: .Invalid, path: "MCP catalog: ${err.message}" }
     }
-    let studio = McpStudio.new()
     let runner = mcp.stdio.Runner.new()
     loop {
         let event = runner.next(mut protocol) catch {
@@ -702,7 +708,7 @@ pub fn run_mcp_server() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoEr
         }
         let .Some(ev) = move event else { break }
         if move ev is .CallTool(call) {
-            let result = match handle_mcp_tool(mut studio, call.name, call.arguments_raw) {
+            let result = match handle(call.name, call.arguments_raw) {
                 .Ok(text) => {
                     let value = mcp.JsonValue.parse(text) catch {
                         err => fail std.sys.IoError { kind: .Invalid, path: "MCP result: ${err.message}" }

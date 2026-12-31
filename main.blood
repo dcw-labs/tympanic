@@ -14,9 +14,9 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  ps1-v2     [out_dir]            Export 3 odd/mixed-meter (6/8, 7/8->4/4, E Mixolydian) PS1 projects\n")?
     std.sys.Stdio.write_out("  orchestra-rpp [out_dir]         Export 'Crown of the Horizon' 11-track orchestral .RPP\n\n")?
     std.sys.Stdio.write_out("Pure-Blood Native DAW, Synth Suite & MCP Co-Producer (Zero External Plugins):\n")?
-    std.sys.Stdio.write_out("  studio                          Launch native GPU Tympanic Studio (Piano Roll + 3-Synth Rack)\n")?
+    std.sys.Stdio.write_out("  studio [--mcp SOCKET]           Launch Studio with an optional private local MCP endpoint\n")?
     std.sys.Stdio.write_out("  studio-shot [out.png] [view] [compact]   Capture the native UI, e.g. automation or lanes\n")?
-    std.sys.Stdio.write_out("  mcp                             Start Pure-Blood stdio MCP server (14 AI Co-Producer tools)\n")?
+    std.sys.Stdio.write_out("  mcp [--connect SOCKET]          Start a stdio co-producer or connect to an open Studio project\n")?
     std.sys.Stdio.write_out("  wt-demo    [out_dir]            Render 100%-pure-Blood TympWT/FM/VA showcase & JSON presets\n")?
     std.sys.Stdio.write_out("  wt-bench                        Run zero-alloc TympWT + OTT + Visual EQ real-time throughput benchmark\n\n")?
     std.sys.Stdio.write_out("Utilities & Two-Way REAPER Workflow:\n")?
@@ -154,7 +154,7 @@ priv fn arrange_midi(args: [str])
 }
 
 pub fn main()
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Clock }
     fails { std.sys.IoError, tympanic.midi.MidiError, tympanic.sfz.SfzLoadError, tympanic.presets.PresetForgeError, audio.Error }
 {
     let args = std.os.args()
@@ -189,8 +189,12 @@ pub fn main()
         return
     }
     if cmd == "studio" {
+        if args.len() > 1 && (args.len() != 3 || args[1] != "--mcp" || args[2].is_empty()) {
+            fail std.sys.IoError { kind: .Invalid, path: "studio [--mcp SOCKET]" }
+        }
+        let socket = if args.len() == 3 { args[2] } else { "" }
         let rc = provide { ui.WindowHost, tympanic.daw.LiveAudio } {
-            tympanic.daw.run_studio_app()
+            tympanic.daw.run_studio_app(socket)?
         }
         if rc != 0u8 {
             std.sys.Stdio.eprintln("studio: could not open native GPU window (verify wgpu-native is installed in /usr/local)")
@@ -213,7 +217,11 @@ pub fn main()
         return
     }
     if cmd == "mcp" {
-        tympanic.daw.run_mcp_server()?
+        if args.len() == 1 {
+            tympanic.daw.run_mcp_server()?
+        } else if args.len() == 3 && args[1] == "--connect" && !args[2].is_empty() {
+            provide { std.os.Libc } { tympanic.daw.run_mcp_proxy(args[2])? }
+        } else { fail std.sys.IoError { kind: .Invalid, path: "mcp [--connect SOCKET]" } }
         return
     }
     if cmd == "wt-demo" {
