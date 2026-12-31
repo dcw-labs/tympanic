@@ -1,0 +1,149 @@
+namespace tympanic.daw
+
+test "Rack linked proposals validate zones, loop edges, macros and snapshots before one undo" {
+    provide { std.sys.MemFs } {
+        let s = McpStudio.new()
+        let before = std.json.encode(StudioSessionDoc.from_session(s.session))
+        let edits = r#"[
+            {"tool":"set_session","arguments":{"loop_enabled":false,"loop_start_tick":307,"loop_end_tick":1200}},
+            {"tool":"set_rack","arguments":{"track_idx":3,"rack":{"chains":[{"name":"Dry"}]}}},
+            {"tool":"add_rack_chain","arguments":{"track_idx":3,"chain":{"name":"FM","preset":8,"inserts":[{"kind":"Chorus"}]}}},
+            {"tool":"set_chain_zones","arguments":{"track_idx":3,"chain":1,"zones":{"key_low":55,"velocity_high":110}}},
+            {"tool":"map_macro","arguments":{"track_idx":3,"mapping":{"chain":1,"macro_idx":0,"target":"gain"}}},
+            {"tool":"map_macro","arguments":{"track_idx":3,"mapping":{"chain":1,"macro_idx":0,"target":"insert","slot":3,"min":1,"max":0}}},
+            {"tool":"save_macro_variation","arguments":{"track_idx":3,"name":"A"}},
+            {"tool":"set_macro","arguments":{"track_idx":3,"macro_idx":0,"value":1}},
+            {"tool":"save_macro_variation","arguments":{"track_idx":3,"name":"B"}},
+            {"tool":"recall_macro_variation","arguments":{"track_idx":3,"name":"A"}},
+            {"tool":"morph_variations","arguments":{"track_idx":3,"from_name":"A","to_name":"B","amount":0.25}}
+        ]"#
+        let batch = "{\"expected_revision\":0,\"title\":\"Layer\",\"reason\":\"Dynamics\",\"edits\":$edits}"
+        assert handle_session_tool(mut s.session, "set_macro", r#"{"track_idx":3,"macro_idx":0,"value":1}"#, true) is .Err(_)
+        assert handle_session_tool(mut s.session, "propose_edits", batch.replace("110", "0"), true) is .Err(_)
+        assert handle_session_tool(mut s.session, "propose_edits", batch, true) is .Ok(_)
+        assert std.json.encode(StudioSessionDoc.from_session(s.session)) == before
+        s.session.review(1, .Preview)?
+        let info: SessionInfo = std.json.decode(session_info(s.session))?
+        assert !info.loop_enabled && info.loop_start_tick == 307 && info.loop_end_tick == 1200
+        let r: ParallelRack = std.json.decode(call_studio(mut s,"get_rack",r#"{"track_idx":3}"#)?)?
+        assert r.chains.len() == 2 && r.macros[0] == 0.25 && r.mappings.len() == 2
+        assert variation_position(r) == 0.25
+        let doc = StudioSessionDoc.from_session(s.session)
+        let loaded = StudioSessionDoc.decode_json(std.json.encode(doc))?.to_session()?
+        assert loaded.tracks[3].parallel == r && loaded.tracks[3].layers.len() == 2
+        s.session.review(1,.Original)?
+        assert s.session.tracks[3].layers.is_empty()
+        s.session.review(1,.Apply)?
+        assert s.session.history_step(false)
+        assert std.json.encode(StudioSessionDoc.from_session(s.session)) == before
+        for bad in [r#"{"loop_start_tick":22,"loop_end_tick":22}"#,r#"{"loop_start_bar":0,"loop_end_tick":1}"#,r#"{"loop_end_tick":999999}"#] {
+            assert handle_mcp_tool(mut s,"set_session",bad) is .Err(_)
+        }
+        assert !s.session.can_undo()
+    }
+}
+
+test "Rack audio sums independent taps and selector fades without heap allocations" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0, 0, 960, 60, 100)
+    let dry = StudioSessionDoc.from_session(s).to_session()?
+    let cfg = ParallelRack { selector: 0.5, chains: [
+        RackChain { pan: -1.0, zones: ChainZones { fade_out: 127 } },
+        RackChain { pan: 1.0, zones: ChainZones { fade_in: 127 } }
+    ] }
+    install_rack(mut s.tracks[0], move cfg)
+    s.playing = true
+    dry.playing = true
+    let energy = 0.0f32
+    for _ in 0..16 {
+        let _ = playback_budget(mut dry)
+        energy += playback_budget(mut s)
+        for j in 0..DAW_BLOCK {
+            assert (s.tracks[0].source_l[j] - dry.tracks[0].source_l[j]*0.5).abs() < 0.00001
+            assert (s.tracks[0].source_r[j] - dry.tracks[0].source_r[j]*0.5).abs() < 0.00001
+        }
+    }
+    assert energy > 0.0
+}
+
+test "Rack instrument splits chase gates and automate variations without mutating patch or macros" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0, 0, 480, 60, 100)
+    let _ = s.add_note(0, 0, 480, 72, 55)
+    let cfg = ParallelRack { chains: [
+        RackChain { preset: .Some(8), zones: ChainZones { key_high: 60, velocity_low: 100 },
+            inserts: [ChainInsert { kind: .Tape, params: [0.2,0.3,0.4,0.5] }] },
+        RackChain { preset: .Some(14), zones: ChainZones { key_low: 61, velocity_low: 56 } }
+    ], mappings: [MacroMap { macro_idx: 0, chain: 0, target: .Gain }, MacroMap { macro_idx: 1, chain: 0, target: .Synth }] }
+    store_variation(mut cfg,"quiet")
+    cfg.macros[0] = 1.0
+    store_variation(mut cfg,"loud")
+    install_rack(mut s.tracks[0], move cfg)
+    s.tracks[0].replace_lane(AutomationLane { target: LaneId { control: .Variation },
+        points: [ControlPoint { tick: 0, value: 0.0 }, ControlPoint { tick: 120, value: 1.0 }] })?
+    s.tracks[0].replace_lane(AutomationLane { target: LaneId { control: .RackMacro, slot: 1 },
+        points: [ControlPoint { tick: 0, value: 0.25 }] })?
+    let prior = std.json.encode(StudioSessionDoc.from_session(s))
+    let values = rack_values(s.tracks[0],60.0,true)
+    assert values[0] == 0.5 && values[1] == 0.25
+    s.playing = true
+    let energy = 0.0f32
+    for _ in 0..40 { energy += playback_budget(mut s) }
+    assert energy > 0.001
+    assert s.tracks[0].layers[0].synth[0].active_voices() == 1
+    assert s.tracks[0].layers[1].synth[0].active_voices() == 0
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == prior
+}
+
+test "Track spectra measure a post-fader mix and disappear after edits" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0,0,480,60,100)
+    let args = SpectrumArgs { bars: .Some(1) }
+    let report = spectrum_report(StudioSessionDoc.from_session(s),s.revision(),args)?
+    let row = report.tracks[0]
+    let sum = 0.0f32
+    for e in row.energy_fraction { sum += e }
+    assert (sum - 1.0).abs() < 0.0001 && row.centroid_hz > 0.0 && row.crest_db > 0.0 && row.transients_per_second > 0.0
+    s.spectrum = .Some(move report)
+    let span = MusicRange { bars: .Some(1) }
+    assert read_music(s,span)?.report.spectrum.is_some()
+    s.begin_edit("mute")
+    s.tracks[0].muted = true
+    assert s.finish_edit() && read_music(s,span)?.report.spectrum.is_none()
+    let silent = spectrum_report(StudioSessionDoc.from_session(s),s.revision(),args)?
+    assert silent.tracks[0].centroid_hz == 0.0 && silent.tracks[0].rms_dbfs == -120.0
+}
+
+test "Model rack and loop edits require review and deny arbitrary tools" {
+    let s = starter_session()
+    post_brief(mut s,"Split the sound",MusicRange {})?
+    let plan = r#"{"reply":"Try a layer","loop_start_tick":68,"loop_end_tick":680,"racks":[{"tool":"add_rack_chain","arguments":{"track_idx":0,"chain":{"preset":8}}}],"automation":[{"track_idx":0,"target":{"control":"rack_macro"},"points":[{"tick":0,"value":0.4}]}]}"#
+    let invalid = mock_model(plan.replace("add_rack_chain","save_session_json"))
+    assert (try accept_model_reply(mut s,1,0,invalid.view_of())).is_err()
+    assert s.proposal.is_none()
+    let response = mock_model(plan)
+    accept_model_reply(mut s,1,0,response.view_of())?
+    assert s.tracks[0].layers.is_empty() && s.loop_begin_tick() == 0
+    s.review(1,.Preview)?
+    assert s.tracks[0].layers.len() == 2 && s.loop_begin_tick() == 68
+    assert s.tracks[0].parallel.chains[0].preset.is_none() && s.tracks[0].parallel.chains[1].preset == .Some(8)
+    s.review(1,.Reject)?
+    assert s.tracks[0].layers.is_empty() && !s.modified()
+}
+
+test "Track spectrum resolves stereo power and frequency independent of channel polarity" {
+    let win = mask_taps(1, 0, 0)
+    for j in 0..MASK_FFT {
+        let phase = 2.0 * std.f64.PI * j.to_f64() / MASK_FFT.to_f64()
+        let mid = (0.5 * std.f64.sin(40.0 * phase)).to_f32()
+        let side = (0.25 * std.f64.sin(212.0 * phase)).to_f32()
+        win.taps[0].ring[j] = ScopePair { l: mid + side, r: mid - side }
+    }
+    let acc = SpectrumAccum {}
+    spectrum_window(mut win,0,mut acc)
+    let total = 0.0
+    for power in acc.bands { total += power }
+    assert (acc.bands[3] / total - 0.8).abs() < 0.0001
+    assert (acc.bands[4] / total - 0.2).abs() < 0.0001
+    assert (acc.weighted / total - (0.8 * 937.5 + 0.2 * 4968.75)).abs() < 0.1
+}

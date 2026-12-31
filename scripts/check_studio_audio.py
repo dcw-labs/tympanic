@@ -35,6 +35,8 @@ def scenario(client, case):
         instruments = ["Arco Cello", "Solo Clarinet", "French Horn", "Solo Violin",
                        "Concert Flute", "Solo Trumpet"]
         client.call("set_session", bpm=108, drums_on=False)
+        # The starter's sixth track is now editable MIDI percussion.
+        client.call("edit_track", action="delete", track_idx=5)
         client.call("edit_track", action="duplicate", track_idx=3)
         client.call("edit_clip", action="transpose", track_idx=3, semitones=-12)
         client.call("edit_clip", action="transpose", track_idx=2, semitones=-12)
@@ -47,7 +49,8 @@ def scenario(client, case):
                         points=[{"tick": 0, "value": 0.01, "curve": "smooth"},
                                 {"tick": 5640, "value": 0.51}, {"tick": 7600, "value": 0.12}])
     else:
-        client.call("edit_track", action="print_groove")
+        tracks = client.call("session_info")["tracks"]
+        assert len(tracks) == 6 and tracks[5]["note_count"] > 0
     if case == "chamber":
         instruments = ["Upright Bass", "Concert Harp", "Silk Strings", "Felt Piano", "Glass Vibes", "Dust Room"]
         client.call("set_session", bpm=112)

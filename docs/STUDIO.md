@@ -29,7 +29,7 @@ Press **Space** to hear the example. **Ctrl+N** starts with a blank eight-bar pi
 
 - **Ctrl+H** opens [Chords](CHORDS.md). Pin harmony or rests. Stage a bass or keyboard part and compare it to the original before applying. **Ctrl+Shift+H** opens [Groove](MIDI_FX.md#groove-transfer) to borrow another track’s timing and accents.
 - Try a [sound](SOUND_BANK.md), adjust its [device](DEVICES.md), then save it to your personal bank. For a live [arpeggiator](MIDI_FX.md#live-arpeggiator), open Perform.
-- **Ctrl+K** opens Ask. From Quick Find it copies the query into an empty draft. Studio sends nothing until you choose **Ask model** or **Post to MCP**. See [local setup](LOCAL_MODEL.md) and [review-only MCP](MCP.md). Built-in suggestions need neither service.
+- **Ctrl+K** opens Ask. From Quick Find it copies the query into an empty draft. The first visit can query the local model list. Choose **Ask model** to share context with that service or **Post to MCP** to post the brief to connected clients. See [local setup](LOCAL_MODEL.md) and [review-only MCP](MCP.md). Built-in suggestions need neither service.
 
 ## Finish the mix
 

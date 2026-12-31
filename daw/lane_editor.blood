@@ -76,6 +76,9 @@ pub fn DawTrack.lane_label(tr: DawTrack, id: LaneId) -> str {
         .ModWheel => "Mod wheel"
         .Sustain => "Sustain"
         .Pressure => "Pressure"
+        .RackMacro => "Rack ${k + 1}"
+        .Variation => "Variation"
+        .ChainSelector => "Selector"
         .Macro => "Macro ${k + 1}"
         .Synth => tr.inst.synth_knob_labels()[k].clone()
         .Fx => ["OTT", "Crunch", "Echo", "Reverb"][k].clone()
@@ -92,6 +95,9 @@ pub fn DawTrack.lane_base(tr: DawTrack, id: LaneId) -> f32 {
         .PitchBend => 0.5
         .Expression => 1.0
         .ModWheel | .Sustain | .Pressure => 0.0
+        .RackMacro => tr.parallel.macros[k]
+        .Variation => variation_position(tr.parallel)
+        .ChainSelector => tr.parallel.selector
         .Macro => tr.inst.macros()[k]
         .Synth => tr.inst.get_synth_knob(k)
         .Fx => tr.inst.get_fx_knob(k)
@@ -123,6 +129,11 @@ pub fn DawTrack.lane_targets(tr: DawTrack) -> Vec<LaneId> {
     for slot in 0..8u64 {
         let id = LaneId { control: .Macro, slot: slot.to_u8() }
         if tr.inst.has_macros() || tr.lane_index(id).is_some() || binding_for(tr, id).is_some() { targets.push(id) }
+    }
+    for j in 0..10u64 {
+        let id = if j < 8 { LaneId { control: .RackMacro, slot: j.to_u8() } }
+            else { LaneId { control: if j == 8 { .ChainSelector } else { .Variation } } }
+        if !tr.parallel.chains.is_empty() || tr.lane_index(id).is_some() || binding_for(tr, id).is_some() { targets.push(id) }
     }
     for j in 0..16u64 {
         let id = LaneId { control: .Insert, slot: j.to_u8() }

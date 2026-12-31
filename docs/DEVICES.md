@@ -6,6 +6,10 @@ Drag dials and FM matrix cells vertically. Click or drag along a horizontal slid
 
 Play the arrangement to hear edits in context. With playback stopped, **Test C4** plays a short note on a WT, FM or VA track. The modeled instruments and drum kits have audition pads on **Voice**. Auditions follow the track's mute, solo and effects, leave the playhead in place and add no notes.
 
+## Rack
+
+Open [Rack](RACKS.md) to layer instruments, split notes by key or velocity, run parallel effects and automate eight rack macros and their saved variations.
+
 ## Voice
 
 ### TympWT

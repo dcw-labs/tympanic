@@ -106,13 +106,14 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
         }
         return .Some(LinkReply { ok: true, text })
     }
-    if call.tool == "propose_edits" || call.tool == "analyze_master" || call.tool == "analyze_mix" || call.tool == "render_preview_wav" ||
+    if call.tool == "analyze_track_spectrum" || call.tool == "propose_edits" || call.tool == "analyze_master" || call.tool == "analyze_mix" || call.tool == "render_preview_wav" ||
         call.tool == "export_flac" || call.tool == "export_stems" {
         let action: OfflineAction = try {
             if call.tool == "propose_edits" {
                 .Edits { args: std.json.decode<ProposalArgs>(call.arguments)?, review_only: state.review_only,
                     bank: if state.review_only { "" } else { state.session.sounds_path.clone() } }
-            } else if call.tool == "analyze_master" { .Analyze { args: std.json.decode<AnalyzeArgs>(call.arguments)? } }
+            } else if call.tool == "analyze_track_spectrum" { .Spectrum { args: std.json.decode<SpectrumArgs>(call.arguments)? } }
+            else if call.tool == "analyze_master" { .Analyze { args: std.json.decode<AnalyzeArgs>(call.arguments)? } }
             else if call.tool == "analyze_mix" { .Focus { args: std.json.decode<FocusArgs>(call.arguments)? } }
             else if call.tool == "export_flac" { .Flac { args: std.json.decode<RenderArgs>(call.arguments)? } }
             else if call.tool == "export_stems" { .Stems { args: std.json.decode<StemArgs>(call.arguments)? } }
@@ -291,4 +292,36 @@ pub fn run_mcp_proxy(path: str)
         if review && name == "describe_edit" { describe_edit(args) }
         else { proxy_tool(path, name, args) }
     }, review)?
+}
+
+@derive(Copy, Eq)
+priv enum LinkMode { Off, Review, Full }
+
+priv fn client_config(binary: str, socket: str) -> str {
+    let exe = std.json.encode(binary)
+    let path = std.json.encode(socket)
+    "{\"mcpServers\":{\"tympanic\":{\"command\":$exe,\"args\":[\"mcp\",\"--connect\",$path]}}}"
+}
+
+// Different paths prevent a client attached to Review from silently gaining
+// full privileges. Close accepted peers before changing the permission bit.
+priv fn update_link(mut link: StudioLink, mut s: StudioState) needs { std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    let .Some(mode) = std.mem.replace(mut s.link_request, .None) else { return }
+    if s.offline.remote && (s.offline.busy || s.offline.reply.is_some()) {
+        s.session.status_msg = "Wait for the active MCP render before switching access"
+        return
+    }
+    if s.mcp_live && mode != .Off && (mode == .Review) == s.review_only { return }
+    let uid = std.os.current_euid() ?? 0
+    let access = if mode == .Review { "review" } else { "full" }
+    let path = if mode == .Off { "" } else { "/tmp/tympanic-$uid-$access.sock" }
+    let next = studio_link(path) catch {
+        std.sys.IoError { .. } => { s.session.status_msg = "Cannot listen on $path. Is another Studio using it?"; return }
+    }
+    close_link(std.mem.replace(mut link, move next))
+    s.socket_path = path.clone()
+    s.mcp_live = mode != .Off
+    s.review_only = mode == .Review
+    s.peers = 0
+    s.session.status_msg = if s.mcp_live { "MCP $access  •  $path" } else { "MCP off" }
 }

@@ -53,11 +53,21 @@ python3 -B scripts/check_midi_port.py --loopback
 TYMPANIC_TEST_MIDI=1 python3 -B scripts/check_recording.py out/tympanic-studio
 ```
 
-For layout checks, capture the same view at both window sizes. Try `roll`, `automation`, `shapes`, `mixer`, `device-motion`, `review` or `master-bars`. Check labels and hit targets at each size.
+For layout checks, capture the same view at both window sizes. Try `roll`, `automation`, `shapes`, `mixer`, `device-motion`, `device-rack`, `brief`, `review` or `master-bars`. Check labels and hit targets at each size.
 
 ```sh
 out/tympanic-studio studio-shot out/automation.png automation
 out/tympanic-studio studio-shot out/automation-compact.png automation compact
 ```
+
+## Rack and local model checks
+
+Use a fresh starter session. Open Sound → Device → Rack and add an instrument. Check for Dry plus the new layer. Map M1 to gain, save a named variation, move M1 and save another variation. Check recall, undo and the right-click Morph lane during playback.
+
+For a real model check, run a trusted Ollama service with a local model such as `qwen2.5:3b`. Open Studio without flags and press Ctrl+K. Scan the service port and select the model. Enable MCP Review and check the copied client config against the running socket.
+
+- Ask for a loop from tick 240 through tick 1440 exclusive. Verify the staged edges and reject it. Turn on Advice only, ask for the previous ticks and verify that there is no proposal.
+- With Advice only off, ask the model to read `get_rack` for track index 3 and add a layer with preset 8 and gain 0.25. Inspect the actual chain changes before auditioning. Reject the proposal.
+- In a fresh session, ask the model to read `analyze_track_spectrum` on track index 3 and report `centroid_hz`. Compare its reply with a direct call for the same track and bar range. Model output can vary, so keep the measured values separate from the model's interpretation.
 
 Before a hardware release, play rapid chords with a sustain pedal, drag a fader during playback, jump to a marker and compare loop transitions through headphones. Test an actual local model separately for musical usefulness.

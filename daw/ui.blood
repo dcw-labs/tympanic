@@ -161,7 +161,12 @@ pub struct StudioState {
     priv ride: MixerRide = MixerRide {}
     priv desk: MasterForm = MasterForm {}
     priv co: AssistPanel = AssistPanel {}
+    priv variation_name: str = ""
     priv model: ModelPanel = ModelPanel {}
+    priv link_request: Option<LinkMode> = .None
+    priv full_warning: bool = false
+    priv copy_config: bool = false
+    priv peers: u64 = 0
     priv socket_path: str = ""
     pub audio_live: bool = false
     pub mcp_live: bool = false
@@ -1931,7 +1936,7 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
     defer { let _ = close_recovery(move recovery, state.recovery.clean_exit) }
     state.keys.want_port = opts.midi
     defer MidiPort.close()
-    state.model = ModelPanel { name: opts.model.clone(), port: opts.port }
+    state.model = ModelPanel { name: opts.model.clone(), port: opts.port, port_text: "${opts.port}" }
     let call: Option<ModelCall> = .None
     defer close_model(move call)
     let worker: Option<std.sys.Thread<OfflineResult>> = .None
@@ -1957,9 +1962,22 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
         |_wid, s, mut v| draw_studio(s, mut v),
         |mut s, move msg, mut cmds| live_update(mut s, move msg, mut cmds),
     ) {
-        if state.mcp_live { pump_link(mut link, mut state) }
+        if state.link_request.is_some() { update_link(mut link, mut state) }
+        if state.mcp_live {
+            pump_link(mut link, mut state)
+            state.peers = link.clients.len_linear()
+        }
+        if state.copy_config {
+            state.copy_config = false
+            if state.mcp_live {
+                let binary = std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => "tympanic" }
+                let config = client_config(binary, state.socket_path)
+                let copied = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), config)
+                state.session.status_msg = if copied { "MCP configuration copied" } else { "Clipboard unavailable" }
+            }
+        }
         if state.offline.busy { pump_offline(mut state, mut worker) }
-        if state.model.busy || call.is_some() { pump_model(mut state, mut call) }
+        if state.model.busy || state.model.discovering || call.is_some() { pump_model(mut state, mut call) }
         pump_recovery(mut recovery, mut state)
     }
     0u8

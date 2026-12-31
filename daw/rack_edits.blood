@@ -1,0 +1,102 @@
+/// The model's ordered rack steps have the same closed argument schemas as
+/// proposed MCP edits. No general tool dispatcher or I/O capability here.
+namespace tympanic.daw
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct SetRackArgs { track_idx: u64, rack: ParallelRack }
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct AddChainArgs { track_idx: u64, chain: RackChain }
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ZonesArgs { track_idx: u64, chain: u64, zones: ChainZones }
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MacroMapArgs { track_idx: u64, mapping: MacroMap, remove: bool = false }
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MacroArgs { track_idx: u64, macro_idx: u8, value: f32 }
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct VariationArgs { track_idx: u64, name: str }
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MorphArgs { track_idx: u64, from_name: str, to_name: str, amount: f32 }
+
+priv fn find_variation(r: ParallelRack, name: str) -> u64 fails { StudioError } {
+    for i in 0..r.variations.len() { if r.variations[i].name == name { return i } }
+    fail StudioError { detail: "Unknown variation" }
+}
+
+priv fn store_variation(mut r: ParallelRack, name: str) {
+    let v = MacroVariation { name: name.clone(), values: r.macros.clone() }
+    let index = find_variation(r, name) catch { StudioError { .. } => r.variations.len() }
+    if index < r.variations.len() { r.variations[index] = move v } else { r.variations.push(move v) }
+}
+
+priv fn map_destination(mut r: ParallelRack, mapping: MacroMap, remove: bool) fails { StudioError } {
+    for i in 0..r.mappings.len() {
+        if same_destination(r.mappings[i], mapping) {
+            if remove {
+                if mapping.macro_idx != r.mappings[i].macro_idx { fail StudioError { detail: "Macro does not own this destination" } }
+                let _ = r.mappings.remove(i) catch { NotFound { .. } => return }
+            } else { r.mappings[i] = mapping }
+            return
+        }
+    }
+    if remove { fail StudioError { detail: "No mapping for that destination" } }
+    r.mappings.push(mapping)
+}
+
+// An empty rack implicitly plays the track instrument. Keep that path when
+// adding the first MIDI layer. An explicit set_rack uses exactly its chains.
+priv fn append_chain(mut r: ParallelRack, move chain: RackChain) {
+    if r.chains.is_empty() && chain.preset.is_some() { r.chains.push(RackChain { name: "Dry" }) }
+    r.chains.push(move chain)
+}
+
+priv fn rack_edit(mut s: DawSession, name: str, json: str) -> str fails { StudioError, std.json.Bad } {
+    let i = checked_track(s, std.json.Cursor.new(json).field("track_idx")?.as_u64()?)?
+    let r = s.tracks[i].parallel.clone()
+    match name {
+        "set_rack" => r = std.json.decode<SetRackArgs>(json)?.rack
+        "add_rack_chain" => append_chain(mut r, std.json.decode<AddChainArgs>(json)?.chain.clone())
+        "set_chain_zones" => {
+            let a = std.json.decode<ZonesArgs>(json)?
+            if a.chain >= r.chains.len() { fail StudioError { detail: "Unknown rack chain" } }
+            r.chains[a.chain].zones = a.zones
+        }
+        "map_macro" => {
+            let a = std.json.decode<MacroMapArgs>(json)?
+            map_destination(mut r, a.mapping, a.remove)?
+        }
+        "set_macro" => {
+            let a = std.json.decode<MacroArgs>(json)?
+            if a.macro_idx >= 8 { fail StudioError { detail: "Use macro index 0..7" } }
+            r.macros[a.macro_idx.to_u64()] = a.value
+        }
+        "save_macro_variation" => store_variation(mut r, std.json.decode<VariationArgs>(json)?.name)
+        "recall_macro_variation" => {
+            let j = find_variation(r, std.json.decode<VariationArgs>(json)?.name)?
+            r.macros = r.variations[j].values.clone()
+        }
+        "morph_variations" => {
+            let a = std.json.decode<MorphArgs>(json)?
+            if !(a.amount >= 0.0 && a.amount <= 1.0) { fail StudioError { detail: "Morph amount outside 0..1" } }
+            let x = find_variation(r, a.from_name)?
+            let y = find_variation(r, a.to_name)?
+            for k in 0..8u64 { r.macros[k] = std.f32.lerp(r.variations[x].values[k], r.variations[y].values[k], a.amount) }
+        }
+        _ => fail StudioError { detail: "Expected a rack edit" }
+    }
+    validate_rack(r)?
+    install_rack(mut s.tracks[i], move r)
+    std.json.encode(s.tracks[i].parallel)
+}

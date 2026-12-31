@@ -21,6 +21,8 @@ pub enum AssistAction {
     TryEffect
     Review { id: u64, action: ReviewAction }
     NextChanges, Post, AskModel, Withdraw, NextReply
+    Discover, NextModel, Forget, CopyConfig, Advice
+    Connect { mode: LinkMode }
 }
 
 priv struct AssistPanel {
@@ -124,6 +126,9 @@ priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } 
         .Tab { tab } => {
             if s.co.tab == .Chords { s.session.preview = .None }
             s.co.tab = tab
+            if tab == .Ask && !s.model.scanned && s.model.name.is_empty() && !s.model.busy {
+                scan_models(mut s)?
+            }
             if tab == .Chords {
                 focus_chord(mut s)
                 refresh_report(mut s)
@@ -176,15 +181,32 @@ priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } 
             if verdict == .Apply || verdict == .Reject { refresh_report(mut s) }
         }
         .NextChanges => s.co.change_page += 1
+        .Advice => { if !s.model.busy { s.model.advice = !s.model.advice } }
+        .Discover => scan_models(mut s)?
+        .NextModel => {
+            if !s.model.busy && !s.model.models.is_empty() {
+                s.model.name = device_cycle(s.model.name, s.model.models.clone(), false)
+                s.model.history.clear()
+            }
+        }
+        .Forget => { if !s.model.busy { s.model.history.clear(); s.model.turns.clear() } }
+        .CopyConfig => s.copy_config = true
+        .Connect { mode } => {
+            if mode == .Full && !s.full_warning { s.full_warning = true }
+            else { s.link_request = .Some(mode); s.full_warning = false }
+        }
         .AskModel => ask_model(mut s)?
         .Post => {
             if s.model.busy { fail StudioError { detail: "Withdraw the model request first" } }
-            if !s.mcp_live { fail StudioError { detail: "Launch Studio with --mcp-review SOCKET to share requests" } }
+            if !s.mcp_live { fail StudioError { detail: "Enable MCP Review below to share requests" } }
             let span = assist_range(s)
             post_brief(mut s.session, s.co.request, span)?
             s.co.reply_page = 0
         }
         .Withdraw => {
+            s.model.discovering = false
+            s.model.measuring = .None
+            s.model.turns.clear()
             s.model.pending = .None
             s.model.batch = .None
             s.model.busy = false

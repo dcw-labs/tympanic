@@ -54,6 +54,9 @@ priv struct SessionInfo {
     priv mode: str
     priv scale_fold: bool
     priv loop_bars: u32
+    priv loop_enabled: bool
+    priv loop_start_tick: u32
+    priv loop_end_tick: u32
     priv loop_start_bar: u32
     priv loop_end_bar: u32
     priv markers: Vec<tympanic.midi.MidiMarker>
@@ -80,6 +83,7 @@ priv fn session_info(s: DawSession, review_only: bool = false) -> str {
         status: if review_only { "Review access" } else { s.status_msg.clone() },
         revision: s.revision(), proposal: s.proposal_info(), modified: s.modified(), can_undo: s.can_undo(), can_redo: s.can_redo(),
         playing: s.playing, recording: s.take.active, playhead_tick: s.playhead_tick, selected_track: s.selected_track,
+        loop_enabled: s.loop_enabled, loop_start_tick: s.loop_begin_tick(), loop_end_tick: s.loop_finish_tick(),
         loop_start_bar: s.loop_start_bar, loop_end_bar: s.loop_end_bar,
         markers: s.markers.clone(),
         title: s.title.clone(), bpm: s.bpm, root_pc: s.root_pc, root: tympanic.theory.pitch_name(s.root_pc),
@@ -105,6 +109,10 @@ priv struct SessionArgs {
     /// Zero-based loop start and exclusive end. A full-song loop follows length changes.
     priv loop_start_bar: Option<u32> = .None
     priv loop_end_bar: Option<u32> = .None
+    priv loop_enabled: Option<bool> = .None
+    /// Absolute start and exclusive end, 480 PPQN. Omitted edges stay put. Do not mix with bar edges.
+    priv loop_start_tick: Option<u32> = .None
+    priv loop_end_tick: Option<u32> = .None
     priv grid_ticks: Option<u32> = .None
     priv drum_vol: Option<f32> = .None
     priv drums_on: Option<bool> = .None
@@ -124,6 +132,13 @@ priv fn set_session(mut s: DawSession, args: SessionArgs) -> str fails { StudioE
     let finish = args.loop_end_bar ?? (if full { bars } else { std.num.min(s.loop_end_bar, bars) })
     let start = args.loop_start_bar ?? std.num.min(s.loop_start_bar, bars - 1)
     if start >= finish || finish > bars { fail StudioError { detail: "Loop must fit inside the song" } }
+    let ticks = args.loop_start_tick.is_some() || args.loop_end_tick.is_some()
+    let limit = s.conductor.bar_start(bars)
+    let a = args.loop_start_tick ?? std.num.min(s.loop_begin_tick(), limit - 1)
+    let b = args.loop_end_tick ?? (if full && s.loop_end_tick.is_none() { limit } else { std.num.min(s.loop_finish_tick(), limit) })
+    if ticks && (args.loop_start_bar.is_some() || args.loop_end_bar.is_some() || a >= b || b > limit) {
+        fail StudioError { detail: "Use tick or bar edges separately, with start < end inside the song" }
+    }
     let root = s.root_pc
     let mode = s.mode
     if args.root is .Some(text) {
@@ -139,8 +154,11 @@ priv fn set_session(mut s: DawSession, args: SessionArgs) -> str fails { StudioE
         mode = parsed
     }
     if s.bpm != bpm { s.set_bpm(bpm) }
+    if args.loop_enabled == .Some(false) { s.loop_enabled = false }
     s.set_song_bars(bars)
+    if ticks { s.set_loop_ticks(a, b) }
     if args.loop_start_bar.is_some() || args.loop_end_bar.is_some() { s.set_loop(start, finish) }
+    if args.loop_enabled == .Some(true) && !s.loop_enabled { s.toggle_loop() }
     s.grid_ticks = grid
     s.drum_vol = drum_vol
     if args.title is .Some(title) { s.title = title.clone() }
@@ -463,6 +481,12 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             s.edit_chords(args.changes.view_of())?
             std.json.encode(PinnedChords { pins: s.chords.clone() })
         }
+        "analyze_track_spectrum" => {
+            let report = spectrum_report(StudioSessionDoc.from_session(s), s.revision(), std.json.decode<SpectrumArgs>(json)?)?
+            let text = std.json.encode(report)
+            if !s.auditioning() { s.spectrum = .Some(move report) }
+            text
+        }
         "inspect_arrangement" => {
             let ctx = read_music(s, std.json.decode<MusicRange>(json)?)?
             std.json.encode(ctx.report)
@@ -532,6 +556,12 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             s.draw_envelope(draw)?
             lane_info(s, draw.track_idx)
         }
+        "get_rack" => {
+            let i = checked_track(s, std.json.decode<TrackArgs>(json)?.track_idx)?
+            std.json.encode(s.tracks[i].parallel)
+        }
+        "set_rack" | "add_rack_chain" | "set_chain_zones" | "map_macro" |
+        "set_macro" | "save_macro_variation" | "recall_macro_variation" | "morph_variations" => rack_edit(mut s, name, json)?
         "set_insert" => set_insert(mut s, std.json.decode<InsertArgs>(json)?)?
         "set_midi_mapping" => set_mapping(mut s, std.json.decode<MapArgs>(json)?)?
         "set_knob" => set_base_control(mut s, std.json.decode<SetKnobArgs>(json)?)?
@@ -643,7 +673,8 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
     handle_session_tool(mut studio.session, name, args_json)
 }
 
-priv const EDIT_COMMANDS: [str; 25] = [
+priv const EDIT_COMMANDS: [str; 33] = [
+    "set_rack", "add_rack_chain", "set_chain_zones", "map_macro", "set_macro", "save_macro_variation", "recall_macro_variation", "morph_variations",
     "edit_track", "edit_region", "edit_beats", "edit_chords", "set_arpeggiator", "print_arpeggiator", "add_notes", "delete_notes", "clear_track",
     "edit_clip", "set_session", "set_conductor", "set_track_mix", "update_patch_json", "load_user_sound", "apply_midi_fx", "apply_groove",
     "set_automation", "draw_automation", "set_midi_mapping", "set_insert", "set_knob", "set_returns", "set_master", "print_clips"
@@ -741,6 +772,7 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<ConductorEdit>("set_conductor", "Edit tempo at positive 480 PPQN ticks (50–220 BPM) and meter at zero-based bars (1–8 over 4, 1–16 over 8). Omitted maps stay unchanged. MIDI stays at its original ticks.")?
         studio_tool<NoArgs>("get_brief", "Read the current artist request, selection, revision and last reply. No brief means no request is pending.")?
         studio_tool<ReplyArgs>("reply_to_artist", "Answer the current artist request in Studio. Only text is shown. Use propose_edits with brief_id for changes.")?
+        studio_tool<SpectrumArgs>("analyze_track_spectrum", "Measure post-fader tracks before returns. Six band power fractions, RMS, centroid, crest, side width and onset rate. Omit track_idx for all tracks.")?
         studio_tool<MusicRange>("inspect_arrangement", "Read pinned chords, estimated harmony and key, count rests, check voice limits and overlaps. Bar indices start at zero.")?
         studio_tool<GrooveGuide>("inspect_groove", "Measure MIDI timing offsets and velocities against a grid. Read 1–4 bars. Optionally isolate a pitch. Choose step_ticks 60, 80, 120, 160, 240, 320 or 480.")?
         studio_tool<GrooveArgs>("apply_groove", "Transfer the guide's measured feel to destination notes. Start at start_bar, repeat by bar. Timing and relative accents are percentages. Inspect the guide first.")?
@@ -766,6 +798,15 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<LaneArgs>("set_automation", "Write one control envelope at 480 PPQN. Values 0..1, pan and bend center 0.5. Use [] to remove, merge to preserve other points.")?
         studio_tool<MapArgs>("set_midi_mapping", "Bind a MIDI CC to one automation target on a track. The desktop MIDI input is opened only by the musician.")?
         studio_tool<SetKnobArgs>("set_knob", "Set a mixer, synth, send or insert knob using a normalized get_automation target.")?
+        studio_tool<TrackArgs>("get_rack", "Read parallel chains, selector, eight macros, mappings and ordered variations.")?
+        studio_tool<SetRackArgs>("set_rack", "Replace the rack before serial inserts. Up to four chains, gain 0..2, pan -1..1. Empty chains pass through.")?
+        studio_tool<AddChainArgs>("add_rack_chain", "Append stereo effects or a MIDI layer with a list_library preset index. On an empty rack the first MIDI layer also keeps the original as Dry at index 0.")?
+        studio_tool<ZonesArgs>("set_chain_zones", "Replace inclusive MIDI key, velocity and selector ranges with selector fade lengths (0..127).")?
+        studio_tool<MacroMapArgs>("map_macro", "Assign a destination to a macro, replacing its previous mapping. Invert by reversing min and max.")?
+        studio_tool<MacroArgs>("set_macro", "Set rack macro 0..7 to a normalized value. Automate with rack_macro.")?
+        studio_tool<VariationArgs>("save_macro_variation", "Save or overwrite a named snapshot of all eight rack macros, up to 16 per rack.")?
+        studio_tool<VariationArgs>("recall_macro_variation", "Recall a named snapshot. Automate variation 0..1 from first to last, with hold for jumps.")?
+        studio_tool<MorphArgs>("morph_variations", "Interpolate macro values between named snapshots, amount 0..1.")?
         studio_tool<TrackArgs>("get_inserts", "Inspect insert order, parameters, gain reduction, sidechain source, sends and effects returns.")?
         studio_tool<InsertArgs>("set_insert", "Set up, adjust, bypass or exchange two serial insert devices. Moving a device moves its envelopes.")?
         studio_tool<ReturnSettings>("set_returns", "Replace room and echo return settings. Omitted values use defaults.")?
@@ -885,6 +926,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("session_info", [], [])
             ("get_brief", [], [])
             ("reply_to_artist", ["id", "expected_revision", "message"], [])
+            ("analyze_track_spectrum", [], ["track_idx", "start_bar", "bars"])
             ("inspect_arrangement", [], ["start_bar", "bars"])
             ("inspect_groove", ["track_idx"], ["start_bar", "bars", "step_ticks", "pitch"])
             ("apply_groove", ["track_idx", "guide"], ["start_bar", "bars", "ids", "timing", "accents"])
@@ -912,6 +954,15 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("draw_automation", ["track_idx", "target", "start_tick", "end_tick", "form", "from_value", "to_value"], ["cycles"])
             ("set_midi_mapping", ["track_idx", "target"], ["cc", "low", "high", "remove", "reassign"])
             ("set_knob", ["track_idx", "target", "value"], [])
+            ("get_rack", ["track_idx"], [])
+            ("set_rack", ["track_idx", "rack"], [])
+            ("add_rack_chain", ["track_idx", "chain"], [])
+            ("set_chain_zones", ["track_idx", "chain", "zones"], [])
+            ("map_macro", ["track_idx", "mapping"], ["remove"])
+            ("set_macro", ["track_idx", "macro_idx", "value"], [])
+            ("save_macro_variation", ["track_idx", "name"], [])
+            ("recall_macro_variation", ["track_idx", "name"], [])
+            ("morph_variations", ["track_idx", "from_name", "to_name", "amount"], [])
             ("get_inserts", ["track_idx"], [])
             ("set_insert", ["track_idx", "slot"], ["kind", "bypass", "params", "swap_with"])
             ("set_returns", [], ["room_level", "decay_s", "predelay_ms", "damping", "echo_level", "division", "feedback", "crossfeed"])
@@ -923,7 +974,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("delete_notes", ["track_idx", "ids"], [])
             ("clear_track", ["track_idx"], [])
             ("edit_clip", ["track_idx", "action"], ["semitones"])
-            ("set_session", [], ["title", "bpm", "root", "mode", "loop_bars", "loop_start_bar", "loop_end_bar", "grid_ticks", "drum_vol", "drums_on", "scale_fold"])
+            ("set_session", [], ["title", "bpm", "root", "mode", "loop_bars", "loop_start_bar", "loop_end_bar", "loop_enabled", "loop_start_tick", "loop_end_tick", "grid_ticks", "drum_vol", "drums_on", "scale_fold"])
             ("set_track_mix", ["track_idx"], ["volume", "pan", "muted", "soloed", "send_room", "send_echo", "sidechain", "preset", "daw_preset"])
             ("get_patch_json", ["track_idx"], [])
             ("update_patch_json", ["track_idx", "patch_json"], [])

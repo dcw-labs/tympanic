@@ -1,0 +1,358 @@
+/// A chain without a preset receives the track instrument's stereo output.
+/// A preset starts an independent MIDI layer. Both feed the track inserts.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ChainZones {
+    key_low: u8 = 0
+    key_high: u8 = 127
+    velocity_low: u8 = 1
+    velocity_high: u8 = 127
+    select_low: u8 = 0
+    select_high: u8 = 127
+    fade_in: u8 = 0
+    fade_out: u8 = 0
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ChainInsert {
+    kind: tympanic.synth.InsertKind
+    bypass: bool = false
+    /// Omit for factory defaults or supply four normalized knob values.
+    params: Vec<f32> = []
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct RackChain {
+    name: str = "Chain"
+    /// Zero-based list_library index. Omit for the shared stereo source.
+    preset: Option<u64> = .None
+    gain: f32 = 1.0
+    pan: f32 = 0.0
+    muted: bool = false
+    soloed: bool = false
+    zones: ChainZones = ChainZones {}
+    inserts: Vec<ChainInsert> = []
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum MacroTarget { Gain, Pan, Insert, Synth, Fx }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MacroMap {
+    /// Macro index 0..7. One macro may drive multiple destinations.
+    macro_idx: u8
+    chain: u64
+    target: MacroTarget
+    /// Insert slot * 4 + knob, synth 0..4, fx 0..3, gain or pan 0.
+    slot: u8 = 0
+    min: f32 = 0.0
+    max: f32 = 1.0
+    curve: Curve = .Linear
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MacroVariation { name: str, values: Vec<f32> }
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ParallelRack {
+    enabled: bool = true
+    selector: f32 = 0.0
+    chains: Vec<RackChain> = []
+    macros: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mappings: Vec<MacroMap> = []
+    variations: Vec<MacroVariation> = []
+}
+
+priv fn check_macros(values: [f32]) fails { StudioError } {
+    if values.len() != 8 { fail StudioError { detail: "Expected eight rack macros" } }
+    for v in values {
+        if !(v >= 0.0 && v <= 1.0) { fail StudioError { detail: "Macro outside 0..1" } }
+    }
+}
+
+priv fn same_destination(a: MacroMap, b: MacroMap) -> bool {
+    a.chain == b.chain && a.target == b.target && a.slot == b.slot
+}
+
+priv fn validate_rack(r: ParallelRack) fails { StudioError } {
+    if r.chains.len() > 4 || r.mappings.len() > 64 || r.variations.len() > 16 || !(r.selector >= 0.0 && r.selector <= 1.0) {
+        fail StudioError { detail: "Use up to four chains, 64 mappings, 16 variations and selector 0..1" }
+    }
+    check_macros(r.macros.view_of())?
+    for c in r.chains {
+        check_name(c.name)?
+        let z = c.zones
+        if z.key_low > z.key_high || z.key_high > 127 || z.velocity_low < 1 || z.velocity_low > z.velocity_high ||
+            z.velocity_high > 127 || z.select_low > z.select_high || z.select_high > 127 ||
+            z.fade_in.to_u32() + z.fade_out.to_u32() > (z.select_high - z.select_low).to_u32() ||
+            (c.preset.is_none() && (z.key_low != 0 || z.key_high != 127 || z.velocity_low != 1 || z.velocity_high != 127)) {
+            fail StudioError { detail: "Invalid chain zones. Key and velocity splits require a preset" }
+        }
+        if c.preset is .Some(i) && i >= factory_library().len() { fail StudioError { detail: "Unknown chain preset" } }
+        if !(c.gain >= 0.0 && c.gain <= 2.0 && c.pan >= -1.0 && c.pan <= 1.0) || c.inserts.len() > 4 {
+            fail StudioError { detail: "Chain gain 0..2, pan -1..1, up to four inserts" }
+        }
+        for fx in c.inserts {
+            if !fx.params.is_empty() && fx.params.len() != 4 { fail StudioError { detail: "Expected four insert knobs" } }
+            for x in fx.params {
+                if !(x >= 0.0 && x <= 1.0) { fail StudioError { detail: "Insert parameter outside 0..1" } }
+            }
+        }
+    }
+    for i in 0..r.mappings.len() {
+        let m = r.mappings[i]
+        if m.chain >= r.chains.len() || m.macro_idx >= 8 || !(m.min >= 0.0 && m.min <= 1.0 && m.max >= 0.0 && m.max <= 1.0) {
+            fail StudioError { detail: "Invalid macro index, chain or normalized range" }
+        }
+        let c = r.chains[m.chain]
+        let valid = match m.target {
+            .Gain | .Pan => m.slot == 0
+            .Insert => m.slot.to_u64() / 4 < c.inserts.len() && c.inserts[m.slot.to_u64() / 4].kind != .Off
+            .Synth => m.slot < 5 && c.preset.is_some()
+            .Fx => m.slot < 4 && c.preset.is_some()
+        }
+        if !valid { fail StudioError { detail: "Choose a present chain device and knob" } }
+        for j in 0..i {
+            if same_destination(m, r.mappings[j]) { fail StudioError { detail: "Duplicate macro destination" } }
+        }
+    }
+    for i in 0..r.variations.len() {
+        check_name(r.variations[i].name)?
+        check_macros(r.variations[i].values.view_of())?
+        for j in 0..i {
+            if r.variations[i].name == r.variations[j].name { fail StudioError { detail: "Duplicate variation name" } }
+        }
+    }
+}
+
+priv struct ChainVoice {
+    synth: Vec<DawInstrument> = []
+    effects: tympanic.synth.InsertRack = tympanic.synth.InsertRack.new(audio.SR_F32)
+    l: Vec<f32> = Vec.filled(DAW_BLOCK, 0.0f32)
+    r: Vec<f32> = Vec.filled(DAW_BLOCK, 0.0f32)
+}
+
+// Construct voices and delay lines only on topology changes, outside rendering.
+priv fn install_rack(mut tr: DawTrack, move cfg: ParallelRack) {
+    let rebuild = tr.parallel.chains.len() != cfg.chains.len() || tr.parallel.enabled != cfg.enabled
+    let revoice = false
+    if !rebuild {
+        for i in 0..cfg.chains.len() {
+            if tr.parallel.chains[i].preset != cfg.chains[i].preset { rebuild = true; break }
+            let a = tr.parallel.chains[i].zones
+            let b = cfg.chains[i].zones
+            if a.key_low != b.key_low || a.key_high != b.key_high || a.velocity_low != b.velocity_low ||
+                a.velocity_high != b.velocity_high { revoice = true }
+        }
+    }
+    tr.parallel = move cfg
+    if !rebuild {
+        if revoice { reset_track_voices(mut tr) }
+        return
+    }
+    tr.layers.clear()
+    if tr.parallel.enabled {
+        for c in tr.parallel.chains {
+            let layer = ChainVoice {}
+            if c.preset is .Some(index) {
+                let key = factory_library()[index].preset
+                layer.synth.push(DawInstrument.from_preset(key, tr.inst.bpm(), 16))
+            }
+            tr.layers.push(move layer)
+        }
+    }
+    reset_track_voices(mut tr)
+}
+
+pub fn DawTrack.strike(mut tr: DawTrack, pitch: u8, velocity: u8) {
+    let v = velocity.to_f32() / 127.0f32
+    tr.inst.note_on(pitch, v)
+    for i in 0..tr.layers.len() {
+        let z = tr.parallel.chains[i].zones
+        if pitch >= z.key_low && pitch <= z.key_high && velocity >= z.velocity_low && velocity <= z.velocity_high &&
+            !tr.layers[i].synth.is_empty() { tr.layers[i].synth[0].note_on(pitch, v) }
+    }
+}
+
+pub fn DawTrack.release_pitch(mut tr: DawTrack, pitch: u8) {
+    tr.inst.note_off(pitch)
+    for layer in mut tr.layers { for d in mut layer.synth { d.note_off(pitch) } }
+}
+
+pub fn DawTrack.silence_layers(mut tr: DawTrack) {
+    tr.inst.all_notes_off()
+    for layer in mut tr.layers { for d in mut layer.synth { d.all_notes_off() } }
+}
+
+priv fn rack_values(tr: DawTrack, tick: f32, playing: bool) -> [f32; 8] {
+    let values = [0.0f32; 8]
+    let count = tr.parallel.variations.len()
+    let morph = tr.live.variation
+    if playing && morph.is_none() && tr.lane_index(LaneId { control: .Variation }) is .Some(i) &&
+        tr.automation[i].enabled && !tr.automation[i].points.is_empty() { morph = .Some(tr.automation[i].curve_at(tick)) }
+    for i in 0..8u64 {
+        let x = tr.parallel.macros[i]
+        if morph is .Some(pos) && count > 0 {
+            let t = pos * (count - 1).to_f32()
+            let a = std.num.min(t.to_u64(), count - 1)
+            let b = std.num.min(a + 1, count - 1)
+            x = std.f32.lerp(tr.parallel.variations[a].values[i], tr.parallel.variations[b].values[i], t - a.to_f32())
+        }
+        if playing { x = tr.control_at(LaneId { control: .RackMacro, slot: i.to_u8() }, tick, x) }
+        values[i] = tr.live.rack_macros[i] ?? x
+    }
+    values
+}
+
+priv fn selector_level(z: ChainZones, x: f32) -> f32 {
+    let left = x * 127.0f32 - z.select_low.to_f32()
+    let right = z.select_high.to_f32() - x * 127.0f32
+    if left < 0.0 || right < 0.0 { return 0.0 }
+    if left < z.fade_in.to_f32() { return left / z.fade_in.to_f32() }
+    if right < z.fade_out.to_f32() { return right / z.fade_out.to_f32() }
+    1.0
+}
+
+priv fn chain_audio(mut layer: ChainVoice, cfg: RackChain, index: u64, maps: [MacroMap], values: [f32; 8],
+    selector: f32, l: [f32], r: [f32], bpm: f32, solo: bool) {
+    let n = l.len()
+    let slots = [tympanic.synth.InsertConfig {}; 4]
+    for j in 0..cfg.inserts.len() {
+        let fx = cfg.inserts[j]
+        slots[j] = fx.kind.defaults()
+        slots[j].bypass = fx.bypass
+        for k in 0..fx.params.len() { slots[j].params[k] = fx.params[k] }
+    }
+    let base: Option<KnobSnapshot> = if layer.synth.is_empty() { .None } else { .Some(layer.synth[0].snapshot_knobs()) }
+    let gain = cfg.gain
+    let pan = cfg.pan
+    for m in maps {
+        if m.chain != index { continue }
+        let u = values[m.macro_idx.to_u64()]
+        let x = std.f32.lerp(m.min, m.max, curve_weight(m.curve, u))
+        let k = m.slot.to_u64()
+        match m.target {
+            .Gain => gain = x
+            .Pan => pan = 2.0f32 * x - 1.0f32
+            .Insert => slots[k / 4].params[k % 4] = x
+            .Synth => layer.synth[0].set_synth_knob(k, x)
+            .Fx => layer.synth[0].set_fx_knob(k, x)
+        }
+    }
+    if layer.synth.is_empty() {
+        for j in 0..n { layer.l[j] = l[j]; layer.r[j] = r[j] }
+    } else {
+        if layer.synth[0].bpm() != bpm { layer.synth[0].set_bpm(bpm) }
+        layer.synth[0].render_block(mut layer.l.slice_mut(0,n), mut layer.r.slice_mut(0,n), n)
+        if base is .Some(snapshot) { layer.synth[0].restore_knobs(snapshot) }
+    }
+    layer.effects.process_block(mut layer.l.slice_mut(0,n), mut layer.r.slice_mut(0,n), [], [], n, bpm, slots)
+    gain *= if cfg.muted || (solo && !cfg.soloed) { 0.0f32 } else { selector_level(cfg.zones, selector) }
+    for j in 0..n {
+        layer.l[j] *= gain * std.num.min(1.0f32, 1.0f32 - pan)
+        layer.r[j] *= gain * std.num.min(1.0f32, 1.0f32 + pan)
+    }
+}
+
+priv fn render_layers(mut tr: DawTrack, start: u64, end: u64, tick: f32, playing: bool, bpm: f32) {
+    if tr.layers.is_empty() { return }
+    let values = rack_values(tr, tick, playing)
+    let selector = tr.parallel.selector
+    if playing { selector = tr.control_at(LaneId { control: .ChainSelector }, tick, selector) }
+    selector = tr.live.selector ?? selector
+    let solo = for c in tr.parallel.chains { if c.soloed { break true } } else { false }
+    for i in 0..tr.layers.len() {
+        chain_audio(mut tr.layers[i], tr.parallel.chains[i], i, tr.parallel.mappings.view_of(), values, selector,
+            tr.source_l[start..end], tr.source_r[start..end], bpm, solo)
+    }
+    for j in start..end {
+        let l = 0.0f32
+        let r = 0.0f32
+        for layer in tr.layers { l += layer.l[j - start]; r += layer.r[j - start] }
+        tr.source_l[j] = l
+        tr.source_r[j] = r
+    }
+}
+
+priv fn variation_position(r: ParallelRack) -> f32 {
+    if r.variations.len() < 2 { return 0.0 }
+    // Find the nearest point along the saved macro vectors after a manual edit.
+    let last = r.variations.len() - 1
+    let best = 9.0f32
+    let pos = 0.0f32
+    for i in 0..last {
+        let a = r.variations[i].values
+        let b = r.variations[i+1].values
+        let dot = 0.0f32
+        let span = 0.0f32
+        for j in 0..8u64 {
+            let delta = b[j] - a[j]
+            dot += (r.macros[j] - a[j]) * delta
+            span += delta * delta
+        }
+        let t = if span > 0.0 { std.num.clamp(dot / span, 0.0f32, 1.0f32) } else { 0.0f32 }
+        let error = 0.0f32
+        for j in 0..8u64 {
+            let d = r.macros[j] - std.f32.lerp(a[j], b[j], t)
+            error += d * d
+        }
+        if error < best { pos = i.to_f32() + t; best = error }
+    }
+    pos / last.to_f32()
+}
+
+priv fn select_variation(mut r: ParallelRack, value: f32) fails { StudioError } {
+    if r.variations.is_empty() { fail StudioError { detail: "Save a variation first" } }
+    let t = value * (r.variations.len() - 1).to_f32()
+    let a = t.to_u64()
+    let b = std.num.min(a + 1, r.variations.len() - 1)
+    for i in 0..8u64 {
+        r.macros[i] = std.f32.lerp(r.variations[a].values[i], r.variations[b].values[i], t - a.to_f32())
+    }
+}
+
+priv fn chain_label(r: ParallelRack, i: u64) -> str {
+    if i >= r.chains.len() { return "—" }
+    let c = r.chains[i]
+    let name = if c.preset is .Some(p) { factory_library()[p].name } else { c.name }
+    let state = if c.muted { " mute" } else if c.soloed { " solo" } else { "" }
+    "${short_text(name,18)} ${audio.fmt_fixed(c.gain,2)}×$state"
+}
+
+priv fn describe_rack(mut rows: Vec<ProjectChange>, num: u64, a: ParallelRack, b: ParallelRack) {
+    if a.enabled != b.enabled {
+        edit_line(mut rows, "$num  Rack", if a.enabled { "On" } else { "Off" }, if b.enabled { "On" } else { "Off" })
+    }
+    if a.selector != b.selector {
+        edit_line(mut rows, "$num  Selector", audio.fmt_fixed(a.selector,3), audio.fmt_fixed(b.selector,3))
+    }
+    for i in 0..std.num.max(a.chains.len(), b.chains.len()) {
+        let item = "$num  Rack chain ${i + 1}"
+        if i >= a.chains.len() || i >= b.chains.len() {
+            edit_line(mut rows, item, chain_label(a,i), chain_label(b,i))
+            continue
+        }
+        let x = a.chains[i]
+        let y = b.chains[i]
+        if x == y { continue }
+        edit_line(mut rows, item.clone(), chain_label(a,i), chain_label(b,i))
+        if x.pan != y.pan { edit_line(mut rows, "$item pan", audio.fmt_fixed(x.pan,2), audio.fmt_fixed(y.pan,2)) }
+        if x.zones != y.zones { edit_line(mut rows, "$item zones", std.json.encode(x.zones), std.json.encode(y.zones)) }
+        if x.inserts != y.inserts { edit_line(mut rows, "$item FX", std.json.encode(x.inserts), std.json.encode(y.inserts)) }
+    }
+    for i in 0..8u64 {
+        if a.macros[i] != b.macros[i] {
+            edit_line(mut rows, "$num  Rack macro ${i + 1}", audio.fmt_fixed(a.macros[i], 3), audio.fmt_fixed(b.macros[i], 3))
+        }
+    }
+    if a.mappings != b.mappings { edit_line(mut rows, "$num  Macro maps", "${a.mappings.len()}", "${b.mappings.len()} • edited") }
+    if a.variations != b.variations { edit_line(mut rows, "$num  Variations", "${a.variations.len()}", "${b.variations.len()} • edited") }
+}

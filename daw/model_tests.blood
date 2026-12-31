@@ -8,7 +8,7 @@ priv fn mock_model(text: str) -> std.bytes.Bytes {
     input
 }
 
-test "Local model request is explicit, scoped, ephemeral and limited to 64 notes" {
+test "Local model request is explicit, scoped, ephemeral and limited to six notes" {
     let s = StudioState.new(false)
     s.co.request = "What should I develop?"
     s.files.path = "/HOME/PRIVATE/STUDIO"
@@ -26,9 +26,9 @@ test "Local model request is explicit, scoped, ephemeral and limited to 64 notes
     let .Some(json) = s.model.pending else { assert false; return }
     assert !json.contains("PRIVATE") && !json.contains("Secret project") && !json.contains("synth_json")
     let body: ModelRequest = std.json.decode(json)?
-    assert body.messages.len() == 2 && body.model == "test:7b" && !body.stream
+    assert body.messages.len() == 3 && body.model == "test:7b" && body.stream
     let ctx: ModelInput = std.json.decode(body.messages[1].content)?
-    assert ctx.source == ti && ctx.source_notes.len() == 64 && ctx.timeline.len() == 2
+    assert ctx.source == ti && ctx.source_notes.len() == 6 && ctx.timeline.len() == 2
     assert ctx.start_tick == 1920 && ctx.end_tick == 5760 && ctx.request == s.co.request
     for n in ctx.source_notes { assert n.start_tick >= ctx.start_tick && n.start_tick < ctx.end_tick }
     assert !std.json.encode(StudioSessionDoc.from_session(s.session)).contains(s.co.request)
@@ -123,7 +123,7 @@ test "Local model places kit rows, inserts, automation and tempo in a mixed-mete
     post_brief(mut s, "A stuttering snare and spinning keys with a little push", range)?
     let body: ModelRequest = std.json.decode(model_request(s, "stub", range)?)?
     let ctx: ModelInput = std.json.decode(body.messages[1].content)?
-    assert ctx.insert_catalog.len() == 23 && ctx.channels[5].percussion && ctx.tempo_points.is_empty()
+    assert insert_catalog().len() == 23 && !body.messages[1].content.contains("insert_catalog") && ctx.channels[5].percussion && ctx.tempo_points.is_empty()
     assert ctx.timeline[0].bar == 1 && ctx.start_tick == 1920 && ctx.end_tick == 3600
     let reply = mock_model(r#"{"reply":"Accent three and seven.","beats":[{"track_idx":5,"pitch":38,"bar":1,"hits":[{"step":4,"velocity":90},{"step":12,"velocity":88,"repeat":3}]}],"tempos":[{"tick":1920,"bpm":121}],"inserts":[{"track_idx":3,"slot":3,"kind":"Rotary"}],"automation":[{"track_idx":3,"target":{"control":"insert","slot":15},"points":[{"tick":1920,"value":0.1},{"tick":2400,"value":0.4}]}]}"#)
     accept_model_reply(mut s, 1, 0, reply.view_of())?
@@ -242,4 +242,66 @@ test "Local model extracts JSON through think blocks, fences and chatter while i
     post_brief(mut s, "Malformed", MusicRange {})?
     let malformed = mock_model(r#"{"reply":"Unclosed,"#)
     assert (try accept_model_reply(mut s, 7, 0, malformed.view_of())).is_err()
+}
+
+test "Streaming JSON accepts fragmented UTF8 and rejects incomplete or truncated completions" {
+    let stream = ModelStream {}
+    let raw = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"café\"}}]}\r\n\r\ndata: [DONE]\n")
+    for n in 1..raw.len() {
+        read_events(mut stream, raw[0..n])?
+        assert !stream.done
+    }
+    read_events(mut stream, raw.view_of())?
+    assert stream.done && !stream.invalid && stream.events == 1 && stream.content == "café"
+    let bad = ModelStream {}
+    read_events(mut bad, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\ndata: [DONE]\n")?
+    assert bad.invalid
+}
+
+test "Local read requests are bounded, revision matched and can continue from worker spectra" {
+    let s = StudioState.new(false)
+    s.model.name = "test"
+    s.co.request = "Which bands dominate?"
+    ask_model(mut s)?
+    let bad = mock_model(r#"{"read":"set_session"}"#)
+    let invalid = StudioState.new(false)
+    invalid.model.name = "test"
+    invalid.co.request = "Which bands dominate?"
+    ask_model(mut invalid)?
+    assert (try model_read(mut invalid,1,0,bad.view_of())).is_err()
+    let notes = mock_model(r#"{"read":"list_notes"}"#)
+    assert model_read(mut s,1,0,notes.view_of())? && s.model.pending is .Some(p) && p.contains("dur_tick")
+    s.model.pending = .None
+    let query = mock_model(r#"{"read":"analyze_track_spectrum","track_idx":3}"#)
+    assert model_read(mut s,1,0,query.view_of())? && s.model.measuring == .Some(1)
+    let .Some(job) = std.mem.replace(mut s.offline.pending,.None) else { assert false; return }
+    provide { std.sys.MemFs } { offline_done(mut s,run_offline(move job)) }
+    assert s.model.busy && s.model.pending is .Some(payload) && payload.contains("centroid_hz")
+    s.model.pending = .None
+    assert model_read(mut s,1,0,query.view_of())? && s.model.measuring.is_none() && s.offline.pending.is_none()
+    assert s.model.pending is .Some(cached) && cached.contains("centroid_hz")
+    assert (try model_read(mut s,1,0,notes.view_of())).is_err()
+    assert s.session.proposal.is_none() && !s.session.modified()
+    s.model.advice = true
+    let advice = mock_model(r#"{"reply":"Listen to the bass","loop_enabled":false}"#)
+    accept_studio_reply(mut s,1,0,advice.view_of())?
+    assert s.session.loop_enabled && s.model.batch.is_none() && s.session.proposal.is_none()
+    assert s.session.brief is .Some(b) && b.reply == .Some("Listen to the bass")
+}
+
+test "In-app model picker filters remote names, respects the port and clears chat on change" {
+    let s = StudioState.new(false)
+    edit_field(mut s,.ModelPort,"12479")
+    scan_models(mut s)?
+    assert s.model.port == 12479 && !s.model.busy && s.model.discovering
+    discover_models(mut s,r#"{"data":[{"id":"bad:cloud"},{"id":"test:3b"},{"id":"more"}]}"#)
+    s.model.discovering = false
+    assert s.model.name == "test:3b" && s.model.models.len() == 2
+    s.model.history.push(ModelMessage { role: "user", content: "private" })
+    provide { LiveAudio } { do_assist(mut s,.NextModel)? }
+    assert s.model.history.is_empty() && s.model.name == "more"
+    discover_models(mut s,r#"{"data":null}"#)
+    assert s.model.name.is_empty() && s.model.models.is_empty()
+    edit_field(mut s,.ModelPort,"80/path")
+    assert (try scan_models(mut s)).is_err() && s.model.name.is_empty()
 }

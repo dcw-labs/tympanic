@@ -264,7 +264,10 @@ priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
         v.text("scope", "Track ${s.session.selected_track + 1}    /    ${if s.co.loop_only { "Loop" } else { "Whole song" }}    /    Selected note IDs", note)
         project_field(mut v, "brief", "What would you like to change?", s.co.request, .Request)
         v.row("controls", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
-            if model && !s.model.busy { co_button(mut v, "model", "Ask model    Ctrl ↵", true, ACCENT_VIOLET, .AskModel) }
+            if model && !s.model.busy {
+                co_button(mut v, "model", "Ask    Ctrl ↵", true, ACCENT_VIOLET, .AskModel)
+                co_button(mut v, "advice", "Advice only", s.model.advice, ACCENT_CYAN, .Advice)
+            }
             if s.mcp_live && !s.model.busy { co_button(mut v, "post", "Post to MCP", !model, ACCENT_CYAN, .Post) }
             if s.session.brief.is_some() { co_button(mut v, "withdraw", "Withdraw", false, ACCENT_MUTE, .Withdraw) }
         }
@@ -287,7 +290,7 @@ priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
             } else if s.model.busy {
                 let status = if s.model.batch.is_some() || s.offline.model_id == .Some(b.id) {
                     "Checking the proposal… Editing the project cancels this request."
-                } else { "Waiting for the local model… Editing the project cancels this request." }
+                } else { "Model stream   •   ${s.model.chunks} chunks   /   ${s.model.reads} reads   •   Edit to cancel" }
                 studio_lines(mut v, "busy", status, note, w)
             } else if s.mcp_live {
                 studio_lines(mut v, "waiting", "Available through get_brief. Ask your connected client to run the co-produce prompt.", note, w)
@@ -297,25 +300,31 @@ priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
         if model {
             studio_lines(mut v, "explain", "Ask about your arrangement or request a change. Review the proposed edit on the right, then audition or reject it.", body, w)
         } else {
-            studio_lines(mut v, "explain", "Post your request, then run co-produce in an MCP client. The client can read this project and suggest edits. You can audition them here.", body, w)
+            studio_lines(mut v, "explain", "Scan a trusted local model service, or turn on MCP Review and copy the config to your client. Audition proposed changes here.", body, w)
         }
     }
-    v.col("connection", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
-        if model {
-            v.text("server", "127.0.0.1:${s.model.port}   /   Chat completions", command)
-            studio_lines(mut v, "privacy", "Ask sends text, track and mix details, master measurements, harmony and up to 64 notes. Use a trusted service. Connected MCP clients can read the brief.", note, w)
-        } else if !s.mcp_live {
-            v.text("model", "tympanic studio --model LOCAL_NAME", command)
-            v.text("launch", "Launch Studio with a private socket", note)
-            v.text("command", "tympanic studio --mcp-review /path/studio.sock", command)
+    v.col("connection", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        v.row("models", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            v.text("ip", "127.0.0.1", command)
+            v.col("port", ui.Box { w: ui.Sizing.fixed(80.0) }) { mut v =>
+                project_field(mut v, "number", "Port", s.model.port_text, .ModelPort)
+            }
+            co_button(mut v, "scan", if s.model.discovering { "Scanning…" } else { "Scan" }, false, ACCENT_CYAN, .Discover)
+            if s.model.models.len() > 1 { co_button(mut v, "pick", "Next model", false, ACCENT_VIOLET, .NextModel) }
+            if !s.model.history.is_empty() { co_button(mut v, "clear", "Clear chat", false, BORDER_HI, .Forget) }
         }
-        if !model || s.mcp_live {
-            let path = if s.mcp_live { s.socket_path } else { "/path/studio.sock" }
-            studio_lines(mut v, "connect", "tympanic mcp --connect $path", command, w)
-            let trust = if !s.mcp_live || s.review_only { "Review access. Clients can inspect this session and suggest edits. Apply them here." }
-                        else { "Full access. Use a trusted client. A connection permits edits and file operations." }
-            studio_lines(mut v, "trust", trust, note, w)
+        studio_lines(mut v, "privacy", "Ask shares musical context and up to three prior turns with the selected local service. Only use a trusted port.", note, w)
+        v.row("link", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            v.text("label", "MCP", command)
+            co_button(mut v, "off", "Off", !s.mcp_live, BORDER_HI, .Connect { mode: .Off })
+            co_button(mut v, "review", "Review", s.mcp_live && s.review_only, ACCENT_CYAN, .Connect { mode: .Review })
+            co_button(mut v, "full", if s.full_warning { "Allow full" } else { "Full" }, s.mcp_live && !s.review_only, ACCENT_MUTE, .Connect { mode: .Full })
+            if s.mcp_live { co_button(mut v, "copy", "Copy config", false, ACCENT_GOLD, .CopyConfig) }
         }
+        if s.full_warning { studio_lines(mut v, "alert", "Full access permits direct edits and file operations. Click Allow full to confirm.", body, w) }
+        else if s.mcp_live {
+            studio_lines(mut v, "path", "${s.peers} active requests  •  ${s.socket_path}", command, w)
+        } else { v.text("trust", "Review lets clients inspect and propose. You approve edits here.", note) }
     }
 }
 

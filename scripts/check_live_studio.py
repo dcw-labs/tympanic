@@ -280,7 +280,11 @@ def exercise(binary, work):
             info = client.call("session_info")
             assert info["modified"] and info["title"] == imported["title"]
             assert client.call("list_user_sounds")["sounds"] == saved["sounds"]
-            assert info["tracks"] == imported["tracks"]
+            # Idle DSP can already have advanced the live meters at startup.
+            assert len(info["tracks"]) == len(imported["tracks"])
+            for actual, expected in zip(info["tracks"], imported["tracks"], strict=True):
+                assert 0 <= actual["peak"] < 1 and 0 <= expected["peak"] < 1
+                assert {**actual, "peak": 0} == {**expected, "peak": 0}
             client.call("save_session_json", out_path=str(work / "launch.json"))
             request_close(wid)
             assert gui.wait(timeout=12) == 0
@@ -292,11 +296,15 @@ def exercise(binary, work):
         with process(binary, "mcp", "--connect", endpoint) as link:
             reviewer = Client(link)
             catalog = {t["name"]: t for t in reviewer.send("tools/list", {})["tools"]}
-            assert len(catalog) == 18 and {"inspect_groove", "analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
+            assert len(catalog) == 20 and {"get_rack", "analyze_track_spectrum", "inspect_groove", "analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
             assert not {"review_edits", "set_session", "load_user_sound", "save_session_json"} & catalog.keys()
             edits = catalog["propose_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]
             assert "load_user_sound" not in edits["tool"]["enum"]
-            assert "bpm" in reviewer.call("describe_edit", tool="set_session")["properties"]
+            assert {"bpm", "loop_enabled", "loop_start_tick", "loop_end_tick"} <= reviewer.call("describe_edit", tool="set_session")["properties"].keys()
+            assert "rack" in reviewer.call("describe_edit", tool="set_rack")["properties"]
+            spectrum = reviewer.call("analyze_track_spectrum", track_idx=3, bars=1)
+            assert spectrum["tracks"][0]["track_idx"] == 3 and spectrum["tracks"][0]["centroid_hz"] > 0
+            assert reviewer.call("inspect_arrangement", bars=1)["spectrum"] == spectrum
             assert "changes" in reviewer.call("describe_edit", tool="edit_chords")["properties"]
             assert "guide" in reviewer.call("describe_edit", tool="apply_groove")["properties"]
             assert len(reviewer.call("inspect_groove", track_idx=0)["points"]) == 3
@@ -319,6 +327,7 @@ def exercise(binary, work):
                     assert not reply["ok"] and "Review access" in reply["text"]
 
             refuse("set_session", bpm=205)
+            refuse("set_rack", track_idx=0, rack={})
             refuse("edit_chords", changes=[{"bar": 0, "symbol": "A7"}])
             refuse("record_midi", action="start")
             refuse("launch_clips", mix=launch)
@@ -354,7 +363,7 @@ def exercise(binary, work):
                 return reviewer.call("get_automation", track_idx=3)["lanes"]
 
             assert not envelope()
-            click(740, 67)  # Review
+            click(226, 65)  # Review workspace
             time.sleep(0.2)
             click(798, 758)  # B
             until(lambda: session()["bpm"] == 137, 5)

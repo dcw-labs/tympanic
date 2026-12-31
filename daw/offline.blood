@@ -6,6 +6,7 @@ namespace tympanic.daw
 priv enum OfflineAction {
     Edits { args: ProposalArgs, review_only: bool, bank: str }
     Model { batch: ModelBatch }
+    Spectrum { args: SpectrumArgs }
     Analyze { args: AnalyzeArgs }
     Focus { args: FocusArgs }
     Render { args: RenderArgs }
@@ -21,6 +22,7 @@ priv struct OfflineJob {
 
 priv enum OfflineResult {
     Draft { value: EditDraft }
+    Spectrum { value: SpectrumReport }
     Analysis { value: MasterAnalysis }
     Focus { value: FocusScan }
     Bounce { value: PreviewInfo, format: StemFormat }
@@ -54,6 +56,7 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
     state.offline.model_id = if action is .Model { batch } { .Some(batch.brief.id) } else { .None }
     state.session.status_msg = match action {
         .Edits { .. } | .Model { .. } => "Preparing a proposal…"
+        .Spectrum { .. } => "Measuring track spectra…"
         .Analyze { .. } => "Analyzing mix…"
         .Focus { .. } => "Measuring overlap between tracks…"
         .Render { .. } => "Rendering WAV…"
@@ -96,6 +99,12 @@ priv fn run_offline(move job: OfflineJob) -> OfflineResult needs { std.sys.Fs } 
             }
             .Focus { value }
         }
+        .Spectrum { args } => {
+            let value = spectrum_report(job.doc, job.revision, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Spectrum { value }
+        }
         .Analyze { args } => {
             let value = analyze_doc(job.doc, job.revision, args) catch {
                 StudioError { detail } => return .Failed { message: detail }
@@ -136,6 +145,8 @@ priv fn offline_done(mut state: StudioState, move result: OfflineResult) {
         state.model.busy = false
         if !(state.session.brief is .Some(b) && b.reply.is_none()) { return }
     }
+    let measuring = std.mem.replace(mut state.model.measuring, .None)
+    if measuring.is_some() { state.model.busy = false }
     let reply = match move result {
         .Draft { value } => draft_ready(mut state, move value, remote)
         .Failed { message } => {
@@ -158,6 +169,18 @@ priv fn offline_done(mut state: StudioState, move result: OfflineResult) {
             LinkReply { ok: true, text }
         }
         .Focus { value } => focus_done(mut state, move value, remote)
+        .Spectrum { value } => {
+            let text = std.json.encode(value)
+            if value.revision == state.session.revision() && !state.offline.from_preview &&
+                !state.session.auditioning() && !state.session.in_gesture() {
+                state.session.spectrum = .Some(move value)
+                state.session.status_msg = "Track spectra ready"
+                if measuring is .Some(id) && state.session.brief is .Some(b) && b.id == id && b.reply.is_none() {
+                    continue_chat(mut state.model, text) catch { StudioError { detail } => state.session.status_msg = detail }
+                }
+            }
+            LinkReply { ok: true, text }
+        }
         .Analysis { value } => {
             let text = if remote { std.json.encode(value) } else { "" }
             if remote && state.review_only {

@@ -3,7 +3,7 @@
 namespace tympanic.daw
 
 @derive(Copy, Eq)
-priv enum DeviceTab { Voice, Motion, Effects }
+priv enum DeviceTab { Voice, Motion, Effects, Chains }
 
 @derive(Copy, Eq)
 priv enum DeviceFocus {
@@ -46,6 +46,8 @@ priv struct DeviceRange {
 
 @derive(Copy, Eq)
 pub enum DeviceAction {
+    Rack { op: RackOp }
+    Adjust { field: RackAdjust, ev: ui.DragEvent }
     Focus { target: DeviceFocus }
     Play { pitch: u8, velocity: u8 }
     Drag { range: DeviceRange, horizontal: bool, ev: ui.DragEvent }
@@ -57,8 +59,14 @@ pub enum DeviceAction {
     Curve { ev: ui.DragEvent }
 }
 
-@derive(Copy)
 priv struct DeviceEditor {
+    chain: u64 = 0
+    macro_idx: u8 = 0
+    destination: u64 = 0
+    insert: u64 = 0
+    variation: u64 = 0
+    inverted: bool = false
+    curve: Curve = .Linear
     tab: DeviceTab = .Voice
     aux: [bool; 2] = [false; 2]
     point: u8 = 0
@@ -75,6 +83,8 @@ priv struct DeviceEditor {
 
 priv fn device_identity(action: DeviceAction) -> (str, Option<ui.DragKind>) {
     match action {
+        .Rack { .. } => ("parallel rack", .None)
+        .Adjust { ev, .. } => ("chain control", .Some(ev.kind))
         .Focus { .. } | .Play { .. } => ("", .None)
         .Drag { range, ev, .. } => (if range.field is .Fx { .. } || range.field is .Eq { .. } { "rack" } else { "patch" }, .Some(ev.kind))
         .Graph { ev } => ("rack EQ", .Some(ev.kind))
@@ -129,6 +139,8 @@ priv fn device_action(mut s: StudioState, action: DeviceAction) fails { StudioEr
     let i = s.session.selected_track
     if i >= s.session.tracks.len() { fail StudioError { detail: "Select an instrument track" } }
     match action {
+        .Rack { op } => rack_action(mut s, op)?
+        .Adjust { field, ev } => adjust_chain(mut s, field, ev)?
         .Focus { target } => device_focus(mut s.device, target)
         .Play { pitch, velocity } => {
             if s.session.playing || s.session.auditioning() {
@@ -207,6 +219,14 @@ priv fn device_fixture(mut s: StudioState, page: str) {
         _ => .None
     }
     if preset is .Some(p) { s.session.tracks[0].swap_daw_preset(p, s.session.bpm); select_track(mut s, 0) }
+    if page == "device-rack" {
+        s.device.tab = .Chains
+        for op in [RackOp.AddAudio, .AddSynth, .NextFx, .Map, .Save] {
+            rack_action(mut s, op) catch { StudioError { .. } => return }
+        }
+        s.session.tracks[0].parallel.macros[0] = 0.78
+        rack_action(mut s, .Save) catch { StudioError { .. } => return }
+    }
     if page == "device-motion" { s.device.tab = .Motion }
     if page == "device-fx" { s.device.tab = .Effects }
 }

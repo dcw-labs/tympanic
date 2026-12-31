@@ -9,7 +9,7 @@ pub const MAX_TRACK_POINTS: u64 = 16384
 @std.Json(rename_all: "snake_case")
 pub enum Control {
     Volume, Pan, Expression, PitchBend, ModWheel, Sustain, Pressure,
-    Synth, Fx, Insert, Send, Macro
+    Synth, Fx, Insert, Send, Macro, RackMacro, ChainSelector, Variation
 }
 
 @derive(Copy, Eq, Show, std.Json, std.JsonSchema)
@@ -23,7 +23,7 @@ pub struct LaneId {
 pub fn LaneId.valid(id: LaneId) -> bool {
     match id.control {
         .Synth => id.slot < 5
-        .Macro => id.slot < 8
+        .Macro | .RackMacro => id.slot < 8
         .Fx => id.slot < 4
         .Insert => id.slot < 16
         .Send => id.slot < 2
@@ -122,14 +122,17 @@ pub fn AutomationLane.curve_at(lane: AutomationLane, tick: f32) -> f32 {
     if i == lane.points.len() || a.curve == .Hold { return a.value }
     let b = lane.points[i]
     let x = (tick - a.tick.to_f32()) / (b.tick - a.tick).to_f32()
-    let u = match a.curve {
+    std.f32.lerp(a.value, b.value, curve_weight(a.curve, x))
+}
+
+priv fn curve_weight(curve: Curve, x: f32) -> f32 {
+    match curve {
         .Linear => x
-        .Hold => 0.0f32
+        .Hold => if x >= 1.0 { 1.0f32 } else { 0.0f32 }
         .Smooth => std.f32.smoothstep(0.0, 1.0, x)
         .EaseIn => x * x
         .EaseOut => x * (2.0f32 - x)
     }
-    std.f32.lerp(a.value, b.value, u)
 }
 
 pub fn AutomationLane.put(mut lane: AutomationLane, p: ControlPoint) -> bool {

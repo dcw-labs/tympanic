@@ -1,6 +1,8 @@
 # Connect an assistant to Studio
 
-Start the GUI with a socket in your private runtime directory. Leave it open.
+Open **Co-producer → Ask** with **Ctrl+K**. Click **Review**, then **Copy config** and paste the JSON into your MCP host. The panel shows the socket path and active requests. Idle proxies reconnect per request. **Off** closes the listener. **Full** requires confirmation and allows direct editing and file access. Copy the config again after changing modes.
+
+For a custom socket path, launch Studio with a socket in your private runtime directory. Leave it open.
 
 ```sh
 out/tympanic-studio studio --mcp-review "$XDG_RUNTIME_DIR/tympanic.sock"
@@ -14,7 +16,7 @@ out/tympanic-studio mcp --connect "$XDG_RUNTIME_DIR/tympanic.sock"
 
 | Studio launch option | Client access |
 | --- | --- |
-| No MCP flag | No socket |
+| No MCP flag | No socket at startup |
 | `--mcp-review SOCKET` | Read the music, instruments, mix and brief. Analyze the master, reply and stage changes. The musician controls transport, preview, approval and files. |
 | `--mcp SOCKET` | Full editing, recording, transport, history, proposal review, personal sound bank and file access with the permissions of the Studio process |
 
@@ -32,9 +34,10 @@ Use `tools/list` for current argument schemas. The four read-only resources are 
 
 ## Client workflow
 
-- Call `session_info` and `get_brief`. Use zero-based tracks and bars, exclusive loop ends and 480 ticks per quarter note. `loop_bars` is the song length. `loop_start_bar` and `loop_end_bar` set playback boundaries within it. For changing meters use `get_conductor` to look up exact bar ticks.
+- Call `session_info` and `get_brief`. Use zero-based tracks and bars, exclusive loop ends and 480 ticks per quarter note. `loop_bars` is the song length. `loop_start_bar` and `loop_end_bar` set playback boundaries within it. For precise looping, pass `loop_enabled`, `loop_start_tick` and `loop_end_tick` to `set_session`. Use either ticks or bars for the edges in one call. Disabling playback looping retains the brace. For changing meters use `get_conductor` to look up exact bar ticks.
 - Read both halves of each bar with `inspect_arrangement`. Use [edit_chords](CHORDS.md) to guide new parts. Pinned rests protect space in the chart.
 - Measure a MIDI performance with [inspect_groove](MIDI_FX.md#groove-transfer), then stage `apply_groove` on target notes. A muted guide works.
+- Use `get_rack` and `analyze_track_spectrum` before proposing [chains, macro mappings or variations](RACKS.md). Both reads are available in Review.
 - Inspect notes, lane targets and controls before editing. In review mode, `describe_edit` with `{"tool":"draw_automation"}` returns the schema of the nested edit without running it.
 - Reply with `reply_to_artist` using the brief's `id` and `expected_revision`. Stage up to 32 validated edits on a private copy with `propose_edits`. Include `brief_id` when answering a specific request. Only one proposal can be pending. Refresh on a changed revision.
 - Inspect MIDI cells and [launch or propose a clip mix](CLIPS.md) with `get_clips`, `launch_clips` and `print_clips`.

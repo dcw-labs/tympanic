@@ -226,6 +226,7 @@ priv fn perform_at(mut tr: DawTrack, tick: f32, playing: bool) {
     p.pressure = tr.live.pressure ?? p.pressure
     p.sustain = tr.live.pedal ?? p.sustain
     set_performance(mut tr.inst, p)
+    for layer in mut tr.layers { for d in mut layer.synth { set_performance(mut d, p) } }
 }
 
 priv fn LiveDrums.trigger_step(mut d: LiveDrums, step_in_loop: u64) {
@@ -308,7 +309,7 @@ priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64,
     let controlled = sequence && for lane in tr.automation {
         if !lane.enabled || lane.points.is_empty() { continue }
         match lane.target.control {
-            .ModWheel | .PitchBend | .Sustain | .Pressure | .Synth | .Fx | .Macro => break true
+            .ModWheel | .PitchBend | .Sustain | .Pressure | .Synth | .Fx | .Macro | .RackMacro | .ChainSelector | .Variation => break true
             _ => ()
         }
     } else { false }
@@ -345,6 +346,7 @@ priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64,
         let count = stop - offset
         if arpeggiate && !playing && tr.arp_player.last != std.u32.MAX { tr.arp_player.idle_frames += count }
         tr.inst.render_block(mut tr.source_l.slice_mut(offset, stop), mut tr.source_r.slice_mut(offset, stop), count)
+        render_layers(mut tr, offset, stop, clock.to_f32(), sequence, time.bpm)
         if tr.preview_rem_frames > 0 {
             tr.preview_rem_frames -= count
             if tr.preview_rem_frames == 0 {

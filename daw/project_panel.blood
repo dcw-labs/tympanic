@@ -10,7 +10,7 @@ pub enum FileAction {
 }
 
 @derive(Copy, Eq)
-pub enum StudioField { Title, Track, Path, MidiPath, WavPath, FlacPath, StemFolder, Search, SoundName, Request }
+pub enum StudioField { Title, Track, Path, MidiPath, WavPath, FlacPath, StemFolder, Search, SoundName, Request, ModelPort, VariationName }
 
 priv struct ProjectForm {
     saved_path: str = ""
@@ -36,6 +36,15 @@ priv fn edit_field(mut s: StudioState, field: StudioField, move value: str) {
     s.files.confirm = .None
     s.files.error = ""
     match field {
+        .VariationName => s.variation_name = move value
+        .ModelPort => {
+            if !s.model.busy && !s.model.discovering && s.model.port_text != value {
+                s.model.port_text = move value
+                s.model.models.clear()
+                s.model.name = ""
+                s.model.history.clear()
+            }
+        }
         .Request => s.co.request = move value
         .SoundName => s.browser.sound_name = move value
         .Search => {
@@ -86,6 +95,11 @@ priv fn project_opened(mut s: StudioState, path: str, imported: bool = false) ne
     s.beats = BeatPanel {}
     s.device = DeviceEditor {}
     s.co = AssistPanel {}
+    s.variation_name = ""
+    s.model.history.clear()
+    s.model.turns.clear()
+    s.model.discovering = false
+    s.model.measuring = .None
     s.model.pending = .None
     s.model.batch = .None
     s.model.sent_mix = .None

@@ -90,6 +90,9 @@ priv fn track_changes(mut rows: Vec<ProjectChange>, num: u64, a: StudioTrackDoc,
             edit_line(mut rows, "$num  Insert ${slot + 1}", left.kind.label(), "${right.kind.label()}$off")
         }
     }
+    if a.parallel != b.parallel {
+        describe_rack(mut rows, num, a.parallel ?? ParallelRack {}, b.parallel ?? ParallelRack {})
+    }
     if a.arp != b.arp {
         edit_line(mut rows, "$num  Arpeggiator", std.json.encode(a.arp), std.json.encode(b.arp))
     }
@@ -106,6 +109,11 @@ priv fn describe_master(cfg: tympanic.synth.MasterConfig) -> str {
     "${audio.fmt_fixed(cfg.trim_db, 1)} dB, ${audio.fmt_fixed(cfg.ceiling_dbtp, 1)} TP"
 }
 
+priv fn loop_description(d: StudioSessionDoc) -> str {
+    if d.loop_start_tick is .Some(a) && d.loop_end_tick is .Some(b) { "$a–$b" }
+    else { "Bars ${d.loop_start_bar + 1}–${d.loop_end_bar ?? d.loop_bars}" }
+}
+
 priv fn proposal_changes(a: StudioSessionDoc, b: StudioSessionDoc) -> Vec<ProjectChange> {
     let rows: Vec<ProjectChange> = []
     if a.title != b.title { edit_line(mut rows, "Project", a.title.clone(), b.title.clone()) }
@@ -120,7 +128,12 @@ priv fn proposal_changes(a: StudioSessionDoc, b: StudioSessionDoc) -> Vec<Projec
     if a.markers != b.markers {
         edit_line(mut rows, "Markers", "${a.markers.len()} cues", "${b.markers.len()} cues • edited")
     }
-    if a.loop_start_bar != b.loop_start_bar || a.loop_end_bar != b.loop_end_bar {
+    if a.loop_enabled != b.loop_enabled {
+        edit_line(mut rows, "Loop enabled", "${a.loop_enabled}", "${b.loop_enabled}")
+    }
+    if a.loop_start_tick != b.loop_start_tick || a.loop_end_tick != b.loop_end_tick {
+        edit_line(mut rows, "Loop ticks", loop_description(a), loop_description(b))
+    } else if a.loop_start_bar != b.loop_start_bar || a.loop_end_bar != b.loop_end_bar {
         edit_line(mut rows, "Loop", "${a.loop_start_bar + 1}–${a.loop_end_bar ?? a.loop_bars}", "${b.loop_start_bar + 1}–${b.loop_end_bar ?? b.loop_bars}")
     }
     if a.drums_on != b.drums_on || a.drum_vol != b.drum_vol {

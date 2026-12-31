@@ -35,7 +35,7 @@ class Handler(BaseHTTPRequestHandler):
                         "automation": [{"track_idx": 3, "target": {"control": "insert", "slot": 11},
                                         "points": [{"tick": 0, "value": 0.2}, {"tick": 480, "value": 0.35}]}],
                     })}}]}
-        if json.loads(body["messages"][1]["content"]).get("mix_analysis"):
+        if json.loads(body["messages"][-2]["content"]).get("mix_analysis"):
             response["choices"][0]["message"]["content"] = json.dumps({
                 "reply": "Try the measured expression lanes.", "use_measured_mix": True})
         data = json.dumps(response).encode()
@@ -76,14 +76,14 @@ def exercise(binary, work):
                     assert server.requests.empty() and not client.resource("brief").get("brief")
                     key("key", "ctrl+Return")
                     body, release = server.requests.get(timeout=5)
-                    assert body["model"] == "test:local" and not body["stream"]
+                    assert body["model"] == "test:local" and body["stream"]
                     assert body["response_format"]["type"] == "json_object"
                     assert str(work) not in json.dumps(body)
-                    data = json.loads(body["messages"][1]["content"])
+                    data = json.loads(body["messages"][-2]["content"])
                     assert data["request"] == "Make room" and data["source"] == 3, data["request"]
-                    assert 0 < len(data["source_notes"]) <= 64
+                    assert 0 < len(data["source_notes"]) <= 6
                     assert len(data["channels"]) == len(before["tracks"])
-                    assert any(fx["kind"] == "Doubler" for fx in data["insert_catalog"])
+                    assert "insert_catalog" not in data
                     assert len(data["channels"][3]["synth_knobs"]) == 5
                     assert client.resource("brief")["brief"]["request"] == "Make room"
                     assert client.call("session_info")["revision"] == 0  # no blocking while held
@@ -102,13 +102,14 @@ def exercise(binary, work):
                     assert not client.call("session_info")["modified"]
                     key("key", "ctrl+shift+m")
                     time.sleep(0.25)
-                    key("mousemove", "--window", str(wid), "1260", "116", "click", "1")
+                    key("mousemove", "--window", str(wid), "1260", "135", "click", "1")
                     until(lambda: "expression curves" in client.call("session_info")["status"], 10)
                     key("key", "ctrl+k")
                     time.sleep(0.25)
                     key("key", "ctrl+Return")
                     body, release = server.requests.get(timeout=5)
-                    summary = json.loads(body["messages"][1]["content"])["mix_analysis"]
+                    assert len(body["messages"]) == 5 and body["messages"][1]["content"] == "Make room"
+                    summary = json.loads(body["messages"][-2]["content"])["mix_analysis"]
                     assert summary["track_idx"] == 3 and any(row["included"] for row in summary["rows"])
                     assert all("cuts_by_bar" not in row for row in summary["rows"])
                     release.set()

@@ -4,7 +4,11 @@
 
 ---
 
-## 1. Current State (Clean Checkpoint)
+## Implementation update · 2026-12-31
+
+Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See [Ask](LOCAL_MODEL.md), [MCP](MCP.md) and [Racks](RACKS.md). The next planned slice covers Drum Rack, MIDI FX chains and Capture MIDI. The remaining roadmap includes groups, bus analysis, Follow Actions, comping, variation randomization and MCP notifications.
+
+## 1. Original baseline (historical)
 
 - **Branch:** `feat/studio-automation-assistant` @ `a1e70ed` (clean working tree, zero leftover worktrees, nothing pushed yet).
 - **Toolchain:** Blood `0.0.28`, `wgpu-native v29.0.1.1` (Vulkan), `blood check` ok, `blood lint` **0 findings**, **454/454** tests passing, release binary at `out/tympanic-studio`.

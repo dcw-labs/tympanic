@@ -63,6 +63,8 @@ pub struct DawTrack {
     pub sidechain: Option<u64> = .None
     pub send_room: f32 = 0.0
     pub send_echo: f32 = 0.0
+    priv parallel: ParallelRack = ParallelRack {}
+    priv layers: Vec<ChainVoice> = []
     priv rack: tympanic.synth.InsertRack = tympanic.synth.InsertRack.new(audio.SR_F32)
     pub inst: DawInstrument
     pub peak_l: f32 = 0.0f32
@@ -161,6 +163,7 @@ pub struct DawSession {
     priv ride_monitor: Option<RideMonitor> = .None
     pub loudness: BusMeter = BusMeter {}
     priv meter_scope: StudioScope = new_scope()
+    priv spectrum: Option<SpectrumReport> = .None
     pub analysis: Option<MasterAnalysis> = .None
     priv master_chain: tympanic.synth.MasterChain = tympanic.synth.MasterChain.new()
     priv aux: AuxMixer = new_aux_mixer()
@@ -559,8 +562,8 @@ pub fn DawSession.duplicate_selected(mut s: DawSession, track_idx: u64) {
 pub fn DawSession.preview_note(mut s: DawSession, track_idx: u64, pitch: u8, velocity: u8) {
     if track_idx >= s.tracks.len() || pitch > 127 || s.tracks[track_idx].live.held[pitch.to_u64()] != 0 { return }
     release_audition(mut s.tracks[track_idx])
-    if s.tracks[track_idx].sequence[pitch.to_u64()] != 0 { s.tracks[track_idx].inst.note_off(pitch) }
-    s.tracks[track_idx].inst.note_on(pitch, velocity.to_f32() / 127.0f32)
+    if s.tracks[track_idx].sequence[pitch.to_u64()] != 0 { s.tracks[track_idx].release_pitch(pitch) }
+    s.tracks[track_idx].strike(pitch, velocity)
     s.tracks[track_idx].preview_pitch = .Some(pitch)
     s.tracks[track_idx].preview_rem_frames = 11520u64 // ~240 ms crisp audition
 }
