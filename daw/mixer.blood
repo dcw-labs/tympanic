@@ -179,12 +179,16 @@ priv fn insert_pass(mut s: DawSession, time: RenderClock, n: u64) {
         }
     }
     for ti in 0..s.tracks.len() {
-        let key = s.tracks[ti].sidechain ?? STUDIO_MAX_TRACKS
-        let external = key < s.tracks.len() && key < STUDIO_MAX_TRACKS
-        let start = if external { key * DAW_BLOCK } else { 0u64 }
-        let stop = if external { start + n } else { 0u64 }
-        process_inserts(mut s.tracks[ti], s.keys_l[start..stop], s.keys_r[start..stop], time.origin, n, time.tpf, time.bpm, s.playing)
+        if !s.tracks[ti].bus { strip_inserts(mut s,time,n,ti) }
     }
+}
+
+priv fn strip_inserts(mut s: DawSession, time: RenderClock, n: u64, ti: u64) {
+    let key = s.tracks[ti].sidechain ?? STUDIO_MAX_TRACKS
+    let external = key < s.tracks.len() && key < STUDIO_MAX_TRACKS
+    let start = if external { key * DAW_BLOCK } else { 0u64 }
+    let stop = if external { start + n } else { 0u64 }
+    process_inserts(mut s.tracks[ti], s.keys_l[start..stop], s.keys_r[start..stop], time.origin, n, time.tpf, time.bpm, s.playing)
 }
 
 test "Mixer automates insert knobs without changing the base device and moves curves with devices" {

@@ -142,6 +142,21 @@ def verify(client, root):
         assert error <= 2 * STEP + (len(files) * STEP / 2 if fmt == "flac" else 0), error
         print(f"Summed {len(files)} {fmt.upper()} stems, peak error {error:.3g}")
 
+    # Both child tracks disappear from the manifest. Preserve their wet sends
+    # and recombine the bus exactly once, including its shared insert and pan.
+    bus = client.call("create_group_track", name="Shared", members=[0, 1])["index"]
+    client.call("set_track_mix", track_idx=bus, volume=0.68, pan=-0.31, send_room=0.14)
+    client.call("add_rack_chain", track_idx=bus, chain={"name": "Color", "inserts": [{"kind": "Tape"}]})
+    grouped = root / "grouped.wav"
+    client.call("render_preview_wav", mode="mix", out_path=str(grouped), **SPAN)
+    reference = decode(grouped, frames)
+    files = client.call("export_stems", out_dir=str(root / "grouped"), format="wav", **SPAN)["files"]
+    assert [f["track_idx"] for f in files if f["role"] == "track"] == [2, 3, 4, 5, bus]
+    assert residual(mix, [reference]) > 0.001
+    error = residual(reference, [decode(Path(f["path"]), frames) for f in files])
+    assert error <= 2 * STEP, error
+    print(f"Summed {len(files)} grouped stems, peak error {error:.3g}")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

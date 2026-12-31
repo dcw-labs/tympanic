@@ -4,6 +4,8 @@ namespace tympanic.daw
 
 @derive(Copy, Eq)
 pub enum PerformAction {
+    Takes, TakePage, Passes, Hear { lane: u64 }, DropTake { lane: u64 }
+    Swipe { lane: u64, ev: ui.DragEvent }, Compare { op: ReviewAction }
     Capture, ChainPanel, Chain { op: ChainOp }
     Record, Discard, LastTake, Panic, Metronome
     ArpPanel, Arp { op: ArpAction }
@@ -18,6 +20,12 @@ pub enum PerformAction {
 
 priv struct PerformPanel {
     settings: TakeSettings = TakeSettings {}
+    take_panel: bool = false
+    take_page: bool = false
+    comp_id: u64 = 0
+    comp_lane: u64 = 0
+    comp_start: u32 = 0
+    comp_end: u32 = 0
     arp_panel: bool = false
     chain_panel: bool = false
     stage: u64 = 0
@@ -94,14 +102,30 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
     let latency = input_latency(s)
     if s.session.take.active {
         match action {
-            .CountIn | .Quantize | .Mode | .Controllers | .Channel { .. } | .Port | .Arp { .. } | .Chain { .. } | .Capture =>
+            .Passes | .DropTake { .. } | .Swipe { .. } | .Hear { .. } | .Compare { .. } | .CountIn | .Quantize | .Mode | .Controllers | .Channel { .. } | .Port | .Arp { .. } | .Chain { .. } | .Capture =>
                 fail StudioError { detail: "Finish the take before changing input settings" }
             _ => ()
         }
     }
     match action {
-        .ArpPanel => { s.keys.chain_panel = false; s.keys.arp_panel = !s.keys.arp_panel }
-        .ChainPanel => { s.keys.arp_panel = false; s.keys.chain_panel = !s.keys.chain_panel }
+        .Takes => s.keys.take_panel = !s.keys.take_panel
+        .TakePage => s.keys.take_page = !s.keys.take_page
+        .Passes => {
+            let free = std.num.max(1u64,TAKE_LIMIT-s.session.tracks[s.session.selected_track].takes.len())
+            s.keys.settings.passes = if s.keys.settings.passes >= free { 1u64 } else { s.keys.settings.passes+1 }
+            if free == 1 { s.session.status_msg = "Delete unused takes to free two lanes" }
+        }
+        .Hear { lane } => audition_comp(mut s,CompArgs { track_idx: s.session.selected_track,take_idx: lane })?
+        .Swipe { lane,ev } => comp_drag(mut s,lane,ev)?
+        .Compare { op } => compare_comp(mut s,op)?
+        .DropTake { lane } => {
+            let _ = s.session.tracks[s.session.selected_track].takes.remove(lane) catch {
+                NotFound { .. } => fail StudioError { detail: "Choose an existing take" }
+            }
+            s.keys.comp_end = 0
+        }
+        .ArpPanel => { s.keys.take_panel = false; s.keys.chain_panel = false; s.keys.arp_panel = !s.keys.arp_panel }
+        .ChainPanel => { s.keys.take_panel = false; s.keys.arp_panel = false; s.keys.chain_panel = !s.keys.chain_panel }
         .Chain { op } => chain_action(mut s,op)?
         .Capture => {
             let i = s.session.selected_track

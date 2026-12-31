@@ -113,7 +113,9 @@ priv fn render_mix_block(mut s: DawSession, n: u64) {
         let first = std.num.min(n - prefix, end - std.num.min(s.playhead_frames, end))
         if first > 0u64 { s.mix_span(prefix, first, any_solo) }
         if s.playhead_frames >= end {
-            if s.take.active {
+            if s.take.active && next_pass(mut s.take) {
+                position_transport(mut s,s.take.first)
+            } else if s.take.active {
                 // The UI commits outside the render callback after this block.
                 s.take.done = true
                 s.playing = false
@@ -363,8 +365,8 @@ priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64,
 }
 
 priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixer,
-    origin: f64, tpf: f64, playing: bool, any_solo: bool, track: u64) {
-    if tr.muted || (any_solo && !tr.soloed) {
+    origin: f64, tpf: f64, playing: bool, audible: bool, track: u64, n: u64) {
+    if !audible {
         tr.peak_l *= 0.82f32
         tr.peak_r *= 0.82f32
         return
@@ -377,7 +379,7 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixe
     let (pl, pr) = audio.equal_power_pan(tr.live.pan ?? tr.pan)
     let pk_l = 0.0f32
     let pk_r = 0.0f32
-    for i in 0..l.len() {
+    for i in 0..n {
         let tick = (origin + i.to_f64() * tpf).to_f32()
         let gain = tr.live.volume ?? tr.volume
         let a_send = tr.live.sends[0] ?? tr.send_room
@@ -447,6 +449,7 @@ priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bo
             }
         }
         if s.playing && s.clips.waiting { count = std.num.min(count, s.clips.remaining) }
+        if s.playing { count = follow_span(s,frame,count) }
         let time = render_clock(s.conductor, frame, count)
         exchange_clips(mut s)
         if s.ride_monitor is .Some(ride) && ride.track < s.tracks.len() {
@@ -456,6 +459,7 @@ priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bo
             swap_ride(mut s.tracks[ride.track].live, mut monitor)
         } else { s.mix_segment(offset + pos, count, any_solo, time) }
         exchange_clips(mut s)
+        if s.playing { advance_follows(mut s,frame) }
         if s.playing && s.clips.waiting {
             s.clips.remaining -= count
             if s.clips.remaining == 0 { activate_clips(mut s) }
@@ -468,16 +472,17 @@ priv fn DawSession.mix_segment(mut s: DawSession, offset: u64, n: u64, any_solo:
     if s.click && s.playing { render_click(mut s, offset, n, time) }
     s.sync_tempo(time.bpm)
     for ti in 0..s.tracks.len() {
+        if s.tracks[ti].bus {
+            for j in 0..n { s.tracks[ti].source_l[j] = 0.0; s.tracks[ti].source_r[j] = 0.0 }
+            continue
+        }
         let replace = s.take.active && s.take.settings.mode == .Replace && ti == s.take.track
         render_source(mut s.tracks[ti], s.conductor, time, n, s.playing, replace)
     }
     insert_pass(mut s, time, n)
     clear_aux(mut s.aux, n)
     s.aux.tap_offset = offset
-    for ti in 0..s.tracks.len() {
-        mix_track(mut s.tracks[ti], mut s.mix_l.items.slice_mut(offset, offset + n),
-            mut s.mix_r.items.slice_mut(offset, offset + n), mut s.aux, time.origin, time.tpf, s.playing, any_solo, ti)
-    }
+    route_strips(mut s,offset,n,any_solo,time)
     mix_returns(mut s.aux, s.returns, mut s.mix_l.items.slice_mut(offset, offset + n),
         mut s.mix_r.items.slice_mut(offset, offset + n), time.bpm)
     if s.drums_on && !any_solo {

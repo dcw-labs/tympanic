@@ -160,6 +160,27 @@ def exercise(binary, work):
             until(lambda: not status()["active"], 3)
             assert not call("session_info")["modified"]
             print("Verified source chords through an arpeggiator, white and black key glissando, cancellation and undo.")
+            call("transport", playing=False, rewind=True)
+            call("set_session", loop_enabled=True, loop_start_tick=240, loop_end_tick=1200)
+            call("record_midi", action="start", settings={"count_in": False, "passes": 2})
+            for number, letter in enumerate(("a", "d"), 1):
+                until(lambda: status()["pass_number"] == number, 4)
+                send("key", letter)
+                until(lambda: status()["recorded_notes"] == 1, 3)
+            until(lambda: not status()["active"], 4)
+            takes = call("list_takes", track_idx=3)["takes"]
+            assert [t["notes"][0]["pitch"] for t in takes] == [60, 64], takes
+            assert all(t["start_tick"] == 240 and t["end_tick"] == 1200 for t in takes)
+            plan = call("propose_edits", title="Use first take", reason="Compare", expected_revision=status()["revision"],
+                        edits=[{"tool": "comp_takes", "arguments": {"track_idx": 3, "take_idx": 0}}])
+            call("review_edits", id=plan["id"], action="preview")
+            assert any(n["pitch"] == 60 for n in selected())
+            call("review_edits", id=plan["id"], action="reject")
+            assert any(n["pitch"] == 64 for n in selected())
+            call("history", action="undo")
+            assert not call("list_takes", track_idx=3)["takes"]
+            undo()
+            print("Verified two loop passes, tick bounds, take selection, A/B rejection and undo.")
             if loopback:
                 call("transport", playing=False, rewind=True)
                 subprocess.run([source, str(info["port_id"])], check=True, timeout=3)

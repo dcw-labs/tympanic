@@ -10,7 +10,7 @@ priv enum RecordingAction { Status, Start, Keep, Discard, Panic }
 @std.Json(deny_unknown_fields)
 priv struct RecordingArgs {
     action: RecordingAction
-    /// Optional one-pass recording settings. Valid only with start.
+    /// Optional loop recording settings. Valid only with start.
     settings: Option<TakeSettings> = .None
     click: Option<bool> = .None
 }
@@ -27,6 +27,7 @@ priv struct RecordingStatus {
     start_tick: u32
     end_tick: u32
     count_in_frames: u64
+    pass_number: u64
     recorded_notes: u64
     lanes: u64
     held: Vec<u8>
@@ -41,8 +42,8 @@ priv fn recording_status(s: DawSession, keys: PerformPanel, desktop: bool) -> st
     std.json.encode(RecordingStatus { desktop, active: s.take.active, revision: s.revision(),
         port_id: if keys.port_id >= 0 { .Some(keys.port_id.to_u32()) } else { .None }, channel: keys.channel,
         received: keys.received, track_idx: ti,
-        start_tick: if s.take.active { s.take.first } else { s.bar_start(s.loop_start_bar) },
-        end_tick: s.bar_start(s.loop_end_bar), count_in_frames: s.take.count_left, recorded_notes: s.take.notes.len(),
+        start_tick: if s.take.active { s.take.first } else { s.loop_begin_tick() },
+        pass_number: s.take.pass+1, end_tick: s.loop_finish_tick(), count_in_frames: s.take.count_left, recorded_notes: s.take.notes.len(),
         lanes: s.take.lanes.len(), held, click: s.click, settings: if s.take.active { s.take.settings } else { keys.settings } })
 }
 

@@ -16,6 +16,8 @@ Press **Ctrl+Shift+C** after playing with Record off. See [Capture MIDI](PERFORM
 
 ## Recording a take
 
+Click **1 pass** to record [two to eight passes](ARRANGEMENT.md#recording-and-comping) from the loop start. Use **Takes** to audition and combine phrases. The following punch behavior describes a single pass.
+
 - **R** starts recording. From stop it records the loop, with an optional one-bar count-in. During playback it punches in at the current position inside the loop. At the loop end the take closes automatically.
 - **Space** or **R** keeps the take early. **Esc** discards it. **Ctrl+Z** undoes a kept take in one step. **Ctrl+.** releases stuck notes.
 - **Overdub** layers notes. **Replace** removes previous note attacks between punch-in and punch-out when the pass contains notes. **Snap** moves attacks to the roll grid and clips releases at the end of the take.

@@ -296,13 +296,16 @@ def exercise(binary, work):
         with process(binary, "mcp", "--connect", endpoint) as link:
             reviewer = Client(link)
             catalog = {t["name"]: t for t in reviewer.send("tools/list", {})["tools"]}
-            assert len(catalog) == 23 and {"get_capture_midi", "get_midi_fx", "get_drum_rack", "get_rack", "analyze_track_spectrum", "inspect_groove", "analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
+            assert len(catalog) == 24 and {"list_takes", "get_capture_midi", "get_midi_fx", "get_drum_rack", "get_rack", "analyze_track_spectrum", "inspect_groove", "analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
             assert not {"review_edits", "set_session", "load_user_sound", "save_session_json"} & catalog.keys()
             edits = catalog["propose_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]
             assert "load_user_sound" not in edits["tool"]["enum"]
             assert {"bpm", "loop_enabled", "loop_start_tick", "loop_end_tick"} <= reviewer.call("describe_edit", tool="set_session")["properties"].keys()
             for tool, field in (("capture_midi", "seconds"), ("set_midi_fx", "devices"),
-                                ("print_midi_fx", "track_idx"), ("set_drum_pad", "pad")):
+                                ("print_midi_fx", "track_idx"), ("set_drum_pad", "pad"),
+                                ("create_group_track", "members"), ("set_track_group", "group_idx"),
+                                ("set_group_fold", "folded"),
+                                ("set_clip_follow_action", "rule"), ("comp_takes", "take_idx"), ("delete_take", "take_idx")):
                 assert tool in edits["tool"]["enum"] and tool not in catalog
                 assert field in reviewer.call("describe_edit", tool=tool)["properties"]
             assert "rack" in reviewer.call("describe_edit", tool="set_rack")["properties"]
@@ -331,6 +334,10 @@ def exercise(binary, work):
                     assert not reply["ok"] and "Review access" in reply["text"]
 
             refuse("set_session", bpm=205)
+            assert reviewer.call("list_takes", track_idx=3)["takes"] == []
+            refuse("create_group_track", name="Keys", members=[1])
+            refuse("set_clip_follow_action", track_idx=3, rule={"start_bar": 0, "action": "next"})
+            refuse("comp_takes", track_idx=3, take_idx=0)
             refuse("capture_midi", track_idx=3)
             refuse("set_midi_fx", track_idx=3, devices=[])
             refuse("set_drum_pad", track_idx=5, pad={"pitch": 46})
@@ -349,6 +356,13 @@ def exercise(binary, work):
                      {"tool": "draw_automation", "arguments": {
                          "track_idx": 3, "target": {"control": "expression"}, "start_tick": 0,
                          "end_tick": 960, "form": "smooth", "from_value": 0.55, "to_value": 1.0}}]
+            bus = len(info["tracks"])
+            batch.extend([
+                {"tool": "create_group_track", "arguments": {"name": "Keys", "members": [1]}},
+                {"tool": "set_track_group", "arguments": {"track_idx": 3, "group_idx": bus}},
+                {"tool": "set_clip_follow_action",
+                 "arguments": {"track_idx": 3, "rule": {"start_bar": 0, "action": "next"}}},
+            ])
             pending = reviewer.call("propose_edits", **plan, edits=batch)
             for action in ("apply", "preview", "reject"):
                 refuse("review_edits", action=action, id=pending["id"])
@@ -362,7 +376,7 @@ def exercise(binary, work):
                                check=True, timeout=5)
 
             # The client is restricted to suggestions. Only the native controls
-            # can audition and commit this tempo and expression pair.
+            # can audition and commit the proposed arrangement and mix.
             def session():
                 return reviewer.resource("session")
 
@@ -375,16 +389,20 @@ def exercise(binary, work):
             click(798, 758)  # B
             until(lambda: session()["bpm"] == 137, 5)
             assert session()["proposal"]["previewing"] and envelope()
+            assert session()["tracks"][3]["group"] == bus and session()["tracks"][bus]["bus"]
+            assert reviewer.call("get_clips")["rules"][0]["rule"]["action"] == "next"
+            group = reviewer.call("analyze_track_spectrum", track_idx=bus, bars=1)["tracks"][0]
+            assert group["bus"] and group["centroid_hz"] > 0
             click(715, 758)  # A
             until(lambda: session()["bpm"] == info["bpm"], 5)
-            assert not envelope() and not session()["modified"]
+            assert not envelope() and not session()["modified"] and len(session()["tracks"]) == bus
             click(960, 758)  # Apply from the original
             until(lambda: session()["modified"], 5)
             assert session()["bpm"] == 137 and not session().get("proposal") and envelope()
             subprocess.run(["xdotool", "key", "ctrl+z"], check=True, timeout=5)
             until(lambda: not session()["modified"], 5)
             assert session()["bpm"] == info["bpm"] and not envelope()
-            print("Verified review-only A/B, artist approval of two changes and one-step undo.")
+            print("Verified review-only A/B, artist approval of a bus, routing, follow, tempo and curve and one-step undo.")
             # Retain the pending-proposal close-confirmation check.
             plan["expected_revision"] = session()["revision"]
             reviewer.call("propose_edits", **plan, edits=batch)

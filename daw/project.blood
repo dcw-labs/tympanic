@@ -20,6 +20,14 @@ pub struct StudioTrackDoc {
     pub muted: bool
     pub soloed: bool
     pub notes: Vec<DawNote>
+    priv bus: bool = false
+    priv folded: bool = false
+    @std.Json(omit_empty)
+    priv group: Option<u64> = .None
+    @std.Json(omit_empty)
+    priv follows: Vec<FollowRule> = []
+    @std.Json(omit_empty)
+    priv takes: Vec<TakeLane> = []
     @std.Json(omit_empty)
     priv pads: Vec<DrumPad> = []
     @std.Json(omit_empty)
@@ -97,6 +105,7 @@ priv fn track_doc(tr: DawTrack) -> StudioTrackDoc {
         name: tr.name.clone(), color_rgb: tr.color_rgb, preset: tr.preset_kind,
         max_voices: tr.inst.max_voices(), volume: tr.volume, pan: tr.pan,
         muted: tr.muted, soloed: tr.soloed, notes: tr.notes.clone(), patch: track_patch(tr),
+        follows: tr.follows.clone(), takes: tr.takes.clone(), bus: tr.bus, group: tr.group, folded: tr.folded,
         arp: tr.arp, pads: tr.pads.clone(), midi_chain: tr.midi_chain.clone(), automation: tr.automation.clone(), mappings: tr.mappings.clone(),
         parallel: if tr.parallel == (ParallelRack {}) { .None } else { .Some(tr.parallel.clone()) },
         inserts: tr.inserts[0..4].to_vec(), sidechain: tr.sidechain,
@@ -203,6 +212,11 @@ priv fn restore_track(tr: StudioTrackDoc, bpm: f32) -> DawTrack fails { StudioEr
 }
 
 priv fn apply_routing(mut tr: DawTrack, d: StudioTrackDoc) {
+    tr.follows = d.follows.clone()
+    tr.takes = d.takes.clone()
+    tr.bus = d.bus
+    tr.folded = d.folded
+    tr.group = d.group
     install_rack(mut tr, d.parallel.clone() ?? ParallelRack {})
     if tr.pads != d.pads {
         tr.pads = d.pads.clone()
@@ -262,18 +276,32 @@ priv fn checked_settings(doc: StudioSessionDoc) -> (tympanic.theory.Mode, Conduc
     }
     if !doc.returns.valid() { fail StudioError { detail: "Invalid effects return settings" } }
     check_master(doc.master)?
+    if !(for tr in doc.tracks { if !tr.bus { break true } } else { false }) {
+        fail StudioError { detail: "Keep an instrument in the project" }
+    }
     let seen: Set<u64> = Set.new()
     for i in 0..doc.tracks.len() {
         let tr = doc.tracks[i]
+        if tr.group is .Some(g) && (tr.bus || g >= doc.tracks.len() || !doc.tracks[g].bus) {
+            fail StudioError { detail: "Invalid group routing" }
+        }
+        validate_rules(tr.follows.view_of())?
+        validate_takes(tr.takes.view_of(),limit)?
+        if tr.bus && (!tr.follows.is_empty() || !tr.takes.is_empty() || !tr.notes.is_empty() || !tr.pads.is_empty() || !tr.midi_chain.is_empty() || tr.arp.enabled) {
+            fail StudioError { detail: "Choose an instrument track for MIDI" }
+        }
         if tr.daw_preset is .Some(preset) { check_preset(preset)? }
-        if tr.sidechain is .Some(key) && (key >= doc.tracks.len() || key == i) {
+        if tr.sidechain is .Some(key) && (key >= doc.tracks.len() || key == i || doc.tracks[key].bus) {
             fail StudioError { detail: "Compressor key must be another track" }
         }
         if (!tr.inserts.is_empty() && tr.inserts.len() != 4) ||
            !(tr.send_room >= 0.0 && tr.send_room <= 1.0 && tr.send_echo >= 0.0 && tr.send_echo <= 1.0) {
             fail StudioError { detail: "Expected four inserts and send levels in [0, 1]" }
         }
-        if tr.parallel is .Some(r) { validate_rack(r)? }
+        if tr.parallel is .Some(r) {
+            if tr.bus && !audio_only(r) { fail StudioError { detail: "Use audio effect chains on groups" } }
+            validate_rack(r)?
+        }
         for slot in tr.inserts {
             if !slot.valid() { fail StudioError { detail: "Invalid insert knob" } }
         }

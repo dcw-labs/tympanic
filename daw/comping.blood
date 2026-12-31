@@ -1,0 +1,148 @@
+namespace tympanic.daw
+
+priv const TAKE_LIMIT: u64 = 8
+
+@derive(Eq, std.Json)
+priv struct TakeLane {
+    start_tick: u32
+    end_tick: u32
+    notes: Vec<DawNote>
+    controllers: Vec<AutomationLane>
+}
+
+// The audio thread only swaps vector headers and copies held-key state.
+// Materialize the releases after playback, even on a partial final pass.
+priv struct PassBuffer {
+    notes: Vec<DawNote> = []
+    lanes: Vec<AutomationLane> = []
+    opened: [u32; 128] = [0; 128]
+    velocity: [u8; 128] = [0; 128]
+}
+
+priv fn next_pass(mut t: MidiTake) -> bool {
+    let p = t.pass
+    if p >= t.buffers.len() { return false }
+    std.mem.swap(mut t.notes,mut t.buffers[p].notes)
+    std.mem.swap(mut t.lanes,mut t.buffers[p].lanes)
+    t.buffers[p].opened = t.opened
+    t.buffers[p].velocity = t.velocity
+    for i in 0..128 { t.opened[i] = t.first }
+    t.pass += 1
+    true
+}
+
+priv fn collect_passes(mut t: MidiTake, stop: u32) -> u32 {
+    if t.settings.passes == 1 { return stop }
+    for i in 0..t.pass {
+        let prior = MidiTake { end: t.end, opened: t.buffers[i].opened, velocity: t.buffers[i].velocity,
+            notes: std.mem.replace(mut t.buffers[i].notes,[]) }
+        for key in 0..128 { capture_off(mut prior,key.to_u8(),t.end) }
+        t.lost = t.lost || prior.lost
+        if !prior.notes.is_empty() || !t.buffers[i].lanes.is_empty() {
+            t.saved.push(TakeLane { start_tick: t.first, end_tick: t.end, notes: move prior.notes,
+                controllers: std.mem.replace(mut t.buffers[i].lanes,[]) })
+        }
+    }
+    if !t.notes.is_empty() || !t.lanes.is_empty() {
+        t.saved.push(TakeLane { start_tick: t.first, end_tick: stop, notes: t.notes.clone(), controllers: t.lanes.clone() })
+    } else if !t.saved.is_empty() {
+        let last = t.saved[t.saved.len()-1]
+        t.notes = last.notes.clone()
+        t.lanes = last.controllers.clone()
+        return last.end_tick
+    }
+    stop
+}
+
+priv fn validate_takes(takes: [TakeLane], limit: u32) fails { StudioError } {
+    if takes.len() > TAKE_LIMIT { fail StudioError { detail: "Too many takes" } }
+    for lane in takes {
+        if lane.start_tick >= lane.end_tick || lane.end_tick > limit || lane.notes.len() > STUDIO_MAX_NOTES {
+            fail StudioError { detail: "Invalid take length" }
+        }
+        for n in lane.notes {
+            if n.id != 0 || n.pitch < 24 || n.pitch > 108 || n.velocity == 0 || n.velocity > 127 ||
+               n.start_tick < lane.start_tick || n.start_tick >= lane.end_tick || n.dur_tick == 0 || n.dur_tick > lane.end_tick - n.start_tick {
+                fail StudioError { detail: "Invalid take note" }
+            }
+        }
+        validate_lanes(lane.controllers.view_of())?
+        for cc in lane.controllers {
+            for p in cc.points {
+                if p.tick < lane.start_tick || p.tick >= lane.end_tick { fail StudioError { detail: "Controller outside take" } }
+            }
+        }
+    }
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct CompArgs {
+    track_idx: u64
+    take_idx: u64
+    start_tick: Option<u32> = .None
+    end_tick: Option<u32> = .None
+    controllers: bool = true
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct DeleteTake {
+    track_idx: u64
+    take_idx: u64
+}
+
+priv fn cut_note(mut notes: Vec<DawNote>, note: DawNote, a: u32, b: u32, fresh: bool, mut next: u64) fails { StudioError } {
+    let start = std.num.max(note.start_tick,a)
+    let end = std.num.min(note.start_tick+note.dur_tick,b)
+    if start >= end { return }
+    if notes.len() >= STUDIO_MAX_NOTES || next >= std.u64.MAX-1 { fail StudioError { detail: "Comp exceeds note capacity" } }
+    let n = note
+    n.start_tick = start
+    n.dur_tick = end-start
+    if fresh { n.id = next; next += 1 }
+    notes.push(n)
+}
+
+// Splice [a,b), preserving both sides of notes that span the selection.
+priv fn comp_take(mut s: DawSession, args: CompArgs) fails { StudioError } {
+    let i = checked_track(s,args.track_idx)?
+    let tr = s.tracks[i]
+    if args.take_idx >= tr.takes.len() { fail StudioError { detail: "Choose an existing take" } }
+    let lane = tr.takes[args.take_idx]
+    let a = args.start_tick ?? lane.start_tick
+    let b = args.end_tick ?? lane.end_tick
+    if a < lane.start_tick || b > lane.end_tick || a >= b || b > s.song_ticks() {
+        fail StudioError { detail: "Choose a phrase within this take and song" }
+    }
+    if lane.notes.is_empty() && (!args.controllers || lane.controllers.is_empty()) {
+        fail StudioError { detail: "This take has no notes to comp" }
+    }
+    let notes: Vec<DawNote> = []
+    let next = s.next_note_id
+    for n in tr.notes {
+        if lane.notes.is_empty() { notes.push(n); continue }
+        cut_note(mut notes,n,0,a,false,mut next)?
+        cut_note(mut notes,n,b,std.u32.MAX,n.start_tick < a,mut next)?
+    }
+    for n in lane.notes { cut_note(mut notes,n,a,b,true,mut next)? }
+    sort_fx_notes(mut notes)
+    let lanes = tr.automation.clone()
+    if args.controllers {
+        for cc in lane.controllers {
+            if cc.points.is_empty() || cc.points[0].tick >= b { continue }
+            if tr.lane_index(cc.target) is .Some(k) && !tr.automation[k].enabled {
+                fail StudioError { detail: "Enable the bypassed lane or comp without controllers" }
+            }
+            let source = AutomationLane { target: cc.target }
+            let start = std.num.max(a,cc.points[0].tick)
+            copy_lane_piece(mut source,cc,RegionPiece { track: i, a: start, b, dst: start },CONDUCTOR_END)?
+            let curve = punched_lane(tr,source,b)?
+            if tr.lane_index(cc.target) is .Some(k) { lanes[k] = move curve } else { lanes.push(move curve) }
+        }
+        validate_lanes(lanes.view_of())?
+    }
+    s.tracks[i].notes = move notes
+    s.tracks[i].automation = move lanes
+    s.next_note_id = next
+}

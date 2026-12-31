@@ -30,7 +30,7 @@ python3 -B scripts/check_delivery.py out/tympanic-studio
 ```
 
 - [Mastering](MASTER_DSP.md) checks six projects after saving and reloading. FFmpeg must measure within 1 LU of target and no higher than the requested peak ceiling. To keep the MIDI, JSON, WAV and measurements for listening, pass `--out` with a fresh folder to the first script.
-- [Delivery](STEMS.md) checks timing, preroll, the release tail, both wet returns, all eight stems, 24-bit quantization, FLAC checksums and the committed master. No external instrument or sample library is involved.
+- [Delivery](STEMS.md) checks timing, preroll, the release tail, both wet returns, the eight original stems and seven files after grouping two tracks, 24-bit quantization, FLAC checksums and the committed master. No external instrument or sample library is involved.
 
 ## Exercise the desktop
 
@@ -44,7 +44,7 @@ done
 python3 -B scripts/check_midi_port.py
 ```
 
-The live check connects two clients, exports files and verifies [review-only permissions](MCP.md), including approval and undo from the desktop. The recording check exercises unarmed capture, Ctrl+Shift+C, a combined MIDI device and drum pad proposal, preview, rejection and undo. With the private ALSA pair it also captures a held note through source disconnect. The roll check clicks the top-left note before and after zoom, draws an envelope and checks the resulting MIDI and automation at both window sizes. The other checks exercise navigation, recording, mixer Touch, chat cancellation, crash recovery and file conflicts.
+The live check connects two clients, exports files and verifies [review-only permissions](MCP.md), including approval and undo from the desktop. The recording check exercises two-pass MIDI, raw take retrieval, reviewed comping, unarmed capture, Ctrl+Shift+C, a combined MIDI device and drum pad proposal, preview, rejection and undo. With the private ALSA pair it also captures a held note through source disconnect. The roll check clicks the top-left note before and after zoom, draws an envelope and checks the resulting MIDI and automation at both window sizes. The other checks exercise navigation, recording, mixer Touch, chat cancellation, crash recovery and file conflicts.
 
 With access to the Linux ALSA sequencer, add a private virtual keyboard and test disconnects. No physical port is required.
 
@@ -58,6 +58,11 @@ For layout checks, capture the same view at both window sizes. Try `roll`, `auto
 ```sh
 out/tympanic-studio studio-shot out/automation.png automation
 out/tympanic-studio studio-shot out/automation-compact.png automation compact
+for page in group-mixer groups clips takes
+do
+    out/tympanic-studio studio-shot "out/$page.png" "$page"
+    out/tympanic-studio studio-shot "out/$page-compact.png" "$page" compact
+done
 ```
 
 ## Rack and local model checks
@@ -68,6 +73,8 @@ For a real model check, run a trusted Ollama service with a local model such as 
 
 - Ask for a loop from tick 240 through tick 1440 exclusive. Verify the staged edges and reject it. Turn on Advice only, ask for the previous ticks and verify that there is no proposal.
 - With Advice only off, ask the model to read `get_rack` for track index 3 and add a layer with preset 8 and gain 0.25. Inspect the actual chain changes before auditioning. Reject the proposal.
+- Ask for a Rhythm group containing track indices 0 and 5. Preview, verify both outputs and reject. In the same conversation, request `set_clip_follow_action` for track 3, source bar 0, Next after two bars. Check the actual rule in `get_clips` during B. Watch for a repeated group proposal from the prior turn.
+- Record two different passes on track index 3. Ask for `list_takes` and a `comp_takes` proposal using take index 0. Compare the actual note timing and pitch with the first raw pass, then reject. The score should return to the last pass.
 - In a fresh session, ask the model to read `analyze_track_spectrum` on track index 3 and report `centroid_hz`. Compare its reply with a direct call for the same track and bar range. Model output can vary, so keep the measured values separate from the model's interpretation.
 
 Before a hardware release, play rapid chords with a sustain pedal, drag a fader during playback, jump to a marker and compare loop transitions through headphones. Test an actual local model separately for musical usefulness.

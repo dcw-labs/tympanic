@@ -6,6 +6,16 @@ This document summarizes aggregate symbolic music-theory statistics extracted by
 
 ---
 
+## Where to use the research
+
+- **Develop a sketch** with `out/tympanic-studio arrange-midi sketch.mid out/field.RPP --style field --fx lush`. The input can also be a REAPER project. [The arranger](../seed.blood) preserves the sketch, develops a reply, clears space for a breakdown and brings the ensemble back. It writes an editable 20-track REAPER session and companion MIDI. Choose `field`, `town`, `battle`, `boss` or `dungeon`, or leave style on auto. Battle and Boss share the tense harmonic prior and differ in rhythm and orchestration.
+- **Work inside Studio** with Co-producer → Ideas. [Arrangement analysis](../daw/insights.blood) passes the sounding notes and meter boundaries to the same harmony decoder. [Bass line, Chord voicings, Melodic reply and Backing duo](../daw/parts.blood) use this context for editable A/B proposals. MCP exposes those choices through `suggest_part`.
+- **Current gap** — The full four-section style arranger runs through the CLI. Studio, MCP and Ask have no five-style project generator yet. The corpus holds aggregate tendencies. The section form, orchestration choices and grooves are authored rules.
+
+The embedded tables use 3,850 unlabelled pieces and 197 unambiguous mood examples from 204 labelled excerpts. The labelled report counts all 204 excerpts, with seven excluded from its mood tables. A separate local phrase analysis counts all 204 mood labels. Its results are not the tables currently in `corpus.blood`.
+
+Existing local audition files, when present, live in the ignored `out/arrange_midi_fx/previews/` folder. Compare `bell_ferry_boss.wav` and `bell_ferry_lush.wav` against the input sketch in `out/arrange_midi_demo/`. These are examples from an earlier render.
+
 ## 1. Corpus Coverage
 
 | Dataset split | Analyzed files | Skipped | Key slices |

@@ -1,5 +1,7 @@
 # Ask a local model
 
+See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio controls, MCP arguments and Ask proposals.
+
 Start a trusted local service with a model you already have. Studio supports the [Chat Completions interface](https://docs.ollama.com/api/openai-compatibility) with JSON object responses. The Linux client needs `/usr/bin/curl`.
 
 Open **Co-producer → Ask** with **Ctrl+K**. On the first visit without a configured model, Studio checks the local model list on port 11434. To use another port, type it and click **Scan**. Studio selects the first eligible model. Use **Next model** to cycle through the list. Choose **Advice only** for a question. In this mode Studio discards proposed edits even if the model returns them.
@@ -27,6 +29,8 @@ Changes are validated together. A stale or malformed plan never applies. **Withd
 ## Conversation and reads
 
 Studio sends up to three previous question and answer pairs with a fresh summary. Rejected suggestions can remain in that conversation. The current project determines what is actually committed. Changing the model, scanning again or opening another project clears the conversation.
+
+Small local models can describe a different change from the one they emit. For arrangement requests, Studio supplies examples specific to the latest question. When the request and reply both name an arrangement command, Studio rejects an edit batch that omits it. Always check the actual routing, clip rule or notes during B. Use Advice only for questions that should never create a proposal.
 
 See [live performance edits](PERFORMANCE.md) for Capture MIDI, drum pads and live MIDI chains. The model sees counts of recent keys, custom pads and MIDI devices.
 

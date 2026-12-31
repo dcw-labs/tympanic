@@ -49,6 +49,22 @@ priv fn lane_totals(lanes: [AutomationLane]) -> str {
 }
 
 priv fn track_changes(mut rows: Vec<ProjectChange>, num: u64, a: StudioTrackDoc, b: StudioTrackDoc) {
+    if a.folded != b.folded {
+        edit_line(mut rows,"$num  Group",if a.folded { "Folded" } else { "Open" },if b.folded { "Folded" } else { "Open" })
+    }
+    if a.group != b.group || a.bus != b.bus {
+        let x = if a.bus { "Group bus" } else if a.group is .Some(g) { "Bus ${g+1}" } else { "Main" }
+        let y = if b.bus { "Group bus" } else if b.group is .Some(g) { "Bus ${g+1}" } else { "Main" }
+        edit_line(mut rows,"$num  Routing",x,y)
+    }
+    if a.takes != b.takes { edit_line(mut rows,"$num  Take lanes","${a.takes.len()} saved","${b.takes.len()} saved") }
+    if a.follows != b.follows {
+        for bar in 0..64 {
+            let x = follow_label(a.follows.view_of(),bar.to_u32())
+            let y = follow_label(b.follows.view_of(),bar.to_u32())
+            if x != y { edit_line(mut rows,"$num  Clip ${bar+1}",x,y) }
+        }
+    }
     if a.name != b.name { edit_line(mut rows, "$num  Name", a.name.clone(), b.name.clone()) }
     if a.notes != b.notes {
         let (added, removed, edited) = changes_in_notes(a.notes.view_of(), b.notes.view_of())
@@ -163,7 +179,7 @@ priv fn proposal_changes(a: StudioSessionDoc, b: StudioSessionDoc) -> Vec<Projec
     if a.returns != b.returns { edit_line(mut rows, "FX returns", "Current", "Edited") }
     for i in 0..std.num.max(a.tracks.len(), b.tracks.len()) {
         if i >= a.tracks.len() {
-            edit_line(mut rows, "${i + 1}  New track", "–", "${b.tracks[i].name} • ${b.tracks[i].notes.len()}")
+            edit_line(mut rows, if b.tracks[i].bus { "${i + 1}  New group" } else { "${i + 1}  New track" }, "–", "${b.tracks[i].name} • ${b.tracks[i].notes.len()}")
         } else if i >= b.tracks.len() {
             edit_line(mut rows, "${i + 1}  Remove track", a.tracks[i].name.clone(), "–")
         } else { track_changes(mut rows, i + 1, a.tracks[i], b.tracks[i]) }

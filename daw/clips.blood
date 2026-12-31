@@ -7,7 +7,7 @@ priv const CLIP_STOP: i32 = -2
 
 @derive(Copy, Eq, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
-pub enum LaunchGrid { Now, Beat, Bar, Loop }
+pub enum LaunchGrid { Now, Beat, Quarter, Bar, TwoBars, Loop }
 
 @derive(Copy, std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
@@ -59,6 +59,7 @@ priv fn clip_pattern(s: DawSession, mix: ClipMix) -> ClipPattern fails { StudioE
     if mix.sources.len() > s.tracks.len() { fail StudioError { detail: "Choose at most one clip per track" } }
     for item in mix.sources {
         let ti = checked_track(s, item.track_idx)?
+        if s.tracks[ti].bus { fail StudioError { detail: "Launch clips on instrument tracks" } }
         if pattern.picks[ti] != CLIP_FOLLOW { fail StudioError { detail: "Repeated track in clip mix" } }
         if item.start_bar is .Some(bar) {
             if bar >= s.song_bars { fail StudioError { detail: "Clip must start inside the song" } }
@@ -85,9 +86,9 @@ priv fn clip_enabled(pattern: ClipPattern) -> bool {
 
 // Source duration is measured in ticks. Looping a 7/8 cell against a 4/4
 // track preserves its accents and lets the two patterns drift in phase.
-priv fn clip_pieces(s: DawSession, ti: u64, pick: i32, bars: u32, extend: bool, keep_edges: bool) -> Vec<RegionPiece> {
-    let a = s.bar_start(s.loop_start_bar)
-    let b = s.bar_start(s.loop_end_bar)
+priv fn clip_pieces(s: DawSession, ti: u64, pick: i32, bars: u32, extend: bool, keep_edges: bool, restart: u32 = 0) -> Vec<RegionPiece> {
+    let a = if keep_edges { s.bar_start(s.loop_start_bar) } else { s.loop_begin_tick() }
+    let b = if keep_edges { s.bar_start(s.loop_end_bar) } else { s.loop_finish_tick() }
     let first = if extend { b } else { a }
     let stop = first + (b - a)
     let pieces: Vec<RegionPiece> = []
@@ -98,9 +99,11 @@ priv fn clip_pieces(s: DawSession, ti: u64, pick: i32, bars: u32, extend: bool, 
         let src = s.bar_start(pick.to_u32())
         let end = s.bar_start(std.num.min(s.song_bars, pick.to_u32() + bars))
         let at = first
+        let phase = if restart > first && restart < stop { (end-src-(restart-first)%(end-src))%(end-src) } else { 0u32 }
         while at < stop && src < end {
-            let count = std.num.min(end - src, stop - at)
-            pieces.push(RegionPiece { track: ti, a: src, b: src + count, dst: at, copy_ids: true })
+            let count = std.num.min(end - src - phase, stop - at)
+            pieces.push(RegionPiece { track: ti, a: src + phase, b: src + phase + count, dst: at, copy_ids: true })
+            phase = 0
             at += count
         }
     }

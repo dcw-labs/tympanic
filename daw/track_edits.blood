@@ -110,6 +110,8 @@ pub fn DawSession.move_track(mut s: DawSession, from: u64, dest: u64) fails { St
         s.tracks.swap(at, other)
         if s.recent.track == at { s.recent.track = other } else if s.recent.track == other { s.recent.track = at }
         for tr in mut s.tracks {
+            if tr.group == .Some(at) { tr.group = .Some(other) }
+            else if tr.group == .Some(other) { tr.group = .Some(at) }
             if tr.sidechain == .Some(at) { tr.sidechain = .Some(other) }
             else if tr.sidechain == .Some(other) { tr.sidechain = .Some(at) }
         }
@@ -120,9 +122,13 @@ pub fn DawSession.move_track(mut s: DawSession, from: u64, dest: u64) fails { St
 
 pub fn DawSession.remove_track(mut s: DawSession, index: u64) fails { StudioError } {
     let _ = checked_track(s, index)?
-    if s.tracks.len() == 1 { fail StudioError { detail: "Keep at least one instrument track" } }
+    if !(for i in 0..s.tracks.len() { if i != index && !s.tracks[i].bus { break true } } else { false }) { fail StudioError { detail: "Keep at least one instrument track" } }
     let _ = s.tracks.remove(index) catch { NotFound { .. } => fail StudioError { detail: "Missing track" } }
     for tr in mut s.tracks {
+        if tr.group is .Some(g) {
+            if g == index { tr.group = .None }
+            else if g > index { tr.group = .Some(g - 1) }
+        }
         if tr.sidechain is .Some(key) {
             if key == index { tr.sidechain = .None }
             else if key > index { tr.sidechain = .Some(key - 1) }

@@ -1,5 +1,7 @@
 # Connect an assistant to Studio
 
+See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio controls, MCP arguments and Ask proposals.
+
 Open **Co-producer → Ask** with **Ctrl+K**. Click **Review**, then **Copy config** and paste the JSON into your MCP host. The panel shows the socket path and active requests. Idle proxies reconnect per request. **Off** closes the listener. **Full** requires confirmation and allows direct editing and file access. Copy the config again after changing modes.
 
 For a custom socket path, launch Studio with a socket in your private runtime directory. Leave it open.

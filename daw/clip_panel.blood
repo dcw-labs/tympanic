@@ -1,10 +1,11 @@
-/// Launcher selections are temporary. Only an explicit print changes MIDI.
+/// Selections are temporary. Follow rules persist, and only printing changes MIDI.
 namespace tympanic.daw
 
 @derive(Copy)
 priv struct ClipPanel {
     bars: u32 = 1
     grid: LaunchGrid = .Bar
+    source: u32 = 0
     page: u64 = 0
     automation: bool = true
 }
@@ -16,6 +17,7 @@ pub enum LaunchAction {
     Page { index: u64 }
     Length
     Grid
+    Follow, Interval, Mode
     Automation
     Original { on: bool }
     Cancel
@@ -24,7 +26,7 @@ pub enum LaunchAction {
 }
 
 priv fn launch_grid_name(grid: LaunchGrid) -> str {
-    match grid { .Now => "Now", .Beat => "Beat", .Bar => "Bar", .Loop => "Loop" }
+    match grid { .Now => "Now", .Beat => "Beat", .Quarter => "1/4", .TwoBars => "2 bars", .Bar => "Bar", .Loop => "Loop" }
 }
 
 priv fn preview_mix(mut s: StudioState, mix: ClipMix, grid: LaunchGrid) needs { LiveAudio } fails { StudioError } {
@@ -43,23 +45,46 @@ priv fn launcher_action(mut s: StudioState, action: LaunchAction) needs { LiveAu
     pattern.bars = s.launcher.bars
     pattern.automation = s.launcher.automation
     match action {
+        .Follow | .Interval | .Mode => {
+            let ti = s.session.selected_track
+            let bar = std.num.min(s.launcher.source,s.session.song_bars-1)
+            let r = rule_at(s.session.tracks[ti],bar)
+            if action == .Mode {
+                r.mode = match r.mode { .Legato => .Trigger, .Trigger => .Toggle, .Toggle => .Gate, .Gate => .Legato }
+            } else if action == .Interval {
+                if r.action == .Off { r.action = .Next }
+                r.after_bars = if r.after_bars >= 64 { 1u32 } else { r.after_bars+1 }
+            } else {
+                r.action = match r.action {
+                    .Off => .Next, .Next => .Prev, .Prev => .First, .First => .Random,
+                    .Random => .Any, .Any => .Stop, .Stop => .Off
+                }
+            }
+            set_follow(mut s.session,FollowArgs { track_idx: ti,rule: r })?
+            s.session.status_msg = "Launch the cell to hear the change"
+            return
+        }
         .Page { index } => { s.launcher.page = index; return }
         .Grid => {
-            s.launcher.grid = match s.launcher.grid { .Now => .Beat, .Beat => .Bar, .Bar => .Loop, .Loop => .Now }
+            s.launcher.grid = match s.launcher.grid { .Now => .Beat, .Beat => .Bar, .Bar => .TwoBars, .TwoBars => .Loop, .Loop => .Quarter, .Quarter => .Now }
             return
         }
         .Cell { track, bar } => {
             let _ = checked_track(s.session, track)?
             if bar < CLIP_STOP || bar >= s.session.song_bars.to_i32() { fail StudioError { detail: "Clip no longer available" } }
-            pattern.picks[track] = bar
+            if s.session.tracks[track].bus { fail StudioError { detail: "Choose a child clip" } }
+            pattern.picks[track] = if bar >= 0 && pattern.picks[track] == bar && rule_at(s.session.tracks[track],bar.to_u32()).mode == .Toggle { CLIP_STOP } else { bar }
+            if bar >= 0 { s.launcher.source = bar.to_u32() }
             select_track(mut s, track)
         }
         .Scene { bar } => {
             if bar >= s.session.song_bars { fail StudioError { detail: "Scene no longer available" } }
-            for i in 0..s.session.tracks.len() { pattern.picks[i] = bar.to_i32() }
+            s.launcher.source = bar
+            for i in 0..s.session.tracks.len() { if !s.session.tracks[i].bus { pattern.picks[i] = bar.to_i32() } }
         }
         .Length => {
             pattern.bars = if pattern.bars == 1 { 2 } else if pattern.bars == 2 { 4 } else if pattern.bars == 4 { 8 } else { 1 }
+            s.launcher.source = s.launcher.source/pattern.bars*pattern.bars
             for i in 0..s.session.tracks.len() {
                 let pick = pattern.picks[i]
                 if pick > 0 { pattern.picks[i] = (pick.to_u32() / pattern.bars * pattern.bars).to_i32() }

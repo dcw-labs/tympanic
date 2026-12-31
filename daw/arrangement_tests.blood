@@ -1,0 +1,260 @@
+namespace tympanic.daw
+
+test "Group path sums children once through the fader, supports solo and produces distinct analysis taps" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0,0,1920,64,104)
+    let _ = s.add_track(.Modal { kind: .FeltPiano },"Other")?
+    let bus = create_group(mut s,GroupArgs { name: "Keys",members: [0] })?
+    s.tracks[bus].volume = 0.5
+    s.tracks[bus].soloed = true
+    assert audible_strip(s,0,true) && !audible_strip(s,1,true)
+    s.aux.taps = Vec.filled(2 * DAW_BLOCK * (FIRST_TRACK_TAP + 3),0.0f32)
+    s.playing = true
+    let energy = 0.0f32
+    for _ in 0..4 {
+        energy += playback_budget(mut s)
+        for i in 0..DAW_BLOCK {
+            let sample = s.aux.taps[2*(FIRST_TRACK_TAP*DAW_BLOCK+i)]
+            let sum = s.aux.taps[2*((FIRST_TRACK_TAP+bus)*DAW_BLOCK+i)]
+            assert (sum - sample*0.5).abs() < 0.00001
+        }
+    }
+    assert energy > 0.0
+    s.tracks[bus].soloed = false
+    s.tracks[0].soloed = true
+    assert audible_strip(s,bus,true)
+    let doc = StudioSessionDoc.from_session(s)
+    let files = stem_files(doc,StemArgs { out_dir: "test" })
+    assert files.len() == 4 && files[0].track_idx == .Some(1) && files[1].track_idx == .Some(bus)
+    let spec = spectrum_report(doc,0,SpectrumArgs { bars: .Some(1) })?
+    assert spec.tracks[bus].bus && spec.tracks[0].group == .Some(bus)
+    assert (spec.tracks[0].rms_dbfs-spec.tracks[bus].rms_dbfs-6.0206).abs() < 0.05
+    s.tracks[bus].muted = true
+    assert !audible_strip(s,0,true)
+    let _ = playback_budget(mut s)
+    for x in s.mix_l { assert x == 0.0 }
+}
+
+test "Group routing survives reorder, project recall and undo while rejecting nested or invalid paths" {
+    let s = starter_session()
+    s.begin_edit("Group")
+    let g = create_group(mut s,GroupArgs { name: "Rhythm", members: [1,5] })?
+    assert s.finish_edit()
+    assert (try route_group(mut s,RouteArgs { track_idx: g,group_idx: g.to_i32() })).is_err()
+    assert (try route_group(mut s,RouteArgs { track_idx: 0,group_idx: 2 })).is_err()
+    s.move_track(g,0)?
+    assert s.tracks[2].group == .Some(0) && s.tracks[6].group == .Some(0)
+    assert arrange_order(s)[1] == 2
+    s.tracks[0].folded = true
+    assert arrange_order(s).len() == 5
+    let doc: StudioSessionDoc = std.json.decode(std.json.encode(StudioSessionDoc.from_session(s)))?
+    let copy = doc.to_session()?
+    assert copy.tracks[0].bus && copy.tracks[0].folded && copy.tracks[6].group == .Some(0)
+    doc.tracks[0].group = .Some(0)
+    assert (try doc.validate()).is_err()
+    copy.remove_track(0)?
+    assert copy.tracks[1].group.is_none() && copy.tracks[5].group.is_none()
+    assert s.history_step(false) && s.tracks.len() == 6 && s.tracks[1].group.is_none()
+}
+
+test "Multi-pass take wraps split held keys without allocations and retain raw CCs through undo" {
+    let s = DawSession.new_project()
+    s.set_loop(0,1)
+    begin_recording(mut s,TakeSettings { count_in: false, passes: 2 })?
+    tick_for_test(mut s,1800)
+    live_key(mut s,0,65,105)
+    live_control(mut s,.ModWheel,0.7,0)
+    s.playhead_frames = s.frame_at(1920.0)-100
+    let _ = playback_budget(mut s)
+    assert s.take.pass == 1 && s.playhead_frames == 156 && !s.take.done
+    tick_for_test(mut s,120)
+    live_key(mut s,0,65,0)
+    s.playhead_frames = s.frame_at(1920.0)-100
+    let _ = playback_budget(mut s)
+    assert s.take.done && !s.playing
+    finish_recording(mut s,false)?
+    assert s.tracks[0].takes.len() == 2 && s.tracks[0].takes[0].controllers.len() == 1
+    assert s.tracks[0].takes[0].notes[0].dur_tick == 120
+    assert s.tracks[0].notes.len() == 1 && s.tracks[0].notes[0].start_tick == 0 && s.tracks[0].notes[0].dur_tick == 120
+    assert s.history_step(false) && s.tracks[0].takes.is_empty()
+    assert s.history_step(true) && s.tracks[0].takes.len() == 2
+    let copy = StudioSessionDoc.from_session(s).to_session()?
+    comp_take(mut copy,CompArgs { track_idx: 0,take_idx: 0 })?
+    assert copy.tracks[0].notes[0].start_tick == 1800 && copy.tracks[0].automation.len() == 1
+}
+
+priv fn comp_fixture() -> DawSession {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0,0,1920,60,94)
+    s.tracks[0].takes.push(TakeLane { start_tick: 0,end_tick: 1920,
+        notes: [DawNote { id: 0,pitch: 67,start_tick: 100,dur_tick: 1300 }],controllers: [] })
+    s
+}
+
+test "Comp phrases preserve sustained edges and A/B rejection restores the original song" {
+    provide { LiveAudio } {
+        let state = StudioState.new(false)
+        state.session = comp_fixture()
+        let args = CompArgs { track_idx: 0,take_idx: 0,start_tick: .Some(240),end_tick: .Some(960) }
+        audition_comp(mut state,args)?
+        let notes = state.session.tracks[0].notes.clone()
+        assert notes.len() == 3 && notes[0].dur_tick == 240 && notes[1].start_tick == 240 && notes[1].pitch == 67
+        assert notes[1].dur_tick == 720 && notes[2].start_tick == 960 && notes[2].dur_tick == 960 && notes[2].id != notes[0].id
+        compare_comp(mut state,.Original)?
+        assert state.session.tracks[0].notes.len() == 1 && !state.session.modified()
+        compare_comp(mut state,.Preview)?
+        compare_comp(mut state,.Reject)?
+        assert state.session.tracks[0].notes.len() == 1 && !state.session.can_undo()
+        audition_comp(mut state,args)?
+        compare_comp(mut state,.Apply)?
+        assert state.session.tracks[0].notes == notes && state.session.history_step(false)
+    }
+}
+
+test "Follow Actions switch at the first frame across loop wraps, keep automation and stop cleanly" {
+    let s = DawSession.new_project()
+    s.set_song_bars(3)
+    s.set_loop(0,1)
+    s.loop_enabled = true
+    for i in 0..3 {
+        let _ = s.add_note(0,i.to_u32()*1920,240,60+i.to_u8(),103)
+        set_follow(mut s,FollowArgs { track_idx: 0,rule: FollowRule { start_bar: i.to_u32(),action: if i == 2 { .Stop } else { .Next } } })?
+    }
+    s.tracks[0].replace_lane(AutomationLane { target: LaneId { control: .Pan },points: [
+        ControlPoint { tick: 0,value: 0.1,curve: .Hold },
+        ControlPoint { tick: 1920,value: 0.5,curve: .Hold },
+        ControlPoint { tick: 3840,value: 0.8,curve: .Hold }
+    ] })?
+    let original = std.json.encode(StudioSessionDoc.from_session(s))
+    s.launch_clips(one_clip(0),.Now)?
+    for i in 0..3 {
+        let edge = s.frame_at(1920.0)
+        while s.playhead_frames+DAW_BLOCK < edge { let _ = playback_budget(mut s) }
+        assert s.clips.active.pattern.picks[0] == i.to_i32()
+        let _ = playback_budget(mut s)
+        let _ = playback_budget(mut s)
+        if i < 2 {
+            assert s.clips.active.pattern.picks[0] == i.to_i32()+1
+            assert s.tracks[0].sequence[61+i] == 103
+            assert s.clips.active.media[0].automation[0].curve_at(0.0) == (if i == 0 { 0.5f32 } else { 0.8f32 })
+        }
+    }
+    assert s.clips.active.pattern.picks[0] == CLIP_STOP && s.clips.active.media[0].notes.is_empty()
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == original
+    assert follow_destination(FollowRule { start_bar: 0,action: .Prev },4,2,0) == 6
+    assert follow_destination(FollowRule { start_bar: 4,action: .Random },4,2,0) == 6
+    assert follow_destination(FollowRule { start_bar: 4,action: .Any },4,2,2) == 4
+}
+
+test "Clip launch grid distinguishes quarter and two bars, trigger restarts where legato keeps phase" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0,0,60,60,92)
+    s.playing = true
+    s.seek(500)
+    assert clip_wait(s,.Quarter) == s.frame_at(960.0)-s.playhead_frames
+    assert clip_wait(s,.TwoBars) == s.frame_at(3840.0)-s.playhead_frames
+    s.launch_clips(one_clip(0),.Now)?
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].sequence[60] == 0
+    set_follow(mut s,FollowArgs { track_idx: 0,rule: FollowRule { start_bar: 0,action: .Off,mode: .Trigger } })?
+    s.launch_clips(one_clip(0),.Now)?
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].sequence[60] == 92
+}
+
+test "Arrangement ModelPlan and review tools share atomic group, take and clip edits" {
+    provide { std.sys.MemFs } {
+        let s = comp_fixture()
+        let edits = r#"[{"tool":"create_group_track","arguments":{"name":"Keys","members":[0]}},{"tool":"comp_takes","arguments":{"track_idx":0,"take_idx":0}},{"tool":"set_clip_follow_action","arguments":{"track_idx":0,"rule":{"start_bar":0,"action":"next"}}}]"#
+        let args = r#"{"title":"Compare","reason":"Compare the pass","expected_revision":0,"edits":"#
+        args.push(edits)
+        args.push("}")
+        assert handle_session_tool(mut s,"create_group_track","{}",true) is .Err(_)
+        assert handle_session_tool(mut s,"list_takes",r#"{"track_idx":0}"#,true) is .Ok(_)
+        let _ = session_call(mut s,"propose_edits",args,true)?
+        assert s.tracks.len() == 1 && s.tracks[0].notes[0].pitch == 60
+        s.review(1,.Preview)?
+        assert s.tracks.len() == 2 && s.tracks[0].group == .Some(1) && s.tracks[0].notes[0].pitch == 67
+        s.review(1,.Reject)?
+        post_brief(mut s,"Compare a new bus and take",MusicRange {})?
+        let plan = r#"{"reply":"Compare the take","arrangement":"#
+        plan.push(edits)
+        plan.push("}")
+        let reply = mock_model(plan)
+        accept_model_reply(mut s,1,0,reply.view_of())?
+        let .Some(p) = s.proposal_info() else { assert false; return }
+        s.review(p.id,.Apply)?
+        assert s.tracks[1].bus && s.tracks[0].follows.len() == 1 && s.tracks[0].notes[0].pitch == 67
+        assert s.history_step(false) && s.tracks.len() == 1 && s.tracks[0].notes[0].pitch == 60
+    }
+}
+
+test "Arrangement controls route the mixer, fold rows, set follow and swipe a take at both window sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            p.state.session = comp_fixture()
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let root = ui.Id.root().child("root")
+            open_page(mut p.state,.Mixer)
+            click_studio_control(mut scene,mut p,root.child("mixer").child("toolbar").child("group"),size)
+            assert p.state.session.tracks.len() == 2 && p.state.session.tracks[0].group == .Some(1)
+            open_page(mut p.state,.Arrange)
+            let row = root.child("arrange").child("rows").child("row1")
+            click_studio_control(mut scene,mut p,row.child("strip").child("title").child("fold"),size)
+            assert p.state.session.tracks[1].folded && arrange_order(p.state.session).len() == 1
+            open_page(mut p.state,.Clips)
+            let clips = root.child("clips")
+            click_studio_control(mut scene,mut p,clips.child("rows").index(0).child("cell0"),size)
+            click_studio_control(mut scene,mut p,clips.child("help").child("settings").child("follow"),size)
+            assert p.state.session.tracks[0].follows[0].action == .Next
+            open_page(mut p.state,.Perform)
+            let page = root.child("perform")
+            click_studio_control(mut scene,mut p,page.child("header").child("links").child("takes"),size)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            let panel = page.child("panels").child("input")
+            let .Some(wave) = scene.rect_of(panel.index(0).child("wave")) else { assert false; return }
+            let y = wave.y+8.0
+            studio_input(mut scene,mut p,.Down { x: wave.x+wave.w*0.125,y })
+            studio_input(mut scene,mut p,.Move { x: wave.x+wave.w*0.5,y })
+            studio_input(mut scene,mut p,.Up { x: wave.x+wave.w*0.5,y })
+            assert p.state.session.auditioning() && p.state.session.tracks[0].notes.len() == 3
+            click_studio_control(mut scene,mut p,panel.child("review").child("keep"),size)
+            assert !p.state.session.auditioning() && p.state.session.history_step(false)
+            assert p.state.session.tracks[0].notes.len() == 1
+        }
+    }
+}
+
+test "Arrangement bus rejects MIDI, instrument layers and nested routes without corrupting history" {
+    provide { std.sys.MemFs } {
+        let s = comp_fixture()
+        let _ = create_group(mut s,GroupArgs { name: "Submix",members: [0] })?
+        for (tool,json) in [
+            ("set_midi_fx",r#"{"track_idx":1,"devices":[{"kind":"pitch","amount":2}]}"#)
+            ("add_notes",r#"{"track_idx":1,"notes":[{"pitch":60,"start_tick":30,"dur_tick":120}]}"#)
+            ("add_rack_chain",r#"{"track_idx":1,"chain":{"preset":2}}"#)
+        ] {
+            assert handle_session_tool(mut s,tool,json) is .Err(_)
+            assert !s.modified() && valid_bus_inputs(s)
+        }
+        let _ = session_call(mut s,"set_group_fold",r#"{"track_idx":1,"folded":true}"#)?
+        assert s.tracks[1].folded && s.history_step(false)
+        let _ = session_call(mut s,"delete_take",r#"{"track_idx":0,"take_idx":0}"#)?
+        assert s.tracks[0].takes.is_empty() && s.history_step(false) && s.tracks[0].takes.len() == 1
+    }
+}
+
+test "Arrangement Ask hints follow the latest request and reject a mislabeled routing change" {
+    let s = StudioState.new(false)
+    s.model.name = "test:3b"
+    s.model.history = [ModelMessage { role: "user",content: "Make a group" },ModelMessage { role: "assistant",content: "Compare Rhythm" }]
+    s.co.request = "Propose set_clip_follow_action on track 3"
+    ask_model(mut s)?
+    let last = s.model.turns[s.model.turns.len()-1].content
+    assert last.contains("after_bars") && !last.contains("create_group_track")
+    let mismatch = mock_model(r#"{"reply":"Proposed set_clip_follow_action","arrangement":[{"tool":"create_group_track","arguments":{"name":"Rhythm","members":[3]}}]}"#)
+    assert (try accept_model_reply(mut s.session,1,0,mismatch.view_of())).is_err()
+    assert !s.session.modified() && s.session.proposal.is_none()
+}

@@ -1474,11 +1474,13 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Track { .. } => ("track", .None)
         .Arrange { action: .Edit { .. } } => ("arrangement", .None)
         .Arrange { action: .Seek { ev } } => if ev.start_y < BRACE_H { ("loop", .Some(ev.kind)) } else { ("", .None) }
+        .Clip { action: .Follow } | .Clip { action: .Interval } | .Clip { action: .Mode } => ("clip launch settings",.None)
         .Clip { action: .Print { .. } } => ("print clips", .None)
         .Assist { action: .Chord { act: .Pin } } | .Assist { action: .Chord { act: .Rest } } |
         .Assist { action: .Chord { act: .Infer } } => ("chord chart", .None)
         .Tempo { action } => tempo_identity(action)
         .Beat { action } => beat_identity(action)
+        .Perform { action: .DropTake { .. } } => ("delete take",.None)
         .Perform { action: .Capture } => ("capture MIDI",.None)
         .Perform { action: .Chain { op: .Pick { .. } } } => ("",.None)
         .Perform { action: .Chain { .. } } => ("MIDI chain",.None)
@@ -2037,6 +2039,22 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         open_page(mut state, .Beats)
     }
     if page == "focus" { focus_fixture_view(mut state) catch { StudioError { .. } => return false } }
+    if page == "groups" || page == "group-mixer" {
+        let _ = create_group(mut state.session,GroupArgs { name: "Rhythm",members: [1,5] }) catch { StudioError { .. } => return false }
+        open_page(mut state,if page == "groups" { .Arrange } else { .Mixer })
+    }
+    if page == "takes" {
+        open_page(mut state,.Perform)
+        state.keys.take_panel = true
+        state.keys.settings.passes = 4
+        state.session.selected_track = 0
+        for i in 0..4 {
+            let notes = state.session.tracks[0].notes.clone()
+            for n in mut notes { n.id = 0; n.pitch = std.num.min(108u8,n.pitch+i.to_u8()) }
+            let end = state.session.song_ticks()
+            state.session.tracks[0].takes.push(TakeLane { start_tick: 0,end_tick: end,notes,controllers: [] })
+        }
+    }
     if page == "mixer" { mixer_fixture(mut state) }
     if page == "scope" { scope_fixture(mut state) }
     if page.starts_with("device") { device_fixture(mut state, page) }

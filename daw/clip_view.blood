@@ -118,7 +118,13 @@ priv fn clip_cell(mut v: ui.View<StudioMsg>, s: StudioState, track: u64, source:
             }
         }
     }
-    v.on_click(.Clip { action: .Cell { track, bar: source.to_i32() } })
+    if rule_at(tr,source).mode == .Gate {
+        v.on_drag { ev =>
+            if ev.kind == .Start { .Some(StudioMsg.Clip { action: .Cell { track,bar: source.to_i32() } }) }
+            else if ev.kind == .End || ev.kind == .Cancel { .Some(StudioMsg.Clip { action: .Cell { track,bar: CLIP_STOP } }) }
+            else { .None }
+        }
+    } else { v.on_click(.Clip { action: .Cell { track, bar: source.to_i32() } }) }
 }
 
 priv fn clip_track_head(mut v: ui.View<StudioMsg>, s: StudioState, ti: u64, h: f32) {
@@ -168,8 +174,18 @@ priv fn clip_footer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
         }
     }
     v.row("help", ui.Box { w: .Fill, h: ui.Sizing.fixed(22.0), justify: .SpaceBetween, align: .Center }) { mut v =>
-        v.text("hint", "Click a clip to repeat it. Click a column title to launch the scene. Print to keep your mix.", small)
-        v.text("return", if s.session.drums_on { "Starter beat follows the song" } else { "Backspace   Reset       Esc   Arrange" }, small)
+        let ti = s.session.selected_track
+        let bar = std.num.min(s.launcher.source,s.session.song_bars-1)
+        let r = rule_at(s.session.tracks[ti],bar)
+        if !s.session.tracks[ti].bus {
+            v.row("settings",ui.Box { w: .Hug,gap: 8.0,align: .Center }) { mut v =>
+                v.text("target","TRACK  ${ti+1}    /    BAR  ${bar+1}",small)
+                launch_button(mut v,"mode",mode_title(r.mode),.Mode)
+                launch_button(mut v,"follow","Follow   /   ${follow_title(r.action)}",.Follow,ACCENT_PLAY,r.action != .Off)
+                launch_button(mut v,"after",if r.after_bars == 1 { "After 1 bar" } else { "After ${r.after_bars} bars" },.Interval)
+            }
+        }
+        v.text("return","Click a cell to launch it and edit its settings.     Backspace   Reset",small)
     }
 }
 
@@ -211,7 +227,7 @@ priv fn draw_clips(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height
                 let label = if !marker.is_empty() { "${source + 1}   ${short_text(marker, std.num.clamp((w / 8.0).to_u64(), 8u64, 24u64) - 5)}" }
                     else if source + 1 == stop { "Bar ${source + 1}" } else { "Bars ${source + 1}–$stop" }
                 let playing = for i in 0..s.session.tracks.len() {
-                    if s.session.clips.active.pattern.picks[i] != source.to_i32() { break false }
+                    if !s.session.tracks[i].bus && s.session.clips.active.pattern.picks[i] != source.to_i32() { break false }
                 } else { true }
                 v.row("scene$source", ui.Box { w: ui.Sizing.fixed(w), justify: .Center }) { mut v =>
                     launch_button(mut v, "fire", "▸  $label", .Scene { bar: source }, ACCENT_PLAY, playing)
@@ -222,7 +238,8 @@ priv fn draw_clips(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height
             for ti in first..last {
                 v.row_ix(ti, ui.Box { w: .Fill, h: ui.Sizing.fixed(h), align: .Center, gap: CLIP_GAP }) { mut v =>
                     clip_track_head(mut v, s, ti, h)
-                    for col in start..end { clip_cell(mut v, s, ti, col.to_u32() * bars, w, h) }
+                    if s.session.tracks[ti].bus { v.text("group","Group bus   /   Launch the child tracks",caption) }
+                    else { for col in start..end { clip_cell(mut v, s, ti, col.to_u32() * bars, w, h) } }
                 }
             }
         }
@@ -232,6 +249,8 @@ priv fn draw_clips(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height
 
 priv fn clip_fixture_view(mut s: StudioState) fails { StudioError } {
     arrangement_fixture(mut s)?
+    set_follow(mut s.session,FollowArgs { track_idx: 3,rule: FollowRule { start_bar: 2,action: .Next,after_bars: 2 } })?
+    s.launcher.source = 2
     open_page(mut s, .Clips)
     s.session.launch_clips(ClipMix { sources: [
         ClipChoice { track_idx: 0, start_bar: .Some(0) }, ClipChoice { track_idx: 1, start_bar: .Some(1) },

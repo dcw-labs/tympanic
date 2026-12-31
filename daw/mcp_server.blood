@@ -11,6 +11,11 @@ pub fn McpStudio.new() -> McpStudio {
 
 @derive(std.Json)
 priv struct TrackInfo {
+    priv folded: bool
+    priv bus: bool
+    priv group: Option<u64>
+    priv take_count: u64
+    priv follows: Vec<FollowRule>
     priv index: u64
     priv name: str
     priv engine: str = "TYMPWT"
@@ -68,10 +73,11 @@ priv struct SessionInfo {
 
 priv fn track_info(tr: DawTrack, index: u64) -> TrackInfo {
     TrackInfo {
-        index, name: tr.name.clone(), engine: tr.inst.bank_label(), preset: tr.preset_kind,
+        index, folded: tr.folded, bus: tr.bus, group: tr.group, take_count: tr.takes.len(), follows: tr.follows.clone(),
+        name: tr.name.clone(), engine: if tr.bus { "Group" } else { tr.inst.bank_label() }, preset: tr.preset_kind,
         daw_preset: tr.preset, arpeggiator: tr.arp, lane_count: tr.automation.len(), peak: std.num.max(tr.peak_l, tr.peak_r),
         send_room: tr.send_room, send_echo: tr.send_echo, sidechain: tr.sidechain,
-        patch_name: tr.inst.patch_name(), note_count: tr.notes.len(), volume: tr.volume,
+        patch_name: if tr.bus { "Group bus" } else { tr.inst.patch_name() }, note_count: tr.notes.len(), volume: tr.volume,
         pan: tr.pan, muted: tr.muted, soloed: tr.soloed,
     }
 }
@@ -194,6 +200,7 @@ priv fn set_mix(mut s: DawSession, args: MixArgs) -> str fails { StudioError } {
     let volume = args.volume ?? s.tracks[i].volume
     let pan = args.pan ?? s.tracks[i].pan
     check_mix(volume, pan)?
+    if s.tracks[i].bus && (args.daw_preset.is_some() || args.preset.is_some()) { fail StudioError { detail: "Choose an instrument for presets" } }
     if args.daw_preset.is_some() && args.preset.is_some() { fail StudioError { detail: "Specify only one preset" } }
     let room = args.send_room ?? s.tracks[i].send_room
     let echo = args.send_echo ?? s.tracks[i].send_echo
@@ -202,7 +209,7 @@ priv fn set_mix(mut s: DawSession, args: MixArgs) -> str fails { StudioError } {
     }
     let key = s.tracks[i].sidechain
     if args.sidechain is .Some(k) {
-        if k < -1 || k == i.to_i32() || k >= s.tracks.len().to_i32() {
+        if k < -1 || k == i.to_i32() || k >= s.tracks.len().to_i32() || (k >= 0 && s.tracks[k.to_u64()].bus) {
             fail StudioError { detail: "Select another track as compressor key or -1 for internal" }
         }
         key = if k < 0 { .None } else { .Some(k.to_u64()) }
@@ -531,6 +538,9 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             edit_track(mut s, std.json.decode<TrackEditArgs>(json)?)?
             session_info(s)
         }
+        "list_takes" => take_index(s,checked_track(s,std.json.decode<TrackArgs>(json)?.track_idx)?)
+        "set_group_fold" | "create_group_track" | "set_track_group" | "set_clip_follow_action" | "comp_takes" | "delete_take" =>
+            arrangement_edit(mut s,name,json)?
         "get_midi_fx" | "get_drum_rack" | "get_capture_midi" => {
             let i = checked_track(s,std.json.decode<TrackArgs>(json)?.track_idx)?
             performance_info(s,name,i)
@@ -679,7 +689,9 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
     handle_session_tool(mut studio.session, name, args_json)
 }
 
-priv const EDIT_COMMANDS: [str; 37] = [
+priv const EDIT_COMMANDS: [str; 43] = [
+    "set_group_fold",
+    "create_group_track", "set_track_group", "set_clip_follow_action", "comp_takes", "delete_take",
     "set_midi_fx", "print_midi_fx", "set_drum_pad", "capture_midi",
     "set_rack", "add_rack_chain", "set_chain_zones", "map_macro", "set_macro", "save_macro_variation", "recall_macro_variation", "morph_variations",
     "edit_track", "edit_region", "edit_beats", "edit_chords", "set_arpeggiator", "print_arpeggiator", "add_notes", "delete_notes", "clear_track",
@@ -720,6 +732,7 @@ priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool 
     s.begin_edit(name)
     errdefer { s.cancel_edit() }
     let reply = dispatch_studio_tool(mut s, name, json)?
+    if !valid_bus_inputs(s) { fail StudioError { detail: "Use an instrument track for MIDI and instrument layers" } }
     let _ = s.finish_edit()
     if name == "edit_track" || name == "set_session" || name == "edit_region" || name == "print_clips" { return session_info(s) }
     if name == "set_master" { return master_status(s) }
@@ -793,6 +806,13 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<NoArgs>("list_library", "List every synthesized preset with its identifier, plus insert kinds and MIDI effects.")?
         studio_tool<TrackEditArgs>("edit_track", "Add, select, duplicate, move, rename or remove a track. print_groove converts the starter beat to drum MIDI.")?
         studio_tool<RegionEdit>("edit_region", "Edit zero-based bars. Copy/move replace the destination. Omit track_idx for all. Time edits ripple notes, markers and automation. Mark sets a label at the bar.")?
+        studio_tool<FoldArgs>("set_group_fold", "Hide or reveal this group’s children in Arrange.")?
+        studio_tool<GroupArgs>("create_group_track", "Append a mixer bus and route the named instrument indices through its rack, inserts, fader and sends.")?
+        studio_tool<RouteArgs>("set_track_group", "Route track_idx to group_idx, or -1 for Main. One level of groups.")?
+        studio_tool<FollowArgs>("set_clip_follow_action", "Set rule for a zero-based source bar. Follow after 1..64 bars. Random excludes self, Any includes self. Off with Legato clears.")?
+        studio_tool<TrackArgs>("list_takes", "Read retained MIDI passes in zero-based take order with absolute timing and controller curves.")?
+        studio_tool<CompArgs>("comp_takes", "Replace a half-open tick range from the specified take. Defaults to its whole range including recorded CCs. Keeps the source lane.")?
+        studio_tool<DeleteTake>("delete_take", "Remove one saved take by index, leaving the main score intact.")?
         studio_tool<ClipQuery>("get_clips", "Inspect arrangement clips by column, including note counts by track and the active and queued mixes. Choose 1–8 bars per clip.")?
         studio_tool<LaunchClips>("launch_clips", "Linked Studio only. Audition a mix of looping MIDI cells, phase aligned to the loop brace. An empty sources list returns to the arrangement.")?
         studio_tool<PrintClips>("print_clips", "Repeat clips over the loop with optional automation. Insert a section after the loop or replace it in one edit. Unlisted tracks follow the arrangement.")?
@@ -825,7 +845,7 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<InsertArgs>("set_insert", "Set up, adjust, bypass or exchange two serial insert devices. Moving a device moves its envelopes.")?
         studio_tool<ReturnSettings>("set_returns", "Replace room and echo return settings. Omitted values use defaults.")?
         studio_tool<TransportArgs>("transport", "Seek, play, stop or rewind. Audio output is available in a linked Studio window.")?
-        studio_tool<RecordingArgs>("record_midi", "Check status, start a one-pass MIDI recording on the selected track, keep, discard or panic. Recording needs a linked Studio window. Hardware input is opt-in at the desktop.")?
+        studio_tool<RecordingArgs>("record_midi", "Check status, start a MIDI recording (settings.passes 2..8 stacks takes) on the selected track, keep, discard or panic. Recording needs a linked Studio window. Hardware input is opt-in at the desktop.")?
         studio_tool<HistoryArgs>("history", "Undo or redo the most recent project edit across all tracks.")?
         studio_tool<TrackArgs>("list_notes", "Read every note including ID, tick timing, pitch, velocity and selection.")?
         studio_tool<AddArgs>("add_notes", "Add notes in one undo step and return their IDs in order. Up to 4096 notes per track.")?
@@ -954,6 +974,13 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("list_library", [], [])
             ("edit_track", ["action"], ["track_idx", "position", "name", "preset_index"])
             ("edit_region", ["action", "start_bar"], ["bars", "track_idx", "to_bar", "to_track", "automation", "label"])
+            ("set_group_fold", ["track_idx","folded"], [])
+            ("create_group_track", ["name","members"], [])
+            ("set_track_group", ["track_idx","group_idx"], [])
+            ("set_clip_follow_action", ["track_idx","rule"], [])
+            ("list_takes", ["track_idx"], [])
+            ("comp_takes", ["track_idx","take_idx"], ["start_tick","end_tick","controllers"])
+            ("delete_take", ["track_idx","take_idx"], [])
             ("get_clips", [], ["clip_bars"])
             ("launch_clips", ["mix"], ["quantize"])
             ("print_clips", ["mix"], ["new_section"])

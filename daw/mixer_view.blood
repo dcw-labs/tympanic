@@ -7,6 +7,7 @@ pub enum MixerAction {
     Insert { kind: tympanic.synth.InsertKind }
     Bypass { slot: u64 }
     Move { up: bool }
+    Group, Route, Fold { track: u64 }
     Sidechain
     ResetReturns
     ResetMix
@@ -34,10 +35,36 @@ priv fn mixer_action(mut s: StudioState, action: MixerAction) {
             s.session.tracks[i].swap_inserts(slot, to)
             s.insert_slot = to
         }
+        .Group => {
+            let bus = create_group(mut s.session,GroupArgs { name: "Group ${s.session.tracks.len()+1}", members: [i] }) catch {
+                StudioError { detail } => { s.session.status_msg = detail; return }
+            }
+            select_track(mut s,bus)
+            s.session.status_msg = "Group ${bus+1}  •  Route more tracks with Out"
+        }
+        .Route => {
+            if !(for strip in s.session.tracks { if strip.bus { break true } } else { false }) {
+                s.session.status_msg = "Create a group with + Group first"
+                return
+            }
+            let next = if s.session.tracks[i].group is .Some(k) { k+1 } else { 0u64 }
+            while next < s.session.tracks.len() && !s.session.tracks[next].bus { next += 1 }
+            let target = if next < s.session.tracks.len() { next.to_i32() } else { -1i32 }
+            route_group(mut s.session,RouteArgs { track_idx: i, group_idx: target }) catch {
+                StudioError { detail } => s.session.status_msg = detail
+            }
+        }
+        .Fold { track } => {
+            if track >= s.session.tracks.len() || !s.session.tracks[track].bus { return }
+            fold_group(mut s.session,FoldArgs { track_idx: track,folded: !s.session.tracks[track].folded }) catch {
+                StudioError { detail } => { s.session.status_msg = detail; return }
+            }
+            select_track(mut s,track)
+        }
         .Sidechain => {
             let n = s.session.tracks.len()
             let next = if s.session.tracks[i].sidechain is .Some(k) { k + 1 } else { 0u64 }
-            if next == i { next += 1 }
+            while next < n && (next == i || s.session.tracks[next].bus) { next += 1 }
             s.session.tracks[i].sidechain = if next >= n { .None } else { .Some(next) }
         }
         .ResetReturns => s.session.returns = ReturnSettings {}
@@ -74,7 +101,7 @@ priv fn draw_strip(mut v: ui.View<StudioMsg>, s: StudioState, index: u64, width:
     v.col_ix(index, ui.Box { w: ui.Sizing.fixed(width), h: .Fill, gap: 7.0, align: .Center, style: panel }) { mut v =>
         v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
             v.text("number", "${index + 1}", cap)
-            v.text("bank", tr.inst.bank_label(), cap)
+            v.text("bank", if tr.bus { "GROUP" } else if tr.group is .Some(g) { "→ BUS ${g+1}" } else { tr.inst.bank_label() }, cap)
         }
         v.text("name", short_text(tr.name, (inner / 7.0).to_u64()), title)
         v.row("mute_solo", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
@@ -277,10 +304,17 @@ priv fn draw_mixer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     v.col("mixer", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(10.0) }) { mut v =>
         v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), justify: .SpaceBetween, align: .Center }) { mut v =>
             track_buttons(mut v, s)
-            if w >= 1180.0 { v.text("source", "FX    /    ${short_text(tr.name, 18)}", label) }
+            if tr.bus {
+                mix_button(mut v,"fold",if tr.folded { "Expand" } else { "Fold" },tr.folded,ACCENT_CYAN,.Fold { track: index })
+            } else {
+                mix_button(mut v,"group","+ Group",false,ACCENT_CYAN,.Group)
+                let out = if tr.group is .Some(g) { "Bus ${g+1}" } else { "Main" }
+                mix_button(mut v,"route","Out  /  $out",tr.group.is_some(),ACCENT_VIOLET,.Route)
+            }
+            if w >= 1360.0 { v.text("source",short_text(tr.name, 12),label) }
             pill_btn(mut v, "ride", "Automation   /   ${ride_label(s.ride)}", s.ride.mode != .Read,
                 if s.ride.active { ACCENT_MUTE } else { ACCENT_GOLD }, .RideMode)
-            v.text("status", short_text(s.session.status_msg, if w < 1180.0 { 34u64 } else { 38u64 }), caption)
+            if w >= 1180.0 { v.text("status", short_text(s.session.status_msg, 26), caption) }
             v.row("bank", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
                 pill_btn(mut v, "focus", "Make space", false, ACCENT_VIOLET, .Page { page: .Focus })
                 mix_button(mut v, "reset", "Reset strip", false, BORDER_HI, .ResetMix)

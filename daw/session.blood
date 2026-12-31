@@ -57,6 +57,11 @@ pub struct DawTrack {
     pub notes: Vec<DawNote> = []
     pub automation: Vec<AutomationLane> = []
     pub arp: ArpConfig = ArpConfig {}
+    priv bus: bool = false
+    priv folded: bool = false
+    priv group: Option<u64> = .None
+    priv follows: Vec<FollowRule> = []
+    priv takes: Vec<TakeLane> = []
     priv pads: Vec<DrumPad> = []
     priv pad_voices: Vec<PadVoice> = []
     priv pad_bus: Vec<PadBus> = []
@@ -359,7 +364,7 @@ pub fn DawSession.nearest_tick(s: DawSession, tick: f32) -> u32 {
 }
 
 pub fn DawSession.add_note(mut s: DawSession, track_idx: u64, start_tick: u32, dur_tick: u32, pitch: u8, velocity: u8) -> u64 {
-    if track_idx >= s.tracks.len() || s.tracks[track_idx].notes.len() >= STUDIO_MAX_NOTES ||
+    if track_idx >= s.tracks.len() || s.tracks[track_idx].bus || s.tracks[track_idx].notes.len() >= STUDIO_MAX_NOTES ||
         s.next_note_id >= std.u64.MAX - 1 { return 0u64 }
     let max_t = s.song_ticks()
     let st = std.num.min(start_tick, max_t - 30u32)
@@ -571,7 +576,7 @@ pub fn DawSession.duplicate_selected(mut s: DawSession, track_idx: u64) {
 
 /// Audition a note live on `track_idx` (e.g., when clicking a piano key or placing a note!).
 pub fn DawSession.preview_note(mut s: DawSession, track_idx: u64, pitch: u8, velocity: u8) {
-    if track_idx >= s.tracks.len() || pitch > 127 || s.tracks[track_idx].live.held[pitch.to_u64()] != 0 { return }
+    if track_idx >= s.tracks.len() || s.tracks[track_idx].bus || pitch > 127 || s.tracks[track_idx].live.held[pitch.to_u64()] != 0 { return }
     release_audition(mut s.tracks[track_idx])
     if s.tracks[track_idx].sequence[pitch.to_u64()] != 0 { s.tracks[track_idx].release_pitch(pitch) }
     s.tracks[track_idx].strike(pitch, velocity)

@@ -2,6 +2,8 @@
 
 Use **float WAV** when the files need to recombine exactly at the pre-master bus. Use **FLAC** for smaller deliveries when every printed channel fits within full scale. Both paths render the Studio document's own MIDI instruments and synthesized drums offline at 48 kHz stereo. They load no external audio files or sample banks. Live voices, audition, monitor settings and click stay out of the export.
 
+For grouped tracks the group stem replaces its member files. It contains the post-fader sum through the bus effects. Printing the children as well would count the same signal twice. The shared return stems include sends from children and groups.
+
 ## Request a set of stems
 
 `export_stems(doc, args)` takes a `StudioSessionDoc` snapshot and a `StemArgs` request. Both `StemArgs` and `StemReport` derive `std.Json` and `std.JsonSchema`. Unknown request fields fail decoding.

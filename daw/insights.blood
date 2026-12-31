@@ -29,6 +29,8 @@ priv fn loop_range(s: DawSession) -> MusicRange {
 pub struct PartReading {
     pub track_idx: u64
     pub name: str
+    pub bus: bool = false
+    pub group: Option<u64> = .None
     pub audible: bool
     pub percussion: bool
     pub notes: u64 = 0
@@ -131,7 +133,7 @@ priv fn read_part(s: DawSession, index: u64, audible: bool, mut ctx: MusicContex
     let tr = s.tracks[index]
     let percussion = tr.inst.kind == .Drums
     let b = ctx.bounds
-    let part = PartReading { track_idx: index, name: tr.name.clone(), audible, percussion }
+    let part = PartReading { track_idx: index, bus: tr.bus, group: tr.group, name: tr.name.clone(), audible, percussion }
     let notes = intersecting_notes(tr, b)
     part.notes = notes.len()
     part.max_polyphony = gate_count(notes.view_of())
@@ -211,8 +213,7 @@ priv fn read_music(s: DawSession, args: MusicRange) -> MusicContext fails { Stud
     let solo = for tr in s.tracks { if tr.soloed { break true } } else { false }
     let pitched: Vec<tympanic.midi.MidiNote> = []
     for i in 0..s.tracks.len() {
-        let tr = s.tracks[i]
-        read_part(s, i, !tr.muted && (!solo || tr.soloed), mut ctx, mut pitched)
+        read_part(s, i, audible_strip(s,i,solo), mut ctx, mut pitched)
     }
     if s.drums_on && !solo { ctx.report.findings.push("The starter beat is outside the MIDI tracks. Print drums to include it.") }
     if pitched.is_empty() {

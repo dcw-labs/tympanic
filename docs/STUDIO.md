@@ -1,5 +1,7 @@
 # Tympanic Studio
 
+See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio controls, MCP arguments and Ask proposals.
+
 Build and run from the project root with [Blood 0.0.28 and wgpu-native](../README.md#requirements).
 
 ```sh

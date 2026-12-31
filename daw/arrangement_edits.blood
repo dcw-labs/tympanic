@@ -1,0 +1,67 @@
+namespace tympanic.daw
+
+@derive(std.Json)
+priv struct TakeIndex {
+    track_idx: u64
+    takes: Vec<TakeLane>
+}
+
+priv fn take_index(s: DawSession, i: u64, compact: bool = false) -> str {
+    let takes = s.tracks[i].takes.clone()
+    if compact {
+        for t in mut takes {
+            t.controllers.clear()
+            t.notes.truncate(std.num.min(t.notes.len(),24u64))
+        }
+    }
+    std.json.encode(TakeIndex { track_idx: i, takes })
+}
+
+// The model can only invoke these arrangement edits on a draft.
+priv fn arrangement_edit(mut s: DawSession, tool: str, json: str, bounds: Option<TickRange> = .None)
+    -> str fails { StudioError, std.json.Bad }
+{
+    let ti = match tool {
+        "create_group_track" => create_group(mut s,std.json.decode<GroupArgs>(json)?)?
+        "set_group_fold" => {
+            let args: FoldArgs = std.json.decode(json)?
+            fold_group(mut s,args)?
+            args.track_idx
+        }
+        "set_track_group" => {
+            let args: RouteArgs = std.json.decode(json)?
+            route_group(mut s,args)?
+            args.track_idx
+        }
+        "set_clip_follow_action" => {
+            let args: FollowArgs = std.json.decode(json)?
+            if bounds is .Some(b) {
+                let tick = s.bar_start(args.rule.start_bar)
+                if tick < b.start || tick >= b.end { fail StudioError { detail: "Follow source outside the brief" } }
+            }
+            set_follow(mut s,args)?
+            args.track_idx
+        }
+        "comp_takes" => {
+            let args: CompArgs = std.json.decode(json)?
+            if bounds is .Some(b) {
+                let i = checked_track(s,args.track_idx)?
+                if args.take_idx >= s.tracks[i].takes.len() { fail StudioError { detail: "Missing take index ${args.take_idx} on track index $i" } }
+                let lane = s.tracks[i].takes[args.take_idx]
+                if (args.start_tick ?? lane.start_tick) < b.start || (args.end_tick ?? lane.end_tick) > b.end {
+                    fail StudioError { detail: "Comp outside the brief" }
+                }
+            }
+            comp_take(mut s,args)?
+            args.track_idx
+        }
+        "delete_take" => {
+            let args: DeleteTake = std.json.decode(json)?
+            let i = checked_track(s,args.track_idx)?
+            let _ = s.tracks[i].takes.remove(args.take_idx) catch { NotFound { .. } => fail StudioError { detail: "Missing take" } }
+            i
+        }
+        _ => fail StudioError { detail: "Expected a group, take or Follow Action edit" }
+    }
+    std.json.encode(track_info(s.tracks[ti],ti))
+}

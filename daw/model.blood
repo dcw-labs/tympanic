@@ -63,6 +63,11 @@ priv struct ModelChannel {
     audible: bool
     percussion: bool
     midi_devices: u64 = 0
+    folded: bool = false
+    bus: bool = false
+    group: Option<u64> = .None
+    take_count: u64 = 0
+    follow_count: u64 = 0
     custom_pads: u64 = 0
     capture_notes: u64 = 0
     arpeggiator: Option<ArpConfig> = .None
@@ -150,6 +155,7 @@ priv struct ModelPlan {
     fx: Option<MidiFxConfig> = .None
     groove: Option<ModelGroove> = .None
     racks: Vec<ProposedEdit> = []
+    arrangement: Vec<ProposedEdit> = []
     performance: Vec<ProposedEdit> = []
     mix: Vec<MixSuggestion> = []
     automation: Vec<ModelCurve> = []
@@ -220,9 +226,10 @@ priv fn model_input(s: DawSession, span: MusicRange, mix: Option<FocusReport>) -
     for part in ctx.report.tracks {
         let tr = s.tracks[part.track_idx]
         let ch = ModelChannel {
-            track_idx: part.track_idx, name: short_text(tr.name, 64), patch: short_text(tr.inst.patch_name(), 64),
+            track_idx: part.track_idx, name: short_text(tr.name, 64), patch: if tr.bus { "Group bus" } else { short_text(tr.inst.patch_name(), 64) },
             volume: tr.volume, pan: tr.pan, send_room: tr.send_room, send_echo: tr.send_echo, notes: part.notes,
             audible: part.audible, percussion: part.percussion, midi_devices: chain_devices(tr).len(),
+            folded: tr.folded, bus: tr.bus, group: tr.group, take_count: tr.takes.len(), follow_count: tr.follows.len(),
             custom_pads: tr.pads.len(), capture_notes: capture_size(s,part.track_idx)
         }
         if tr.arp.enabled { ch.arpeggiator = .Some(tr.arp) }
@@ -267,7 +274,7 @@ priv fn ask_model(mut s: StudioState) fails { StudioError } {
     for message in s.model.history { s.model.turns.push(message.clone()) }
     s.model.turns.push(ModelMessage { role: "user", content: std.json.encode(input) })
     let request = s.co.request.trim()
-    s.model.turns.push(ModelMessage { role: "user", content: if s.model.advice { "$request\nReturn your answer as a sentence in the reply string." } else { "Artist request: $request\nFor questions or advice, return only the reply field. For edits, include the requested proposal fields. For a read request, return read and track_idx first." } })
+    s.model.turns.push(ModelMessage { role: "user", content: if s.model.advice { "$request\nReturn your answer as a sentence in the reply string." } else { "Artist request: $request\nFor questions or advice, return only the reply field. For edits, include the requested proposal fields. For a read request, return read and track_idx first.${arrangement_hint(request,input.source)}" } })
     s.model.reads = 0
     s.model.chunks = 0
     s.model.measuring = .None
@@ -340,7 +347,7 @@ priv fn model_loop(p: ModelPlan) -> bool {
 }
 
 priv fn model_edit_count(plan: ModelPlan) -> u64 {
-    (if model_loop(plan) { 1u64 } else { 0u64 }) + plan.performance.len() + plan.racks.len() + plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.chords.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
+    (if model_loop(plan) { 1u64 } else { 0u64 }) + plan.arrangement.len() + plan.performance.len() + plan.racks.len() + plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.chords.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
         (if plan.tempos.is_empty() { 0u64 } else { 1u64 }) + (if plan.fx.is_some() { 1u64 } else { 0u64 }) +
         (if plan.groove.is_some() { 1u64 } else { 0u64 }) + (if plan.notes.is_empty() { 0u64 } else { 1u64 })
 }
@@ -414,6 +421,21 @@ priv fn prepare_model_batch(move original: StudioSessionDoc, brief: ArtistBrief,
     if !plan.tempos.is_empty() {
         model_tempo_edit(mut trial, b, plan.tempos.view_of())?
         steps.push("Merge ${plan.tempos.len()} tempo changes")
+    }
+    // A literal tool claim in the reply must agree with the proposal.
+    // Don't show a group change as the requested clip or take edit.
+    for tool in ["create_group_track","set_track_group","set_group_fold","set_clip_follow_action","comp_takes","delete_take"] {
+        if brief.request.contains(tool) && plan.reply.contains(tool) &&
+            !(for edit in plan.arrangement { if edit.tool == tool { break true } } else { false }) {
+            fail StudioError { detail: "The reply named $tool but the proposed edits omitted it. Ask again." }
+        }
+    }
+    for edit in plan.arrangement {
+        let _ = arrangement_edit(mut trial,edit.tool,edit.arguments.encode(),.Some(b)) catch {
+            std.json.Bad { .. } => fail StudioError { detail: "Invalid arrangement arguments" }
+            _ => ?
+        }
+        steps.push(edit.tool.clone())
     }
     for edit in plan.performance {
         let _ = performance_edit(mut trial,edit.tool,edit.arguments.encode()) catch {

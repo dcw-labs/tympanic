@@ -10,6 +10,7 @@ priv struct ClipMedia {
 priv struct ClipBank {
     pattern: ClipPattern = ClipPattern {}
     media: Vec<ClipMedia> = []
+    follows: Vec<FollowState> = []
 }
 
 priv struct ClipPlayer {
@@ -24,18 +25,42 @@ priv fn requested_clips(s: DawSession) -> ClipPattern {
     if s.clips.waiting { s.clips.prepared.pattern.clone() } else { s.clips.active.pattern.clone() }
 }
 
-priv fn prepare_clips(s: DawSession, pattern: ClipPattern) -> ClipBank fails { StudioError } {
+priv fn project_cell(s: DawSession, ti: u64, pick: i32, pattern: ClipPattern, restart: u32) -> ClipMedia fails { StudioError } {
+    let pieces = clip_pieces(s,ti,pick,pattern.bars,false,false,restart)
+    let limit = s.loop_finish_tick()
+    let next = 1u64
+    let notes = region_notes(s,pieces.view_of(),limit,mut next)?
+    let part = ClipMedia { notes }
+    if pattern.automation { part.automation = region_lanes(s,ti,pieces.view_of(),limit)? }
+    part
+}
+
+priv fn prepare_clips(s: DawSession, pattern: ClipPattern, launch: u32) -> ClipBank fails { StudioError } {
     let bank = ClipBank { pattern: pattern.clone() }
     if !clip_enabled(pattern) { return bank }
-    let next = 1u64
-    let limit = s.bar_start(s.loop_end_bar)
+    let events = 0u64
     for ti in 0..s.tracks.len() {
         let pick = pattern.picks[ti]
         let part = ClipMedia {}
         if pick >= 0 {
-            let pieces = clip_pieces(s, ti, pick, pattern.bars, false, false)
-            part.notes = region_notes(s, pieces.view_of(), limit, mut next)?
-            if pattern.automation { part.automation = region_lanes(s, ti, pieces.view_of(), limit)? }
+            let rule = rule_at(s.tracks[ti],pick.to_u32())
+            part = project_cell(s,ti,pick,pattern,if rule.mode == .Legato { 0u32 } else { launch })?
+            if rule.action != .Off {
+                let f = FollowState { track: ti }
+                let bar = 0u32
+                while bar < s.song_bars {
+                    let option = ClipMedia {}
+                    if bar != pick.to_u32() {
+                        option = project_cell(s,ti,bar.to_i32(),pattern,0)?
+                        events += option.notes.len()
+                        for lane in option.automation { events += lane.points.len() }
+                        if events > 131072 { fail StudioError { detail: "Shorten the loop for Follow Actions" } }
+                    }
+                    f.options.push(move option)
+                    bar += pattern.bars
+                }
+                bank.follows.push(move f)
+            }
         }
         bank.media.push(move part)
     }
@@ -50,10 +75,12 @@ priv fn clip_wait(s: DawSession, grid: LaunchGrid) -> u64 {
     let point = match grid {
         .Now => return 0
         .Beat => s.conductor.next_beat_tick(tick)
+        .Quarter => (tick/DAW_PPQN+1)*DAW_PPQN
+        .TwoBars => s.bar_start(bar/2*2+2)
         .Bar => s.bar_start(bar + 1)
-        .Loop => s.bar_start(s.loop_end_bar)
+        .Loop => s.loop_finish_tick()
     }
-    let end = s.frame_at(point.to_f64())
+    let end = s.frame_at(std.num.min(point,s.loop_finish_tick()).to_f64())
     end - std.num.min(end, frame)
 }
 
@@ -65,6 +92,12 @@ priv fn activate_clips(mut s: DawSession) {
         if old != pick || (pick >= 0 && s.clips.active.pattern.bars != s.clips.prepared.pattern.bars) {
             reset_track_voices(mut s.tracks[ti])
         }
+    }
+    let period = follow_period(s)
+    for f in mut s.clips.prepared.follows {
+        let r = rule_at(s.tracks[f.track],s.clips.prepared.pattern.picks[f.track].to_u32())
+        f.left = period
+        f.bars = r.after_bars
     }
     std.mem.swap(mut s.clips.active, mut s.clips.prepared)
     s.clips.waiting = false
@@ -86,13 +119,16 @@ pub fn DawSession.launch_clips(mut s: DawSession, mix: ClipMix, grid: LaunchGrid
         fail StudioError { detail: "Finish the preview, recording or edit before launching clips" }
     }
     let pattern = clip_pattern(s, mix)?
-    let prepared = prepare_clips(s, pattern)?
-    let first = s.frame_at(s.bar_start(s.loop_start_bar).to_f64())
-    let end = s.frame_at(s.bar_start(s.loop_end_bar).to_f64())
+    let first = s.frame_at(s.loop_begin_tick().to_f64())
+    let end = s.frame_at(s.loop_finish_tick().to_f64())
     let start = !s.playing || s.playhead_frames < first || s.playhead_frames >= end
-    if start && clip_enabled(pattern) { s.rewind() }
+    let wait = if start { 0u64 } else { clip_wait(s,grid) }
+    let launch = if start || s.playhead_frames+wait >= end { s.loop_begin_tick() }
+        else { s.conductor.next_tick(s.playhead_frames+wait) }
+    let prepared = prepare_clips(s,pattern,launch)?
+    if start && clip_enabled(pattern) { s.seek(s.loop_begin_tick()) }
     s.clips.prepared = move prepared
-    s.clips.remaining = if start { 0u64 } else { clip_wait(s, grid) }
+    s.clips.remaining = wait
     s.clips.waiting = true
     if s.clips.remaining == 0 { activate_clips(mut s) }
     if clip_enabled(pattern) { s.playing = true }
