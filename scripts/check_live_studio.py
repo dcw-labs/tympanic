@@ -200,8 +200,8 @@ def exercise(binary, work):
                   "save, cleanup and disconnect.")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_isolated(script, description, check):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -212,11 +212,11 @@ def main():
         if software.exists():
             env["VK_DRIVER_FILES"] = str(software)
         subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1600x1000x24", sys.executable,
-                        __file__, args.binary.resolve(), "--isolated"], env=env, check=True, timeout=100)
+                        "-B", script, args.binary.resolve(), "--isolated"], env=env, check=True, timeout=100)
     else:
         with tempfile.TemporaryDirectory(prefix="tympanic-link-") as work:
-            exercise(args.binary.resolve(), Path(work))
+            check(args.binary.resolve(), Path(work))
 
 
 if __name__ == "__main__":
-    main()
+    run_isolated(__file__, __doc__, exercise)

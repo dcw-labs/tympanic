@@ -18,7 +18,7 @@ pub enum AssistAction {
     Notes, Division, Degree { up: bool }, Variation
     TryEffect
     Review { id: u64, action: ReviewAction }
-    NextChanges, Post, Withdraw, NextReply
+    NextChanges, Post, AskModel, Withdraw, NextReply
 }
 
 priv struct AssistPanel {
@@ -161,13 +161,17 @@ priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } 
             if verdict == .Apply || verdict == .Reject { refresh_report(mut s) }
         }
         .NextChanges => s.co.change_page += 1
+        .AskModel => ask_model(mut s)?
         .Post => {
+            if s.model.busy { fail StudioError { detail: "Withdraw the model request first" } }
             if !s.mcp_live { fail StudioError { detail: "Launch Studio with --mcp SOCKET to share requests" } }
             let span = assist_range(s)
             post_brief(mut s.session, s.co.request, span)?
             s.co.reply_page = 0
         }
         .Withdraw => {
+            s.model.pending = .None
+            s.model.busy = false
             s.session.brief = .None
             s.session.status_msg = "Request withdrawn"
         }

@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Test opt-in local chat through the native window, with an isolated stub service."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from queue import Queue
+import subprocess
+from threading import Event, Thread
+import time
+
+from check_live_studio import Client, process, request_close, run_isolated, studio_id, until
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        size = int(self.headers["Content-Length"])
+        assert self.path == "/v1/chat/completions" and 0 < size < 32768
+        assert self.headers["Content-Type"] == "application/json"
+        assert not self.headers.get("Authorization")
+        body = json.loads(self.rfile.read(size))
+        release = Event()
+        self.server.requests.put((body, release))
+        if not release.wait(12):
+            return
+        response = {"id": "test", "choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": json.dumps({
+                        "title": "Make space", "reply": "Try a slightly wider voice.",
+                        "mix": [{"track_idx": 3, "pan": 0.42}],
+                    })}}]}
+        data = json.dumps(response).encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            cut = len(data) // 2
+            self.wfile.write(data[:cut])
+            self.wfile.flush()
+            time.sleep(0.1)
+            self.wfile.write(data[cut:])
+        except (ConnectionResetError, BrokenPipeError):
+            pass  # A withdrawn or stale request is expected to disconnect.
+
+
+def key(*argv):
+    subprocess.run(["xdotool", *argv], check=True)
+
+
+def exercise(binary, work):
+    endpoint = work / "private.sock"
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.requests = Queue()
+        service = Thread(target=server.serve_forever, daemon=True)
+        service.start()
+        try:
+            with process(binary, "studio", "--model", "test:local", "--port", str(server.server_port),
+                         "--mcp", endpoint) as gui:
+                wid = until(lambda: endpoint.exists() and studio_id())
+                with process(binary, "mcp", "--connect", endpoint) as link:
+                    client = Client(link)
+                    before = client.call("session_info")
+                    key("windowfocus", "--sync", str(wid), "key", "ctrl+k")
+                    time.sleep(0.25)
+                    key("type", "--delay", "20", "Make room")
+                    assert server.requests.empty() and not client.resource("brief").get("brief")
+                    key("key", "ctrl+Return")
+                    body, release = server.requests.get(timeout=5)
+                    assert body["model"] == "test:local" and not body["stream"]
+                    assert body["response_format"]["type"] == "json_object"
+                    assert str(work) not in json.dumps(body)
+                    data = json.loads(body["messages"][1]["content"])
+                    assert data["request"] == "Make room" and data["source"] == 3, data["request"]
+                    assert 0 < len(data["source_notes"]) <= 64
+                    assert len(data["channels"]) == len(before["tracks"])
+                    assert client.resource("brief")["brief"]["request"] == "Make room"
+                    assert client.call("session_info")["revision"] == 0  # no blocking while held
+                    release.set()
+                    pending = until(lambda: client.call("session_info").get("proposal"), 5)
+                    assert pending["title"] == "Make space" and not pending["previewing"]
+                    assert client.call("session_info")["tracks"][3]["pan"] == before["tracks"][3]["pan"]
+                    assert client.resource("brief")["brief"]["reply"].startswith("Try")
+                    client.call("review_edits", id=pending["id"], action="preview")
+                    assert abs(client.call("session_info")["tracks"][3]["pan"] - 0.42) < 0.001
+                    client.call("review_edits", id=pending["id"], action="reject")
+                    assert not client.call("session_info")["modified"]
+                    key("key", "ctrl+Return")
+                    _, release = server.requests.get(timeout=5)
+                    client.call("set_session", bpm=129)
+                    release.set()
+                    time.sleep(0.3)
+                    after = client.call("session_info")
+                    assert after["bpm"] == 129 and not after.get("proposal")
+                    assert not client.resource("brief").get("brief")
+                    client.call("history", action="undo")
+                    key("key", "ctrl+Return")
+                    _, release = server.requests.get(timeout=5)
+                    request_close(wid)
+                    assert gui.wait(timeout=5) == 0
+                    release.set()
+                    assert not endpoint.exists()
+                    print("Verified local chat opt-in, live context, fragmented reply, preview, "
+                          "reject, edit cancellation and shutdown with an in-flight request.")
+        finally:
+            server.shutdown()
+            service.join(timeout=3)
+
+
+if __name__ == "__main__":
+    run_isolated(__file__, __doc__, exercise)

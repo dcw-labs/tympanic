@@ -121,6 +121,7 @@ pub struct StudioState {
     priv insert_slot: u64 = 0
     priv desk: MasterForm = MasterForm {}
     priv co: AssistPanel = AssistPanel {}
+    priv model: ModelPanel = ModelPanel {}
     priv socket_path: str = ""
     pub audio_live: bool = false
     pub mcp_live: bool = false
@@ -874,6 +875,10 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'o' }, mods, .Page { page: .Project })
         v.key(.Char { ch: 'n' }, mods, .File { action: .New })
         v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
+        v.key(.Char { ch: 'k' }, mods, .Assist { action: .Tab { tab: .Ask } })
+    }
+    if s.page == .Assistant && s.co.tab == .Ask && !s.model.name.is_empty() {
+        for mods in primary { v.key(.Enter, mods, .Assist { action: .AskModel }) }
     }
     if s.page == .Project || s.page == .Library || (s.page == .Assistant && s.co.tab == .Ask) {
         if s.files.confirm.is_some() { v.key(.Escape, plain, .File { action: .Cancel }) }
@@ -1433,6 +1438,10 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .Page { page } => open_page(mut s, page)
         .Mixer { action } => mixer_action(mut s, action)
         .Assist { action } => {
+            if action == (.Tab { tab: .Ask }) {
+                open_page(mut s, .Assistant)
+                cmds.focus(ui.Id.root().child("root").child("assistant").child("body").child("local").child("request").child("brief"))
+            }
             do_assist(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
         }
         .Master { action } => {
@@ -1599,16 +1608,20 @@ priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
 // =============================================================================
 
 /// Launch the interactive Vulkan/Metal/D3D12 `Tympanic Studio` desktop window with live PipeWire audio.
-pub fn run_studio_app(socket_path: str = "") -> u8
-    needs { ui.WindowHost, LiveAudio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads }
+pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}) -> u8
+    needs { ui.WindowHost, LiveAudio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads, std.sys.Process }
     fails { std.sys.IoError }
 {
+    let socket_path = opts.socket
     let link = studio_link(socket_path)?
     defer close_link(move link)
     let audio_live = LiveAudio.open(audio.SR) != 0i32
     defer { if audio_live { LiveAudio.close() } }
 
     let state = StudioState.new(audio_live)
+    state.model = ModelPanel { name: opts.model.clone(), port: opts.port }
+    let call: Option<ModelCall> = .None
+    defer close_model(move call)
     let worker: Option<std.sys.Thread<OfflineResult>> = .None
     defer finish_offline(move worker)
     state.mcp_live = !socket_path.is_empty()
@@ -1633,6 +1646,7 @@ pub fn run_studio_app(socket_path: str = "") -> u8
     ) {
         if state.mcp_live { pump_link(mut link, mut state) }
         if state.offline.busy { pump_offline(mut state, mut worker) }
+        if state.model.busy || call.is_some() { pump_model(mut state, mut call) }
     }
     0u8
 }
@@ -1650,7 +1664,10 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     if page == "assistant" || page == "midi-fx" || page == "review" || page == "brief" {
         open_page(mut state, .Assistant)
         if page == "midi-fx" { state.co.tab = .MidiFx }
-        if page == "brief" { state.co.tab = .Ask }
+        if page == "brief" {
+            state.co.tab = .Ask
+            state.model.name = "local-model"
+        }
         if page == "review" {
             let req = PartRequest { kind: .Answer, expected_revision: 0 }
             let _ = state.session.suggest_part(req) catch { StudioError { .. } => return false }

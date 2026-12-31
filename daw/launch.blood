@@ -1,0 +1,60 @@
+/// Explicit, per-launch integrations. Neither sockets nor model selection
+/// are read from project files or restored from an external connection.
+namespace tympanic.daw
+
+pub struct StudioLaunch {
+    pub socket: str = ""
+    pub model: str = ""
+    pub port: u16 = 11434
+}
+
+priv fn studio_usage() -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: "studio [--mcp SOCKET] [--model LOCAL_NAME [--port PORT]]" }
+}
+
+pub fn studio_launch(args: [str]) -> StudioLaunch fails { std.sys.IoError } {
+    let opts = StudioLaunch {}
+    let port_given = false
+    let i = 0u64
+    while i < args.len {
+        if i + 1 >= args.len || args[i + 1].trim().is_empty() || args[i + 1].starts_with("--") { fail studio_usage() }
+        let value = args[i + 1]
+        match args[i] {
+            "--mcp" => {
+                if !opts.socket.is_empty() { fail studio_usage() }
+                opts.socket = value.clone()
+            }
+            "--model" => {
+                if !opts.model.is_empty() || value.len() > 128 || value.contains("://") ||
+                    value.contains("\n") || value.contains("\r") || std.text.ascii_lower_str(value).contains("cloud") {
+                    fail studio_usage()
+                }
+                opts.model = value.clone()
+            }
+            "--port" => {
+                if port_given { fail studio_usage() }
+                port_given = true
+                opts.port = std.num.parse_u16(value) catch { _ => fail studio_usage() }
+                if opts.port == 0 { fail studio_usage() }
+            }
+            _ => fail studio_usage()
+        }
+        i += 2
+    }
+    if port_given && opts.model.is_empty() { fail studio_usage() }
+    opts
+}
+
+test "Studio launch enables model access only by explicit name and numeric loopback port" {
+    assert studio_launch([])?.model.is_empty()
+    let opts = studio_launch(["--port", "8080", "--model", "local:7b", "--mcp", "/tmp/studio.sock"])?
+    assert opts.model == "local:7b" && opts.port == 8080 && opts.socket == "/tmp/studio.sock"
+    let cases: Vec<Vec<str>> = [
+        ["--mcp"], ["--port", "1234"], ["--model", "bad:cloud"], ["--model", "https://example.org"],
+        ["--model", "a", "--model", "b"], ["--model", "local", "--port", "0"],
+        ["--model", "local", "--port", "65536"], ["--model", "local", "--port", "80/other"]
+    ]
+    for args in cases {
+        assert (try studio_launch(args)).is_err()
+    }
+}
