@@ -76,3 +76,32 @@ test "Mixer surface routes faders, sends, insert movements and automation at bot
         }
     }
 }
+
+test "Mixer places all 23 effect buttons inside the rack and opens the final slot by pointer" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            mixer_fixture(mut p.state)
+            p.state.insert_slot = 3
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root").child("mixer").child("inserts")
+            let .Some(rack) = scene.rect_of(root) else { assert false; return }
+            let cols = if size.w > 1211.0 { 6u64 } else { 4u64 }
+            for i in 1..24u64 {
+                let id = root.child("devices").index((i - 1) / cols).child("fx$i")
+                let .Some(r) = scene.rect_of(id) else { assert false; return }
+                assert r.w > 65.0 && r.y >= rack.y && r.y + r.h <= rack.y + rack.h && r.x + r.w <= size.w
+                if i == 23 {
+                    let x = r.x + 0.5f32 * r.w
+                    let y = r.y + 0.5f32 * r.h
+                    studio_input(mut scene, mut p, .Down { x, y })
+                    studio_input(mut scene, mut p, .Up { x, y })
+                }
+            }
+            let t = p.state.session.selected_track
+            assert p.state.session.tracks[t].inserts[3].kind == .RingMod && p.state.session.revision() == 1
+        }
+    }
+}
