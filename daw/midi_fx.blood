@@ -1,0 +1,422 @@
+/// Offline piano-roll transforms. The caller chooses the source notes and
+/// commits a complete result, including ID allocation, in one edit.
+namespace tympanic.daw
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum MidiFxKind {
+    ArpUp, ArpDown, ArpUpDown, ArpRandom, Scale, Harmonize, Chord,
+    Swing, StrumUp, StrumDown, Humanize, Repeat, Velocity, Reverse
+}
+
+pub fn midi_fx_kinds() -> Vec<MidiFxKind> {
+    [.ArpUp, .ArpDown, .ArpUpDown, .ArpRandom, .Scale, .Harmonize, .Chord,
+     .Swing, .StrumUp, .StrumDown, .Humanize, .Repeat, .Velocity, .Reverse]
+}
+
+pub fn MidiFxKind.label(kind: MidiFxKind) -> str {
+    match kind {
+        .ArpUp => "Arp up"
+        .ArpDown => "Arp down"
+        .ArpUpDown => "Arp up/down"
+        .ArpRandom => "Arp random"
+        .Scale => "Scale"
+        .Harmonize => "Harmonize"
+        .Chord => "Chord"
+        .Swing => "Swing"
+        .StrumUp => "Strum up"
+        .StrumDown => "Strum down"
+        .Humanize => "Humanize"
+        .Repeat => "Repeat"
+        .Velocity => "Velocity"
+        .Reverse => "Reverse"
+    }
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MidiFxConfig {
+    pub kind: MidiFxKind
+    /// Gate, scale tie preference, harmony level, timing depth, decay or curve.
+    pub amount: f32 = 0.6666667
+    /// 480 PPQN. A sixteenth note by default.
+    pub step_ticks: u32 = 120
+    pub seed: u32 = 1
+    /// Harmonize moves this many scale steps from the nearest degree.
+    pub degree_steps: i32 = 2
+}
+
+pub fn MidiFxKind.defaults(kind: MidiFxKind) -> MidiFxConfig {
+    MidiFxConfig { kind }
+}
+
+pub fn MidiFxConfig.valid(c: MidiFxConfig) -> bool {
+    std.f32.is_finite(c.amount) && c.amount >= 0.0 && c.amount <= 1.0 &&
+        c.step_ticks > 0 && c.step_ticks <= BAR_TICKS &&
+        c.degree_steps != 0 && c.degree_steps >= -14 && c.degree_steps <= 14
+}
+
+priv fn sort_fx_notes(mut notes: Vec<DawNote>) {
+    notes.sort_by { a, b =>
+        if a.start_tick != b.start_tick { std.Ord.cmp(a.start_tick, b.start_tick) }
+        else if a.pitch != b.pitch { std.Ord.cmp(a.pitch, b.pitch) }
+        else { std.Ord.cmp(a.id, b.id) }
+    }
+}
+
+priv fn after_attack(notes: [DawNote], i: u64) -> u64 {
+    let j = i + 1
+    while j < notes.len() && notes[j].start_tick == notes[i].start_tick { j += 1 }
+    j
+}
+
+priv fn emit_fx_note(mut out: Vec<DawNote>, n: DawNote) fails { StudioError } {
+    if out.len() >= STUDIO_MAX_NOTES {
+        fail StudioError { detail: "MIDI FX would exceed $STUDIO_MAX_NOTES notes. Select fewer notes or increase step_ticks." }
+    }
+    out.push(n)
+}
+
+/// Clip tails at the exclusive song end before doing any arithmetic on note
+/// ends. Sources must have unique Studio IDs. Fresh attacks carry ID zero.
+/// The result is ordered by attack, pitch and ID even for unsorted selections.
+pub fn process_midi_fx(
+    notes: [DawNote], config: MidiFxConfig, root_pc: u8, mode: tympanic.theory.Mode, end_tick: u32,
+) -> Vec<DawNote> fails { StudioError } {
+    if !config.valid() {
+        fail StudioError { detail: "MIDI FX requires amount 0..1, step_ticks 1..$BAR_TICKS and degree_steps -14..14 excluding zero" }
+    }
+    if root_pc > 11 || end_tick == 0 || notes.len() > STUDIO_MAX_NOTES {
+        fail StudioError { detail: "MIDI FX requires root_pc 0..11, a positive song length and at most $STUDIO_MAX_NOTES notes" }
+    }
+    let ids: Set<u64> = Set.new()
+    let source = notes.to_vec()
+    for n in mut source {
+        if n.id == 0 || !ids.insert(n.id) || n.start_tick >= end_tick || n.dur_tick == 0 ||
+            n.pitch < 24 || n.pitch > 108 || n.velocity == 0 || n.velocity > 127 {
+            fail StudioError { detail: "Invalid MIDI FX source note or duplicate ID ${n.id}" }
+        }
+        n.dur_tick = std.num.min(n.dur_tick, end_tick - n.start_tick)
+    }
+    if source.is_empty() { return [] }
+    sort_fx_notes(mut source)
+    match config.kind {
+        .ArpUp | .ArpDown | .ArpUpDown | .ArpRandom => return arpeggiate(source, config)?
+        .Scale => quantize_pitches(mut source, fx_scale(root_pc, mode), config.amount >= 0.5)?
+        .Harmonize | .Chord => add_harmony(mut source, fx_scale(root_pc, mode), config)?
+        .StrumUp | .StrumDown => strum(mut source, config)
+        .Repeat => repeat_notes(mut source, config)?
+        .Swing => {
+            for n in mut source {
+                let off = swing_tick(n.start_tick + n.dur_tick, config, end_tick)
+                n.start_tick = swing_tick(n.start_tick, config, end_tick - 1)
+                n.dur_tick = std.num.max(1u32, off - n.start_tick)
+            }
+        }
+        .Humanize => humanize_notes(mut source, config, end_tick)
+        .Velocity => {
+            let exponent = std.f32.pow(2.0, 1.0 - 2.0 * config.amount)
+            for n in mut source {
+                let x = (n.velocity - 1).to_f32() / 126.0
+                n.velocity = fx_velocity(1.0 + 126.0 * std.f32.pow(x, exponent))
+            }
+        }
+        .Reverse => {
+            let first = source[0].start_tick
+            let last = 0u32
+            for n in source { last = std.num.max(last, n.start_tick + n.dur_tick) }
+            for n in mut source { n.start_tick = first + (last - n.start_tick - n.dur_tick) }
+        }
+    }
+    sort_fx_notes(mut source)
+    source
+}
+
+priv fn fx_velocity(v: f32) -> u8 {
+    std.num.clamp(std.f32.round(v), 1.0, 127.0).to_u8()
+}
+
+// Warp both endpoints. The triangular offset is continuous at every pair
+// boundary, keeps legato joins together and leaves the downbeat fixed.
+priv fn swing_tick(t: u32, c: MidiFxConfig, limit: u32) -> u32 {
+    let pair = 2u32 * c.step_ticks
+    let phase = t % pair
+    let delay = std.f32.round(std.num.min(phase, pair - phase).to_f32() * 0.5 * c.amount).to_u64()
+    std.num.min(limit.to_u64(), t.to_u64() + delay).to_u32()
+}
+
+priv fn strum(mut notes: Vec<DawNote>, c: MidiFxConfig) {
+    let i = 0u64
+    while i < notes.len() {
+        let j = after_attack(notes, i)
+        if j > i + 1 {
+            // Keep releases fixed. Fit the whole gesture before the shortest
+            // release or the next chord, even on a one-tick selection.
+            let spread = std.f32.round(c.step_ticks.to_f32() * c.amount).to_u32()
+            if j < notes.len() { spread = std.num.min(spread, notes[j].start_tick - notes[i].start_tick - 1) }
+            for k in i..j { spread = std.num.min(spread, notes[k].dur_tick - 1) }
+            for k in i..j {
+                let rank = if c.kind == .StrumUp { k - i } else { j - 1 - k }
+                let delay = (rank * spread.to_u64() / (j - i - 1)).to_u32()
+                notes[k].start_tick += delay
+                notes[k].dur_tick -= delay
+            }
+        }
+        i = j
+    }
+}
+
+priv fn humanize_notes(mut notes: Vec<DawNote>, c: MidiFxConfig, end_tick: u32) {
+    let timing = std.f32.round(std.num.min(30.0f32, c.step_ticks.to_f32() / 6.0) * c.amount).to_i32()
+    let dynamics = std.f32.round(16.0 * c.amount).to_i32()
+    let previous: [u64; 128] = [0; 128]
+    let release: [u32; 128] = [0; 128]
+    for i in 0..notes.len() {
+        let n = notes[i]
+        // Key the random offsets to the source ID, independent of input order.
+        let rng = std.rand.seeded(std.rand.splitmix_word(c.seed.to_u64(), n.id))
+        let dt = rng.range_i32(-timing, timing + 1)
+        let dv = rng.range_i32(-dynamics, dynamics + 1)
+        // A late note-off on the same key would kill the following attack.
+        // Leave existing overlaps alone, but never create one between hits.
+        let p = n.pitch.to_u64()
+        let j = previous[p]
+        let separate = release[p] > 0 && release[p] <= n.start_tick
+        let lo = if separate { notes[j].start_tick + 1 } else { 0u32 }
+        let hi = std.num.min(end_tick - n.dur_tick, n.start_tick + n.dur_tick - 1)
+        let attack = std.num.clamp(n.start_tick.to_i64() + dt.to_i64(), lo.to_i64(), hi.to_i64()).to_u32()
+        if separate { notes[j].dur_tick = std.num.min(notes[j].dur_tick, attack - notes[j].start_tick) }
+        previous[p] = i
+        release[p] = n.start_tick + n.dur_tick
+        notes[i].start_tick = attack
+        notes[i].velocity = std.num.clamp(n.velocity.to_i32() + dv, 1, 127).to_u8()
+    }
+}
+
+priv fn repeat_notes(mut notes: Vec<DawNote>, c: MidiFxConfig) fails { StudioError } {
+    let count = notes.len()
+    for i in 0..count {
+        let n = notes[i]
+        let repeats = (n.dur_tick - 1) / c.step_ticks
+        if repeats == 0 { continue }
+        notes[i].dur_tick = c.step_ticks
+        for k in 1u32..=repeats {
+            // k * step never exceeds the clipped source duration minus one.
+            let offset = k * c.step_ticks
+            let hit = n
+            hit.id = 0
+            hit.start_tick += offset
+            hit.dur_tick = std.num.min(c.step_ticks, n.dur_tick - offset)
+            hit.velocity = fx_velocity(n.velocity.to_f32() * (1.0 - c.amount * k.to_f32() / repeats.to_f32()))
+            emit_fx_note(mut notes, hit)?
+        }
+    }
+}
+
+// Keep octave placement in the same seven-degree coordinate system as theory.
+priv fn fx_scale(root_pc: u8, mode: tympanic.theory.Mode) -> Vec<u8> {
+    let pitches: Vec<u8> = []
+    let degrees = tympanic.theory.scale(root_pc, mode)
+    for octave in 1u8..=9u8 {
+        for degree in degrees {
+            let pitch = 12u8 * octave + degree
+            if pitch >= 24 && pitch <= 108 { pitches.push(pitch) }
+        }
+    }
+    pitches
+}
+
+// Assign each chord to distinct scale pitches without crossing voices. A
+// greedy nearest match can turn C + C# into unison or push a whole high
+// cluster past the keyboard. Minimize squared motion over ordered matches.
+priv fn quantize_pitches(mut notes: Vec<DawNote>, scale: [u8], prefer_up: bool) fails { StudioError } {
+    let busy: [u32; 128] = [0; 128]
+    let available: Vec<u8> = []
+    let i = 0u64
+    while i < notes.len() {
+        let j = after_attack(notes, i)
+        let start = notes[i].start_tick
+        available.clear()
+        for pitch in scale {
+            if busy[pitch.to_u64()] <= start { available.push(pitch) }
+        }
+        let count = j - i
+        if count > available.len() {
+            fail StudioError { detail: "Too many overlapping voices to give each a distinct scale pitch at tick $start" }
+        }
+        let width = available.len() + 1
+        let costs = Vec.filled(width, 0u32)
+        let take = Vec.filled(count * width, false)
+        for v in 0..count {
+            let prev = costs[v]
+            costs[v] = std.u32.MAX
+            for k in (v + 1)..width {
+                let delta = notes[i + v].pitch.to_i32() - available[k - 1].to_i32()
+                let cost = prev + (delta * delta).to_u32()
+                prev = costs[k]
+                let choose = cost < costs[k - 1] || (prefer_up && cost == costs[k - 1])
+                take[v * width + k] = choose
+                costs[k] = if choose { cost } else { costs[k - 1] }
+            }
+        }
+        let k = available.len()
+        let v = count
+        while v > 0 {
+            if take[(v - 1) * width + k] {
+                v -= 1
+                let pitch = available[k - 1]
+                notes[i + v].pitch = pitch
+                busy[pitch.to_u64()] = start + notes[i + v].dur_tick
+            }
+            k -= 1
+        }
+        i = j
+    }
+}
+
+priv fn harmony_pitch(scale: [u8], pitch: u8, steps: i32) -> u8 {
+    let i = scale.partition_point { p => p < pitch }
+    if i == scale.len() || (i > 0 && pitch - scale[i - 1] <= scale[i] - pitch) { i -= 1 }
+    let degree = i.to_i32() + steps
+    // Octave displacement at either keyboard edge keeps the requested degree.
+    while degree < 0 { degree += 7 }
+    while degree >= scale.len().to_i32() { degree -= 7 }
+    if scale[degree.to_u64()] == pitch {
+        degree += if steps > 0 { -7i32 } else { 7i32 }
+    }
+    scale[degree.to_u64()]
+}
+
+priv fn add_harmony(mut notes: Vec<DawNote>, scale: [u8], c: MidiFxConfig) fails { StudioError } {
+    if c.amount == 0.0 { return }
+    // Original voices always win. Stop an added tone before an incoming
+    // source attack on its key so its note-off cannot cut that attack short.
+    let attacks: Vec<Vec<u32>> = Vec.filled(128, [])
+    for n in notes { attacks[n.pitch.to_u64()].push(n.start_tick) }
+    let busy: [u32; 128] = [0; 128]
+    let steps = if c.kind == .Chord { [2i32, 4i32] } else { [c.degree_steps, 0i32] }
+    let count = notes.len()
+    let i = 0u64
+    while i < count {
+        let j = after_attack(notes[0..count], i)
+        for k in i..j {
+            let n = notes[k]
+            let p = n.pitch.to_u64()
+            busy[p] = std.num.max(busy[p], n.start_tick + n.dur_tick)
+        }
+        for k in i..j {
+            let n = notes[k]
+            for shift in steps {
+                if shift == 0 { continue }
+                let hit = n
+                hit.id = 0
+                hit.pitch = harmony_pitch(scale, n.pitch, shift)
+                let p = hit.pitch.to_u64()
+                if busy[p] > n.start_tick { continue }
+                let next = attacks[p].view_of().partition_point { t => t <= n.start_tick }
+                if next < attacks[p].len() {
+                    hit.dur_tick = std.num.min(n.dur_tick, attacks[p][next] - n.start_tick)
+                }
+                hit.velocity = fx_velocity(n.velocity.to_f32() * c.amount)
+                busy[p] = n.start_tick + hit.dur_tick
+                emit_fx_note(mut notes, hit)?
+            }
+        }
+        i = j
+    }
+}
+
+// A new attack starts a new phrase with the keys still held. Rests jump
+// directly to the next attack. A release alone never resets the pulse.
+priv fn arpeggiate(notes: [DawNote], c: MidiFxConfig) -> Vec<DawNote> fails { StudioError } {
+    let rng = std.rand.seeded(c.seed.to_u64())
+    let out: Vec<DawNote> = []
+    let held: Vec<DawNote> = []
+    let last_off = 0u32
+    let i = 0u64
+    while i < notes.len() {
+        let j = after_attack(notes, i)
+        let start = notes[i].start_tick
+        held.retain { n => n.start_tick + n.dur_tick > start }
+        for k in i..j {
+            let n = notes[k]
+            last_off = std.num.max(last_off, start + n.dur_tick)
+            held.push(n)
+        }
+        held.sort_by_key { n => n.pitch }
+        let stop = if j == notes.len() { last_off } else { std.num.min(last_off, notes[j].start_tick) }
+        arp_phrase(mut out, held, start, stop, c, mut rng)?
+        for n in mut held { n.id = 0 }
+        i = j
+    }
+    sort_fx_notes(mut out)
+    out
+}
+
+// Ordinarily we advance exactly one step per voice. If a new voice would
+// miss its own release, squeeze just the first pass into the available ticks.
+// Even sub-tick spacing retains each input ID, stacking attacks as needed.
+priv fn arp_first_span(order: [DawNote], start: u32, stop: u32, step: u32) -> u64 {
+    let span = order.len() * step.to_u64()
+    for i in 0..order.len() {
+        let n = order[i]
+        if n.id == 0 { continue }
+        let room = (std.num.min(stop, n.start_tick + n.dur_tick) - start).to_u64()
+        if i * span / order.len() >= room {
+            span = room * order.len() / (i + 1)
+        }
+    }
+    span
+}
+
+priv fn arp_phrase(
+    mut out: Vec<DawNote>, held: [DawNote], start: u32, stop: u32,
+    c: MidiFxConfig, mut rng: std.rand.Rng,
+) fails { StudioError } {
+    let step = c.step_ticks.to_u64()
+    let slots = 1u32 + (stop - start - 1) / c.step_ticks
+    let tick = start.to_u64()
+    let descending = c.kind == .ArpDown
+    let last_pitch = 0u8
+    let order: Vec<DawNote> = []
+    while tick < stop.to_u64() {
+        let first = tick == start.to_u64()
+        order.clear()
+        for n in held {
+            if (n.start_tick + n.dur_tick).to_u64() <= tick { continue }
+            // When space is tight, give the fresh attacks priority over the pedal.
+            if first && slots.to_u64() < held.len() && n.id == 0 { continue }
+            order.push(n)
+        }
+        if order.is_empty() { break }
+        if descending { order.reverse() }
+        if c.kind == .ArpRandom {
+            rng.shuffle(mut order)
+            if order.len() > 1 && order[0].pitch == last_pitch { order.swap(0, 1) }
+        }
+        let span = if first { arp_first_span(order, start, stop, c.step_ticks) } else { order.len() * step }
+        let from = tick
+        let sounded = 0u64
+        for k in 0..order.len() {
+            let hit = order[k]
+            if !first && k == 0 && c.kind == .ArpUpDown && order.len() > 1 && hit.pitch == last_pitch { continue }
+            let release = (hit.start_tick + hit.dur_tick).to_u64()
+            if release <= tick { continue }
+            sounded += 1
+            let next = if first { from + sounded * span / order.len() } else { tick + step }
+            let gate = std.f32.round((next - tick).to_f32() * c.amount).to_u64()
+            if !first { hit.id = 0 }
+            hit.start_tick = tick.to_u32()
+            hit.dur_tick = std.num.min(std.num.max(1u64, gate), std.num.min(release, stop.to_u64()) - tick).to_u32()
+            emit_fx_note(mut out, hit)?
+            last_pitch = hit.pitch
+            tick = next
+            if tick >= stop.to_u64() { break }
+        }
+        if first {
+            // After a crowded pickup, resume on the original grid.
+            tick = from + ((tick - from + step - 1) / step) * step
+        }
+        if c.kind == .ArpUpDown { descending = !descending }
+    }
+}
