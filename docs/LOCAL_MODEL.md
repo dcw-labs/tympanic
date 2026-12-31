@@ -4,7 +4,7 @@ Start a trusted local service with a model you already have. Studio supports the
 
 ```sh
 tympanic studio --model YOUR_LOCAL_MODEL
-tympanic studio --model YOUR_LOCAL_MODEL --port 8080 --mcp "$XDG_RUNTIME_DIR/tympanic.sock"
+tympanic studio --model YOUR_LOCAL_MODEL --port 8080 --mcp-review "$XDG_RUNTIME_DIR/tympanic.sock"
 ```
 
 1. Select a source track and optionally select notes.
@@ -23,5 +23,5 @@ Changes are validated together. A stale or malformed plan never applies. **Withd
 - With no `--model`, Studio makes no model requests. Local ideas, MIDI effects, analysis and mastering work offline.
 - **Ask model** sends a single request to `http://127.0.0.1:11434/v1/chat/completions` by default. The optional port is numeric. Studio uses no shell, proxy settings, redirects, model downloads or API key. Verify your service and model run locally. A proxy or cloud-backed model could forward requests.
 - The request includes your text, track and patch names, mixer and insert settings, synth knob labels, timing, harmony, findings, up to 64 source notes and current mastering measurements. Audio, project paths, edit history and file contents are excluded. Avoid putting private information into the brief or track names.
-- Requests and replies live in memory. Any MCP client attached to Studio can read the current brief and has direct editing and file tools. **Post to MCP** publishes a brief without asking the configured model.
+- Requests and replies live in memory. Any MCP client attached to Studio can read the current brief. Use [review access](MCP.md) to keep file operations and approval in Studio. **Post to MCP** publishes a brief without asking the configured model.
 - Run `python3 -B scripts/check_local_model.py out/tympanic-studio` to exercise the window with an isolated stub service. This checks the integration independently of model quality.

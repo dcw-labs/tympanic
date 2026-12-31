@@ -73,11 +73,11 @@ priv fn track_info(tr: DawTrack, index: u64) -> TrackInfo {
     }
 }
 
-priv fn session_info(s: DawSession) -> str {
+priv fn session_info(s: DawSession, review_only: bool = false) -> str {
     let tracks: Vec<TrackInfo> = []
     for i in 0..s.tracks.len() { tracks.push(track_info(s.tracks[i], i)) }
     std.json.encode(SessionInfo {
-        status: s.status_msg.clone(),
+        status: if review_only { "Review access" } else { s.status_msg.clone() },
         revision: s.revision(), proposal: s.proposal_info(), modified: s.modified(), can_undo: s.can_undo(), can_redo: s.can_redo(),
         playing: s.playing, recording: s.take.active, playhead_tick: s.playhead_tick, selected_track: s.selected_track,
         loop_start_bar: s.loop_start_bar, loop_end_bar: s.loop_end_bar,
@@ -631,16 +631,19 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
     handle_session_tool(mut studio.session, name, args_json)
 }
 
-priv fn is_edit_command(name: str) -> bool {
-    match name {
-        "edit_track" | "edit_region" | "edit_beats" | "set_arpeggiator" | "print_arpeggiator" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
-        "set_session" | "set_conductor" | "set_track_mix" | "update_patch_json" | "load_user_sound" | "apply_midi_fx" |
-        "set_automation" | "draw_automation" | "set_midi_mapping" | "set_insert" | "set_knob" | "set_returns" | "set_master" => true
-        _ => false
-    }
+priv const EDIT_COMMANDS: [str; 22] = [
+    "edit_track", "edit_region", "edit_beats", "set_arpeggiator", "print_arpeggiator", "add_notes", "delete_notes", "clear_track",
+    "edit_clip", "set_session", "set_conductor", "set_track_mix", "update_patch_json", "load_user_sound", "apply_midi_fx",
+    "set_automation", "draw_automation", "set_midi_mapping", "set_insert", "set_knob", "set_returns", "set_master"
+]
+
+priv fn is_edit_command(name: str, review_only: bool = false) -> bool {
+    if review_only && name == "load_user_sound" { return false }
+    for command in EDIT_COMMANDS { if command == name { return true } }
+    false
 }
 
-priv fn session_call(mut s: DawSession, name: str, json: str) -> str
+priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool = false) -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
@@ -648,7 +651,11 @@ priv fn session_call(mut s: DawSession, name: str, json: str) -> str
         !name.starts_with("get_") && !name.starts_with("list_") && name != "inspect_arrangement" {
         fail StudioError { detail: "Finish recording before editing or replacing the session" }
     }
-    if name == "propose_edits" { return propose_edits(mut s, std.json.decode<ProposalArgs>(json)?)? }
+    if review_only && name == "session_info" {
+        let _ = std.json.decode<NoArgs>(json)?
+        return session_info(s, true)
+    }
+    if name == "propose_edits" { return propose_edits(mut s, std.json.decode<ProposalArgs>(json)?, review_only)? }
     if name == "suggest_part" { return std.json.encode(s.suggest_part(std.json.decode<PartRequest>(json)?)?) }
     if name == "review_edits" {
         let args: ReviewArgs = std.json.decode(json)?
@@ -669,10 +676,11 @@ priv fn session_call(mut s: DawSession, name: str, json: str) -> str
     reply
 }
 
-pub fn handle_session_tool(mut s: DawSession, name: str, args_json: str) -> Result<str, str>
+pub fn handle_session_tool(mut s: DawSession, name: str, args_json: str, review_only: bool = false) -> Result<str, str>
     needs { std.sys.Fs }
 {
-    let reply = session_call(mut s, name, args_json) catch {
+    if review_only && !review_tool(name) { return .Err(REVIEW_DENIED) }
+    let reply = session_call(mut s, name, args_json, review_only) catch {
         StudioError { detail } => return .Err(detail)
         std.json.Bad { at, field, expected, found } => {
             let bad = std.json.Bad { at, field, expected, found }
@@ -688,7 +696,7 @@ priv fn studio_tool<T: std.JsonSchema>(move name: str, move description: str) ->
     mcp.Tool.new(move name, move description, mcp.Schema.from_value(T.json_schema())?)
 }
 
-priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
+priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
     // These two schemas describe an external enum and a JSON object or its
     // serialized text. All other schemas derive directly from the input types.
     let wt_keys: Vec<tympanic.synth.WtFactoryPatch> = []
@@ -715,7 +723,7 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
                 "oneOf":[{"type":"object"},{"type":"string"}]}
         }
     }"#)?
-    let catalog = mcp.Catalog.new(resources: studio_resources(), prompts: studio_prompts(), tools: [
+    [
         studio_tool<NoArgs>("session_info", "Inspect tempo, key, loop, grid and zero-based instrument tracks.")?
         studio_tool<NoArgs>("get_conductor", "Read the tempo and meter maps, absolute tick of every bar plus song end, current BPM and duration in frames.")?
         studio_tool<ConductorEdit>("set_conductor", "Edit tempo at positive 480 PPQN ticks (50–220 BPM) and meter at zero-based bars (1–8 over 4, 1–16 over 8). Omitted maps stay unchanged. MIDI stays at its original ticks.")?
@@ -723,7 +731,7 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<ReplyArgs>("reply_to_artist", "Answer the current artist request in Studio. Only text is shown. Use propose_edits with brief_id for changes.")?
         studio_tool<MusicRange>("inspect_arrangement", "Estimate harmony and key, count rests, check voice limits and note overlaps in the selected bars. Bar indices start at zero.")?
         studio_tool<PartRequest>("suggest_part", "Stage an editable bass line, chord voicings, melodic answer or backing duo based on the sounding parts. Review with review_edits.")?
-        propose_tool()?
+        propose_tool(review_only)?
         studio_tool<ReviewArgs>("review_edits", "Preview or return to the original. Apply the pending proposal as one undo step or reject it.")?
         studio_tool<NoArgs>("list_user_sounds", "List saved instrument names and favorite presets from this computer's personal bank.")?
         studio_tool<UserSoundArgs>("load_user_sound", "Load a saved instrument and its internal FX on this track, keeping notes, automation and channel inserts.")?
@@ -766,7 +774,18 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<OutputArgs>("export_midi", "Write all tracks, enabled starter drums, GM programs and performance controls as Standard MIDI.")?
         studio_tool<SaveArgs>("save_session_json", "Save the editable Studio JSON project with custom patches. Require explicit user approval for overwrite of another or externally changed file.")?
         studio_tool<LoadArgs>("load_session_json", "Replace this session from a tympanic.studio.v1 JSON file and return its summary.")?
-    ])?
+    ]
+}
+
+priv fn studio_protocol(review_only: bool) -> mcp.Session fails { mcp.Error } {
+    let tools = studio_tools(review_only)?
+    if review_only {
+        let allowed: Vec<mcp.Tool> = []
+        for item in move tools { if review_tool(item.name) { allowed.push(move item) } }
+        allowed.push(studio_tool<DescribeEdit>("describe_edit", "Read the input JSON Schema for a tool inside propose_edits. This does not run the edit.")?)
+        tools = move allowed
+    }
+    let catalog = mcp.Catalog.new(resources: studio_resources(), prompts: studio_prompts(), tools: move tools)?
     mcp.Session.new(mcp.Session.Config.new("tympanic", "0.1.0"), move catalog)?
 }
 
@@ -778,10 +797,10 @@ pub fn run_mcp_server(sounds_path: str = "") needs { std.sys.Fs, std.sys.Stdio }
     serve_mcp(|name, args| handle_mcp_tool(mut studio, name, args))?
 }
 
-priv fn serve_mcp(handle: |str, str| -> Result<str, str> from { handle })
+priv fn serve_mcp(handle: |str, str| -> Result<str, str> from { handle }, review_only: bool = false)
     needs { std.sys.Stdio } fails { std.sys.IoError }
 {
-    let protocol = studio_protocol() catch {
+    let protocol = studio_protocol(review_only) catch {
         err => fail std.sys.IoError { kind: .Invalid, path: "MCP catalog: ${err.message}" }
     }
     let runner = mcp.stdio.Runner.new()

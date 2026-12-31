@@ -4,6 +4,7 @@ namespace tympanic.daw
 
 pub struct StudioLaunch {
     pub socket: str = ""
+    pub review_only: bool = false
     pub open: str = ""
     pub midi: bool = false
     pub recovery: bool = true
@@ -12,7 +13,7 @@ pub struct StudioLaunch {
 }
 
 priv fn studio_usage() -> std.sys.IoError {
-    std.sys.IoError { kind: .Invalid, path: "studio [--open FILE] [--midi] [--no-recovery] [--mcp SOCKET] [--model LOCAL_NAME [--port PORT]]" }
+    std.sys.IoError { kind: .Invalid, path: "studio [--open FILE] [--midi] [--no-recovery] [--mcp SOCKET | --mcp-review SOCKET] [--model LOCAL_NAME [--port PORT]]" }
 }
 
 pub fn studio_launch(args: [str]) -> StudioLaunch fails { std.sys.IoError } {
@@ -39,9 +40,10 @@ pub fn studio_launch(args: [str]) -> StudioLaunch fails { std.sys.IoError } {
                 if !opts.open.is_empty() { fail studio_usage() }
                 opts.open = value.clone()
             }
-            "--mcp" => {
+            "--mcp" | "--mcp-review" => {
                 if !opts.socket.is_empty() { fail studio_usage() }
                 opts.socket = value.clone()
+                opts.review_only = args[i] == "--mcp-review"
             }
             "--model" => {
                 if !opts.model.is_empty() || value.len() > 128 || value.contains("://") ||
@@ -79,10 +81,13 @@ priv fn launch_project(mut s: StudioState, path: str) needs { LiveAudio, std.sys
 
 test "Studio launch enables model access only by explicit name and numeric loopback port" {
     assert studio_launch([])?.model.is_empty()
+    let limited = studio_launch(["--mcp-review", "review.sock"])?
+    assert limited.review_only && limited.socket == "review.sock"
     let opts = studio_launch(["--port", "8080", "--model", "local:7b", "--mcp", "/tmp/studio.sock"])?
     assert opts.model == "local:7b" && opts.port == 8080 && opts.socket == "/tmp/studio.sock"
     let cases: Vec<Vec<str>> = [
-        ["--mcp"], ["--port", "1234"], ["--model", "bad:cloud"], ["--model", "https://example.org"],
+        ["--mcp"], ["--mcp-review"], ["--mcp", "one", "--mcp-review", "two"],
+        ["--mcp-review", "one", "--mcp", "two"], ["--port", "1234"], ["--model", "bad:cloud"], ["--model", "https://example.org"],
         ["--model", "a", "--model", "b"], ["--model", "local", "--port", "0"],
         ["--model", "local", "--port", "65536"], ["--model", "local", "--port", "80/other"]
     ]

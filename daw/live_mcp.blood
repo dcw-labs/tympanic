@@ -86,6 +86,12 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
     let call: LinkCall = std.json.decode_bytes(bytes.view_of()) catch {
         std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid Studio request" })
     }
+    if call.tool == LINK_ACCESS {
+        return .Some(LinkReply { ok: true, text: if state.review_only { "review" } else { "full" } })
+    }
+    if state.review_only && !review_tool(call.tool) {
+        return .Some(LinkReply { ok: false, text: REVIEW_DENIED })
+    }
     if call.tool == "record_midi" {
         let text = remote_record(mut state, call.arguments) catch {
             StudioError { detail } => return .Some(LinkReply { ok: false, text: detail })
@@ -112,7 +118,7 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
     if replace_project && (state.session.modified() || state.session.proposal.is_some() || state.offline.busy) {
         return .Some(LinkReply { ok: false, text: "Save the open Studio project before replacing it" })
     }
-    let result = match handle_session_tool(mut state.session, call.tool, call.arguments) {
+    let result = match handle_session_tool(mut state.session, call.tool, call.arguments, state.review_only) {
         .Err(text) => LinkReply { ok: false, text }
         .Ok(text) => {
             if call.tool == "propose_edits" || call.tool == "suggest_part" { state.co.change_page = 0 }
@@ -263,5 +269,15 @@ priv fn proxy_tool(path: str, name: str, args: str) -> Result<str, str>
 pub fn run_mcp_proxy(path: str)
     needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
 {
-    serve_mcp(|name, args| proxy_tool(path, name, args))?
+    let access = proxy_tool(path, LINK_ACCESS, "{}")
+    let review = match move access {
+        .Ok("review") => true
+        .Ok("full") => false
+        .Ok(_) => fail std.sys.IoError { kind: .Invalid, path: "Unknown Studio access mode" }
+        .Err(detail) => fail std.sys.IoError { kind: .Invalid, path: detail.clone() }
+    }
+    serve_mcp(|name, args| {
+        if review && name == "describe_edit" { describe_edit(args) }
+        else { proxy_tool(path, name, args) }
+    }, review)?
 }

@@ -1,0 +1,59 @@
+# Connect an assistant to Studio
+
+Start the GUI with a socket in your private runtime directory. Leave it open.
+
+```sh
+out/tympanic-studio studio --mcp-review "$XDG_RUNTIME_DIR/tympanic.sock"
+```
+
+Give your MCP host the following stdio command. In a host that launches a program directly, use absolute paths for the executable and socket. Shell variables expand only in a shell.
+
+```sh
+out/tympanic-studio mcp --connect "$XDG_RUNTIME_DIR/tympanic.sock"
+```
+
+| Studio launch option | Client access |
+| --- | --- |
+| No MCP flag | No socket |
+| `--mcp-review SOCKET` | Read the music, instruments, mix and brief. Analyze the master, reply and stage changes. The musician controls transport, preview, approval and files. |
+| `--mcp SOCKET` | Full editing, recording, transport, history, proposal review, personal sound bank and file access with the permissions of the Studio process |
+
+Choose **one** socket mode at launch. The proxy discovers it on connection. Studio checks every request, including direct socket messages. The local Unix socket uses mode 0600 and checks the peer's user ID. Any process that can connect under the same user can use the selected access. Only use full access with clients you trust. Clients can share what they read with their own services. Review mode still exposes the music and any text in your project.
+
+Run `out/tympanic-studio mcp` by itself for a separate, in-memory session with the full tool set. It never attaches to a window. Save its output before closing the client.
+
+## Review a request
+
+1. Select a track and optionally select some notes. Press **Ctrl+K**, choose loop or whole song, write the brief and choose **Post to MCP**.
+2. Ask your client to run the **co-produce** prompt. **arrangement-check** and **master-check** work without a posted brief.
+3. Read the changes in **Co-producer**. Compare **A Original** and **B Preview**, then **Apply** as a single undo step or **Reject**. Unapproved changes stay out of automatic recovery.
+
+Use `tools/list` for current argument schemas. The four read-only resources are `tympanic://studio/session`, `/arrangement`, `/master` and `/brief` under the same prefix. Tool results include JSON in both structured and text form.
+
+## Client workflow
+
+- Call `session_info` and `get_brief`. Use zero-based tracks and bars, exclusive loop ends and 480 ticks per quarter note. For changing meters use `get_conductor` to look up exact bar ticks.
+- Inspect notes, lane targets and controls before editing. In review mode, `describe_edit` with `{"tool":"draw_automation"}` returns the schema of the nested edit without running it.
+- Reply with `reply_to_artist` using the brief's `id` and `expected_revision`. Stage up to 32 validated edits on a private copy with `propose_edits`. Include `brief_id` when answering a specific request. Only one proposal can be pending. Refresh on a changed revision.
+- Measure the entire song with `analyze_master` before proposing `set_master`. Check `report.usable`, loudness, true peak and warnings. Review-mode analysis returns measurements without changing the artist's monitor or active comparison.
+- Full access can call editing tools directly. `save_session_json` needs explicit `overwrite: true` for an unrelated or externally changed file. See [save protection](RECOVERY.md) and [export behavior](STEMS.md).
+
+Example `propose_edits` arguments for a fresh project at revision zero
+
+```json
+{
+  "title": "Open the first phrase",
+  "reason": "Bring expression up gradually during the first two quarter notes.",
+  "expected_revision": 0,
+  "edits": [{
+    "tool": "draw_automation",
+    "arguments": {
+      "track_idx": 0, "target": {"control": "expression"},
+      "start_tick": 0, "end_tick": 960, "form": "smooth",
+      "from_value": 0.55, "to_value": 1.0
+    }
+  }]
+}
+```
+
+Run `python3 -B scripts/check_live_studio.py out/tympanic-studio` to test both modes on a private Xvfb display.

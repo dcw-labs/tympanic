@@ -246,6 +246,55 @@ def exercise(binary, work):
             assert not endpoint.exists()
             print("Verified opening a MIDI file at startup.")
 
+    with process(binary, "studio", "--mcp-review", endpoint) as gui:
+        wid = until(lambda: endpoint.exists() and studio_id())
+        with process(binary, "mcp", "--connect", endpoint) as link:
+            reviewer = Client(link)
+            catalog = {t["name"]: t for t in reviewer.send("tools/list", {})["tools"]}
+            assert len(catalog) == 15 and {"analyze_master", "describe_edit", "propose_edits"} <= catalog.keys()
+            assert not {"review_edits", "set_session", "load_user_sound", "save_session_json"} & catalog.keys()
+            edits = catalog["propose_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]
+            assert "load_user_sound" not in edits["tool"]["enum"]
+            assert "bpm" in reviewer.call("describe_edit", tool="set_session")["properties"]
+            reviewer.call("describe_edit", tool="load_user_sound", expect_error=True)
+            info = reviewer.resource("session")
+            assert info["status"] == "Review access"
+            target = work / "blocked.json"
+
+            def refuse(tool, **args):
+                # Exercise Studio's own boundary independently of MCP discovery.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw:
+                    raw.settimeout(5)
+                    raw.connect(str(endpoint))
+                    raw.sendall(json.dumps({"tool": tool, "arguments": json.dumps(args)}).encode())
+                    raw.shutdown(socket.SHUT_WR)
+                    with raw.makefile("rb") as stream:
+                        reply = json.load(stream)
+                    assert not reply["ok"] and "Review access" in reply["text"]
+
+            refuse("set_session", bpm=205)
+            refuse("record_midi", action="start")
+            refuse("transport", action="play")
+            refuse("save_session_json", out_path=str(target))
+            refuse("render_preview_wav", out_path=str(work / "blocked.wav"))
+            assert not target.exists() and not (work / "blocked.wav").exists()
+            plan = dict(expected_revision=info["revision"], title="Space", reason="Room for the response")
+            reviewer.call("propose_edits", **plan, expect_error=True, edits=[
+                {"tool": "load_user_sound", "arguments": {"name": "Studio copper", "track_idx": 2}}])
+            pending = reviewer.call("propose_edits", **plan, edits=[
+                {"tool": "set_session", "arguments": {"bpm": 137}}])
+            for action in ("apply", "preview", "reject"):
+                refuse("review_edits", action=action, id=pending["id"])
+            untouched = reviewer.resource("session")
+            assert untouched["bpm"] == info["bpm"] and not untouched["modified"]
+            assert untouched["proposal"]["id"] == pending["id"]
+            request_close(wid)
+            time.sleep(0.25)
+            subprocess.run(["xdotool", "windowfocus", "--sync", str(wid), "mousemove", "--window",
+                            str(wid), "1250", "121", "click", "1"], check=True)
+            assert gui.wait(timeout=12) == 0 and not endpoint.exists()
+            print("Verified review-only discovery, edit schema lookup, staged proposals and direct socket restrictions.")
+
 
 def run_isolated(script, description, check):
     parser = argparse.ArgumentParser(description=description)

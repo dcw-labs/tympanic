@@ -1,5 +1,5 @@
 /// Reviewed edits operate on an isolated document until the user auditions or
-/// accepts them. No file access, nested proposals or transport changes in a batch.
+/// accepts them. Only full access may recall named patches from the personal bank.
 namespace tympanic.daw
 
 @derive(std.Json)
@@ -79,7 +79,7 @@ priv fn stage_proposal(mut s: DawSession, move title: str, move reason: str, mov
     info
 }
 
-priv fn propose_edits(mut s: DawSession, move args: ProposalArgs) -> str
+priv fn propose_edits(mut s: DawSession, move args: ProposalArgs, review_only: bool = false) -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     check_proposal(s, args.expected_revision)?
@@ -91,14 +91,16 @@ priv fn propose_edits(mut s: DawSession, move args: ProposalArgs) -> str
     if args.edits.is_empty() || args.edits.len() > 32 {
         fail StudioError { detail: "A proposal needs 1..32 edits" }
     }
+    for edit in args.edits {
+        if !is_edit_command(edit.tool, review_only) || !edit.arguments.is_object() {
+            fail StudioError { detail: "Expected a permitted edit and arguments object, got ${edit.tool}" }
+        }
+    }
     let original = StudioSessionDoc.from_session(s)
     let trial = original.to_session()?
     trial.sounds_path = s.sounds_path.clone()
     let steps: Vec<str> = []
     for edit in args.edits {
-        if !is_edit_command(edit.tool) || !edit.arguments.is_object() {
-            fail StudioError { detail: "Expected an editable tool and arguments object, got ${edit.tool}" }
-        }
         let arg = edit.arguments.encode()
         let row = if edit.arguments.get_view("track_idx") is .Some(ix) && ix.as_u64() is .Some(i) && i < trial.tracks.len() {
             "${i + 1}  ${trial.tracks[i].name}  /  ${edit.tool}"
@@ -147,7 +149,9 @@ pub fn DawSession.review(mut s: DawSession, id: u64, action: ReviewAction) fails
     }
 }
 
-priv fn propose_tool() -> mcp.Tool fails { mcp.Error } {
+priv fn propose_tool(review_only: bool = false) -> mcp.Tool fails { mcp.Error } {
+    let commands: Vec<str> = []
+    for name in EDIT_COMMANDS { if is_edit_command(name, review_only) { commands.push(name.clone()) } }
     let schema = mcp.Schema.parse(r#"{
         "type":"object","additionalProperties":false,
         "required":["title","reason","expected_revision","edits"],
@@ -159,15 +163,15 @@ priv fn propose_tool() -> mcp.Tool fails { mcp.Error } {
             "edits":{"type":"array","minItems":1,"maxItems":32,"items":{
                 "type":"object","additionalProperties":false,"required":["tool","arguments"],
                 "properties":{
-                    "tool":{"type":"string","enum":["edit_track","edit_region","edit_beats","set_arpeggiator","print_arpeggiator","set_conductor","add_notes","delete_notes",
-                        "clear_track","edit_clip","set_session","set_track_mix","update_patch_json",
-                        "load_user_sound","apply_midi_fx","set_automation","draw_automation","set_midi_mapping","set_insert","set_knob","set_returns","set_master"]},
+                    "tool":{"type":"string","enum":EDIT_NAMES},
                     "arguments":{"type":"object","description":"The named editing tool's complete arguments object."}
                 }
             }}
         }
-    }"#)?
-    mcp.Tool.new("propose_edits", "Validate a batch on a private copy. Use session_info.revision. Leave it pending for the musician to audition, accept or reject.", move schema)
+    }"#.replace("EDIT_NAMES", std.json.encode(commands)))?
+    let help = if review_only { "Use describe_edit for argument schemas. Stage one batch for the musician using session_info.revision. Only the musician can apply it." }
+        else { "Validate a batch on a private copy. Use session_info.revision. Leave it pending for the musician to audition, accept or reject." }
+    mcp.Tool.new("propose_edits", help, move schema)
 }
 
 priv const STAGED_IDEA: str = r#"{
