@@ -1,0 +1,462 @@
+/// Drive the same Scene event path, session journal and DSP as the desktop.
+namespace tympanic.daw
+
+priv fn device_test_state(preset: DawPresetId) -> StudioState {
+    let tr = DawTrack.new_with_preset("My instrument", ACCENT_CYAN, preset, 0.7, 126.0, 4)
+    let session = DawSession.from_tracks([tr])
+    session.drums_on = false
+    StudioState { session, page: .Device }
+}
+
+priv fn device_test_presets() -> [DawPresetId; 7] {
+    [.Wt { kind: .NeuroGrowlBass }, .Fm { kind: .CrystalEp }, .Dx7 { cart: .Ps1Jrpg, voice_idx: 0 },
+        .Dx7 { cart: .SnesJrpg, voice_idx: 0 }, .Va { kind: .JunoWarmPad }, .Modal { kind: .FeltPiano }, .Drums { kind: .DeepCircuit }]
+}
+
+priv fn device_test_drag(mut scene: ui.Scene<StudioMsg>, mut p: StudioProbe, id: ui.Id, dy: f32)
+    needs { LiveAudio, std.sys.Fs }
+{
+    let .Some(r) = scene.rect_of(id) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    studio_input(mut scene, mut p, .Down { x, y })
+    studio_input(mut scene, mut p, .Move { x, y: y + dy * 0.5 })
+    studio_input(mut scene, mut p, .Move { x, y: y + dy })
+    studio_input(mut scene, mut p, .Up { x, y: y + dy })
+}
+
+priv fn device_pcm(mut d: DawInstrument) -> Vec<f32> {
+    let pitch = if d.kind == .Drums { 36u8 } else { 55u8 }
+    let pcm: Vec<f32> = Vec.with_capacity(16384)
+    let l: [f32; 256] = [0.0f32; 256]
+    let r: [f32; 256] = [0.0f32; 256]
+    // Modal and drum panels slew from the previous setting over 4.5 ms.
+    // Give both the live edit and recalled engine the same silent preroll.
+    for _ in 0..16u64 { d.render_block(mut l, mut r, 256) }
+    d.note_on(pitch, 0.87)
+    for i in 0..32u64 {
+        if i == 24 { d.note_off(pitch) }
+        d.render_block(mut l, mut r, 256)
+        for j in 0..256u64 { pcm.push(l[j]); pcm.push(r[j]) }
+    }
+    pcm
+}
+
+priv fn device_difference(a: [f32], b: [f32]) -> f64 {
+    let delta = 0.0
+    let energy = 0.0
+    let after = 0.0
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        let l = a[i].to_f64()
+        let r = b[i].to_f64()
+        energy += l * l
+        after += r * r
+        delta += (l - r) * (l - r)
+    }
+    assert energy > 0.00001 && after > 0.00001 && std.f64.is_finite(delta)
+    delta / energy
+}
+
+priv fn device_reload(s: DawSession) -> DawSession fails { StudioError, std.json.Bad } {
+    let doc = StudioSessionDoc.from_session(s)
+    let restored = StudioSessionDoc.decode_json(std.json.encode(doc))?.to_session()?
+    assert restored.tracks[0].preset == s.tracks[0].preset
+    assert restored.tracks[0].inst.preset == s.tracks[0].preset
+    assert restored.tracks[0].inst.to_compact_preset_json() == s.tracks[0].inst.to_compact_preset_json()
+    restored
+}
+
+test "Device voice gestures change stereo audio, survive JSON and undo exactly in all seven banks" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for preset in device_test_presets() {
+            let p = StudioProbe { state: device_test_state(preset) }
+            let scene = ui.Scene.open<StudioMsg>(1024, 1024.0, 720.0)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let card = ui.Id.root().child("root").child("device").child("row0").child("card0")
+            let knob = match preset {
+                .Wt { .. } | .Va { .. } => card.child("osc").child("param0")
+                .Fm { .. } | .Dx7 { .. } => card.child("params").child("param2")
+                .Modal { .. } | .Drums { .. } => card.child("panel").child("param0")
+            }
+            let original = p.state.session.tracks[0].inst.to_compact_preset_json()
+            let control = DawInstrument.from_preset(preset, 126.0, 4)
+            let before = device_pcm(mut control)
+            let delta = if preset is .Wt { .. } || preset is .Drums { .. } { -60.0f32 } else { 44.0f32 }
+            device_test_drag(mut scene, mut p, knob, delta)
+            assert p.state.session.revision() == 1 && !p.state.session.in_gesture()
+            assert !p.state.session.playing && p.state.session.playhead_frames == 0
+            assert p.state.session.tracks[0].preset == preset && p.state.session.tracks[0].inst.preset == preset
+            assert p.state.session.tracks[0].name == "My instrument" && p.state.session.tracks[0].notes.is_empty()
+            let edited = p.state.session.tracks[0].inst.to_compact_preset_json()
+            assert original != edited
+            let live = device_pcm(mut p.state.session.tracks[0].inst)
+            assert device_difference(before, live) > 0.0001
+            let loaded = device_reload(p.state.session)?
+            assert device_difference(live, device_pcm(mut loaded.tracks[0].inst)) < 0.000001
+            assert p.state.session.history_step(false) && !p.state.session.can_undo()
+            assert p.state.session.tracks[0].inst.to_compact_preset_json() == original
+            assert device_difference(before, device_pcm(mut p.state.session.tracks[0].inst)) < 0.000001
+            assert p.state.session.history_step(true)
+            assert p.state.session.tracks[0].inst.to_compact_preset_json() == edited
+            assert p.state.session.tracks[0].inst.preset == preset
+        }
+    }
+}
+
+test "Device rack affects every engine, refreshes EQ coefficients and recalls the same sound" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for preset in device_test_presets() {
+            let p = StudioProbe { state: device_test_state(preset) }
+            let scene = ui.Scene.open<StudioMsg>(1024, 1320.0, 820.0)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root").child("device")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: root.child("header").child("tabs").child("effects") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.device.tab == .Effects && p.state.session.revision() == 0
+            let original = p.state.session.tracks[0].inst.to_compact_preset_json()
+            let control = DawInstrument.from_preset(preset, 126.0, 4)
+            let before = device_pcm(mut control)
+            let eq = root.child("row1").child("card2")
+            let .Some(r) = scene.rect_of(eq.child("curve")) else { assert false; return }
+            let old = p.state.session.tracks[0].inst.eq_response_db(440.0)
+            let x = r.x + eq_x(440.0, r.w)
+            let y = r.y + eq_y(-10.0, r.h)
+            studio_input(mut scene, mut p, .Down { x, y })
+            studio_input(mut scene, mut p, .Up { x, y })
+            assert p.state.session.revision() == 1
+            assert p.state.session.tracks[0].inst.eq_response_db(440.0) < old - 9.8
+            let live = device_pcm(mut p.state.session.tracks[0].inst)
+            assert device_difference(before, live) > 0.00001
+            let loaded = device_reload(p.state.session)?
+            assert device_difference(live, device_pcm(mut loaded.tracks[0].inst)) < 0.000001
+            assert p.state.session.history_step(false)
+            assert p.state.session.tracks[0].inst.to_compact_preset_json() == original
+            assert p.state.session.history_step(true)
+            assert p.state.session.tracks[0].inst.eq_response_db(440.0) < old - 9.8
+        }
+    }
+}
+
+test "Device DX7 operators, matrix row orientation and four-level edits survive recall" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let preset = DawPresetId.Dx7 { cart: .Ps1Jrpg, voice_idx: 0 }
+        let p = StudioProbe { state: device_test_state(preset) }
+        let scene = ui.Scene.open<StudioMsg>(1024, 1024.0, 720.0)
+        let shell = ui.FakeShell {}
+        let root = ui.Id.root().child("root").child("device")
+        let first = root.child("row0").child("card0")
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Activate { id: first.child("head").child("op1") })
+        assert p.state.device.op == 1 && !p.state.session.modified()
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let cell = root.child("row1").child("card2").child("to0").child("from1")
+        let original = p.state.session.tracks[0].inst.fm[0].synth.patch.mod_matrix
+        device_test_drag(mut scene, mut p, cell, 65.0)
+        let m = p.state.session.tracks[0].inst.fm[0].synth.patch.mod_matrix
+        assert (original[0][1] - m[0][1] - 6.5).abs() < 0.001 && m[1][0] == original[1][0]
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let levels = root.child("row0").child("card1").child("levels")
+        let .Some(r) = scene.rect_of(levels.child("param1")) else { assert false; return }
+        let x = r.x + 0.36f32 * r.w
+        let y = r.y + r.h * 0.5
+        studio_input(mut scene, mut p, .Down { x, y })
+        studio_input(mut scene, mut p, .Up { x, y })
+        let .Some(l) = p.state.session.tracks[0].inst.fm[0].synth.patch.ops[1].dx_levels else { assert false; return }
+        assert (l.l2 - 0.36).abs() < 0.001
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Activate { id: first.child("osc").child("mode") })
+        assert p.state.session.tracks[0].inst.fm[0].synth.patch.ops[1].fixed_hz == 440.0
+        assert p.state.session.revision() == 3
+        let _ = device_reload(p.state.session)?
+        assert p.state.session.history_step(false)
+        assert p.state.session.tracks[0].inst.fm[0].synth.patch.ops[1].fixed_hz == 0.0
+        assert p.state.session.tracks[0].inst.preset == preset
+    }
+}
+
+test "Device navigation, LFO handles, routing, lane shortcuts and table changes work at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: device_test_state(.Wt { kind: .NeuroGrowlBass }) }
+            p.state.page = .Roll
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            let device = root.child("device")
+            let left = device.child("row0").child("card0")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: root.child("nav").child("pages").child("device") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Device && !p.state.session.modified()
+            let wave = p.state.session.tracks[0].inst.scope_waveform(120)
+            studio_input(mut scene, mut p, .Activate { id: left.child("head").child("table").child("next") })
+            assert p.state.session.tracks[0].inst.scope_waveform(120) != wave
+            let loaded = device_reload(p.state.session)?
+            assert loaded.tracks[0].inst.scope_waveform(120) == p.state.session.tracks[0].inst.scope_waveform(120)
+            assert p.state.session.history_step(false) && p.state.session.tracks[0].inst.scope_waveform(120) == wave
+            let tabs = device.child("header").child("tabs")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: tabs.child("motion") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(rect) = scene.rect_of(left.child("curve")) else { assert false; return }
+            let cfg = device_lfo(p.state.session.tracks[0].inst, 0)
+            let shapes = left.child("shapes")
+            studio_input(mut scene, mut p, .Activate { id: shapes.child("add") })
+            let split = device_lfo(p.state.session.tracks[0].inst, 0)
+            assert split.count == cfg.count + 1 && p.state.device.point == 1
+            assert (split.eval(split.points[1].x) - cfg.eval(split.points[1].x)).abs() < 0.00001
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(del) = scene.rect_of(shapes.child("delete")) else { assert false; return }
+            assert del.x + del.w < size.w * 0.5
+            studio_input(mut scene, mut p, .Activate { id: shapes.child("delete") })
+            assert device_lfo(p.state.session.tracks[0].inst, 0).count == cfg.count
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let sx = rect.x + 4.0 + (rect.w - 8.0) * cfg.points[1].x
+            let sy = rect.y + 5.0 + (rect.h - 10.0) * (1.0 - cfg.points[1].y)
+            let x = rect.x + rect.w
+            let y = rect.y + rect.h * 0.5
+            studio_input(mut scene, mut p, .Down { x: sx, y: sy })
+            studio_input(mut scene, mut p, .Move { x, y })
+            studio_input(mut scene, mut p, .Up { x, y })
+            let moved = device_lfo(p.state.session.tracks[0].inst, 0)
+            assert moved.points[1].x < moved.points[2].x && (moved.points[1].y - 0.5).abs() < 0.002
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let right = device.child("row0").child("card1")
+            studio_input(mut scene, mut p, .Activate { id: right.child("head").child("add") })
+            assert p.state.device.route == 5 && device_matrix(p.state.session.tracks[0].inst).count == 6
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let route = device.child("row1").child("card3")
+            let .Some(slider) = scene.rect_of(route.child("depth")) else { assert false; return }
+            assert slider.y + slider.h < size.h && slider.x + slider.w < size.w
+            studio_input(mut scene, mut p, .Down { x: slider.x + slider.w * 0.625f32, y: slider.y + 12.0 })
+            studio_input(mut scene, mut p, .Up { x: slider.x + slider.w * 0.625f32, y: slider.y + 12.0 })
+            assert (device_matrix(p.state.session.tracks[0].inst).slots[5].amount - 2.0).abs() < 0.01
+            let _ = device_reload(p.state.session)?
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: route.child("head").child("remove") })
+            assert device_matrix(p.state.session.tracks[0].inst).count == 5
+            studio_input(mut scene, mut p, .Activate { id: tabs.child("voice") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(knob) = scene.rect_of(left.child("osc").child("param0")) else { assert false; return }
+            studio_right(mut scene, mut p.state, knob.x + 12.0, knob.y + 14.0)
+            assert p.state.page == .Roll && p.state.lane.target == .Some(LaneId { control: .Synth })
+        }
+    }
+}
+
+test "Device macro routes change WT, FM and VA sound and reverse through the journal" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for preset in [DawPresetId.Wt { kind: .NeuroGrowlBass }, .Fm { kind: .CrystalEp }, .Va { kind: .JunoWarmPad }] {
+            let s = device_test_state(preset)
+            let cmds = ui.Cmds.new<StudioMsg>()
+            update_studio(mut s, .Device { action: .Route { add: true } }, mut cmds)
+            let index = s.device.route
+            for _ in 0..22u64 {
+                if device_matrix(s.session.tracks[0].inst).slots[index].src == .Macro8 { break }
+                update_studio(mut s, .Device { action: .Press { field: .Motion { index, id: .Source }, back: true } }, mut cmds)
+            }
+            for _ in 0..22u64 {
+                if device_matrix(s.session.tracks[0].inst).slots[index].dst == .MasterGain { break }
+                update_studio(mut s, .Device { action: .Press { field: .Motion { index, id: .Destination }, back: true } }, mut cmds)
+            }
+            let slot = device_matrix(s.session.tracks[0].inst).slots[index]
+            assert slot.src == .Macro8 && slot.dst == .MasterGain
+            let rect = ui.Rect.new(120.0, 230.0, 100.0, 28.0)
+            for control in [dial("Amount", .Motion { index, id: .Amount }, 0.0, -1.0, 1.0), dial("Macro 8", .Motion { index: 7, id: .Macro }, 0.0)] {
+                for kind in [ui.DragKind.Start, .End] {
+                    let ev = drag_at(kind, rect, 80.0, 14.0, 80.0, 14.0)
+                    update_studio(mut s, .Device { action: .Drag { range: control.range, ev, horizontal: true } }, mut cmds)
+                }
+            }
+            let loaded = device_reload(s.session)?
+            let result = device_pcm(mut s.session.tracks[0].inst)
+            assert device_difference(result, device_pcm(mut loaded.tracks[0].inst)) < 0.000001
+            assert s.session.history_step(false)
+            assert device_difference(result, device_pcm(mut s.session.tracks[0].inst)) > 0.001
+            assert s.session.history_step(true)
+            assert device_difference(result, device_pcm(mut s.session.tracks[0].inst)) < 0.000001
+        }
+    }
+}
+
+test "Device cancellation, audition and edit focus preserve transport, identity and unrelated history" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = device_test_state(.Va { kind: .JunoWarmPad })
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let base = std.json.encode(StudioSessionDoc.from_session(s.session))
+        update_studio(mut s, .Device { action: .Play { pitch: 60, velocity: 106 } }, mut cmds)
+        assert s.session.tracks[0].inst.active_voices() == 1 && !s.session.playing
+        let energy = 0.0f32
+        for _ in 0..48u64 {
+            let frames = s.session.render_block_interleaved()
+            for x in frames { energy += x.abs() }
+        }
+        assert energy > 0.01 && s.session.tracks[0].preview_pitch.is_none()
+        assert s.session.playhead_frames == 0 && s.session.revision() == 0
+        let range = DeviceRange { field: .Va { id: .Cutoff }, value: 960.0, lo: 20.0, hi: 18000.0, unit: .Hz }
+        let rect = ui.Rect.new(247.0, 312.0, 60.0, 80.0)
+        for kind in [ui.DragKind.Start, .Move, .Cancel] {
+            let ev = drag_at(kind, rect, 24.0, 45.0, 24.0, if kind == .Start { 45.0f32 } else { -50.0f32 })
+            update_studio(mut s, .Device { action: .Drag { range, ev, horizontal: false } }, mut cmds)
+            if kind == .Move { assert s.session.tracks[0].inst.va[0].synth.patch.analog.lpf_cutoff_hz > 960.0 }
+        }
+        assert std.json.encode(StudioSessionDoc.from_session(s.session)) == base
+        assert !s.session.modified() && !s.session.can_undo()
+        s.session.toggle_play()
+        let _ = s.session.render_block_interleaved()
+        let cursor = s.session.playhead_frames
+        update_studio(mut s, .Device { action: .Play { pitch: 60, velocity: 106 } }, mut cmds)
+        assert s.session.tracks[0].preview_pitch.is_none()
+        update_studio(mut s, .Device { action: .Press { field: .Fx { id: .Room { index: 2 } } } }, mut cmds)
+        let cfg = device_rack(s.session.tracks[0].inst)
+        assert cfg.reverb.decay_s == 2.8 && s.session.tracks[0].inst.fx_bpm() == s.session.bpm
+        assert s.session.playing && s.session.playhead_frames == cursor && s.session.revision() == 1
+        assert s.session.history_step(false) && std.json.encode(StudioSessionDoc.from_session(s.session)) == base
+    }
+}
+
+priv fn device_tail(retune: bool) -> Vec<f32> {
+    let cfg = tympanic.synth.FxRackConfig { reverb: room_profile(1, 0.8) }
+    let rack = tympanic.synth.StudioFxRack.new(move cfg, audio.SR_F32, 126.0)
+    let tail: Vec<f32> = Vec.with_capacity(16384)
+    for block in 0..48u64 {
+        let l: [f32; 256] = [0.0f32; 256]
+        let r: [f32; 256] = [0.0f32; 256]
+        if block == 0 { l[0] = 0.8; r[0] = 0.8 }
+        if block == 16 && retune { edit_rack(mut rack, .Room { index: 3 }, 0.0, false) }
+        rack.process_block(mut l, mut r, 256)
+        if block >= 16 {
+            for i in 0..256u64 { tail.push(l[i]); tail.push(r[i]) }
+        }
+    }
+    tail
+}
+
+test "Device reverb retunes an existing stereo tail without clearing the delay lines" {
+    // No new input after the first sample. Both tails must carry energy,
+    // and writing the config without retuning the DSP would give zero delta.
+    assert device_difference(device_tail(false), device_tail(true)) > 0.001
+}
+
+@budget(max_heap_allocs: 0)
+priv fn device_sweep(mut d: DawInstrument) {
+    for j in 0..16u64 {
+        let x = j.to_f32() / 16.0
+        let field: DeviceField = match d.kind {
+            .Wavetable => .Osc { b: false, id: .Position }
+            .Fm => .Depth { dest: 0, src: 1 }
+            .Analog => .Va { id: .Width1 }
+            .Modal | .Drums => .Panel { slot: 1 }
+        }
+        set_device_field(mut d, field, x, false)
+        set_device_field(mut d, .Fx { id: .Decay }, 0.5 + 2.0 * x, false)
+        set_device_field(mut d, .Fx { id: .RoomSize }, 0.5 + x, false)
+        set_device_field(mut d, .Fx { id: .BassCut }, 50.0 + 400.0 * x, false)
+        set_device_field(mut d, .Eq { index: 0, id: .Freq }, 200.0 + 800.0 * x, false)
+        if d.kind != .Drums && d.kind != .Modal {
+            set_device_field(mut d, .Motion { index: 0, id: .Rate }, 0.5 + x, false)
+            set_device_field(mut d, .Motion { index: 0, id: .Amount }, x, false)
+            set_device_field(mut d, .Env { index: 0, id: .Sustain }, x, false)
+        }
+    }
+}
+
+test "Device scalar edits keep active voices and avoid heap allocation on all engines" {
+    for preset in device_test_presets() {
+        let d = DawInstrument.from_preset(preset, 126.0, 4)
+        d.note_on(if d.kind == .Drums { 36u8 } else { 55u8 }, 0.8)
+        let count = d.active_voices()
+        device_sweep(mut d)
+        assert count > 0 && d.active_voices() == count && d.preset == preset
+        assert device_rack(d).reverb.decay_s == 2.375
+    }
+}
+
+test "Device shared FM table replaces the bank heard by the operators and survives recall" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let preset = DawPresetId.Fm { kind: .DarkChoirFm }
+        let p = StudioProbe { state: device_test_state(preset) }
+        let scene = ui.Scene.open<StudioMsg>(1024, 1024.0, 720.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let op = ui.Id.root().child("root").child("device").child("row0").child("card0")
+        let control = DawInstrument.from_preset(preset, 126.0, 4)
+        let before = device_pcm(mut control)
+        studio_input(mut scene, mut p, .Activate { id: op.child("role").child("table").child("next") })
+        let after = device_pcm(mut p.state.session.tracks[0].inst)
+        assert device_difference(before, after) > 0.0001
+        let loaded = device_reload(p.state.session)?
+        assert device_difference(after, device_pcm(mut loaded.tracks[0].inst)) < 0.000001
+        assert p.state.session.history_step(false)
+        assert device_difference(before, device_pcm(mut p.state.session.tracks[0].inst)) < 0.000001
+    }
+}
+
+test "Device rack mix controls engage each processor independently and survive save and undo" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = device_test_state(.Fm { kind: .CrystalEp })
+        // Start dry. Put the first echo inside the note render.
+        let cfg = tympanic.synth.FxRackConfig {
+            crunch: tympanic.synth.CrunchConfig { mode: .Tube }
+            ott: tympanic.synth.OttConfig { enabled: true }
+            echo: tympanic.synth.EchoConfig { left_beats: 0.125, right_beats: 0.25 }
+        }
+        s.session.tracks[0].inst.fm[0].fx = tympanic.synth.StudioFxRack.new(move cfg, audio.SR_F32, s.session.bpm)
+        let baseline = device_reload(s.session)?
+        let dry = device_pcm(mut baseline.tracks[0].inst)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let rect = ui.Rect.new(24.0, 60.0, 100.0, 35.0)
+        for id in [RackField.Crunch, .Chorus, .Dimension, .Amount, .Phaser, .Echo, .Reverb, .Glue] {
+            let range = dial("Mix", .Fx { id }, 0.0).range
+            for kind in [ui.DragKind.Start, .End] {
+                let ev = drag_at(kind, rect, 64.0, 14.0, 64.0, 14.0)
+                update_studio(mut s, .Device { action: .Drag { range, ev, horizontal: true } }, mut cmds)
+            }
+            let wet = device_pcm(mut s.session.tracks[0].inst)
+            assert device_difference(dry, wet) > 0.00001
+            let loaded = device_reload(s.session)?
+            assert device_difference(wet, device_pcm(mut loaded.tracks[0].inst)) < 0.000001
+            assert s.session.history_step(false)
+            assert s.session.tracks[0].inst.to_compact_preset_json() == baseline.tracks[0].inst.to_compact_preset_json()
+        }
+    }
+}
+
+test "Device pads audition only the selected track and oscillator subpanels stay independent" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: device_test_state(.Va { kind: .JunoWarmPad }) }
+        let _ = p.state.session.add_track(.Drums { kind: .DeepCircuit }, "Rhythm")?
+        let _ = p.state.session.add_track(.Modal { kind: .FeltPiano }, "Piano")?
+        select_track(mut p.state, 0)
+        let revision = p.state.session.revision()
+        let scene = ui.Scene.open<StudioMsg>(1024, 1024.0, 720.0)
+        let shell = ui.FakeShell {}
+        let root = ui.Id.root().child("root").child("device")
+        let first = root.child("row0").child("card0")
+        let second = root.child("row0").child("card1")
+        let next = root.child("header").child("track_nav").child("next")
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Activate { id: first.child("head").child("lfo") })
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        assert scene.rect_of(first.child("rates").child("param0")).is_some()
+        assert scene.rect_of(second.child("stack").child("param0")).is_some()
+        for i in 1..=2u64 {
+            studio_input(mut scene, mut p, .Activate { id: next })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.session.selected_track == i
+            let pad = if i == 1 { second.child("pads2").child("pad0") } else { second.child("pads1").child("pad1") }
+            studio_input(mut scene, mut p, .Activate { id: pad })
+            let pitch = if i == 1 { 36u8 } else { 60u8 }
+            assert p.state.session.tracks[i].preview_pitch == .Some(pitch)
+            assert p.state.session.tracks[0].inst.active_voices() == 0
+            assert p.state.device.velocity == if i == 1 { 108u8 } else { 82u8 }
+            for _ in 0..48u64 { let _ = p.state.session.render_block_interleaved() }
+            assert p.state.session.tracks[i].preview_pitch.is_none()
+            assert p.state.session.tracks[i].notes.is_empty()
+            assert p.state.session.playhead_frames == 0 && p.state.session.revision() == revision
+        }
+    }
+}

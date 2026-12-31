@@ -1,0 +1,236 @@
+/// This rack belongs to the patch, upstream of the mixer's four inserts.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+priv enum RackField {
+    Mode, Drive, Tone, Crunch, Chorus, Rate, Depth, Dimension, Size,
+    Phaser, Speed, Center, Sweep, Feedback, Ott, Amount, Time, Low, Mid, High, Lift,
+    Echo, Left, Right, Repeat, Ping, LowCut, HighCut, Glue,
+    Reverb, Decay, Predelay, Damp, RoomSize, BassCut, Room { index: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum BandField { Kind, Freq, Gain, Q, Remove }
+
+priv fn device_rack(d: DawInstrument) -> tympanic.synth.FxRackConfig {
+    match d.kind {
+        .Wavetable => d.wt[0].fx.cfg
+        .Fm => d.fm[0].fx.cfg
+        .Analog => d.va[0].fx.cfg
+        .Modal => d.modal[0].fx.cfg
+        .Drums => d.drums[0].fx.cfg
+    }
+}
+
+priv fn edit_device_fx(mut d: DawInstrument, id: RackField, x: f32, back: bool) {
+    match d.kind {
+        .Wavetable => edit_rack(mut d.wt[0].fx, id, x, back)
+        .Fm => edit_rack(mut d.fm[0].fx, id, x, back)
+        .Analog => edit_rack(mut d.va[0].fx, id, x, back)
+        .Modal => edit_rack(mut d.modal[0].fx, id, x, back)
+        .Drums => edit_rack(mut d.drums[0].fx, id, x, back)
+    }
+}
+
+priv fn edit_rack(mut rack: tympanic.synth.StudioFxRack, id: RackField, x: f32, back: bool) {
+    let r = rack.cfg.reverb
+    match id {
+        .Mode => rack.cfg.crunch.mode = device_cycle(rack.cfg.crunch.mode, [.Off, .Tube, .SoftClip, .HardClip, .SineFold, .Diode, .Bitcrush], back)
+        .Drive => rack.cfg.crunch.drive = x
+        .Tone => rack.cfg.crunch.tone_hz = x
+        .Crunch => rack.cfg.crunch.mix = x
+        .Chorus => rack.cfg.hyper.chorus_mix = x
+        .Rate => rack.cfg.hyper.chorus_rate_hz = x
+        .Depth => rack.cfg.hyper.chorus_depth = x
+        .Dimension => rack.cfg.hyper.dim_mix = x
+        .Size => rack.cfg.hyper.dim_size = x
+        .Phaser => rack.cfg.phaser.mix = x
+        .Speed => rack.cfg.phaser.rate_hz = x
+        .Center => rack.cfg.phaser.center_hz = x
+        .Sweep => rack.cfg.phaser.depth = x
+        .Feedback => rack.cfg.phaser.feedback = x
+        .Ott => rack.cfg.ott.enabled = !rack.cfg.ott.enabled
+        .Amount => rack.cfg.ott.depth = x
+        .Time => rack.cfg.ott.time = x
+        .Low => rack.cfg.ott.low_db = x
+        .Mid => rack.cfg.ott.mid_db = x
+        .High => rack.cfg.ott.high_db = x
+        .Lift => rack.cfg.ott.up_max_db = x
+        .Echo => rack.cfg.echo.mix = x
+        .Left => rack.cfg.echo.left_beats = x
+        .Right => rack.cfg.echo.right_beats = x
+        .Repeat => rack.cfg.echo.feedback = x
+        .Ping => rack.cfg.echo.ping_pong = x
+        .LowCut => rack.cfg.echo.low_cut_hz = x
+        .HighCut => rack.cfg.echo.high_cut_hz = x
+        .Reverb => r.mix = x
+        .Decay => r.decay_s = x
+        .Predelay => r.predelay_ms = x
+        .Damp => r.damp = x
+        .RoomSize => r.size = x
+        .BassCut => r.low_cut_hz = x
+        .Room { index } => { if index < 4 { r = room_profile(index, r.mix) } }
+        .Glue => rack.cfg.glue_mix = x
+    }
+    rack.set_reverb(r)
+}
+
+priv fn room_profile(index: u64, mix: f32) -> tympanic.synth.ReverbConfig {
+    tympanic.synth.ReverbConfig {
+        mix, decay_s: [0.45f32, 1.25, 2.8, 6.4][index], predelay_ms: [4.0f32, 13.0, 26.0, 47.0][index],
+        damp: [0.64f32, 0.42, 0.34, 0.26][index], size: [0.6f32, 0.85, 1.15, 1.45][index],
+        low_cut_hz: [155.0f32, 210.0, 260.0, 330.0][index]
+    }
+}
+
+priv fn same_room(a: tympanic.synth.ReverbConfig, b: tympanic.synth.ReverbConfig) -> bool {
+    a.decay_s == b.decay_s && a.predelay_ms == b.predelay_ms && a.damp == b.damp && a.size == b.size && a.low_cut_hz == b.low_cut_hz
+}
+
+priv fn edit_device_band(mut d: DawInstrument, index: u64, id: BandField, x: f32, back: bool) {
+    if index >= 8 { return }
+    let bands = d.eq_bands()
+    let b = bands[index]
+    if b.kind == .Off && id != .Kind { b.kind = .Bell }
+    match id {
+        .Kind => b.kind = device_cycle(b.kind, [.Bell, .LoShelf, .HiShelf, .HiPass, .LoPass, .Notch], back)
+        .Freq => b.freq_hz = x
+        .Gain => b.gain_db = x
+        .Q => b.q = x
+        .Remove => b = tympanic.synth.VisualEqBand {}
+    }
+    // WT documents serialize only active bands. Match that order immediately
+    // so the same numbered controls remain active after save and recall.
+    if d.kind == .Wavetable && id == .Remove {
+        for i in index..7u64 { d.set_eq_band_full(i, bands[i + 1]) }
+        d.set_eq_band_full(7, b)
+    } else { d.set_eq_band_full(index, b) }
+}
+
+priv fn rack_color(mut v: ui.View<StudioMsg>, g: DeviceSize, f: tympanic.synth.FxRackConfig) {
+    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, "CRUNCH    /    HYPER", g.color)
+        device_steps(mut v, "type", device_label(f.crunch.mode), .Fx { id: .Mode }, g.color)
+    }
+    device_row(mut v, g, "color", [
+        dial("Crunch", .Fx { id: .Crunch }, f.crunch.mix)
+        dial("Drive", .Fx { id: .Drive }, f.crunch.drive, 0.5, 18.0, .Gain)
+        dial("Tone", .Fx { id: .Tone }, f.crunch.tone_hz, 100.0, 18000.0, .Hz)
+        dial("Chorus", .Fx { id: .Chorus }, f.hyper.chorus_mix)
+        dial("Rate", .Fx { id: .Rate }, f.hyper.chorus_rate_hz, 0.05, 8.0, .Hz)
+        dial("Depth", .Fx { id: .Depth }, f.hyper.chorus_depth)
+    ])
+    device_row(mut v, g, "width", [
+        dial("Dimension", .Fx { id: .Dimension }, f.hyper.dim_mix)
+        dial("Size", .Fx { id: .Size }, f.hyper.dim_size)
+    ], true)
+    device_title(mut v, "STEREO PHASER", g.color)
+    device_row(mut v, g, "phaser", [
+        dial("Mix", .Fx { id: .Phaser }, f.phaser.mix)
+        dial("Speed", .Fx { id: .Speed }, f.phaser.rate_hz, 0.02, 12.0, .Hz)
+        dial("Center", .Fx { id: .Center }, f.phaser.center_hz, 120.0, 8500.0, .Hz)
+    ], true)
+    device_row(mut v, g, "feedback", [
+        dial("Sweep", .Fx { id: .Sweep }, f.phaser.depth)
+        dial("Feedback", .Fx { id: .Feedback }, f.phaser.feedback, -0.82, 0.82)
+    ], true)
+}
+
+priv fn rack_dynamics(mut v: ui.View<StudioMsg>, g: DeviceSize, f: tympanic.synth.FxRackConfig, tel: tympanic.synth.FxTelemetry) {
+    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, "OTT    /    MULTIBAND", g.color)
+        device_pick(mut v, "enable", if f.ott.enabled { "On" } else { "Off" }, .Fx { id: .Ott }, g.color, f.ott.enabled)
+    }
+    device_row(mut v, g, "ott", [
+        dial("Depth", .Fx { id: .Amount }, f.ott.depth)
+        dial("Time", .Fx { id: .Time }, f.ott.time)
+        dial("Up limit", .Fx { id: .Lift }, f.ott.up_max_db, 0.0, 16.0, .Db)
+        dial("Low", .Fx { id: .Low }, f.ott.low_db, -12.0, 12.0, .Db)
+        dial("Mid", .Fx { id: .Mid }, f.ott.mid_db, -12.0, 12.0, .Db)
+        dial("High", .Fx { id: .High }, f.ott.high_db, -12.0, 12.0, .Db)
+    ])
+    let db = tel.ott_gr_db
+    device_hint(mut v, "bands", "Gain change    /    Low   ${audio.fmt_fixed(db[0], 1)} dB     Mid   ${audio.fmt_fixed(db[1], 1)} dB     High   ${audio.fmt_fixed(db[2], 1)} dB")
+    device_title(mut v, "BUS GLUE", g.color)
+    device_slider(mut v, "glue", dial("Parallel mix", .Fx { id: .Glue }, f.glue_mix), g.width, g)
+    device_hint(mut v, "gr", "Compressor    /    3:1     •     Threshold   -16 dB     •     Gain   ${audio.fmt_fixed(tel.glue_gr_db, 1)} dB")
+}
+
+priv fn rack_space(mut v: ui.View<StudioMsg>, g: DeviceSize, f: tympanic.synth.FxRackConfig) {
+    let e = f.echo
+    let r = f.reverb
+    device_title(mut v, "FILTERED ECHO    /    BEATS", g.color)
+    device_row(mut v, g, "echo", [
+        dial("Mix", .Fx { id: .Echo }, e.mix, 0.0, 0.95)
+        dial("Left", .Fx { id: .Left }, e.left_beats, 0.0625, 2.0, .Beats)
+        dial("Right", .Fx { id: .Right }, e.right_beats, 0.0625, 2.0, .Beats)
+        dial("Feedback", .Fx { id: .Repeat }, e.feedback, 0.0, 0.85)
+        dial("Ping pong", .Fx { id: .Ping }, e.ping_pong)
+    ])
+    device_row(mut v, g, "filter", [
+        dial("Low cut", .Fx { id: .LowCut }, e.low_cut_hz, 20.0, 2000.0, .Hz)
+        dial("High cut", .Fx { id: .HighCut }, e.high_cut_hz, 500.0, 18000.0, .Hz)
+    ], true)
+    v.row("rooms", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, "FDN REVERB", g.color)
+        for i in 0..4u64 {
+            device_button(mut v, "room$i", ["Booth", "Room", "Hall", "Cloud"][i], same_room(r, room_profile(i, r.mix)), g.color, .Press { field: .Fx { id: .Room { index: i } } })
+        }
+    }
+    device_row(mut v, g, "room", [
+        dial("Wet level", .Fx { id: .Reverb }, r.mix, 0.0, 0.95)
+        dial("Decay", .Fx { id: .Decay }, r.decay_s, 0.2, 12.0, .Seconds)
+        dial("Pre-delay", .Fx { id: .Predelay }, r.predelay_ms, 0.0, 150.0, .Ms)
+    ], true)
+    device_row(mut v, g, "tail", [
+        dial("Damping", .Fx { id: .Damp }, r.damp)
+        dial("Room size", .Fx { id: .RoomSize }, r.size, 0.5, 2.0, .Gain)
+        dial("Low cut", .Fx { id: .BassCut }, r.low_cut_hz, 12.0, 2000.0, .Hz)
+    ], true)
+}
+
+priv fn rack_eq(mut v: ui.View<StudioMsg>, s: StudioState, d: DawInstrument, g: DeviceSize) {
+    let cfg = d.eq_config()
+    let curve = d.eq_curve_snapshot(20.0, 20000.0, 144)
+    let tel = d.fx_telemetry()
+    let count = 8u64
+    if d.kind == .Wavetable {
+        for j in 0..8u64 { if cfg.bands[j].kind == .Off { count = j + 1; break } }
+    }
+    let index = std.num.min(s.device.band, count - 1)
+    let b = cfg.bands[index]
+    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, "VISUAL EQ", g.color)
+        v.row("bands", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            for i in 0..count {
+                device_button(mut v, "band$i", if cfg.bands[i].kind == .Off { "+${i + 1}" } else { "${i + 1}" },
+                    index == i, g.color, .Focus { target: .Band { index: i } })
+            }
+        }
+    }
+    v.canvas_static("curve", ui.Size.new(g.width, EQ_H)) { mut c =>
+        paint_eq(mut c, g.width, cfg, curve, tel, .Some(index))
+    }
+    v.on_drag { ev => .Some(StudioMsg.Device { action: .Graph { ev } }) }
+    v.row("shape", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_steps(mut v, "type", "Band ${index + 1}   ${device_label(b.kind)}", .Eq { index, id: .Kind }, g.color)
+        if b.kind != .Off { device_pick(mut v, "remove", "Remove", .Eq { index, id: .Remove }, g.color) }
+    }
+    let knobs: Vec<DeviceKnob> = [dial("Frequency", .Eq { index, id: .Freq }, b.freq_hz, 20.0, 20000.0, .Hz)]
+    if b.kind == .Off || b.kind == .Bell || b.kind == .HiShelf || b.kind == .LoShelf {
+        knobs.push(dial("Gain", .Eq { index, id: .Gain }, b.gain_db, -12.0, 12.0, .Db))
+    }
+    knobs.push(dial("Q", .Eq { index, id: .Q }, b.q, 0.15, 18.0, .Amount))
+    device_row(mut v, g, "values", knobs.view_of(), true)
+    device_hint(mut v, "hint", "Drag a point or click the graph to add a bell. Meters show OTT gain.")
+}
+
+priv fn rack_card(mut v: ui.View<StudioMsg>, s: StudioState, d: DawInstrument, slot: u64, g: DeviceSize) {
+    let f = device_rack(d)
+    match slot {
+        0 => rack_color(mut v, g, f)
+        1 => rack_dynamics(mut v, g, f, d.fx_telemetry())
+        2 => rack_eq(mut v, s, d, g)
+        _ => rack_space(mut v, g, f)
+    }
+}

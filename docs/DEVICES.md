@@ -1,0 +1,80 @@
+# Studio Device editor
+
+Select a track and open **Device**. Use the arrows beside **Track** to keep the editor open while moving between instruments. **Instruments** is where you load a different preset. Device edits the current track's patch in place, retaining its original bank, preset key and track name.
+
+Drag dials and FM matrix cells vertically. Click or drag along a horizontal slider to set its value. Use the arrows beside a name to cycle choices. Click a highlighted toggle to turn it off.
+
+Play the arrangement to hear edits in context. With playback stopped, **Test C4** plays a short note on a WT, FM or VA track. The modeled instruments and drum kits have audition pads on **Voice**. Auditions follow the track's mute, solo and effects, leave the playhead in place and add no notes.
+
+## Voice
+
+### TympWT
+
+Each oscillator has an independent table, position, warp mode and amount, level, pan, unison, detune and tuning. The display shows the interpolated table frame before warp and effects. Use **Blend / width / phase** on either oscillator to edit its unison balance, stereo spread and phase randomization. Select a stack to add octaves or chord intervals. Play a fresh note to hear changes that initialize a stack at note-on.
+
+The filter panel contains the filter model, cutoff, resonance, drive, key tracking and dry/wet mix. Sub and noise each have a **Direct** switch to bypass the voice filter. Envelope 1 shapes amplitude. Envelopes 2 and 3 are available as modulation sources. The contour uses a square-root time scale to keep short attacks visible. The sustain width is illustrative.
+
+### TympFM and native DX7 voices
+
+Select an operator to edit its waveform, ratio or fixed frequency, fine tuning, velocity response, level, output and envelope. **Harmonic** steps between whole ratios, with a half-frequency setting below 1. Wavetable operators share one table. Changing it affects every operator using that waveform.
+
+The phase matrix measures depth in radians. **Columns send and rows receive.** To make OP 2 modulate OP 1, drag up in row OP 1, column OP 2. The diagonal controls feedback. Increase OP 2's **Level** for more modulation. Leave its **Output** at zero to keep it out of the carrier mix. A positive output also sends the operator to the speakers.
+
+DX7 patches with four-level envelopes expose T1 through T4 as times in milliseconds or seconds and L1 through L4 as levels. L3 is the sustain level. T2 moves from L1 to L2. L4 is the start and release target. The project stores the edited native FM patch and retains the cartridge and voice index. The original SysEx data stays untouched.
+
+### TympVA
+
+Choose a waveform for each oscillator and tune in semitones and cents. Pulse width affects pulse waves. Oscillator 1's lower panel controls sub and noise. Oscillator 2's lower panel sets unison detune, width and pan spread. **Voice LFO 1** and **Voice LFO 2** reveal the analog engine's pitch, pulse-width and filter modulation. These work alongside the four LFOs on **Modulation**.
+
+The amp ADSR shapes loudness. The mod ADSR can move the ladder low pass, high pass and pitch. Set the high-pass cutoff to its minimum to bypass it. VA uses the preset's mono or poly voice allocation.
+
+### Models and synthesized kits
+
+The resonator panel edits tone, attack, ring, width and gain. Compare four pitches at three velocities to hear how the model responds. The drum panel edits tuning, decay, snap, tone and gain across the kit. The twelve pads audition representative General MIDI pitches. These engines store five shared controls per patch and keep their factory mode and pad assignments. Both panels include direct access to EQ, echo, reverb and automation lanes.
+
+## Modulation
+
+WT, FM and VA patches have four multi-stage LFOs, eight macros and up to 32 routes.
+
+1. Pick an LFO and choose a starting shape. Drag a point to move it. **+ Point** splits the selected segment and **− Point** removes an interior point. Each curve holds two to eight points. **Curve** changes the bend of the segment beginning at the selected point, or the last segment when the end is selected.
+2. Set **Sync** in quarter-note beats. A value of 0.5 gives an eighth-note cycle. Set Sync to zero for **Free rate** in Hz. Trigger, Free and One shot control how the LFO responds to note-on.
+3. Click **+ Route**. The new route starts at zero depth. Choose a source and destination, then raise **Amount**. Pitch uses semitones and filter cutoff uses octaves.
+4. To control the movement from one knob, set **Scale by** to Macro 1 and turn up that macro. A second source multiplies the route's depth. **Bipolar source** maps a 0–1 input to −1–1. Leave this off when the LFO already outputs a bipolar signal.
+
+FM envelopes 1–3 follow operators 1–3. VA envelopes 1 and 2 follow the amp and mod envelopes, and envelope 3 is an accent. Destination choices follow the engine. For example, FM can modulate phase depth, and VA can modulate pulse width.
+
+## Effects and automation
+
+The native patch rack runs before the track inserts described in [Native track inserts](INSERTS.md). Audio passes through Crunch, Hyper chorus and dimension, OTT, phaser, EQ, echo, reverb and glue, in that order.
+
+- Select a Crunch mode and raise its mix. Turn on OTT and increase Depth for three-band compression. The gain readouts follow the live processors.
+- Click empty space on the EQ graph to add a bell, or drag a point to change frequency and gain. Select a band to change its type and Q or remove it. There are eight slots. WT numbers its active bands consecutively.
+- Echo times use quarter-note beats. Set left and right to 0.5 and 0.75 for eighth and dotted-eighth repeats.
+- Booth, Room, Hall and Cloud change reverb timing, damping, size and low cut. They preserve the wet level, so raise **Wet level** to hear the room. Adjusting the room keeps the existing delay lines.
+
+Right-click a mapped control to open its Piano Roll automation lane. The five existing synth lanes map to the following controls.
+
+| Engine | 1 | 2 | 3 | 4 | 5 |
+| --- | --- | --- | --- | --- | --- |
+| WT | A position | A warp | Cutoff | Resonance | Drive |
+| FM and DX7 | OP 2 level | OP 6 feedback | OP 3 level | Pan spread | Master gain |
+| VA | Oscillator 2 level | Unison detune | LP cutoff | Resonance | Drive |
+| Model | Tone | Attack | Ring | Width | Gain |
+| Kit | Tune | Decay | Snap | Tone | Gain |
+
+All engines also expose OTT depth, Crunch mix, echo mix and reverb wet level. Active automation can override the base setting during playback. Other controls are saved patch parameters. The editor adds no new lane types.
+
+## Saving and verification
+
+**Save** stores the voice, modulation and effects with the project. Each completed drag or discrete edit uses one session undo step if the patch changed. Selecting a tab, operator or envelope and playing a test note leave history untouched. Session recall rebuilds changed instruments from their patch documents, so running voices and effect tails are transient.
+
+Run the focused Scene, audio, allocation and project tests with `blood test daw/device_tests.blood`. To capture both layouts with a native build, use the following commands.
+
+```sh
+mkdir -p out
+blood build --release -o out/studio-device
+out/studio-device studio-shot out/device.png device
+out/studio-device studio-shot out/device-compact.png device compact
+```
+
+Other capture pages are `device-fm`, `device-dx`, `device-va`, `device-model`, `device-kit`, `device-motion` and `device-fx`.

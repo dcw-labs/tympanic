@@ -1,0 +1,161 @@
+/// Band-limited analog voice. The synth forwards the base panel to its
+/// existing AnalogPolySynth on the next control quantum.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+priv enum VaField {
+    Shape1, Level1, Width1, Pitch1, Fine1, Shape2, Level2, Width2, Pitch2, Fine2,
+    Sub, SubOct, SubShape, Noise, Pink, Unison, Detune, Spread, Drift, Pan,
+    Cutoff, Resonance, Drive, Key, Velocity, Env, High, HighRes, HighEnv,
+    Pitch, Glide, Gain, Bend, VelAmp, Lfo1, Rate1, Vibrato1, Pwm1, Filter1, Trigger1,
+    Lfo2, Rate2, Vibrato2, Pwm2, Filter2, Trigger2
+}
+
+priv fn edit_va(mut p: tympanic.synth.VaCorePatch, id: VaField, x: f32, back: bool) {
+    let a = p.analog
+    match id {
+        .Shape1 => a.osc1_shape = device_cycle(a.osc1_shape, [.Sine, .Tri, .Saw, .Pulse], back)
+        .Level1 => a.osc1_level = x
+        .Width1 => a.osc1_pw = x
+        .Pitch1 => a.osc1_semi = x
+        .Fine1 => a.osc1_detune = x
+        .Shape2 => a.osc2_shape = device_cycle(a.osc2_shape, [.Sine, .Tri, .Saw, .Pulse], back)
+        .Level2 => a.osc2_level = x
+        .Width2 => a.osc2_pw = x
+        .Pitch2 => a.osc2_semi = x
+        .Fine2 => a.osc2_detune = x
+        .Sub => a.sub_level = x
+        .SubOct => a.sub_oct = (a.sub_oct % 3 + 1) % 3
+        .SubShape => a.sub_shape = device_cycle(a.sub_shape, [.Sine, .Tri, .Saw, .Pulse], back)
+        .Noise => a.noise_level = x
+        .Pink => a.noise_pink = x
+        .Unison => a.unison = x.to_u8()
+        .Detune => a.unison_detune = x
+        .Spread => a.unison_spread = x
+        .Drift => a.drift = x
+        .Pan => a.pan_spread = x
+        .Cutoff => a.lpf_cutoff_hz = x
+        .Resonance => a.lpf_res = x
+        .Drive => a.lpf_drive = x
+        .Key => a.lpf_keytrack = x
+        .Velocity => a.lpf_vel_oct = x
+        .Env => a.lpf_env_oct = x
+        .High => a.hpf_cutoff_hz = if x <= 20.01 { 0.0f32 } else { x }
+        .HighRes => a.hpf_res = x
+        .HighEnv => a.hpf_env_oct = x
+        .Pitch => a.mod_pitch_st = x
+        .Glide => a.glide_ms = x
+        .Gain => p.master_gain = x
+        .Bend => p.pitch_bend_range = x
+        .VelAmp => a.vel_amp = x
+        .Lfo1 => a.lfo1_shape = device_cycle(a.lfo1_shape, [.Sine, .Tri, .SampleHold], back)
+        .Rate1 => a.lfo1_rate_hz = x
+        .Vibrato1 => a.lfo1_pitch_cents = x
+        .Pwm1 => a.lfo1_pwm = x
+        .Filter1 => a.lfo1_cutoff_oct = x
+        .Trigger1 => a.lfo1_sync = !a.lfo1_sync
+        .Lfo2 => a.lfo2_shape = device_cycle(a.lfo2_shape, [.Sine, .Tri, .SampleHold], back)
+        .Rate2 => a.lfo2_rate_hz = x
+        .Vibrato2 => a.lfo2_pitch_cents = x
+        .Pwm2 => a.lfo2_pwm = x
+        .Filter2 => a.lfo2_cutoff_oct = x
+        .Trigger2 => a.lfo2_sync = !a.lfo2_sync
+    }
+    p.analog = a
+}
+
+priv fn va_lfo_panel(mut v: ui.View<StudioMsg>, g: DeviceSize, a: audio.AnalogPatch, b: bool) {
+    let shape = if b { a.lfo2_shape } else { a.lfo1_shape }
+    v.row("lfo", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_hint(mut v, "name", if b { "VOICE LFO 2" } else { "VOICE LFO 1" })
+        device_steps(mut v, "shape", device_label(shape), .Va { id: if b { .Lfo2 } else { .Lfo1 } }, g.color)
+        device_pick(mut v, "trig", "Retrigger", .Va { id: if b { .Trigger2 } else { .Trigger1 } }, g.color,
+            if b { a.lfo2_sync } else { a.lfo1_sync })
+    }
+    device_row(mut v, g, "rates", [
+        dial("Rate", .Va { id: if b { .Rate2 } else { .Rate1 } }, if b { a.lfo2_rate_hz } else { a.lfo1_rate_hz }, 0.05, 20.0, .Hz)
+        dial("Pitch", .Va { id: if b { .Vibrato2 } else { .Vibrato1 } }, if b { a.lfo2_pitch_cents } else { a.lfo1_pitch_cents }, -200.0, 200.0, .Cents)
+        dial("PWM", .Va { id: if b { .Pwm2 } else { .Pwm1 } }, if b { a.lfo2_pwm } else { a.lfo1_pwm }, -0.45, 0.45)
+        dial("LP", .Va { id: if b { .Filter2 } else { .Filter1 } }, if b { a.lfo2_cutoff_oct } else { a.lfo1_cutoff_oct }, -4.0, 4.0, .Octaves)
+    ], true)
+}
+
+priv fn va_oscillator(mut v: ui.View<StudioMsg>, g: DeviceSize, a: audio.AnalogPatch, b: bool, aux: bool) {
+    let shape = if b { a.osc2_shape } else { a.osc1_shape }
+    let pw = if b { a.osc2_pw } else { a.osc1_pw }
+    let level = if b { a.osc2_level } else { a.osc1_level }
+    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, if b { "OSC   2" } else { "OSC   1" }, g.color)
+        device_steps(mut v, "shape", device_label(shape), .Va { id: if b { .Shape2 } else { .Shape1 } }, g.color)
+        let more = if b { "Unison spread" } else { "Sub / noise" }
+        device_button(mut v, "lfo", if aux { more } else if b { "Voice LFO 2" } else { "Voice LFO 1" }, aux, g.color,
+            .Focus { target: .Aux { index: if b { 1u64 } else { 0u64 } } })
+    }
+    let osc = audio.PolyBlepOsc.new(0.0)
+    let wave: [f32; 120] = [0.0f32; 120]
+    for i in 0..120u64 { wave[i] = osc.step(shape, audio.SR_F32 / 60.0, pw) * level }
+    device_wave(mut v, g, wave, g.plot)
+    device_row(mut v, g, "osc", [
+        dial("Level", .Va { id: if b { .Level2 } else { .Level1 } }, level, 0.0, 1.5)
+        dial("Pitch", .Va { id: if b { .Pitch2 } else { .Pitch1 } }, if b { a.osc2_semi } else { a.osc1_semi }, -36.0, 36.0, .Semis)
+        dial("Fine", .Va { id: if b { .Fine2 } else { .Fine1 } }, if b { a.osc2_detune } else { a.osc1_detune }, -100.0, 100.0, .Cents)
+        dial("Pulse width", .Va { id: if b { .Width2 } else { .Width1 } }, pw, 0.05, 0.95)
+        if b { dial("Unison", .Va { id: .Unison }, a.unison.to_f32(), 1.0, 8.0, .Integer) }
+        else { dial("Drift", .Va { id: .Drift }, a.drift) }
+    ])
+    if aux { va_lfo_panel(mut v, g, a, b); return }
+    if b {
+        device_row(mut v, g, "stack", [
+            dial("Detune", .Va { id: .Detune }, a.unison_detune, 0.0, 80.0, .Cents)
+            dial("Stack width", .Va { id: .Spread }, a.unison_spread)
+            dial("Pan spread", .Va { id: .Pan }, a.pan_spread)
+        ], true)
+        device_hint(mut v, "note", "Unison layers both oscillators. Drift varies the pitch and filter per voice.")
+    } else {
+        v.row("sources", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            device_hint(mut v, "label", "SUB   /   NOISE")
+            device_pick(mut v, "oct", if a.sub_oct == 0 { "Sub off" } else { "Sub   -${a.sub_oct} oct" }, .Va { id: .SubOct }, g.color, a.sub_oct > 0)
+            device_steps(mut v, "wave", device_label(a.sub_shape), .Va { id: .SubShape }, g.color)
+        }
+        device_row(mut v, g, "layers", [
+            dial("Sub level", .Va { id: .Sub }, a.sub_level, 0.0, 1.5)
+            dial("Noise", .Va { id: .Noise }, a.noise_level)
+            dial("Pink mix", .Va { id: .Pink }, a.noise_pink)
+        ], true)
+    }
+}
+
+priv fn va_card(mut v: ui.View<StudioMsg>, e: DeviceEditor, p: tympanic.synth.VaCorePatch, slot: u64, g: DeviceSize) {
+    let a = p.analog
+    if slot < 2 { va_oscillator(mut v, g, a, slot == 1, e.aux[slot]); return }
+    if slot == 3 {
+        let index = std.num.min(e.env, 1u64)
+        envelope_tabs(mut v, g, index, true)
+        envelope_controls(mut v, g, index, va_device_env(a, index), .None, true)
+        device_row(mut v, g, "voice", [
+            dial("Velocity", .Va { id: .VelAmp }, a.vel_amp)
+            dial("Glide", .Va { id: .Glide }, a.glide_ms, 0.0, 2000.0, .Ms)
+            dial("Gain", .Va { id: .Gain }, p.master_gain, 0.0, 1.5, .Gain)
+        ], true)
+        return
+    }
+    device_title(mut v, "LADDER LOW PASS    /    HIGH PASS", g.color)
+    device_row(mut v, g, "filter", [
+        dial("Cutoff", .Va { id: .Cutoff }, a.lpf_cutoff_hz, 20.0, 18000.0, .Hz)
+        dial("Resonance", .Va { id: .Resonance }, a.lpf_res)
+        dial("Drive", .Va { id: .Drive }, a.lpf_drive, 0.5, 4.0, .Gain)
+        dial("Key track", .Va { id: .Key }, a.lpf_keytrack)
+        dial("Env depth", .Va { id: .Env }, a.lpf_env_oct, -6.0, 8.0, .Octaves)
+        dial("Velocity", .Va { id: .Velocity }, a.lpf_vel_oct, 0.0, 6.0, .Octaves)
+    ])
+    device_row(mut v, g, "high", [
+        dial("HP cutoff", .Va { id: .High }, a.hpf_cutoff_hz, 20.0, 16000.0, .Hz)
+        dial("HP res", .Va { id: .HighRes }, a.hpf_res, 0.0, 0.95)
+        dial("HP env", .Va { id: .HighEnv }, a.hpf_env_oct, -6.0, 6.0, .Octaves)
+    ], true)
+    device_row(mut v, g, "pitch", [
+        dial("Mod env to pitch", .Va { id: .Pitch }, a.mod_pitch_st, -24.0, 24.0, .Semis)
+        dial("Bend range", .Va { id: .Bend }, p.pitch_bend_range, 0.0, 24.0, .Semis)
+    ], true)
+    device_hint(mut v, "note", "The Mod envelope drives both filters and pitch. HP at minimum bypasses it.")
+}

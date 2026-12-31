@@ -1,0 +1,281 @@
+/// Shared controls. Every field is bound to a concrete oscillator, operator,
+/// envelope or rack slot. Widget indices only identify nodes within a row.
+namespace tympanic.daw
+
+@derive(Copy)
+priv struct DeviceSize {
+    track: u64
+    width: f32
+    plot: f32
+    color: u32
+}
+
+priv struct DeviceKnob {
+    name: str
+    range: DeviceRange
+}
+
+priv fn dial(name: str, field: DeviceField, value: f32, lo: f32 = 0.0, hi: f32 = 1.0,
+    unit: DeviceUnit = .Percent) -> DeviceKnob {
+    DeviceKnob { name: name.clone(), range: DeviceRange { field, value, lo, hi, unit } }
+}
+
+priv fn device_display(r: DeviceRange) -> str {
+    let x = r.value
+    match r.unit {
+        .Percent => "${audio.fmt_fixed(x * 100.0, 0)}%"
+        .Hz => if x >= 1000.0 { "${audio.fmt_fixed(x * 0.001, 2)}k" }
+            else { "${audio.fmt_fixed(x, if x < 10.0 { 2u32 } else { 0u32 })} Hz" }
+        .Ms => if x >= 1000.0 { "${audio.fmt_fixed(x * 0.001, 2)} s" }
+            else { "${audio.fmt_fixed(x, if x < 10.0 { 1u32 } else { 0u32 })} ms" }
+        .Seconds => "${audio.fmt_fixed(x, 2)} s"
+        .Integer => audio.fmt_fixed(x, 0)
+        .Semis => "${audio.fmt_fixed(x, 0)} st"
+        .Cents => "${audio.fmt_fixed(x, 1)} ct"
+        .Octaves => "${audio.fmt_fixed(x, 1)} oct"
+        .Gain => "${audio.fmt_fixed(x, 2)}×"
+        .Db => "${audio.fmt_fixed(x, 1)} dB"
+        .Ratio => "${audio.fmt_fixed(x, 2)}:1"
+        .Radians => "${audio.fmt_fixed(x, 2)} rad"
+        .Amount => audio.fmt_fixed(x, 2)
+        .Beats => if x == 0.0 { "Free" } else { "${audio.fmt_fixed(x, 3)} b" }
+    }
+}
+
+// Derived Show includes the enum type. Keep patch labels compact on screen.
+priv fn device_label<T: std.Show>(value: T) -> str {
+    let parts = std.text.show(value).split(".")
+    let name = parts[parts.len() - 1]
+    match name {
+        "FmFromB" => "FM from B"
+        "AmFromB" => "AM from B"
+        "RmFromB" => "RM from B"
+        "FmFromSub" => "FM from sub"
+        "Pwm" => "PWM"
+        "BendPlus" => "Bend +"
+        "BendMinus" => "Bend −"
+        "BendBoth" => "Bend ±"
+        "PhaseDistort" => "Phase distort"
+        "LadderLP24" => "Ladder LP24"
+        "LadderLP12" => "Ladder LP12"
+        "SvfLP12" => "SVF LP12"
+        "SvfHP12" => "SVF HP12"
+        "SvfBP12" => "SVF BP12"
+        "SvfNotch" => "SVF notch"
+        "CombPlus" => "Comb +"
+        "CombMinus" => "Comb −"
+        "DiodeAcid" => "Diode acid"
+        "OctaveUp" => "Octave up"
+        "FifthUp" => "Fifth up"
+        "PowerChord" => "Power chord"
+        "AttackClick" => "Attack click"
+        "HiPass" => "High pass"
+        "LoPass" => "Low pass"
+        "HiShelf" => "High shelf"
+        "LoShelf" => "Low shelf"
+        "HardClip" => "Hard clip"
+        "SoftClip" => "Soft clip"
+        "SineFold" => "Sine fold"
+        "SampleHold" => "Sample & hold"
+        "OneShot" => "One shot"
+        "HalfSine" => "Half sine"
+        "QuarterSine" => "Quarter sine"
+        "AbsSine" => "Absolute sine"
+        "NoteRand" => "Note random"
+        "KeyTrack" => "Key track"
+        "ModWheel" => "Mod wheel"
+        "PitchBend" => "Pitch bend"
+        "Lfo1" => "LFO 1"
+        "Lfo2" => "LFO 2"
+        "Lfo3" => "LFO 3"
+        "Lfo4" => "LFO 4"
+        _ => name.clone()
+    }
+}
+
+priv fn device_title(mut v: ui.View<StudioMsg>, name: str, color: u32) {
+    let st = studio_text(mut v, 12.0, color)
+    v.text("title", name, st)
+}
+
+priv fn device_hint(mut v: ui.View<StudioMsg>, key: str, label: str) {
+    let st = studio_text(mut v, 11.0, INK_MUTED)
+    v.text(key, label, st)
+}
+
+priv fn device_button(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, color: u32, action: DeviceAction) {
+    pill_btn(mut v, key, label, active, color, .Device { action })
+}
+
+priv fn device_pick(mut v: ui.View<StudioMsg>, key: str, label: str, field: DeviceField, color: u32, active: bool = false) {
+    device_button(mut v, key, label, active, color, .Press { field })
+}
+
+priv fn device_steps(mut v: ui.View<StudioMsg>, key: str, label: str, field: DeviceField, color: u32) {
+    v.row(key, ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+        device_button(mut v, "prev", "<", false, color, .Press { field, back: true })
+        device_pick(mut v, "next", "$label  >", field, color)
+    }
+}
+
+// Only expose lanes already consumed by the playback automation pass.
+priv fn device_lane(field: DeviceField) -> Option<LaneId> {
+    let slot = match field {
+        .Osc { b: false, id: .Position } | .Fm { op: 1, id: .Level } | .Va { id: .Level2 } => 0u8
+        .Osc { b: false, id: .Warp } | .Depth { dest: 5, src: 5 } | .Va { id: .Detune } => 1u8
+        .Wt { id: .Cutoff } | .Fm { op: 2, id: .Level } | .Va { id: .Cutoff } => 2u8
+        .Wt { id: .Res } | .Fm { id: .Spread, .. } | .Va { id: .Resonance } => 3u8
+        .Wt { id: .Drive } | .Fm { id: .Gain, .. } | .Va { id: .Drive } => 4u8
+        .Panel { slot: i } => i.to_u8()
+        .Fx { id: .Amount } => return .Some(knob_target(.OttDepth))
+        .Fx { id: .Crunch } => return .Some(knob_target(.CrunchMix))
+        .Fx { id: .Echo } => return .Some(knob_target(.EchoMix))
+        .Fx { id: .Reverb } => return .Some(knob_target(.ReverbMix))
+        _ => return .None
+    }
+    .Some(LaneId { control: .Synth, slot })
+}
+
+priv fn bind_device(mut v: ui.View<StudioMsg>, range: DeviceRange, horizontal: bool, index: u64) {
+    if device_lane(range.field) is .Some(target) {
+        v.on_input { move ev =>
+            if ev.kind is .Down { button: .Right, .. } {
+                ui.Reply<StudioMsg>.Send(.OpenLane { index, target })
+            } else { .Pass }
+        }
+    }
+    v.on_drag { ev => .Some(StudioMsg.Device { action: .Drag { range, horizontal, ev } }) }
+}
+
+priv fn device_slider(mut v: ui.View<StudioMsg>, key: str, control: DeviceKnob, width: f32, g: DeviceSize) {
+    let color = g.color
+    let label = studio_text(mut v, 10.5, 0xB8C1D6)
+    let value = studio_text(mut v, 10.5, INK_TEXT, true)
+    let r = control.range
+    let amount = device_norm(r)
+    v.col(key, ui.Box { w: ui.Sizing.fixed(width), gap: 1.0 }) { mut v =>
+        v.row("readout", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("name", control.name, label)
+            v.text("value", device_display(r), value)
+        }
+        v.canvas_static("bar", ui.Size.new(width, 13.0)) { mut c =>
+            let axis = if r.lo < 0.0 { -r.lo * width / (r.hi - r.lo) } else { 0.0f32 }
+            let x = amount * width
+            canvas_rect(mut c, 0.0, 4.0, width, 5.0, ui.Color.from_rgb(BG_ROOT, 1.0))
+            canvas_rect(mut c, std.num.min(axis, x), 4.0, (x - axis).abs(), 5.0, ui.Color.from_rgb(color, 0.85))
+            stroke_line(mut c, x, 1.0, x, 12.0, 2.5, ui.Color.from_rgb(INK_TEXT, 1.0))
+        }
+    }
+    bind_device(mut v, r, true, g.track)
+}
+
+priv fn device_row(mut v: ui.View<StudioMsg>, g: DeviceSize, key: str, controls: [DeviceKnob], sliders: bool = false) {
+    let gap = if sliders { 14.0f32 } else { 6.0f32 }
+    let width = (g.width + gap) / controls.len().to_f32() - gap
+    v.row(key, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+        for i in 0..controls.len() {
+            let k = controls[i]
+            if sliders { device_slider(mut v, "param$i", k, width, g) }
+            else {
+                dial_face(mut v, "param$i", k.name, device_norm(k.range), device_display(k.range), ui.Color.from_rgb(g.color, 1.0), width)
+                bind_device(mut v, k.range, false, g.track)
+            }
+        }
+    }
+}
+
+priv fn device_grid(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    canvas_rect(mut c, 0.0, 0.0, w, h, ui.Color.from_rgb(0x0F121B, 1.0))
+    for i in 1..8u64 {
+        let x = w * i.to_f32() / 8.0
+        stroke_line(mut c, x, 0.0, x, h, 0.7, ui.Color.from_rgb(BORDER_DIM, 0.8))
+    }
+    for i in 1..4u64 {
+        let y = h * i.to_f32() / 4.0
+        stroke_line(mut c, 0.0, y, w, y, 0.8, ui.Color.from_rgb(if i == 2 { BORDER_HI } else { BORDER_DIM }, 0.9))
+    }
+}
+
+priv fn device_trace(mut c: ui.canvas.Ctx, points: [f32], w: f32, h: f32, color: u32, bipolar: bool = true) {
+    let step = (w - 8.0) / (points.len() - 1).to_f32()
+    let center = if bipolar { h * 0.5 } else { h - 5.0 }
+    let prev = center
+    for i in 0..points.len() {
+        let x = 4.0f32 + step * i.to_f32()
+        let y = audio.clamp_f32(center - points[i] * (center - 5.0), 3.0, h - 3.0)
+        stroke_line(mut c, x, center, x, y, step, ui.Color.from_rgb(color, 0.11))
+        if i > 0 { stroke_line(mut c, x - step, prev, x, y, 1.8, ui.Color.from_rgb(color, 1.0)) }
+        prev = y
+    }
+}
+
+priv fn device_wave(mut v: ui.View<StudioMsg>, g: DeviceSize, points: [f32], height: f32) {
+    v.canvas_static("wave", ui.Size.new(g.width, height)) { mut c =>
+        device_grid(mut c, g.width, height)
+        device_trace(mut c, points, g.width, height, g.color)
+    }
+}
+
+priv fn device_card(mut v: ui.View<StudioMsg>, s: StudioState, tab: DeviceTab, slot: u64, g: DeviceSize) {
+    let d = s.session.tracks[s.session.selected_track].inst
+    if tab == .Effects { rack_card(mut v, s, d, slot, g); return }
+    if tab == .Motion { motion_card(mut v, s.device, d, slot, g); return }
+    match d.kind {
+        .Wavetable => wt_card(mut v, s.device, d.wt[0].synth, slot, g)
+        .Fm => fm_card(mut v, s.device, d.fm[0].synth.patch, slot, g)
+        .Analog => va_card(mut v, s.device, d.va[0].synth.patch, slot, g)
+        .Modal | .Drums => model_card(mut v, s, d, slot, g)
+    }
+}
+
+priv fn draw_device(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
+    let tr = s.session.tracks[s.session.selected_track]
+    let d = tr.inst
+    let has_motion = d.kind != .Modal && d.kind != .Drums
+    let tab = if !has_motion && s.device.tab == .Motion { DeviceTab.Voice } else { s.device.tab }
+    let accent = studio_text(mut v, 12.0, tr.color_rgb)
+    let name = studio_text(mut v, 14.0, INK_TEXT)
+    let muted = studio_text(mut v, 11.0, INK_MUTED)
+    let panel = studio_card(mut v, BG_PANEL, 12.0)
+    let width = (w - 28.0) * 0.5 - 24.0
+    let plot = audio.clamp_f32(56.0 + (h - 720.0) * 0.42, 48.0, 140.0)
+    v.col("device", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 8.0), gap: 8.0 }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            track_buttons(mut v, s)
+            v.row("patch", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("bank", d.bank_label(), accent)
+                v.text("name", short_text(d.patch_name(), if w < 1120.0 { 23u64 } else { 37u64 }), name)
+                if !s.session.playing && has_motion {
+                    device_button(mut v, "test", "Test C4", false, tr.color_rgb, .Play { pitch: 60, velocity: 103 })
+                }
+                if w >= 1120.0 { v.text("voices", "${d.active_voices()} / ${d.max_voices()} voices", muted) }
+                v.canvas_static("meter", ui.Size.new(15.0, 25.0)) { mut c =>
+                    paint_meter(mut c, 0.0, 0.0, 6.0, 25.0, tr.peak_l)
+                    paint_meter(mut c, 9.0, 0.0, 6.0, 25.0, tr.peak_r)
+                }
+            }
+            v.row("tabs", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                device_button(mut v, "voice", "Voice", tab == .Voice, tr.color_rgb, .Focus { target: .Tab { tab: .Voice } })
+                if has_motion {
+                    device_button(mut v, "motion", "Modulation", tab == .Motion, ACCENT_VIOLET, .Focus { target: .Tab { tab: .Motion } })
+                }
+                device_button(mut v, "effects", "Effects", tab == .Effects, ACCENT_GOLD, .Focus { target: .Tab { tab: .Effects } })
+            }
+        }
+        for row in 0..2u64 {
+            v.row("row$row", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                for col in 0..2u64 {
+                    let slot = row * 2 + col
+                    let color = [ACCENT_CYAN, ACCENT_VIOLET, ACCENT_GOLD, ACCENT_PLAY][slot]
+                    v.col("card$slot", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
+                        device_card(mut v, s, tab, slot, DeviceSize { track: s.session.selected_track, width, plot, color })
+                    }
+                }
+            }
+        }
+        v.row("footer", ui.Box { w: .Fill, h: ui.Sizing.fixed(18.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("hint", "Drag dials vertically   •   Click sliders   •   Right-click mapped controls to automate", muted)
+            v.text("status", short_text(s.session.status_msg, if w < 1120.0 { 44u64 } else { 72u64 }), muted)
+        }
+    }
+}
