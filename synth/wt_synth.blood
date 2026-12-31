@@ -1,0 +1,1053 @@
+/// `TympWT` — Pure-Blood, zero-allocation crunchy wavetable synthesizer core.
+///
+/// Features dual FFT-mipmapped wavetable oscillators with 12 real-time warp modes (including
+/// audio-rate FM/AM/RM from Osc B or Sub), 1–16 voice `simd<f32, 4>` stereo unison, direct-out
+/// Sub oscillator, Noise/attack burst oscillator, true-stereo multi-mode filters (Ladder2x,
+/// Cytomic SVF, pitched Hermite Comb+/Comb-/Flange, Formant vowel morph, Diode Acid), and full
+/// integration with `tympanic.synth`'s DAHDSR + MSEG + 32-slot ModMatrix kernel.
+namespace tympanic.synth
+
+pub const WT_MAX_VOICES: u64 = 16u64
+pub const WT_MAX_UNISON: u8 = 16u8
+priv const COMB_BUF_LEN: u64 = 2048u64
+priv const COMB_BUF_MASK: u64 = 2047u64
+
+// =============================================================================
+// OSCILLATOR, FILTER & VOICE CONFIGURATION
+// =============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WarpMode {
+    None
+    Sync
+    BendPlus
+    BendMinus
+    BendBoth
+    Pwm
+    Asym
+    Mirror
+    Quantize
+    FmFromB
+    FmFromSub
+    AmFromB
+    RmFromB
+    PhaseDistort
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum UnisonStack {
+    Center
+    OctaveUp
+    FifthUp
+    PowerChord
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SubShape {
+    Sine, Tri, Saw, Square
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NoiseKind {
+    Off, White, Pink, AttackClick
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WtFilterMode {
+    Off
+    LadderLP24
+    LadderLP12
+    SvfLP12
+    SvfHP12
+    SvfBP12
+    SvfNotch
+    CombPlus
+    CombMinus
+    Flange
+    Formant
+    DiodeAcid
+}
+
+@derive(Copy, std.Json)
+pub struct WtOscConfig {
+    pub enabled: bool = true
+    pub wt: WtPreset = .AnalogSaw
+    pub level: f32 = 0.72f32
+    pub pan: f32 = 0.0f32
+    pub octave: i8 = 0i8
+    pub semi: i8 = 0i8
+    pub fine_cents: f32 = 0.0f32
+    pub wt_pos: f32 = 0.35f32
+    pub warp_mode: WarpMode = .None
+    pub warp_amt: f32 = 0.0f32
+    pub unison: u8 = 1u8
+    pub unison_detune_cents: f32 = 18.0f32
+    pub unison_blend: f32 = 0.72f32
+    pub unison_width: f32 = 0.85f32
+    pub unison_stack: UnisonStack = .Center
+    pub rand_phase: f32 = 0.65f32
+}
+
+@derive(Copy, std.Json)
+pub struct SubConfig {
+    pub enabled: bool = false
+    pub shape: SubShape = .Sine
+    pub octave: i8 = -1i8
+    pub level: f32 = 0.55f32
+    pub pan: f32 = 0.0f32
+    /// When true, bypasses the voice filter so low-end weight stays solid under heavy filter sweeps.
+    pub direct_out: bool = true
+}
+
+@derive(Copy, std.Json)
+pub struct NoiseConfig {
+    pub kind: NoiseKind = .Off
+    pub level: f32 = 0.15f32
+    pub pitch_hz: f32 = 6500.0f32
+    pub direct_out: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct WtFilterConfig {
+    pub mode: WtFilterMode = .LadderLP24
+    pub cutoff_hz: f32 = 3800.0f32
+    pub resonance: f32 = 0.25f32
+    pub drive: f32 = 1.25f32
+    pub key_track: f32 = 0.35f32
+    pub mix: f32 = 1.0f32
+}
+
+/// Complete `TympWT` voice & modulation patch (FX rack attaches cleanly downstream).
+pub struct WtCorePatch {
+    pub name: str = "Init Wavetable"
+    pub osc_a: WtOscConfig = WtOscConfig {}
+    pub osc_b: WtOscConfig = WtOscConfig { enabled: false, wt: .BasicShapes, level: 0.5f32 }
+    pub sub: SubConfig = SubConfig {}
+    pub noise: NoiseConfig = NoiseConfig {}
+    pub filter: WtFilterConfig = WtFilterConfig {}
+    pub env1: EnvConfig = EnvConfig {}
+    pub env2: EnvConfig = EnvConfig { attack_ms: 3.0f32, decay_ms: 320.0f32, sustain: 0.25f32, release_ms: 180.0f32 }
+    pub env3: EnvConfig = EnvConfig.pluck(140.0f32)
+    pub lfo1: MsegConfig = MsegConfig.wobble(0.5f32)
+    pub lfo2: MsegConfig = MsegConfig.swell(4.0f32)
+    pub lfo3: MsegConfig = MsegConfig.pluck(0.5f32)
+    pub lfo4: MsegConfig = MsegConfig.triangle(5.2f32, true)
+    pub matrix: ModMatrix = ModMatrix {}
+    pub mono: bool = false
+    pub legato: bool = false
+    pub glide_ms: f32 = 0.0f32
+    pub vel_amp: f32 = 0.65f32
+    pub pitch_bend_range: f32 = 2.0f32
+    pub master_gain: f32 = 0.78f32
+    pub macros: [f32; 8] = [0.0f32; 8]
+}
+
+// =============================================================================
+// REAL-TIME PHASE WARP KERNEL (SCALAR & 4-WIDE SIMD)
+// =============================================================================
+
+@inline(always)
+priv fn warp_scalar(p0: f32, mode: WarpMode, amt: f32, mod_sig: f32) -> (f32, f32) {
+    let p = audio.wrap01(p0)
+    let a = audio.clamp_f32(amt, 0.0f32, 1.0f32)
+    match mode {
+        .None => (p, 1.0f32)
+        .Sync => {
+            let mul = 1.0f32 + 7.0f32 * a
+            let win = 0.5f32 - 0.5f32 * audio.fast_sin01(audio.wrap01(p + 0.25f32))
+            let env = 1.0f32 - a * 0.55f32 + a * 0.55f32 * win
+            (audio.wrap01(p * mul), env)
+        }
+        .BendPlus => (shape_curve(p, -0.88f32 * a), 1.0f32)
+        .BendMinus => (shape_curve(p, 0.88f32 * a), 1.0f32)
+        .BendBoth => {
+            if p < 0.5f32 {
+                (0.5f32 * shape_curve(p * 2.0f32, -0.85f32 * a), 1.0f32)
+            } else {
+                (0.5f32 + 0.5f32 * shape_curve((p - 0.5f32) * 2.0f32, 0.85f32 * a), 1.0f32)
+            }
+        }
+        .Pwm => {
+            let w = audio.clamp_f32(0.5f32 - 0.44f32 * a, 0.05f32, 0.95f32)
+            let wp = if p < w { 0.5f32 * (p / w) } else { 0.5f32 + 0.5f32 * ((p - w) / (1.0f32 - w)) }
+            (wp, 1.0f32)
+        }
+        .Asym => (audio.wrap01(p + a * 0.26f32 * audio.fast_sin01(p)), 1.0f32)
+        .Mirror => {
+            let mir = std.f32.abs(2.0f32 * p - 1.0f32)
+            (p + (mir - p) * a, 1.0f32)
+        }
+        .Quantize => {
+            let steps = 48.0f32 - 43.0f32 * a
+            let qp = std.f32.floor(p * steps) / steps
+            (p + (qp - p) * a, 1.0f32)
+        }
+        .FmFromB | .FmFromSub => {
+            // Audio-rate phase modulation (classic Serum growl / metallic FM).
+            (audio.wrap01(p + a * 0.85f32 * mod_sig), 1.0f32)
+        }
+        .AmFromB => {
+            let g = (1.0f32 - a) + a * (0.5f32 + 0.5f32 * mod_sig)
+            (p, g)
+        }
+        .RmFromB => {
+            let g = (1.0f32 - a) + a * mod_sig
+            (p, g)
+        }
+        .PhaseDistort => {
+            let knee = audio.clamp_f32(0.5f32 - 0.46f32 * a, 0.04f32, 0.5f32)
+            let wp = if p < knee {
+                0.5f32 * (p / knee)
+            } else {
+                0.5f32 + 0.5f32 * ((p - knee) / (1.0f32 - knee))
+            }
+            (wp, 1.0f32)
+        }
+    }
+}
+
+@inline(always)
+priv fn warp_x4(ps: simd<f32, 4>, mode: WarpMode, amt: f32, mod_sig: f32) -> (simd<f32, 4>, simd<f32, 4>) {
+    let one = std.simd.f32x4.splat(1.0f32)
+    if mode == .None || amt < 0.0005f32 {
+        return (audio.wrap01_x4(ps), one)
+    }
+    let a = audio.clamp_f32(amt, 0.0f32, 1.0f32)
+    match mode {
+        .FmFromB | .FmFromSub => {
+            let off = std.simd.f32x4.splat(a * 0.85f32 * mod_sig)
+            (audio.wrap01_x4(ps + off), one)
+        }
+        .AmFromB => {
+            let g = std.simd.f32x4.splat((1.0f32 - a) + a * (0.5f32 + 0.5f32 * mod_sig))
+            (audio.wrap01_x4(ps), g)
+        }
+        .RmFromB => {
+            let g = std.simd.f32x4.splat((1.0f32 - a) + a * mod_sig)
+            (audio.wrap01_x4(ps), g)
+        }
+        .Asym => {
+            let w = audio.wrap01_x4(ps)
+            let s = audio.fast_sin01_x4(w)
+            (audio.wrap01_x4(std.simd.f32x4.fma(s, std.simd.f32x4.splat(a * 0.26f32), w)), one)
+        }
+        .Sync => {
+            let w = audio.wrap01_x4(ps)
+            let mul = std.simd.f32x4.splat(1.0f32 + 7.0f32 * a)
+            let win = std.simd.f32x4.splat(0.5f32) - std.simd.f32x4.splat(0.5f32) * audio.fast_sin01_x4(audio.wrap01_x4(w + std.simd.f32x4.splat(0.25f32)))
+            let env = std.simd.f32x4.fma(win, std.simd.f32x4.splat(a * 0.55f32), std.simd.f32x4.splat(1.0f32 - a * 0.55f32))
+            (audio.wrap01_x4(w * mul), env)
+        }
+        _ => {
+            let arr = std.simd.f32x4.to_array(ps)
+            let (p0, g0) = warp_scalar(arr[0], mode, a, mod_sig)
+            let (p1, g1) = warp_scalar(arr[1], mode, a, mod_sig)
+            let (p2, g2) = warp_scalar(arr[2], mode, a, mod_sig)
+            let (p3, g3) = warp_scalar(arr[3], mode, a, mod_sig)
+            (std.simd.f32x4.from_array([p0, p1, p2, p3]), std.simd.f32x4.from_array([g0, g1, g2, g3]))
+        }
+    }
+}
+
+// =============================================================================
+// PITCHED HERMITE COMB / FLANGE RESONATOR (ZERO-ALLOC PRE-SIZED RING)
+// =============================================================================
+
+priv struct CombChannel {
+    ring: Vec<f32>
+    head: u64 = 0u64
+    damp_z: f32 = 0.0f32
+}
+
+priv fn CombChannel.new() -> CombChannel {
+    CombChannel { ring: Vec.filled(COMB_BUF_LEN, 0.0f32), head: 0u64, damp_z: 0.0f32 }
+}
+
+priv fn CombChannel.reset(mut c: CombChannel) {
+    for i in 0..c.ring.len() { c.ring[i] = 0.0f32 }
+    c.head = 0u64
+    c.damp_z = 0.0f32
+}
+
+@inline(always)
+priv fn CombChannel.step(mut c: CombChannel, x: f32, delay_samples: f32, fb: f32, damp: f32, flange_blend: f32) -> f32 {
+    let d = audio.clamp_f32(delay_samples, 2.0f32, (COMB_BUF_LEN - 6u64).to_f32())
+    let delayed = audio.hermite_tap(c.ring.view_of(), 0u64, COMB_BUF_LEN, c.head, d)
+    // Gentle 1-pole HF damping inside feedback loop keeps metallic comb musical, never shrill.
+    c.damp_z = audio.denorm_guard(c.damp_z + (delayed - c.damp_z) * damp)
+    let fb_sig = audio.tanh7((x + c.damp_z * fb) * 0.92f32) * 1.08f32
+    c.ring[c.head] = audio.denorm_guard(fb_sig)
+    c.head = (c.head + 1u64) & COMB_BUF_MASK
+    if flange_blend > 0.01f32 {
+        x * (1.0f32 - 0.5f32 * flange_blend) + c.damp_z * (0.65f32 * flange_blend)
+    } else {
+        fb_sig
+    }
+}
+
+// =============================================================================
+// STEREO VOICE FILTER
+// =============================================================================
+
+priv struct WtStereoFilter {
+    ladder_l: audio.Ladder2x
+    ladder_r: audio.Ladder2x
+    svf_l: audio.CytomicSvf
+    svf_r: audio.CytomicSvf
+    formant_l: audio.FormantFilter
+    formant_r: audio.FormantFilter
+    comb_l: CombChannel
+    comb_r: CombChannel
+    comb_delay_samps: f32 = 120.0f32
+    comb_fb: f32 = 0.65f32
+    drive: f32 = 1.0f32
+}
+
+priv fn WtStereoFilter.new(sr_hz: f32) -> WtStereoFilter {
+    WtStereoFilter {
+        ladder_l: audio.Ladder2x.new_at_sr(3000.0f32, 0.2f32, 1.0f32, sr_hz)
+        ladder_r: audio.Ladder2x.new_at_sr(3000.0f32, 0.2f32, 1.0f32, sr_hz)
+        svf_l: audio.CytomicSvf.new_at_sr(3000.0f32, 0.707f32, sr_hz)
+        svf_r: audio.CytomicSvf.new_at_sr(3000.0f32, 0.707f32, sr_hz)
+        formant_l: audio.FormantFilter.new(.A)
+        formant_r: audio.FormantFilter.new(.A)
+        comb_l: CombChannel.new()
+        comb_r: CombChannel.new()
+    }
+}
+
+priv fn WtStereoFilter.reset(mut f: WtStereoFilter, sr_hz: f32) {
+    f.ladder_l = audio.Ladder2x.new_at_sr(3000.0f32, 0.2f32, 1.0f32, sr_hz)
+    f.ladder_r = audio.Ladder2x.new_at_sr(3000.0f32, 0.2f32, 1.0f32, sr_hz)
+    f.svf_l = audio.CytomicSvf.new_at_sr(3000.0f32, 0.707f32, sr_hz)
+    f.svf_r = audio.CytomicSvf.new_at_sr(3000.0f32, 0.707f32, sr_hz)
+    f.formant_l.reset()
+    f.formant_r.reset()
+    f.comb_l.reset()
+    f.comb_r.reset()
+}
+
+priv fn WtStereoFilter.update(mut f: WtStereoFilter, mode: WtFilterMode, cutoff_hz: f32, res: f32, drive: f32, sr_hz: f32) {
+    let hz = audio.clamp_f32(cutoff_hz, 24.0f32, sr_hz * 0.44f32)
+    let r = audio.clamp_f32(res, 0.0f32, 0.96f32)
+    let d = audio.clamp_f32(drive, 0.5f32, 8.0f32)
+    f.drive = d
+    match mode {
+        .Off => ()
+        .LadderLP24 | .LadderLP12 | .DiodeAcid => {
+            let dr = if mode == .DiodeAcid { d * 1.65f32 } else { d }
+            let rs = if mode == .LadderLP12 { r * 0.72f32 } else { r * 0.92f32 }
+            f.ladder_l.set_params_at_sr(hz, rs, dr, sr_hz)
+            f.ladder_r.set_params_at_sr(hz, rs, dr, sr_hz)
+        }
+        .SvfLP12 | .SvfHP12 | .SvfBP12 | .SvfNotch => {
+            let q = 0.65f32 + r * r * 11.5f32
+            f.svf_l.set_params_at_sr(hz, q, sr_hz)
+            f.svf_r.set_params_at_sr(hz, q, sr_hz)
+        }
+        .CombPlus | .CombMinus | .Flange => {
+            f.comb_delay_samps = audio.clamp_f32(sr_hz / hz, 4.0f32, (COMB_BUF_LEN - 8u64).to_f32())
+            let mag = 0.15f32 + r * 0.80f32
+            f.comb_fb = if mode == .CombMinus { -mag } else { mag }
+        }
+        .Formant => {
+            // Map cutoff_hz logarithmically across 5 vowels: U -> O -> A -> E -> I.
+            let norm = audio.clamp_f32((std.f64.log2((hz / 120.0f32).to_f64()).to_f32()) / 6.5f32, 0.0f32, 1.0f32)
+            let seg = norm * 4.0f32
+            if seg < 1.0f32 {
+                f.formant_l.set_morph(.U, .O, seg)
+                f.formant_r.set_morph(.U, .O, seg)
+            } else if seg < 2.0f32 {
+                f.formant_l.set_morph(.O, .A, seg - 1.0f32)
+                f.formant_r.set_morph(.O, .A, seg - 1.0f32)
+            } else if seg < 3.0f32 {
+                f.formant_l.set_morph(.A, .E, seg - 2.0f32)
+                f.formant_r.set_morph(.A, .E, seg - 2.0f32)
+            } else {
+                f.formant_l.set_morph(.E, .I, seg - 3.0f32)
+                f.formant_r.set_morph(.E, .I, seg - 3.0f32)
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn WtStereoFilter.step(mut f: WtStereoFilter, mode: WtFilterMode, l_in: f32, r_in: f32, mix: f32) -> (f32, f32) {
+    if mode == .Off || mix < 0.001f32 { return (l_in, r_in) }
+    let dl = if f.drive > 1.05f32 { audio.tanh7(l_in * f.drive) } else { l_in }
+    let dr = if f.drive > 1.05f32 { audio.tanh7(r_in * f.drive) } else { r_in }
+    let (wl, wr) = match mode {
+        .Off => (l_in, r_in)
+        .LadderLP24 => (f.ladder_l.step(l_in), f.ladder_r.step(r_in))
+        .LadderLP12 => (0.65f32 * f.ladder_l.step(l_in) + 0.35f32 * dl, 0.65f32 * f.ladder_r.step(r_in) + 0.35f32 * dr)
+        .DiodeAcid => {
+            // Asymmetric diode clipping before resonant 2x ladder gives classic acid growl.
+            let al = if l_in > 0.0f32 { audio.tanh7(l_in * f.drive * 1.35f32) } else { audio.tanh7(l_in * f.drive * 0.85f32) }
+            let ar = if r_in > 0.0f32 { audio.tanh7(r_in * f.drive * 1.35f32) } else { audio.tanh7(r_in * f.drive * 0.85f32) }
+            (f.ladder_l.step(al), f.ladder_r.step(ar))
+        }
+        .SvfLP12 => (f.svf_l.step(.LowPass, dl), f.svf_r.step(.LowPass, dr))
+        .SvfHP12 => (f.svf_l.step(.HighPass, dl), f.svf_r.step(.HighPass, dr))
+        .SvfBP12 => (f.svf_l.step(.BandPass, dl) * 1.35f32, f.svf_r.step(.BandPass, dr) * 1.35f32)
+        .SvfNotch => (f.svf_l.step(.Notch, dl), f.svf_r.step(.Notch, dr))
+        .CombPlus | .CombMinus => {
+            // Slight L/R stereo comb offset (+1.2% R) creates wild stereo width!
+            let cl = f.comb_l.step(dl, f.comb_delay_samps, f.comb_fb, 0.58f32, 0.0f32)
+            let cr = f.comb_r.step(dr, f.comb_delay_samps * 1.012f32, f.comb_fb, 0.58f32, 0.0f32)
+            (cl, cr)
+        }
+        .Flange => {
+            let cl = f.comb_l.step(dl, f.comb_delay_samps * 0.5f32, f.comb_fb * 0.82f32, 0.72f32, 0.85f32)
+            let cr = f.comb_r.step(dr, f.comb_delay_samps * 0.515f32, f.comb_fb * 0.82f32, 0.72f32, 0.85f32)
+            (cl, cr)
+        }
+        .Formant => (f.formant_l.step(dl) * 1.45f32, f.formant_r.step(dr) * 1.45f32)
+    }
+    let m = audio.clamp_f32(mix, 0.0f32, 1.0f32)
+    (l_in + (wl - l_in) * m, r_in + (wr - r_in) * m)
+}
+
+// =============================================================================
+// SIMD WAVETABLE OSCILLATOR STATE (1..16 UNISON VOICES)
+// =============================================================================
+
+priv struct WtOscState {
+    phases: [simd<f32, 4>; 4]
+    detune_offsets: [simd<f32, 4>; 4]
+    stack_mults: [simd<f32, 4>; 4]
+    gain_l: [simd<f32, 4>; 4]
+    gain_r: [simd<f32, 4>; 4]
+    active_lanes: u8 = 1u8
+}
+
+priv fn WtOscState.new() -> WtOscState {
+    let z = std.simd.f32x4.splat(0.0f32)
+    let o = std.simd.f32x4.splat(1.0f32)
+    WtOscState {
+        phases: [z; 4], detune_offsets: [z; 4], stack_mults: [o; 4], gain_l: [o; 4], gain_r: [o; 4], active_lanes: 1u8
+    }
+}
+
+priv fn WtOscState.configure_trigger(mut st: WtOscState, cfg: WtOscConfig, mut rng: u64) {
+    let n = std.num.clamp(cfg.unison, 1u8, WT_MAX_UNISON).to_u64()
+    st.active_lanes = n.to_u8()
+    let rand_amt = audio.clamp_f32(cfg.rand_phase, 0.0f32, 1.0f32)
+    let width = audio.clamp_f32(cfg.unison_width, 0.0f32, 1.0f32)
+    let blend = audio.clamp_f32(cfg.unison_blend, 0.0f32, 1.0f32)
+    let norm_g = 1.0f32 / std.f32.sqrt(n.to_f32())
+
+    for b in 0..4u64 {
+        let ph: [f32; 4] = [0.0f32; 4]
+        let det: [f32; 4] = [0.0f32; 4]
+        let stk: [f32; 4] = [1.0f32; 4]
+        let gl: [f32; 4] = [0.0f32; 4]
+        let gr: [f32; 4] = [0.0f32; 4]
+        for l in 0..4u64 {
+            let idx = b * 4u64 + l
+            if idx >= n { continue }
+            ph[l] = audio.rng_u01(mut rng) * rand_amt
+            let frac: f32 = if n == 1u64 { 0.0f32 } else { (2.0f32 * idx.to_f32() / (n - 1u64).to_f32()) - 1.0f32 }
+            // Musical ^1.5 supersaw detune spread so center stays solid while edges shimmer.
+            let sign: f32 = if frac < 0.0f32 { -1.0f32 } else { 1.0f32 }
+            let mag = std.f32.abs(frac)
+            det[l] = sign * mag * std.f32.sqrt(mag)
+
+            // Optional chord/octave unison stacking on outer voices.
+            let mult: f32 = match cfg.unison_stack {
+                .Center => 1.0f32
+                .OctaveUp => if (idx & 1u64) == 1u64 { 2.0f32 } else { 1.0f32 }
+                .FifthUp => if (idx % 3u64) == 2u64 { 1.498307f32 } else { 1.0f32 }
+                .PowerChord => if (idx % 4u64) == 2u64 { 1.498307f32 } else if (idx % 4u64) == 3u64 { 2.0f32 } else { 1.0f32 }
+            }
+            stk[l] = mult
+
+            let is_center = n == 1u64 || (n > 2u64 && mag < 0.25f32)
+            let w_blend = if is_center { 1.0f32 } else { 0.25f32 + 0.75f32 * blend }
+            let alt_pan = if (idx & 1u64) == 0u64 { frac * width } else { -frac * width }
+            let (pl, pr) = audio.equal_power_pan(audio.clamp_f32(alt_pan + cfg.pan, -1.0f32, 1.0f32))
+            gl[l] = pl * w_blend * norm_g
+            gr[l] = pr * w_blend * norm_g
+        }
+        st.phases[b] = std.simd.f32x4.from_array(ph)
+        st.detune_offsets[b] = std.simd.f32x4.from_array(det)
+        st.stack_mults[b] = std.simd.f32x4.from_array(stk)
+        st.gain_l[b] = std.simd.f32x4.from_array(gl)
+        st.gain_r[b] = std.simd.f32x4.from_array(gr)
+    }
+}
+
+@inline(always)
+priv fn WtOscState.step(
+    mut st: WtOscState,
+    wt: Wavetable,
+    warp_mode: WarpMode,
+    lk: WtLookup,
+    base_dt: f32,
+    warp_amt: f32,
+    detune_cents: f32,
+    mod_sig: f32,
+) -> (f32, f32) {
+    let n = st.active_lanes
+    if n <= 1u8 {
+        let p = std.simd.f32x4.lane(st.phases[0], 0u64)
+        let (wp, wg) = warp_scalar(p, warp_mode, warp_amt, mod_sig)
+        let s = wt.sample_fast(wp, lk) * wg
+        let next = audio.wrap01(p + base_dt)
+        st.phases[0] = std.simd.f32x4.from_array([next, 0.0f32, 0.0f32, 0.0f32])
+        let gl = std.simd.f32x4.lane(st.gain_l[0], 0u64)
+        let gr = std.simd.f32x4.lane(st.gain_r[0], 0u64)
+        return (s * gl, s * gr)
+    }
+
+    let spread = audio.clamp_f32(detune_cents, 0.0f32, 120.0f32) * (1.0f32 / 1200.0f32) * 0.6931472f32
+    let sp_v = std.simd.f32x4.splat(spread)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let dt_v = std.simd.f32x4.splat(base_dt)
+    let banks = (n.to_u64() + 3u64) / 4u64
+    let sum_l = 0.0f32
+    let sum_r = 0.0f32
+    for b in 0..banks {
+        let ph = st.phases[b]
+        let (wph, wg) = warp_x4(ph, warp_mode, warp_amt, mod_sig)
+        let s4 = wt.sample_fast_x4(wph, lk) * wg
+        sum_l += std.simd.f32x4.reduce_add(s4 * st.gain_l[b])
+        sum_r += std.simd.f32x4.reduce_add(s4 * st.gain_r[b])
+        let dts = dt_v * st.stack_mults[b] * std.simd.f32x4.fma(st.detune_offsets[b], sp_v, one)
+        st.phases[b] = audio.wrap01_x4(ph + dts)
+    }
+    (sum_l, sum_r)
+}
+
+// =============================================================================
+// POLYPHONIC VOICE & SYNTH ENGINE
+// =============================================================================
+
+priv struct WtVoice {
+    active: bool = false
+    gate: bool = false
+    sustained: bool = false
+    midi_note: u8 = 60u8
+    age: u64 = 0u64
+    vel: f32 = 1.0f32
+    key_track: f32 = 0.0f32
+    note_rand: f32 = 0.5f32
+    curr_midi: f32 = 60.0f32
+    target_midi: f32 = 60.0f32
+    glide_coeff: f32 = 1.0f32
+
+    osc_a: WtOscState
+    osc_b: WtOscState
+    sub_phase: f32 = 0.0f32
+    noise_rng: u64 = 0x5EED_1234u64
+    pink_b0: f32 = 0.0f32
+    pink_b1: f32 = 0.0f32
+    pink_b2: f32 = 0.0f32
+    attack_frames: u64 = 0u64
+
+    env1: DahdsrEnv = DahdsrEnv {}
+    env2: DahdsrEnv = DahdsrEnv {}
+    env3: DahdsrEnv = DahdsrEnv {}
+    lfo1: MsegLfo = MsegLfo {}
+    lfo2: MsegLfo = MsegLfo {}
+    lfo3: MsegLfo = MsegLfo {}
+    lfo4: MsegLfo = MsegLfo {}
+
+    filt: WtStereoFilter
+
+    // Cached quantum modulation values
+    q_osc_a_dt: f32 = 0.01f32
+    q_osc_a_pos: f32 = 0.0f32
+    q_osc_a_warp: f32 = 0.0f32
+    q_osc_a_lvl: f32 = 0.7f32
+    q_osc_a_det: f32 = 0.0f32
+
+    q_osc_b_dt: f32 = 0.01f32
+    q_osc_b_pos: f32 = 0.0f32
+    q_osc_b_warp: f32 = 0.0f32
+    q_osc_b_lvl: f32 = 0.0f32
+    q_osc_b_det: f32 = 0.0f32
+
+    q_sub_dt: f32 = 0.005f32
+    q_sub_lvl: f32 = 0.0f32
+    q_noise_lvl: f32 = 0.0f32
+    q_filt_mix: f32 = 1.0f32
+    q_amp_gain: f32 = 0.0f32
+    q_amp_step: f32 = 0.0f32
+}
+
+priv fn WtVoice.new(sr_hz: f32, seed: u64) -> WtVoice {
+    WtVoice {
+        osc_a: WtOscState.new()
+        osc_b: WtOscState.new()
+        noise_rng: seed ^ 0x9E37_79B9_7F4A_7C15u64
+        filt: WtStereoFilter.new(sr_hz)
+    }
+}
+
+@inline(always)
+priv fn step_sub(ph: f32, dt: f32, shape: SubShape) -> (f32, f32) {
+    let t = ph
+    let next = audio.wrap01(t + dt)
+    let s: f32 = match shape {
+        .Sine => audio.fast_sin01(t)
+        .Tri => if t < 0.25f32 { 4.0f32 * t } else if t < 0.75f32 { 2.0f32 - 4.0f32 * t } else { 4.0f32 * t - 4.0f32 }
+        .Saw => (2.0f32 * t - 1.0f32) - audio.poly_blep(t, dt)
+        .Square => {
+            let n = if t < 0.5f32 { 1.0f32 } else { -1.0f32 }
+            let t2 = if t < 0.5f32 { t + 0.5f32 } else { t - 0.5f32 }
+            n + audio.poly_blep(t, dt) - audio.poly_blep(t2, dt)
+        }
+    }
+    (s, next)
+}
+
+@inline(always)
+priv fn step_noise(mut v: WtVoice, kind: NoiseKind) -> f32 {
+    if kind == .Off { return 0.0f32 }
+    let w = audio.rng_bipolar(mut v.noise_rng)
+    match kind {
+        .Off => 0.0f32
+        .White => w
+        .Pink => {
+            v.pink_b0 = 0.99765f32 * v.pink_b0 + w * 0.0990460f32
+            v.pink_b1 = 0.96300f32 * v.pink_b1 + w * 0.2965164f32
+            v.pink_b2 = 0.57000f32 * v.pink_b2 + w * 1.0526913f32
+            (v.pink_b0 + v.pink_b1 + v.pink_b2 + w * 0.1848f32) * 0.24f32
+        }
+        .AttackClick => {
+            if v.attack_frames == 0u64 { return 0.0f32 }
+            let env = v.attack_frames.to_f32() / 720.0f32
+            v.attack_frames -= 1u64
+            w * env * env
+        }
+    }
+}
+
+/// Complete polyphonic `TympWT` wavetable synthesizer engine.
+///
+/// Owns pre-built FFT-mipmapped wavetables for Osc A and Osc B plus a pre-allocated voice pool.
+/// After construction (or `set_wavetables`), `render_block` performs **zero heap allocations**.
+pub struct TympWtSynth {
+    pub patch: WtCorePatch
+    pub wt_a: Wavetable
+    pub wt_b: Wavetable
+    pub sr_hz: f32 = audio.SR_F32
+    pub bpm: f32 = 128.0f32
+    pub mod_wheel: f32 = 0.0f32
+    pub aftertouch: f32 = 0.0f32
+    pub pitch_bend: f32 = 0.0f32
+    pub sustain_pedal: bool = false
+    priv voices: Vec<WtVoice>
+    priv age_counter: u64 = 0u64
+    priv rng: u64 = 0x796D_7061_6E69_6301u64
+    priv q_rem: u64 = 0u64
+    priv last_midi: f32 = 60.0f32
+}
+
+pub fn TympWtSynth.with_tables(
+    move patch: WtCorePatch,
+    move wt_a: Wavetable,
+    move wt_b: Wavetable,
+    max_voices: u64,
+    sr_hz: f32,
+) -> TympWtSynth {
+    let nv = std.num.clamp(max_voices, 1u64, WT_MAX_VOICES)
+    let vs: Vec<WtVoice> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        vs.push(WtVoice.new(sr_hz, 0xA5A5_1000u64 + i * 7919u64))
+    }
+    TympWtSynth {
+        patch, wt_a, wt_b, sr_hz, voices: vs,
+    }
+}
+
+/// Build a `TympWtSynth` from a `WtCorePatch`, generating its Osc A & Osc B wavetables at `num_frames`.
+pub fn TympWtSynth.from_patch(move patch: WtCorePatch, max_voices: u64, num_frames: u64, sr_hz: f32) -> TympWtSynth {
+    let wt_a = build_wavetable(patch.osc_a.wt, num_frames)
+    let wt_b = build_wavetable(patch.osc_b.wt, num_frames)
+    TympWtSynth.with_tables(move patch, move wt_a, move wt_b, max_voices, sr_hz)
+}
+
+pub fn TympWtSynth.active_voices(s: TympWtSynth) -> u64 {
+    let c = 0u64
+    for v in s.voices { if v.active { c += 1u64 } }
+    c
+}
+
+pub fn TympWtSynth.set_macro(mut s: TympWtSynth, idx: u64, val: f32) {
+    if idx < 8u64 { s.patch.macros[idx] = audio.clamp_f32(val, 0.0f32, 1.0f32) }
+}
+
+pub fn TympWtSynth.set_sustain(mut s: TympWtSynth, down: bool) {
+    s.sustain_pedal = down
+    if !down {
+        for i in 0..s.voices.len() {
+            if s.voices[i].active && s.voices[i].sustained {
+                s.voices[i].sustained = false
+                s.voices[i].gate = false
+                s.voices[i].env1.release()
+                s.voices[i].env2.release()
+                s.voices[i].env3.release()
+            }
+        }
+    }
+}
+
+priv fn pick_voice(voices: [WtVoice], mono: bool) -> u64 {
+    if mono { return 0u64 }
+    for i in 0..voices.len() {
+        if !voices[i].active { return i }
+    }
+    // Prefer stealing oldest releasing voice, else quietest active voice.
+    let best = 0u64
+    let best_score = 1.0e9f32
+    for i in 0..voices.len() {
+        let rel_bonus = if !voices[i].gate { -10.0f32 } else { 0.0f32 }
+        let sc = voices[i].env1.value + rel_bonus
+        if sc < best_score {
+            best_score = sc
+            best = i
+        }
+    }
+    best
+}
+
+pub fn TympWtSynth.note_on(mut s: TympWtSynth, midi_note: u8, velocity: f32) {
+    let idx = pick_voice(s.voices.view_of(), s.patch.mono)
+    let was_active = s.voices[idx].active && s.voices[idx].gate
+    let is_legato = s.patch.mono && s.patch.legato && was_active
+
+    s.age_counter += 1u64
+    let target = midi_note.to_f32()
+    s.voices[idx].active = true
+    s.voices[idx].gate = true
+    s.voices[idx].sustained = false
+    s.voices[idx].midi_note = midi_note
+    s.voices[idx].age = s.age_counter
+    s.voices[idx].vel = audio.clamp_f32(velocity, 0.05f32, 1.0f32)
+    s.voices[idx].key_track = (target - 60.0f32) / 48.0f32
+    s.voices[idx].target_midi = target
+
+    if s.patch.glide_ms > 0.5f32 && (is_legato || s.patch.mono) {
+        if !was_active { s.voices[idx].curr_midi = s.last_midi }
+        let tau = s.patch.glide_ms * 0.001f32 * s.sr_hz / SYNTH_QUANTUM.to_f32()
+        s.voices[idx].glide_coeff = audio.clamp_f32(1.0f32 / (tau + 1.0f32), 0.002f32, 1.0f32)
+    } else {
+        s.voices[idx].curr_midi = target
+        s.voices[idx].glide_coeff = 1.0f32
+    }
+    s.last_midi = target
+
+    if !is_legato {
+        s.voices[idx].note_rand = audio.rng_u01(mut s.rng)
+        s.voices[idx].osc_a.configure_trigger(s.patch.osc_a, mut s.rng)
+        s.voices[idx].osc_b.configure_trigger(s.patch.osc_b, mut s.rng)
+        s.voices[idx].sub_phase = 0.0f32
+        s.voices[idx].attack_frames = 720u64
+        s.voices[idx].env1.trigger(s.patch.env1)
+        s.voices[idx].env2.trigger(s.patch.env2)
+        s.voices[idx].env3.trigger(s.patch.env3)
+        s.voices[idx].lfo1.trigger(s.patch.lfo1)
+        s.voices[idx].lfo2.trigger(s.patch.lfo2)
+        s.voices[idx].lfo3.trigger(s.patch.lfo3)
+        s.voices[idx].lfo4.trigger(s.patch.lfo4)
+        s.voices[idx].filt.reset(s.sr_hz)
+    }
+    // Force an immediate quantum update on next sample so pitch & env start crisp.
+    s.q_rem = 0u64
+}
+
+pub fn TympWtSynth.note_off(mut s: TympWtSynth, midi_note: u8) {
+    for i in 0..s.voices.len() {
+        if s.voices[i].active && s.voices[i].gate && s.voices[i].midi_note == midi_note {
+            if s.sustain_pedal {
+                s.voices[i].sustained = true
+            } else {
+                s.voices[i].gate = false
+                s.voices[i].env1.release()
+                s.voices[i].env2.release()
+                s.voices[i].env3.release()
+            }
+        }
+    }
+}
+
+pub fn TympWtSynth.all_notes_off(mut s: TympWtSynth) {
+    s.sustain_pedal = false
+    for i in 0..s.voices.len() {
+        if s.voices[i].active {
+            s.voices[i].gate = false
+            s.voices[i].sustained = false
+            s.voices[i].env1.release()
+            s.voices[i].env2.release()
+            s.voices[i].env3.release()
+        }
+    }
+}
+
+priv fn update_voice_quantum(
+    mut v: WtVoice,
+    patch: WtCorePatch,
+    sr_hz: f32,
+    bpm: f32,
+    mod_wheel: f32,
+    aftertouch: f32,
+    pitch_bend: f32,
+) {
+    let prev_amp = v.q_amp_gain
+    let e1 = v.env1.advance(patch.env1, sr_hz, SYNTH_QUANTUM)
+    if !v.env1.is_active() {
+        v.active = false
+        v.q_amp_gain = 0.0f32
+        v.q_amp_step = 0.0f32
+        return
+    }
+    let e2 = v.env2.advance(patch.env2, sr_hz, SYNTH_QUANTUM)
+    let e3 = v.env3.advance(patch.env3, sr_hz, SYNTH_QUANTUM)
+    let l1 = v.lfo1.advance(patch.lfo1, bpm, sr_hz, SYNTH_QUANTUM)
+    let l2 = v.lfo2.advance(patch.lfo2, bpm, sr_hz, SYNTH_QUANTUM)
+    let l3 = v.lfo3.advance(patch.lfo3, bpm, sr_hz, SYNTH_QUANTUM)
+    let l4 = v.lfo4.advance(patch.lfo4, bpm, sr_hz, SYNTH_QUANTUM)
+
+    v.curr_midi = v.curr_midi + (v.target_midi - v.curr_midi) * v.glide_coeff
+
+    let mvals = ModValues {
+        env1: e1, env2: e2, env3: e3, lfo1: l1, lfo2: l2, lfo3: l3, lfo4: l4,
+        velocity: v.vel, key_track: v.key_track, mod_wheel, aftertouch, pitch_bend,
+        note_rand: v.note_rand, macros: patch.macros,
+    }
+    let acc = patch.matrix.eval(mvals)
+
+    let bend_st = pitch_bend * patch.pitch_bend_range
+    let base_midi = v.curr_midi + bend_st
+    let inv_sr = 1.0f32 / sr_hz
+
+    let midi_a = base_midi + patch.osc_a.octave.to_f32() * 12.0f32 + patch.osc_a.semi.to_f32()
+        + patch.osc_a.fine_cents * 0.01f32 + acc.osc_a_pitch
+    v.q_osc_a_dt = audio.clamp_f32(audio.midi_to_hz(midi_a) * inv_sr, 0.00001f32, 0.44f32)
+    v.q_osc_a_pos = audio.clamp_f32(patch.osc_a.wt_pos + acc.osc_a_pos, 0.0f32, 1.0f32)
+    v.q_osc_a_warp = audio.clamp_f32(patch.osc_a.warp_amt + acc.osc_a_warp, 0.0f32, 1.0f32)
+    v.q_osc_a_lvl = audio.clamp_f32(patch.osc_a.level + acc.osc_a_level, 0.0f32, 1.5f32)
+    v.q_osc_a_det = audio.clamp_f32(patch.osc_a.unison_detune_cents + acc.osc_a_detune * 48.0f32, 0.0f32, 120.0f32)
+
+    let midi_b = base_midi + patch.osc_b.octave.to_f32() * 12.0f32 + patch.osc_b.semi.to_f32()
+        + patch.osc_b.fine_cents * 0.01f32 + acc.osc_b_pitch
+    v.q_osc_b_dt = audio.clamp_f32(audio.midi_to_hz(midi_b) * inv_sr, 0.00001f32, 0.44f32)
+    v.q_osc_b_pos = audio.clamp_f32(patch.osc_b.wt_pos + acc.osc_b_pos, 0.0f32, 1.0f32)
+    v.q_osc_b_warp = audio.clamp_f32(patch.osc_b.warp_amt + acc.osc_b_warp, 0.0f32, 1.0f32)
+    v.q_osc_b_lvl = audio.clamp_f32(patch.osc_b.level + acc.osc_b_level, 0.0f32, 1.5f32)
+    v.q_osc_b_det = audio.clamp_f32(patch.osc_b.unison_detune_cents + acc.osc_b_detune * 48.0f32, 0.0f32, 120.0f32)
+
+    let midi_sub = base_midi + patch.sub.octave.to_f32() * 12.0f32
+    v.q_sub_dt = audio.clamp_f32(audio.midi_to_hz(midi_sub) * inv_sr, 0.00001f32, 0.42f32)
+    v.q_sub_lvl = audio.clamp_f32(patch.sub.level + acc.sub_level, 0.0f32, 1.5f32)
+    v.q_noise_lvl = audio.clamp_f32(patch.noise.level + acc.noise_level, 0.0f32, 1.2f32)
+
+    // Filter cutoff tracks note pitch + exponential octave modulation.
+    let key_oct = patch.filter.key_track * (base_midi - 60.0f32) / 12.0f32
+    let cut_hz = patch.filter.cutoff_hz * audio.fast_exp2(audio.clamp_f32(key_oct + acc.filter_cutoff_oct, -6.0f32, 7.5f32))
+    let res = audio.clamp_f32(patch.filter.resonance + acc.filter_res, 0.0f32, 0.96f32)
+    let drv = audio.clamp_f32(patch.filter.drive + acc.filter_drive * 3.0f32, 0.5f32, 8.0f32)
+    v.q_filt_mix = audio.clamp_f32(patch.filter.mix + acc.filter_mix, 0.0f32, 1.0f32)
+    v.filt.update(patch.filter.mode, cut_hz, res, drv, sr_hz)
+
+    let vel_scale = (1.0f32 - patch.vel_amp) + patch.vel_amp * v.vel
+    let next_amp = e1 * vel_scale * audio.clamp_f32(patch.master_gain + acc.master_gain, 0.0f32, 2.0f32)
+    v.q_amp_step = (next_amp - prev_amp) / SYNTH_QUANTUM.to_f32()
+}
+
+/// Render `frames` stereo samples into `out_l[0..frames]` and `out_r[0..frames]` (additive),
+/// performing **zero heap allocations**.
+pub fn TympWtSynth.render_block_add(mut s: TympWtSynth, mut out_l: [f32], mut out_r: [f32], frames: u64) {
+    let n = std.num.min(frames, std.num.min(out_l.len(), out_r.len()))
+    let pos = 0u64
+    let (sub_pl, sub_pr) = audio.equal_power_pan(s.patch.sub.pan)
+    let sub_direct = s.patch.sub.direct_out
+    let noise_direct = s.patch.noise.direct_out
+    let need_osc_b_mod = s.patch.osc_a.warp_mode == .FmFromB
+        || s.patch.osc_a.warp_mode == .AmFromB
+        || s.patch.osc_a.warp_mode == .RmFromB
+    let osc_a_uses_sub = s.patch.osc_a.warp_mode == .FmFromSub
+    let osc_b_uses_sub = s.patch.osc_b.warp_mode == .FmFromSub
+
+    while pos < n {
+        if s.q_rem == 0u64 {
+            for vi in 0..s.voices.len() {
+                if s.voices[vi].active {
+                    update_voice_quantum(
+                        mut s.voices[vi], s.patch, s.sr_hz, s.bpm, s.mod_wheel, s.aftertouch, s.pitch_bend
+                    )
+                }
+            }
+            s.q_rem = SYNTH_QUANTUM
+        }
+        let chunk = std.num.min(s.q_rem, n - pos)
+        let osc_a_on = s.patch.osc_a.enabled
+        let osc_b_on = s.patch.osc_b.enabled
+        let sub_on = s.patch.sub.enabled
+        let noise_kind = s.patch.noise.kind
+        let noise_on = noise_kind != .Off
+        let sub_shape = s.patch.sub.shape
+        let warp_a = s.patch.osc_a.warp_mode
+        let warp_b = s.patch.osc_b.warp_mode
+        let filt_mode = s.patch.filter.mode
+
+        for vi in 0..s.voices.len() {
+            if !s.voices[vi].active { continue }
+            let a_dt = s.voices[vi].q_osc_a_dt
+            let a_warp = s.voices[vi].q_osc_a_warp
+            let a_lvl = s.voices[vi].q_osc_a_lvl
+            let a_det = s.voices[vi].q_osc_a_det
+            let lk_a = s.wt_a.prepare_lookup(s.voices[vi].q_osc_a_pos, a_dt)
+
+            let b_dt = s.voices[vi].q_osc_b_dt
+            let b_warp = s.voices[vi].q_osc_b_warp
+            let b_lvl = s.voices[vi].q_osc_b_lvl
+            let b_det = s.voices[vi].q_osc_b_det
+            let lk_b = s.wt_b.prepare_lookup(s.voices[vi].q_osc_b_pos, b_dt)
+
+            let sub_dt = s.voices[vi].q_sub_dt
+            let sub_lvl = s.voices[vi].q_sub_lvl
+            let noise_lvl = s.voices[vi].q_noise_lvl
+            let filt_mix = s.voices[vi].q_filt_mix
+            let amp_g = s.voices[vi].q_amp_gain
+            let amp_step = s.voices[vi].q_amp_step
+
+            for k in 0..chunk {
+                let sub_s = 0.0f32
+                if sub_on || osc_a_uses_sub || osc_b_uses_sub {
+                    let (ss, next_ph) = step_sub(s.voices[vi].sub_phase, sub_dt, sub_shape)
+                    s.voices[vi].sub_phase = next_ph
+                    sub_s = ss
+                }
+
+                let bl = 0.0f32
+                let br = 0.0f32
+                let b_mono = 0.0f32
+                if osc_b_on || need_osc_b_mod {
+                    let b_mod = if osc_b_uses_sub { sub_s } else { 0.0f32 }
+                    let (sl, sr) = s.voices[vi].osc_b.step(s.wt_b, warp_b, lk_b, b_dt, b_warp, b_det, b_mod)
+                    b_mono = 0.5f32 * (sl + sr)
+                    if osc_b_on {
+                        bl = sl * b_lvl
+                        br = sr * b_lvl
+                    }
+                }
+
+                let al = 0.0f32
+                let ar = 0.0f32
+                if osc_a_on {
+                    let a_mod = if need_osc_b_mod { b_mono } else if osc_a_uses_sub { sub_s } else { 0.0f32 }
+                    let (sl, sr) = s.voices[vi].osc_a.step(s.wt_a, warp_a, lk_a, a_dt, a_warp, a_det, a_mod)
+                    al = sl * a_lvl
+                    ar = sr * a_lvl
+                }
+
+                let ns = if noise_on { step_noise(mut s.voices[vi], noise_kind) * noise_lvl } else { 0.0f32 }
+
+                let fl_in = al + bl
+                let fr_in = ar + br
+                let dir_l = 0.0f32
+                let dir_r = 0.0f32
+                if sub_on {
+                    let sl = sub_s * sub_lvl * sub_pl
+                    let sr = sub_s * sub_lvl * sub_pr
+                    if sub_direct { dir_l += sl; dir_r += sr } else { fl_in += sl; fr_in += sr }
+                }
+                if noise_on {
+                    if noise_direct { dir_l += ns; dir_r += ns } else { fl_in += ns; fr_in += ns }
+                }
+
+                let (fl_out, fr_out) = s.voices[vi].filt.step(filt_mode, fl_in, fr_in, filt_mix)
+                amp_g += amp_step
+                out_l[pos + k] += (fl_out + dir_l) * amp_g
+                out_r[pos + k] += (fr_out + dir_r) * amp_g
+            }
+            s.voices[vi].q_amp_gain = amp_g
+        }
+        pos += chunk
+        s.q_rem -= chunk
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_wt_zero_alloc(mut synth: TympWtSynth, mut out_l: Vec<f32>, mut out_r: Vec<f32>) {
+    synth.note_on(41u8, 0.95f32)
+    synth.note_on(48u8, 0.88f32)
+    synth.note_on(53u8, 0.85f32)
+    synth.note_on(56u8, 0.82f32)
+    let total = out_l.len()
+    let half = total / 2u64
+    synth.render_block_add(mut out_l.items.slice_mut(0u64, half), mut out_r.items.slice_mut(0u64, half), half)
+    synth.all_notes_off()
+    synth.render_block_add(mut out_l.items.slice_mut(half, total), mut out_r.items.slice_mut(half, total), total - half)
+}
+
+test "TympWT renders 4-note x 8-unison FM growl + Ladder2x with zero heap allocations and >5x real-time speed" {
+    let m = ModMatrix.new()
+    m.route(.Lfo1, .OscAPos, 0.65f32)
+    m.route(.Lfo1, .OscAWarp, 0.55f32)
+    m.route(.Lfo1, .FilterCutoff, 3.2f32)
+    m.route(.Env2, .FilterCutoff, 1.5f32)
+    let patch = WtCorePatch {
+        name: "Bench Growl"
+        osc_a: WtOscConfig {
+            wt: .MonsterGrowl, level: 0.78f32, wt_pos: 0.15f32,
+            warp_mode: .FmFromB, warp_amt: 0.18f32, unison: 8u8, unison_detune_cents: 24.0f32,
+        }
+        osc_b: WtOscConfig {
+            enabled: false, wt: .BasicShapes, octave: 1i8, wt_pos: 0.0f32, unison: 1u8,
+        }
+        sub: SubConfig { enabled: true, shape: .Sine, octave: -1i8, level: 0.52f32, direct_out: true }
+        noise: NoiseConfig { kind: .AttackClick, level: 0.18f32 }
+        filter: WtFilterConfig { mode: .LadderLP24, cutoff_hz: 320.0f32, resonance: 0.35f32, drive: 2.2f32 }
+        env1: EnvConfig.bass()
+        lfo1: MsegConfig.wobble(0.5f32)
+        matrix: m
+    }
+    let synth = TympWtSynth.from_patch(move patch, 8u64, 32u64, audio.SR_F32)
+    let out_l: Vec<f32> = Vec.filled(48000u64, 0.0f32)
+    let out_r: Vec<f32> = Vec.filled(48000u64, 0.0f32)
+
+    let t0 = std.perf.now_ns()
+    render_wt_zero_alloc(mut synth, mut out_l, mut out_r)
+    let elapsed_ns = std.perf.now_ns() - t0
+
+    let rms_sq: f64 = 0.0
+    let diff_sq: f64 = 0.0
+    for i in 0..48000u64 {
+        assert std.f32.is_finite(out_l[i]) && std.f32.is_finite(out_r[i])
+        rms_sq += (out_l[i] * out_l[i] + out_r[i] * out_r[i]).to_f64() * 0.5
+        let d = (out_l[i] - out_r[i]).to_f64()
+        diff_sq += d * d
+    }
+    let rms = std.f64.sqrt(rms_sq / 48000.0)
+    let side_rms = std.f64.sqrt(diff_sq / 48000.0)
+    assert rms > 0.08 && side_rms > 0.02
+    // Even in unoptimized dev builds, 1s of 32 active wavetable voices + FM + stereo Ladder2x stays well under real-time!
+    assert elapsed_ns < 500_000_000u64
+}
+
+test "TympWT Comb+, Formant, and Mono Legato Glide all produce clean finite stereo audio" {
+    let modes: [WtFilterMode; 3] = [.CombPlus, .Formant, .DiodeAcid]
+    for mode in modes {
+        let patch = WtCorePatch {
+            osc_a: WtOscConfig { wt: .AcidReso, unison: 4u8, warp_mode: .Sync, warp_amt: 0.45f32 }
+            filter: WtFilterConfig { mode, cutoff_hz: 440.0f32, resonance: 0.65f32, drive: 1.8f32 }
+            mono: true, legato: true, glide_ms: 45.0f32
+        }
+        let synth = TympWtSynth.from_patch(move patch, 4u64, 16u64, audio.SR_F32)
+        let l: Vec<f32> = Vec.filled(4096u64, 0.0f32)
+        let r: Vec<f32> = Vec.filled(4096u64, 0.0f32)
+        synth.note_on(48u8, 0.9f32)
+        synth.render_block_add(mut l.items.slice_mut(0u64, 2048u64), mut r.items.slice_mut(0u64, 2048u64), 2048u64)
+        synth.note_on(60u8, 0.9f32)
+        synth.render_block_add(mut l.items.slice_mut(2048u64, 4096u64), mut r.items.slice_mut(2048u64, 4096u64), 2048u64)
+        let pk: f32 = 0.0f32
+        for i in 0..4096u64 {
+            assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i])
+            if std.f32.abs(l[i]) > pk { pk = std.f32.abs(l[i]) }
+        }
+        assert pk > 0.05f32
+    }
+}

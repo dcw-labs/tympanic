@@ -1,0 +1,859 @@
+/// Multi-track pure-Blood DAW session model and real-time audio playback engine.
+///
+/// Designed to be edited identically by the native GPU Piano Roll (`daw/ui.blood`),
+/// CLI tools, and future `pkg/mcp` AI co-producer tools.
+namespace tympanic.daw
+
+pub const DAW_PPQN: u32 = 480u32
+pub const BAR_TICKS: u32 = 4u32 * DAW_PPQN
+pub const DAW_BLOCK: u64 = 256u64
+priv const DAW_WT_FRAMES: u64 = 32u64
+priv const MAX_UNDO: u64 = 32u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DawNote {
+    pub id: u64
+    pub start_tick: u32
+    pub dur_tick: u32
+    pub pitch: u8
+    pub velocity: u8 = 104u8
+    pub selected: bool = false
+}
+
+/// Real-time drum voice state (pure Blood zero-alloc kick / snare / hat groove).
+priv struct LiveDrums {
+    kick_rem: u64 = 0u64
+    kick_ph: f32 = 0.0f32
+    kick_t: f32 = 0.0f32
+    snare_rem: u64 = 0u64
+    snare_ph: f32 = 0.0f32
+    snare_t: f32 = 0.0f32
+    hat_rem: u64 = 0u64
+    hat_t: f32 = 0.0f32
+    hat_amp: f32 = 0.12f32
+    hat_pan: f32 = 0.0f32
+    snare_hp: audio.CytomicSvf
+    hat_hp: audio.CytomicSvf
+    rng: u64 = 0x51A7_E911u64
+    last_step: i64 = -1i64
+}
+
+priv fn LiveDrums.new() -> LiveDrums {
+    LiveDrums {
+        snare_hp: audio.CytomicSvf.new(1100.0f32, 0.75f32)
+        hat_hp: audio.CytomicSvf.new(6800.0f32, 0.85f32)
+    }
+}
+
+priv fn LiveDrums.trigger_step(mut d: LiveDrums, step_in_loop: u64) {
+    let s = step_in_loop % 16u64
+    let bar = step_in_loop / 16u64
+    if s == 0u64 || s == 6u64 || s == 10u64 || (s == 14u64 && (bar & 1u64) == 1u64) {
+        d.kick_rem = 11520u64
+        d.kick_ph = 0.0f32
+        d.kick_t = 0.0f32
+    }
+    if s == 4u64 || s == 12u64 {
+        d.snare_rem = 9600u64
+        d.snare_ph = 0.0f32
+        d.snare_t = 0.0f32
+    }
+    d.hat_rem = 2400u64
+    d.hat_t = 0.0f32
+    d.hat_amp = if (s & 3u64) == 2u64 { 0.16f32 } else if (s & 1u64) == 0u64 { 0.10f32 } else { 0.06f32 }
+    d.hat_pan = if (s & 1u64) == 0u64 { 0.18f32 } else { -0.18f32 }
+}
+
+priv fn LiveDrums.step_sample(mut d: LiveDrums) -> (f32, f32) {
+    let l = 0.0f32
+    let r = 0.0f32
+    let dt = 1.0f32 / audio.SR_F32
+    if d.kick_rem > 0u64 {
+        let hz = 46.0f32 + 135.0f32 * audio.fast_exp(-d.kick_t * 42.0f32)
+        d.kick_ph = audio.wrap01(d.kick_ph + hz * dt)
+        let env = audio.fast_exp(-d.kick_t * 11.5f32)
+        let click = if d.kick_t < 0.0025f32 { (1.0f32 - d.kick_t / 0.0025f32) * 0.45f32 } else { 0.0f32 }
+        let body = audio.tanh7((audio.fast_sin01(d.kick_ph) * env + click) * 1.4f32) * 0.46f32
+        l += body; r += body
+        d.kick_t += dt
+        d.kick_rem -= 1u64
+    }
+    if d.snare_rem > 0u64 {
+        let hz = 185.0f32 + 120.0f32 * audio.fast_exp(-d.snare_t * 55.0f32)
+        d.snare_ph = audio.wrap01(d.snare_ph + hz * dt)
+        let body = audio.fast_sin01(d.snare_ph) * audio.fast_exp(-d.snare_t * 24.0f32) * 0.38f32
+        let nz = d.snare_hp.step(.HighPass, audio.rng_bipolar(mut d.rng)) * audio.fast_exp(-d.snare_t * 16.0f32) * 0.36f32
+        let sn = audio.tanh7((body + nz) * 1.35f32) * 0.42f32
+        l += sn * 0.96f32; r += sn * 1.04f32
+        d.snare_t += dt
+        d.snare_rem -= 1u64
+    }
+    if d.hat_rem > 0u64 {
+        let env = audio.fast_exp(-d.hat_t * 58.0f32)
+        let h = d.hat_hp.step(.HighPass, audio.rng_bipolar(mut d.rng)) * env * d.hat_amp
+        l += h * (1.0f32 - d.hat_pan)
+        r += h * (1.0f32 + d.hat_pan)
+        d.hat_t += dt
+        d.hat_rem -= 1u64
+    }
+    (l, r)
+}
+
+/// One live instrument track inside `DawSession` backed by the unified 3-synth `DawInstrument` rack.
+pub struct DawTrack {
+    pub name: str
+    pub color_rgb: u32
+    pub preset_kind: tympanic.synth.WtFactoryPatch = .HyperSupersawLead
+    pub preset: DawPresetId = .Wt { kind: .HyperSupersawLead }
+    pub volume: f32 = 0.78f32
+    pub pan: f32 = 0.0f32
+    pub muted: bool = false
+    pub soloed: bool = false
+    pub notes: Vec<DawNote> = []
+    pub inst: DawInstrument
+    pub peak_l: f32 = 0.0f32
+    pub peak_r: f32 = 0.0f32
+    priv preview_pitch: Option<u8> = .None
+    priv preview_rem_frames: u64 = 0u64
+    priv undo: Vec<Vec<DawNote>> = []
+    priv redo: Vec<Vec<DawNote>> = []
+}
+
+pub fn DawTrack.new(
+    name: str,
+    color_rgb: u32,
+    preset_kind: tympanic.synth.WtFactoryPatch,
+    volume: f32,
+    bpm: f32,
+    max_voices: u64,
+) -> DawTrack {
+    let preset = DawPresetId.Wt { kind: preset_kind }
+    let inst = DawInstrument.from_preset(preset, bpm, max_voices)
+    DawTrack {
+        name: name.clone(), color_rgb, preset_kind, preset, volume, inst,
+    }
+}
+
+pub fn DawTrack.new_with_preset(
+    name: str,
+    color_rgb: u32,
+    preset: DawPresetId,
+    volume: f32,
+    bpm: f32,
+    max_voices: u64,
+) -> DawTrack {
+    let preset_kind: tympanic.synth.WtFactoryPatch = match preset {
+        .Wt { kind } => kind
+        _ => .HyperSupersawLead
+    }
+    let inst = DawInstrument.from_preset(preset, bpm, max_voices)
+    DawTrack {
+        name: name.clone(), color_rgb, preset_kind, preset, volume, inst,
+    }
+}
+
+pub fn DawTrack.push_undo(mut tr: DawTrack) {
+    tr.redo.clear()
+    if tr.undo.len() >= MAX_UNDO {
+        let _ = tr.undo.remove(0u64) catch { NotFound { .. } => return }
+    }
+    tr.undo.push(tr.notes.clone())
+}
+
+pub fn DawTrack.undo_last(mut tr: DawTrack) -> bool {
+    let prev = tr.undo.pop() catch { NotFound { .. } => return false }
+    tr.inst.all_notes_off()
+    tr.redo.push(std.mem.replace(mut tr.notes, move prev))
+    true
+}
+
+pub fn DawTrack.redo_last(mut tr: DawTrack) -> bool {
+    let next = tr.redo.pop() catch { NotFound { .. } => return false }
+    tr.inst.all_notes_off()
+    tr.undo.push(std.mem.replace(mut tr.notes, move next))
+    true
+}
+
+pub fn DawTrack.swap_daw_preset(mut tr: DawTrack, preset: DawPresetId, bpm: f32) {
+    tr.preset = preset
+    if preset is .Wt { kind } { tr.preset_kind = kind }
+    let voices = std.num.max(tr.inst.max_voices(), 4u64)
+    tr.inst = DawInstrument.from_preset(preset, bpm, voices)
+    tr.name = match preset {
+        .Dx7 { .. } => "DX7: ${tr.inst.patch_name()}"
+        _ => tr.inst.patch_name()
+    }
+}
+
+pub fn DawTrack.swap_preset(mut tr: DawTrack, kind: tympanic.synth.WtFactoryPatch, bpm: f32) {
+    tr.swap_daw_preset(.Wt { kind }, bpm)
+}
+
+/// Complete live multi-track DAW session + real-time audio pump + live visual telemetry.
+pub struct DawSession {
+    pub title: str = "Aether Sketch (F# Dorian)"
+    pub bpm: f32 = 126.0f32
+    // Zero-based bars, exclusive loop end. Edits and export use the entire song.
+    pub song_bars: u32 = 4u32
+    pub loop_start_bar: u32 = 0u32
+    pub loop_end_bar: u32 = 4u32
+    pub playing: bool = false
+    pub drums_on: bool = true
+    pub drum_vol: f32 = 0.72f32
+    pub selected_track: u64 = 0u64
+    pub root_pc: u8 = 6u8 // F#
+    pub mode: tympanic.theory.Mode = .Dorian
+    pub scale_fold: bool = false
+    pub grid_ticks: u32 = 120u32 // 1/16 note default (Ableton 12 snap)
+    pub default_dur_ticks: u32 = 240u32
+    pub tracks: Vec<DawTrack> = []
+    pub next_note_id: u64 = 1u64
+
+    // Playback transport & live meter telemetry (read by 60 FPS GPU UI!)
+    pub playhead_tick: f32 = 0.0f32
+    pub playhead_frames: u64 = 0u64
+    pub master_peak_l: f32 = 0.0f32
+    pub master_peak_r: f32 = 0.0f32
+    pub scope: Vec<f32> = []
+    pub status_msg: str = "Space play  •  Right-click delete"
+
+    priv drums: LiveDrums
+    priv tmp_l: Vec<f32>
+    priv tmp_r: Vec<f32>
+    priv mix_l: Vec<f32>
+    priv mix_r: Vec<f32>
+    priv out_lr: Vec<f32>
+    priv scope_pos: u64 = 0u64
+}
+
+pub fn DawSession.song_ticks(s: DawSession) -> u32 {
+    std.num.clamp(s.song_bars, 1u32, 64u32) * BAR_TICKS
+}
+
+pub fn DawSession.loop_ticks(s: DawSession) -> u32 {
+    (s.loop_end_bar - s.loop_start_bar) * BAR_TICKS
+}
+
+/// Shortening a song hides later notes without destroying them or their history.
+pub fn DawSession.set_song_bars(mut s: DawSession, bars: u32) {
+    let full = s.loop_start_bar == 0u32 && s.loop_end_bar == s.song_bars
+    s.song_bars = std.num.clamp(bars, 1u32, 64u32)
+    s.loop_end_bar = if full { s.song_bars } else { std.num.min(s.loop_end_bar, s.song_bars) }
+    s.loop_start_bar = std.num.min(s.loop_start_bar, s.loop_end_bar - 1u32)
+    if s.playhead_tick >= s.song_ticks().to_f32() { s.rewind() }
+}
+
+pub fn DawSession.set_loop(mut s: DawSession, start: u32, end: u32) {
+    s.loop_start_bar = std.num.min(start, s.song_bars - 1u32)
+    s.loop_end_bar = std.num.clamp(end, s.loop_start_bar + 1u32, s.song_bars)
+    let bar = s.playhead_tick.to_u32() / BAR_TICKS
+    if bar < s.loop_start_bar || bar >= s.loop_end_bar { s.rewind() }
+}
+
+pub fn DawSession.ticks_per_frame(s: DawSession) -> f64 {
+    (audio.clamp_f32(s.bpm, 40.0f32, 240.0f32).to_f64() / 60.0) * DAW_PPQN.to_f64() / audio.SR_F64
+}
+
+pub fn DawSession.is_in_scale(s: DawSession, pitch: u8) -> bool {
+    let sc = tympanic.theory.scale(s.root_pc, s.mode)
+    let pc = pitch % 12u8
+    for n in sc {
+        if (n % 12u8) == pc { return true }
+    }
+    false
+}
+
+/// Ordered list of visible MIDI pitches (top-to-bottom) for the piano roll, honoring `scale_fold`.
+pub fn DawSession.visible_pitches(s: DawSession, low_midi: u8, high_midi: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let hi = std.num.min(high_midi, 108u8)
+    let lo = std.num.min(low_midi, hi)
+    let p = hi.to_i32()
+    while p >= lo.to_i32() {
+        let m = p.to_u8()
+        if !s.scale_fold || s.is_in_scale(m) {
+            out.push(m)
+        }
+        p -= 1i32
+    }
+    out
+}
+
+pub fn DawSession.snap_tick(s: DawSession, tick: u32) -> u32 {
+    let g = std.num.max(s.grid_ticks, 30u32)
+    (tick / g) * g
+}
+
+pub fn DawSession.add_note(mut s: DawSession, track_idx: u64, start_tick: u32, dur_tick: u32, pitch: u8, velocity: u8) -> u64 {
+    if track_idx >= s.tracks.len() { return 0u64 }
+    let max_t = s.song_ticks()
+    let st = std.num.min(start_tick, max_t - 30u32)
+    let du = std.num.clamp(dur_tick, 30u32, max_t - st)
+    let id = s.next_note_id
+    s.next_note_id += 1u64
+    s.tracks[track_idx].push_undo()
+    // Clear prior selection on this track and select the newly added note.
+    for i in 0..s.tracks[track_idx].notes.len() {
+        s.tracks[track_idx].notes[i].selected = false
+    }
+    s.tracks[track_idx].notes.push(DawNote {
+        id, start_tick: st, dur_tick: du,
+        pitch: std.num.clamp(pitch, 24u8, 108u8),
+        velocity: std.num.clamp(velocity, 16u8, 127u8),
+        selected: true,
+    })
+    id
+}
+
+pub fn DawSession.delete_note_id(mut s: DawSession, track_idx: u64, id: u64) -> bool {
+    if track_idx >= s.tracks.len() { return false }
+    let found = for n in s.tracks[track_idx].notes { if n.id == id { break true } } else { false }
+    if !found { return false }
+    s.tracks[track_idx].push_undo()
+    let kept: Vec<DawNote> = []
+    for n in s.tracks[track_idx].notes {
+        if n.id != id { kept.push(n) } else { s.tracks[track_idx].inst.note_off(n.pitch) }
+    }
+    s.tracks[track_idx].notes = kept
+    true
+}
+
+pub fn DawSession.delete_selected(mut s: DawSession, track_idx: u64) -> u64 {
+    if track_idx >= s.tracks.len() { return 0u64 }
+    let end = s.song_ticks()
+    let count = 0u64
+    for n in s.tracks[track_idx].notes { if n.selected && n.start_tick < end { count += 1u64 } }
+    if count == 0u64 { return 0u64 }
+    s.tracks[track_idx].push_undo()
+    let kept: Vec<DawNote> = []
+    for n in s.tracks[track_idx].notes {
+        if !n.selected || n.start_tick >= end { kept.push(n) } else { s.tracks[track_idx].inst.note_off(n.pitch) }
+    }
+    s.tracks[track_idx].notes = kept
+    count
+}
+
+pub fn DawSession.select_only(mut s: DawSession, track_idx: u64, id: u64) {
+    if track_idx >= s.tracks.len() { return }
+    for i in 0..s.tracks[track_idx].notes.len() {
+        s.tracks[track_idx].notes[i].selected = s.tracks[track_idx].notes[i].id == id
+    }
+}
+
+pub fn DawSession.select_all(mut s: DawSession, track_idx: u64) {
+    if track_idx >= s.tracks.len() { return }
+    let end = s.song_ticks()
+    for i in 0..s.tracks[track_idx].notes.len() {
+        s.tracks[track_idx].notes[i].selected = s.tracks[track_idx].notes[i].start_tick < end
+    }
+}
+
+pub fn DawSession.move_note(mut s: DawSession, track_idx: u64, id: u64, new_start: u32, new_pitch: u8) {
+    if track_idx >= s.tracks.len() { return }
+    let max_t = s.song_ticks()
+    for i in 0..s.tracks[track_idx].notes.len() {
+        if s.tracks[track_idx].notes[i].id == id {
+            let du = s.tracks[track_idx].notes[i].dur_tick
+            let lim = if max_t > du { max_t - du } else { 0u32 }
+            s.tracks[track_idx].notes[i].start_tick = std.num.min(new_start, lim)
+            s.tracks[track_idx].notes[i].pitch = std.num.clamp(new_pitch, 24u8, 108u8)
+            break
+        }
+    }
+}
+
+pub fn DawSession.resize_note(mut s: DawSession, track_idx: u64, id: u64, new_dur: u32) {
+    if track_idx >= s.tracks.len() { return }
+    let max_t = s.song_ticks()
+    for i in 0..s.tracks[track_idx].notes.len() {
+        if s.tracks[track_idx].notes[i].id == id {
+            let st = s.tracks[track_idx].notes[i].start_tick
+            if st >= max_t { return }
+            let max_d = max_t - st
+            s.tracks[track_idx].notes[i].dur_tick = std.num.clamp(new_dur, std.num.min(30u32, max_d), max_d)
+            s.default_dur_ticks = s.tracks[track_idx].notes[i].dur_tick
+            break
+        }
+    }
+}
+
+pub fn DawSession.set_note_velocity(mut s: DawSession, track_idx: u64, id: u64, vel: u8) {
+    if track_idx >= s.tracks.len() { return }
+    for i in 0..s.tracks[track_idx].notes.len() {
+        if s.tracks[track_idx].notes[i].id == id {
+            s.tracks[track_idx].notes[i].velocity = std.num.clamp(vel, 12u8, 127u8)
+            break
+        }
+    }
+}
+
+/// Snapshot once, on the first changed note. A no-op must not invalidate redo.
+pub fn DawSession.transpose_selected(mut s: DawSession, track_idx: u64, semis: i32) {
+    if track_idx >= s.tracks.len() { return }
+    let changed = false
+    let end = s.song_ticks()
+    for i in 0..s.tracks[track_idx].notes.len() {
+        let note = s.tracks[track_idx].notes[i]
+        if !note.selected || note.start_tick >= end { continue }
+        let p = std.num.clamp(note.pitch.to_i32() + semis, 24i32, 108i32).to_u8()
+        if p == note.pitch { continue }
+        if !changed { s.tracks[track_idx].push_undo(); changed = true }
+        if s.playing { s.tracks[track_idx].inst.note_off(note.pitch) }
+        s.tracks[track_idx].notes[i].pitch = p
+    }
+}
+
+pub fn DawSession.nudge_selected(mut s: DawSession, track_idx: u64, steps: i32) {
+    if track_idx >= s.tracks.len() { return }
+    let delta = steps.to_i64() * s.grid_ticks.to_i64()
+    let end = s.song_ticks()
+    // Clamp the group as a unit so chords and relative offsets survive hitting either edge.
+    for n in s.tracks[track_idx].notes {
+        if !n.selected || n.start_tick >= end { continue }
+        let room = end.to_i64() - n.start_tick.to_i64() - n.dur_tick.to_i64()
+        delta = std.num.clamp(delta, -n.start_tick.to_i64(), std.num.max(0i64, room))
+    }
+    if delta == 0i64 { return }
+    let changed = false
+    for i in 0..s.tracks[track_idx].notes.len() {
+        let n = s.tracks[track_idx].notes[i]
+        if !n.selected || n.start_tick >= end { continue }
+        if !changed { s.tracks[track_idx].push_undo(); changed = true }
+        s.tracks[track_idx].notes[i].start_tick = (n.start_tick.to_i64() + delta).to_u32()
+    }
+}
+
+pub fn DawSession.quantize_selected(mut s: DawSession, track_idx: u64) {
+    if track_idx >= s.tracks.len() { return }
+    let g = std.num.max(s.grid_ticks, 30u32)
+    let end = s.song_ticks()
+    let last_cell = if end > g { end - g } else { 0u32 }
+    let changed = false
+    for i in 0..s.tracks[track_idx].notes.len() {
+        let n = s.tracks[track_idx].notes[i]
+        if !n.selected || n.start_tick >= end || n.dur_tick > end { continue }
+        let st = std.num.min(((n.start_tick + g / 2u32) / g) * g, last_cell)
+        let du = std.num.min(n.dur_tick, end - st)
+        if st == n.start_tick && du == n.dur_tick { continue }
+        if !changed { s.tracks[track_idx].push_undo(); changed = true }
+        s.tracks[track_idx].notes[i].start_tick = st
+        s.tracks[track_idx].notes[i].dur_tick = du
+    }
+}
+
+pub fn DawSession.legato_selected(mut s: DawSession, track_idx: u64) {
+    if track_idx >= s.tracks.len() { return }
+    let max_t = s.song_ticks()
+    let changed = false
+    let n = s.tracks[track_idx].notes.len()
+    for i in 0..n {
+        if !s.tracks[track_idx].notes[i].selected { continue }
+        let st = s.tracks[track_idx].notes[i].start_tick
+        let next_st = max_t
+        for j in 0..n {
+            let other = s.tracks[track_idx].notes[j].start_tick
+            if other > st && other < next_st { next_st = other }
+        }
+        if next_st >= st + 40u32 && next_st - st - 10u32 != s.tracks[track_idx].notes[i].dur_tick {
+            if !changed { s.tracks[track_idx].push_undo(); changed = true }
+            s.tracks[track_idx].notes[i].dur_tick = next_st - st - 10u32
+        }
+    }
+}
+
+pub fn DawSession.duplicate_selected(mut s: DawSession, track_idx: u64) {
+    if track_idx >= s.tracks.len() { return }
+    let min_st = std.u32.MAX
+    let max_en = 0u32
+    let max_t = s.song_ticks()
+    let sel: Vec<DawNote> = []
+    for n in s.tracks[track_idx].notes {
+        if n.selected && n.start_tick < max_t {
+            if n.start_tick < min_st { min_st = n.start_tick }
+            if n.start_tick + n.dur_tick > max_en { max_en = n.start_tick + n.dur_tick }
+            sel.push(n)
+        }
+    }
+    if sel.is_empty() { return }
+    let g = std.num.max(s.grid_ticks, 30u32)
+    let span = ((max_en - min_st + g - 1u32) / g) * g
+    if min_st + span >= max_t { return }
+    s.tracks[track_idx].push_undo()
+    for i in 0..s.tracks[track_idx].notes.len() { s.tracks[track_idx].notes[i].selected = false }
+    for n in sel {
+        let st = n.start_tick + span
+        if st >= max_t { continue }
+        let du = std.num.min(n.dur_tick, max_t - st)
+        let id = s.next_note_id
+        s.next_note_id += 1u64
+        s.tracks[track_idx].notes.push(DawNote {
+            id, start_tick: st, dur_tick: du, pitch: n.pitch, velocity: n.velocity, selected: true
+        })
+    }
+}
+
+/// Audition a note live on `track_idx` (e.g., when clicking a piano key or placing a note!).
+pub fn DawSession.preview_note(mut s: DawSession, track_idx: u64, pitch: u8, velocity: u8) {
+    if track_idx >= s.tracks.len() { return }
+    if s.tracks[track_idx].preview_pitch is .Some(prev) {
+        s.tracks[track_idx].inst.note_off(prev)
+    }
+    s.tracks[track_idx].inst.note_on(pitch, velocity.to_f32() / 127.0f32)
+    s.tracks[track_idx].preview_pitch = .Some(pitch)
+    s.tracks[track_idx].preview_rem_frames = 11520u64 // ~240 ms crisp audition
+}
+
+pub fn DawSession.set_bpm(mut s: DawSession, bpm: f32) {
+    let clamped = audio.clamp_f32(bpm, 50.0f32, 220.0f32)
+    s.bpm = clamped
+    s.playhead_frames = s.frame_at(s.playhead_tick.to_f64())
+    for i in 0..s.tracks.len() {
+        s.tracks[i].inst.set_bpm(clamped)
+    }
+}
+
+pub fn DawSession.toggle_play(mut s: DawSession) {
+    s.playing = !s.playing
+    if !s.playing { s.release_voices() }
+}
+
+priv fn DawSession.release_voices(mut s: DawSession) {
+    s.drums.last_step = -1i64
+    s.drums.kick_rem = 0u64
+    s.drums.snare_rem = 0u64
+    s.drums.hat_rem = 0u64
+    for i in 0..s.tracks.len() {
+        s.tracks[i].inst.all_notes_off()
+        s.tracks[i].preview_pitch = .None
+        s.tracks[i].preview_rem_frames = 0u64
+    }
+}
+
+priv fn DawSession.frame_at(s: DawSession, tick: f64) -> u64 {
+    std.f64.ceil(tick / s.ticks_per_frame()).to_u64()
+}
+
+pub fn DawSession.seek(mut s: DawSession, tick: u32) {
+    s.playhead_tick = std.num.min(tick, s.song_ticks() - 1u32).to_f32()
+    s.playhead_frames = s.frame_at(s.playhead_tick.to_f64())
+    s.release_voices()
+}
+
+pub fn DawSession.rewind(mut s: DawSession) {
+    s.seek(s.loop_start_bar * BAR_TICKS)
+}
+
+/// Export the current multi-track session as a Standard MIDI (`.mid`) file.
+pub fn DawSession.to_midi_file(s: DawSession) -> tympanic.midi.MidiFile {
+    let end = s.song_ticks()
+    let out_tracks: Vec<tympanic.midi.MidiTrack> = []
+    for i in 0..s.tracks.len() {
+        let tr = s.tracks[i]
+        let ch = (i % 15u64).to_u8()
+        let notes: Vec<tympanic.midi.MidiNote> = []
+        for n in tr.notes {
+            if n.start_tick >= end { continue }
+            notes.push(tympanic.midi.MidiNote {
+                start_tick: n.start_tick, dur_tick: std.num.min(n.dur_tick, end - n.start_tick), channel: ch, note: n.pitch, velocity: n.velocity
+            })
+        }
+        out_tracks.push(tympanic.midi.MidiTrack { name: tr.name.clone(), channel: ch, notes })
+    }
+    tympanic.midi.MidiFile {
+        title: s.title.clone()
+        ppqn: DAW_PPQN.to_u16()
+        bpm: s.bpm.to_f64()
+        time_num: 4u8
+        time_den_pow2: 2u8
+        end_tick: end
+        tracks: out_tracks
+    }
+}
+
+// First integer tick whose onset has not already played. Using the previous
+// sample makes even a one-frame tail after a loop wrap include the downbeat.
+priv fn next_tick(frame: u64, tpf: f64) -> u32 {
+    if frame == 0u64 { return 0u32 }
+    ((frame - 1u64).to_f64() * tpf).to_u32() + 1u32
+}
+
+priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bool) {
+    if s.playing {
+        let tpf = s.ticks_per_frame()
+        let t0 = next_tick(s.playhead_frames, tpf)
+        s.playhead_frames += n
+        let t1 = next_tick(s.playhead_frames, tpf)
+        for ti in 0..s.tracks.len() {
+            let audible = !s.tracks[ti].muted && (!any_solo || s.tracks[ti].soloed)
+            for note in s.tracks[ti].notes {
+                let en = note.start_tick + note.dur_tick
+                if en >= t0 && en < t1 { s.tracks[ti].inst.note_off(note.pitch) }
+            }
+            if audible {
+                for note in s.tracks[ti].notes {
+                    if note.start_tick >= t0 && note.start_tick < t1 {
+                        s.tracks[ti].inst.note_on(note.pitch, note.velocity.to_f32() / 127.0f32)
+                    }
+                }
+            }
+        }
+        if s.drums_on && !any_solo {
+            let step_idx = (t0 / 120u32).to_i64()
+            if step_idx != s.drums.last_step {
+                s.drums.last_step = step_idx
+                s.drums.trigger_step(step_idx.to_u64())
+            }
+        }
+    }
+
+    // Handle short note-preview auto-release & render every track's synth + FX rack.
+    for ti in 0..s.tracks.len() {
+        if s.tracks[ti].preview_rem_frames > 0u64 {
+            if s.tracks[ti].preview_rem_frames <= n {
+                if s.tracks[ti].preview_pitch is .Some(p) {
+                    s.tracks[ti].inst.note_off(p)
+                }
+                s.tracks[ti].preview_pitch = .None
+                s.tracks[ti].preview_rem_frames = 0u64
+            } else {
+                s.tracks[ti].preview_rem_frames -= n
+            }
+        }
+
+        let audible = !s.tracks[ti].muted && (!any_solo || s.tracks[ti].soloed)
+        if !audible && s.tracks[ti].inst.active_voices() == 0u64 {
+            s.tracks[ti].peak_l *= 0.82f32
+            s.tracks[ti].peak_r *= 0.82f32
+            continue
+        }
+        s.tracks[ti].inst.render_block(mut s.tmp_l.items.slice_mut(0u64, n), mut s.tmp_r.items.slice_mut(0u64, n), n)
+        let vol = if audible { s.tracks[ti].volume } else { 0.0f32 }
+        let (pl, pr) = audio.equal_power_pan(s.tracks[ti].pan)
+        let gl = vol * pl
+        let gr = vol * pr
+        let pk_l = 0.0f32
+        let pk_r = 0.0f32
+        for i in 0..n {
+            let xl = s.tmp_l[i] * gl
+            let xr = s.tmp_r[i] * gr
+            s.mix_l[offset + i] += xl
+            s.mix_r[offset + i] += xr
+            let al = std.f32.abs(xl)
+            let ar = std.f32.abs(xr)
+            if al > pk_l { pk_l = al }
+            if ar > pk_r { pk_r = ar }
+        }
+        s.tracks[ti].peak_l = std.num.max(pk_l, s.tracks[ti].peak_l * 0.86f32)
+        s.tracks[ti].peak_r = std.num.max(pk_r, s.tracks[ti].peak_r * 0.86f32)
+    }
+
+    if s.drums_on && !any_solo {
+        let dv = s.drum_vol
+        for i in 0..n {
+            let (dl, dr) = s.drums.step_sample()
+            s.mix_l[offset + i] += dl * dv
+            s.mix_r[offset + i] += dr * dv
+        }
+    }
+}
+
+/// Render one `DAW_BLOCK`-frame stereo interleaved audio block from all active `TympWT` tracks +
+/// live drums, advancing the sequencer playhead and updating live track/master/scope meters.
+pub fn DawSession.render_block_interleaved(mut s: DawSession) -> [f32] {
+    let n = DAW_BLOCK
+    for i in 0..n { s.mix_l[i] = 0.0f32; s.mix_r[i] = 0.0f32 }
+
+    let any_solo = for tr in s.tracks { if tr.soloed { break true } } else { false }
+
+    // Split a boundary block instead of discarding its overshoot or triggering the
+    // loop's first notes twice. Seeking beyond the brace plays the outro once.
+    if s.playing {
+        let brace_end = s.frame_at((s.loop_end_bar * BAR_TICKS).to_f64())
+        let end = if s.playhead_frames >= brace_end { s.frame_at(s.song_ticks().to_f64()) } else { brace_end }
+        let first = std.num.min(n, end - std.num.min(s.playhead_frames, end))
+        if first > 0u64 { s.mix_span(0u64, first, any_solo) }
+        if s.playhead_frames >= end {
+            s.rewind()
+            if first < n { s.mix_span(first, n - first, any_solo) }
+        }
+        s.playhead_tick = (s.playhead_frames.to_f64() * s.ticks_per_frame()).to_f32()
+    } else {
+        s.mix_span(0u64, n, any_solo)
+    }
+
+    // Soft master safety saturation + live master peak + oscilloscope capture.
+    let mpk_l = 0.0f32
+    let mpk_r = 0.0f32
+    for i in 0..n {
+        let l = audio.tanh7(s.mix_l[i] * 0.85f32) * 0.96f32
+        let r = audio.tanh7(s.mix_r[i] * 0.85f32) * 0.96f32
+        s.out_lr[i * 2u64] = l
+        s.out_lr[i * 2u64 + 1u64] = r
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        if al > mpk_l { mpk_l = al }
+        if ar > mpk_r { mpk_r = ar }
+        if (i & 3u64) == 0u64 && s.scope.len() == 128u64 {
+            s.scope[s.scope_pos] = 0.5f32 * (l + r)
+            s.scope_pos = (s.scope_pos + 1u64) & 127u64
+        }
+    }
+    s.master_peak_l = std.num.max(mpk_l, s.master_peak_l * 0.88f32)
+    s.master_peak_r = std.num.max(mpk_r, s.master_peak_r * 0.88f32)
+    s.out_lr.view_of()
+}
+
+/// Build the ready-to-jam 5-track F# Dorian hybrid JRPG × electronic starter session!
+pub fn starter_session() -> DawSession {
+    let bpm = 126.0f32
+    let tracks: Vec<DawTrack> = [
+        DawTrack.new("1. Neuro Growl Bass", 0xE85D75u32, .NeuroGrowlBass, 0.78f32, bpm, 4u64)
+        DawTrack.new("2. Cyber Comb Pluck", 0x4CC9F0u32, .CyberCombPluck, 0.52f32, bpm, 8u64)
+        DawTrack.new("3. Celestial Choir", 0xA078FFu32, .CelestialChoirPad, 0.48f32, bpm, 8u64)
+        DawTrack.new("4. Crystal JRPG Lead", 0xF6BD60u32, .CrystalJrpgLead, 0.68f32, bpm, 4u64)
+        DawTrack.new("5. Hyper Supersaw", 0x4AD69Du32, .HyperSupersawLead, 0.44f32, bpm, 8u64)
+    ]
+    let sess = DawSession {
+        tracks
+        scope: Vec.filled(128u64, 0.0f32)
+        drums: LiveDrums.new()
+        tmp_l: Vec.filled(DAW_BLOCK, 0.0f32)
+        tmp_r: Vec.filled(DAW_BLOCK, 0.0f32)
+        mix_l: Vec.filled(DAW_BLOCK, 0.0f32)
+        mix_r: Vec.filled(DAW_BLOCK, 0.0f32)
+        out_lr: Vec.filled(DAW_BLOCK * 2u64, 0.0f32)
+    }
+
+    // Track 0: Neuro Growl Bass (4 bars F#m9 -> B13/F# -> Dmaj7 -> C#7sus4)
+    let roots: [u8; 4] = [42u8, 42u8, 38u8, 37u8]
+    for b in 0..4u64 {
+        let bt = (b * 1920u64).to_u32()
+        let r = roots[b]
+        let _ = sess.add_note(0u64, bt, 660u32, r, 118u8)
+        let _ = sess.add_note(0u64, bt + 720u32, 420u32, r, 108u8)
+        let _ = sess.add_note(0u64, bt + 1200u32, 420u32, r + 7u8, 114u8)
+    }
+
+    // Track 1: Cyber Comb Pluck syncopated arp
+    let chords: [[u8; 4]; 4] = [
+        [61u8, 64u8, 66u8, 69u8]
+        [63u8, 66u8, 69u8, 71u8]
+        [62u8, 66u8, 69u8, 73u8]
+        [61u8, 66u8, 68u8, 71u8]
+    ]
+    let pat: [u32; 6] = [0u32, 360u32, 720u32, 960u32, 1320u32, 1680u32]
+    for b in 0..4u64 {
+        let bt = (b * 1920u64).to_u32()
+        for j in 0..6u64 {
+            let nt = chords[b][j % 4u64] + if j == 4u64 { 12u8 } else { 0u8 }
+            let _ = sess.add_note(1u64, bt + pat[j], 180u32, nt, 98u8)
+        }
+    }
+
+    // Track 2: Celestial Choir Pad (>= C4 voicings)
+    for b in 0..4u64 {
+        let bt = (b * 1920u64).to_u32()
+        for k in 0..4u64 {
+            let _ = sess.add_note(2u64, bt, 1860u32, chords[b][k], 86u8)
+        }
+    }
+
+    // Track 3: Crystal JRPG Lead soaring motif (selected track on startup!)
+    let mel: [(u32, u32, u8); 10] = [
+        (240u32, 360u32, 73u8), (720u32, 240u32, 76u8), (960u32, 720u32, 78u8),
+        (2160u32, 360u32, 81u8), (2640u32, 240u32, 80u8), (2880u32, 720u32, 75u8),
+        (4320u32, 360u32, 78u8), (4800u32, 480u32, 81u8), (5280u32, 960u32, 80u8),
+        (6480u32, 960u32, 78u8),
+    ]
+    for (st, du, nt) in mel {
+        let _ = sess.add_note(3u64, st, du, nt, 112u8)
+    }
+
+    // Clear startup undo snapshots & focus Crystal JRPG Lead in Piano Roll so notes fill the viewport immediately!
+    for i in 0..sess.tracks.len() {
+        sess.tracks[i].undo.clear()
+        for j in 0..sess.tracks[i].notes.len() { sess.tracks[i].notes[j].selected = false }
+    }
+    sess.selected_track = 3u64
+    sess
+}
+
+test "DawSession edits notes, folds scales, undoes cleanly, and renders live multi-track audio" {
+    let sess = starter_session()
+    assert sess.tracks.len() == 5u64
+    assert sess.is_in_scale(66u8) && sess.is_in_scale(63u8) && !sess.is_in_scale(65u8)
+    let unfolded = sess.visible_pitches(60u8, 72u8)
+    assert unfolded.len() == 13u64
+    sess.scale_fold = true
+    let folded = sess.visible_pitches(60u8, 72u8)
+    assert folded.len() == 7u64
+
+    let before = sess.tracks[3].notes.len()
+    let id = sess.add_note(3u64, 0u32, 240u32, 74u8, 100u8)
+    assert sess.tracks[3].notes.len() == before + 1u64
+    sess.move_note(3u64, id, 480u32, 76u8)
+    sess.resize_note(3u64, id, 480u32)
+    assert sess.tracks[3].undo_last()
+    assert sess.tracks[3].notes.len() == before
+
+    // Render live playback blocks and confirm finite non-silent multi-track output.
+    sess.playing = true
+    let energy = 0.0f64
+    for _ in 0..40u64 {
+        let blk = sess.render_block_interleaved()
+        for x in blk {
+            assert std.f32.is_finite(x)
+            energy += (x * x).to_f64()
+        }
+    }
+    assert energy > 1.0 && sess.playhead_tick > 0.0f32
+    let mid = sess.to_midi_file()
+    assert mid.tracks.len() == 5u64
+}
+
+test "DawSession independent nonzero loop splits a live block and preserves notes through length and tempo changes" {
+    let s = starter_session()
+    s.set_song_bars(99u32)
+    assert s.song_bars == 64u32 && s.loop_start_bar == 0u32 && s.loop_end_bar == 64u32
+    s.set_bpm(120.0f32)
+    s.set_loop(60u32, 62u32)
+    assert s.loop_ticks() == 3840u32 && s.playhead_tick == 115200.0f32
+    let _ = s.add_note(4u64, 60u32 * BAR_TICKS, 240u32, 65u8, 104u8)
+    let _ = s.add_note(4u64, 63u32 * BAR_TICKS, 240u32, 67u8, 104u8)
+    s.drums_on = false
+    s.seek(62u32 * BAR_TICKS - 2u32)
+    s.playing = true
+    let _ = s.render_block_interleaved()
+    // 50 frames per tick at 120 BPM; 100 frames before the boundary, 156 after.
+    assert s.playhead_frames == 115200u64 * 50u64 + 156u64
+    assert s.playhead_tick >= 115200.0f32 && s.playhead_tick < 115204.0f32
+    assert s.tracks[4].inst.active_voices() == 1u64
+    let tick = s.playhead_tick
+    s.set_bpm(180.0f32)
+    let _ = s.render_block_interleaved()
+    assert std.f32.abs(s.playhead_tick - tick - 7.68f32) < 0.05f32
+    s.rewind()
+    assert s.playhead_tick == 115200.0f32
+    let song = s.to_midi_file()
+    assert song.end_tick == 64u32 * BAR_TICKS && song.tracks[4].notes.len() == 2u64
+    s.set_song_bars(0u32)
+    assert s.song_bars == 1u32 && s.loop_start_bar == 0u32 && s.loop_end_bar == 1u32
+    assert s.playhead_tick == 0.0f32 && s.to_midi_file().tracks[4].notes.is_empty()
+    s.set_song_bars(64u32)
+    assert s.to_midi_file().tracks[4].notes.len() == 2u64
+}
+
+test "DawSession retriggers a nonzero downbeat even with only one frame left in the block" {
+    let s = starter_session()
+    s.set_loop(2u32, 3u32)
+    s.drums_on = false
+    s.tracks[4].soloed = true
+    let _ = s.add_note(4u64, 2u32 * BAR_TICKS, 240u32, 64u8, 100u8)
+    s.playhead_frames = s.frame_at((3u32 * BAR_TICKS).to_f64()) - (DAW_BLOCK - 1u64)
+    s.playing = true
+    let _ = s.render_block_interleaved()
+    assert s.playhead_frames == s.frame_at((2u32 * BAR_TICKS).to_f64()) + 1u64
+    assert s.tracks[4].inst.active_voices() == 1u64
+    let _ = s.render_block_interleaved()
+    assert s.tracks[4].inst.active_voices() == 1u64
+}

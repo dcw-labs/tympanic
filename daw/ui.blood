@@ -1,0 +1,1825 @@
+/// Native GPU-accelerated Ableton-12-style DAW & Piano Roll UI (`Tympanic Studio`).
+///
+/// Built purely in Blood `0.0.28` on `pkg/ui` + `pkg/ui/app` (Vulkan/wgpu GPU rendering on Linux,
+/// Metal on macOS, D3D12 on Windows) wired directly to `DawSession`, `TympWT`, and `LiveAudio`.
+namespace tympanic.daw
+
+// =============================================================================
+// STUDIO PALETTE & LAYOUT CONSTANTS
+// =============================================================================
+
+priv const BG_ROOT: u32       = 0x111319u32
+priv const BG_PANEL: u32      = 0x171A23u32
+priv const BG_CARD: u32       = 0x1E2230u32
+priv const BG_CARD_HI: u32    = 0x262B3Du32
+priv const BG_GRID_IN: u32    = 0x191D29u32
+priv const BG_GRID_OUT: u32   = 0x12151Eu32
+priv const BORDER_DIM: u32    = 0x2B3144u32
+priv const BORDER_HI: u32     = 0x454E6Au32
+priv const INK_TEXT: u32      = 0xEAEFF7u32
+priv const INK_MUTED: u32     = 0x8A94ACu32
+priv const ACCENT_PLAY: u32   = 0x4AD69Du32
+priv const ACCENT_GOLD: u32   = 0xF6BD60u32
+priv const ACCENT_CYAN: u32   = 0x4CC9F0u32
+priv const ACCENT_MUTE: u32   = 0xE85D75u32
+priv const ACCENT_SOLO: u32   = 0xF5B731u32
+
+priv const KEY_GUTTER_W: f32  = 56.0f32
+priv const SIDEBAR_W: f32     = 252.0f32
+priv const RULER_H: f32       = 22.0f32
+priv const OVERVIEW_H: f32    = 12.0f32
+priv const EQ_W: f32          = 212.0f32
+priv const EQ_H: f32          = 102.0f32
+priv const EQ_METER_W: f32    = 36.0f32
+
+@derive(Copy, Eq, Show)
+pub enum KnobParam {
+    WtPos
+    WarpAmt
+    Cutoff
+    Resonance
+    Drive
+    OttDepth
+    CrunchMix
+    EchoMix
+    ReverbMix
+}
+
+@derive(Copy, Eq, Show)
+priv enum RollDragMode { Move, Left, Right }
+
+@derive(Copy)
+priv struct NoteGrip {
+    note: DawNote
+    mode: RollDragMode
+    index: u64
+}
+
+@derive(Copy, Eq)
+pub enum StudioMsg {
+    AudioTick
+    TogglePlay
+    Rewind
+    ToggleDrums
+    BpmDelta { delta: i32 }
+    CycleLoopBars
+    LengthDelta { bars: i32 }
+    Zoom { closer: bool, anchor: f32 }
+    ZoomRows { delta: i32 }
+    Pan { fraction: f32 }
+    RulerDrag { ev: ui.DragEvent }
+    OverviewDrag { ev: ui.DragEvent }
+    EqDrag { ev: ui.DragEvent }
+    DisableBand { idx: u64 }
+    ResetLoop
+    CycleRoot
+    CycleMode
+    ToggleScaleFold
+    CycleGrid
+    SelectTrack { idx: u64 }
+    ToggleMute { idx: u64 }
+    ToggleSolo { idx: u64 }
+    TrackVolume { idx: u64, vol: f32 }
+    SwapPreset { kind: tympanic.synth.WtFactoryPatch }
+    SwapDawPreset { preset: DawPresetId }
+    StepPreset { delta: i64 }
+    SwitchEngine { engine: SynthEngineKind }
+    ToggleDx7Bank
+    ScrollPitch { delta_rows: i32 }
+    RollPointerDown { x: f32, y: f32, w: f32, h: f32, delete: bool }
+    RollDrag { ev: ui.DragEvent }
+    VelEdit { ev: ui.DragEvent }
+    KnobDrag { param: KnobParam, ev: ui.DragEvent }
+    NudgeSel { steps: i32 }
+    TransposeSel { semis: i32 }
+    DeleteSel
+    DuplicateSel
+    QuantizeSel
+    LegatoSel
+    SelectAll
+    ClearTrack
+    Undo
+    Redo
+    ExportMidi
+}
+
+pub struct StudioState {
+    pub session: DawSession
+    pub audio_live: bool = false
+    pub scroll_top_midi: u8 = 84u8 // C6 top -> ~20 rows down to ~F4 / C4
+    pub view_start_tick: f32 = 0.0f32
+    pub view_span_ticks: f32 = 7680.0f32
+    pub visible_rows: u64 = 20u64
+    priv grip: Option<NoteGrip> = .None
+    priv saved_drag: bool = false
+    priv velocity_id: u64 = 0u64
+    priv pan_offset: f32 = 0.0f32
+    priv eq_band: Option<u64> = .None
+    priv eq_offset_x: f32 = 0.0f32
+    priv eq_offset_y: f32 = 0.0f32
+    priv drag_knob_start: f32 = 0.0f32
+    priv last_drag_pitch: u8 = 0u8
+}
+
+pub fn StudioState.new(audio_live: bool) -> StudioState {
+    let sess = starter_session()
+    StudioState { audio_live, view_span_ticks: sess.song_ticks().to_f32(), session: sess }
+}
+
+// =============================================================================
+// PIANO ROLL GEOMETRY HELPERS
+// =============================================================================
+
+priv fn is_black_key(midi: u8) -> bool {
+    let pc = midi % 12u8
+    pc == 1u8 || pc == 3u8 || pc == 6u8 || pc == 8u8 || pc == 10u8
+}
+
+priv fn pitch_label(p: u8) -> str {
+    "${tympanic.theory.pitch_name(p % 12u8)}${(p / 12u8).to_i32() - 1i32}"
+}
+
+priv fn pitch_start(s: StudioState, all: [u8]) -> u64 {
+    let start = for i in 0..all.len() {
+        if all[i] <= s.scroll_top_midi { break i }
+    } else { all.len() }
+    std.num.min(start, all.len() - std.num.min(all.len(), s.visible_rows))
+}
+
+priv fn pitch_window(s: StudioState) -> Vec<u8> {
+    let all = s.session.visible_pitches(24u8, 108u8)
+    let start = pitch_start(s, all.view_of())
+    all.slice(start, std.num.min(all.len(), start + s.visible_rows))
+}
+
+// Only DragEvent uses window points. InputEvent is already rect-relative in ui.step.
+priv fn local_drag(ev: ui.DragEvent) -> ui.DragEvent {
+    let local = ev
+    local.x -= ev.rect.x
+    local.y -= ev.rect.y
+    local.start_x -= ev.rect.x
+    local.start_y -= ev.rect.y
+    local
+}
+
+priv fn fader_message(idx: u64, ev: ui.DragEvent) -> Option<StudioMsg> {
+    if ev.kind == .Cancel { return .None }
+    let ratio = local_drag(ev).x / std.num.max(1.0f32, ev.rect.w)
+    .Some(StudioMsg.TrackVolume { idx, vol: audio.clamp_f32(ratio, 0.0f32, 1.0f32) * 1.25f32 })
+}
+
+priv fn grid_w(w: f32) -> f32 { std.num.max(w - KEY_GUTTER_W, 1.0f32) }
+
+priv fn grid_frac(x: f32, w: f32) -> f32 {
+    audio.clamp_f32((x - KEY_GUTTER_W) / grid_w(w), 0.0f32, 1.0f32)
+}
+
+priv fn x_to_tick(s: StudioState, x: f32, w: f32) -> u32 {
+    let t = s.view_start_tick + grid_frac(x, w) * s.view_span_ticks
+    std.num.min(t.to_u32(), s.session.song_ticks() - 1u32)
+}
+
+priv fn tick_to_x(s: StudioState, tick: f32, w: f32) -> f32 {
+    KEY_GUTTER_W + (tick - s.view_start_tick) * grid_w(w) / s.view_span_ticks
+}
+
+priv fn set_view(mut s: StudioState, start: f32, span: f32) {
+    let total = s.session.song_ticks().to_f32()
+    s.view_span_ticks = audio.clamp_f32(span, BAR_TICKS.to_f32(), total)
+    s.view_start_tick = audio.clamp_f32(start, 0.0f32, total - s.view_span_ticks)
+}
+
+priv fn set_length(mut s: StudioState, bars: u32) {
+    let fit = s.view_span_ticks >= s.session.song_ticks().to_f32()
+    s.session.set_song_bars(bars)
+    let span = if fit { s.session.song_ticks().to_f32() } else { s.view_span_ticks }
+    let start = s.view_start_tick
+    set_view(mut s, start, span)
+    s.session.status_msg = "${s.session.song_bars} bars"
+}
+
+priv fn y_to_pitch(y: f32, h: f32, pitches: [u8]) -> u8 {
+    if pitches.is_empty() { return 60u8 }
+    let row_h = std.num.max(h / pitches.len().to_f32(), 1.0f32)
+    let idx = std.num.clamp((audio.clamp_f32(y, 0.0f32, h - 0.1f32) / row_h).to_u64(), 0u64, pitches.len() - 1u64)
+    pitches[idx]
+}
+
+priv fn pitch_to_row(pitch: u8, pitches: [u8]) -> Option<u64> {
+    for i in 0..pitches.len() {
+        if pitches[i] == pitch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn hit_test_note(s: StudioState, x: f32, y: f32, w: f32, h: f32) -> Option<NoteGrip> {
+    let ti = s.session.selected_track
+    if ti >= s.session.tracks.len() || x < KEY_GUTTER_W || x >= w || y < 0.0f32 || y >= h { return .None }
+    let pitches = pitch_window(s)
+    let pitch = y_to_pitch(y, h, pitches.view_of())
+    // Topmost first. A clipped edge must not act like a resize grip.
+    let i = s.session.tracks[ti].notes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let note = s.session.tracks[ti].notes[i]
+        if note.pitch != pitch { continue }
+        let x0 = tick_to_x(s, note.start_tick.to_f32(), w)
+        let x1 = tick_to_x(s, (note.start_tick + note.dur_tick).to_f32(), w)
+        if x < x0 || x >= x1 { continue }
+        // Reserve a usable center even on short notes at low zoom.
+        let third = (x1 - x0) / 3.0f32
+        let mode: RollDragMode = if x0 >= KEY_GUTTER_W && x - x0 < std.num.min(8.0f32, third) {
+            .Left
+        } else if x1 <= w && x1 - x <= std.num.min(10.0f32, third) {
+            .Right
+        } else { .Move }
+        return .Some(NoteGrip { note, mode, index: i })
+    }
+    .None
+}
+
+priv fn roll_input(move ev: ui.InputEvent) -> ui.Reply<StudioMsg> {
+    match ev.kind {
+        .Down { button, clicks } => {
+            let delete = button == .Right || (button == .Left && clicks == 2u32)
+            if delete || (button == .Left && ev.mods.shift) {
+                .Send(StudioMsg.RollPointerDown { x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h, delete })
+            } else { .Pass }
+        }
+        .Wheel { dx, dy, .. } => {
+            let d = if dy != 0.0f32 { dy } else { dx }
+            if d == 0.0f32 { .Pass }
+            else if ev.mods.cmd || ev.mods.ctrl {
+                .Send(StudioMsg.Zoom { closer: d < 0.0f32, anchor: grid_frac(ev.x, ev.rect.w) })
+            } else if ev.mods.shift || dx != 0.0f32 {
+                let pan = if dx != 0.0f32 { dx } else { d }
+                .Send(StudioMsg.Pan { fraction: audio.clamp_f32(pan / grid_w(ev.rect.w), -0.25f32, 0.25f32) })
+            } else {
+                .Send(StudioMsg.ScrollPitch { delta_rows: if d > 0.0f32 { 2i32 } else { -2i32 } })
+            }
+        }
+        .Text { text } if text == "f" || text == "F" => .Send(.ToggleScaleFold)
+        _ => .Pass
+    }
+}
+
+priv fn edit_roll(mut s: StudioState, ev: ui.DragEvent) {
+    let ti = s.session.selected_track
+    if ev.kind == .Cancel { s.grip = .None; return }
+    let pitches = pitch_window(s)
+    let pitch = y_to_pitch(ev.y, ev.rect.h, pitches.view_of())
+    if ev.kind == .Start {
+        s.saved_drag = false
+        s.grip = .None
+        if ev.x < KEY_GUTTER_W {
+            s.session.preview_note(ti, pitch, 108u8)
+            s.session.status_msg = "Audition ${pitch_label(pitch)}"
+            return
+        }
+        if hit_test_note(s, ev.x, ev.y, ev.rect.w, ev.rect.h) is .Some(hit) {
+            s.session.select_only(ti, hit.note.id)
+            s.session.preview_note(ti, pitch, hit.note.velocity)
+            s.grip = .Some(hit)
+        } else {
+            let st = s.session.snap_tick(x_to_tick(s, ev.x, ev.rect.w))
+            let _ = s.session.add_note(ti, st, s.session.default_dur_ticks, pitch, 106u8)
+            let index = s.session.tracks[ti].notes.len() - 1u64
+            s.grip = .Some(NoteGrip { note: s.session.tracks[ti].notes[index], mode: .Move, index })
+            s.saved_drag = true
+            s.session.preview_note(ti, pitch, 106u8)
+            s.session.status_msg = "Added ${pitch_label(pitch)}"
+        }
+        s.last_drag_pitch = pitch
+        return
+    }
+    let .Some(grip) = s.grip else { return }
+    if ev.kind == .End { s.grip = .None }
+    let i = grip.index
+    let n = grip.note
+    if i >= s.session.tracks[ti].notes.len() || s.session.tracks[ti].notes[i].id != n.id { return }
+    let g = s.session.grid_ticks.to_i32()
+    let dx = (ev.x - ev.start_x) * s.view_span_ticks / grid_w(ev.rect.w)
+    let delta = std.f32.round(dx / g.to_f32()).to_i32() * g
+    let end = s.session.song_ticks().to_i32()
+    let st = n.start_tick.to_i32()
+    let en = (n.start_tick + n.dur_tick).to_i32()
+    let next = s.session.tracks[ti].notes[i]
+    match grip.mode {
+        .Move => {
+            next.start_tick = std.num.clamp(st + delta, 0i32, std.num.max(st, end - n.dur_tick.to_i32())).to_u32()
+            next.pitch = pitch
+        }
+        .Left => {
+            let start = std.num.clamp(st + delta, 0i32, en - std.num.min(g, n.dur_tick.to_i32()))
+            next.start_tick = start.to_u32()
+            next.dur_tick = (en - start).to_u32()
+        }
+        .Right => {
+            let min_dur = std.num.min(g, n.dur_tick.to_i32())
+            next.dur_tick = std.num.clamp(en + delta - st, min_dur, end - st).to_u32()
+        }
+    }
+    if next == s.session.tracks[ti].notes[i] { return }
+    if !s.saved_drag { s.session.tracks[ti].push_undo(); s.saved_drag = true }
+    s.session.tracks[ti].notes[i] = next
+    if grip.mode != .Move {
+        s.session.default_dur_ticks = next.dur_tick
+        s.session.status_msg = "Length  ${next.dur_tick} ticks"
+    } else if pitch != s.last_drag_pitch {
+        s.last_drag_pitch = pitch
+        s.session.preview_note(ti, pitch, next.velocity)
+    }
+}
+
+priv fn velocity_x(s: StudioState, tick: u32, w: f32) -> Option<f32> {
+    let x = tick_to_x(s, tick.to_f32(), w)
+    if x < KEY_GUTTER_W || x >= w { return .None }
+    .Some(std.num.min(x + 3.0f32, w - 3.0f32))
+}
+
+priv fn velocity_y(vel: u8, h: f32) -> f32 {
+    h - 4.0f32 - vel.to_f32() * (h - 10.0f32) / 127.0f32
+}
+
+priv fn edit_velocity(mut s: StudioState, ev: ui.DragEvent) {
+    let ti = s.session.selected_track
+    if ev.kind == .Start {
+        s.saved_drag = false
+        s.velocity_id = 0u64
+    }
+    if ev.kind == .Cancel || ev.x < KEY_GUTTER_W { return }
+    let norm = (ev.rect.h - 4.0f32 - ev.y) / std.num.max(1.0f32, ev.rect.h - 10.0f32)
+    let vel = std.f32.round(audio.clamp_f32(norm * 127.0f32, 12.0f32, 127.0f32)).to_u8()
+    let best = 8.0f32
+    let best_y = std.f32.MAX
+    let id = 0u64
+    let current = 0u8
+    for n in s.session.tracks[ti].notes {
+        let .Some(x) = velocity_x(s, n.start_tick, ev.rect.w) else { continue }
+        let d = std.f32.abs(ev.x - x)
+        let dy = std.f32.abs(ev.y - velocity_y(n.velocity, ev.rect.h))
+        if d < best || (d == best && (n.id == s.velocity_id || (id != s.velocity_id && dy < best_y))) {
+            id = n.id
+            best = d
+            best_y = dy
+            current = n.velocity
+        }
+    }
+    if id == 0u64 || current == vel { return }
+    if !s.saved_drag { s.session.tracks[ti].push_undo(); s.saved_drag = true }
+    s.velocity_id = id
+    s.session.set_note_velocity(ti, id, vel)
+    s.session.status_msg = "Velocity  $vel"
+}
+
+priv fn eq_x(hz: f32, w: f32) -> f32 {
+    let frac = std.f64.log10(audio.clamp_f32(hz, 20.0f32, 20000.0f32).to_f64() / 20.0) / 3.0
+    7.0f32 + frac.to_f32() * (w - EQ_METER_W - 14.0f32)
+}
+
+priv fn eq_y(db: f32, h: f32) -> f32 {
+    h * 0.5f32 - audio.clamp_f32(db, -12.0f32, 12.0f32) * (h - 14.0f32) / 24.0f32
+}
+
+// The pass filters have no separate gain stage. Their gain at the cutoff is
+// 20 log10(Q), so use that coordinate in both the graph and the gesture.
+priv fn band_db(b: tympanic.synth.VisualEqBand) -> f32 {
+    if b.kind == .HiPass || b.kind == .LoPass {
+        (20.0 * std.f64.log10(std.num.max(0.15, b.q.to_f64()))).to_f32()
+    } else { b.gain_db }
+}
+
+priv fn band_at(cfg: tympanic.synth.VisualEqConfig, x: f32, y: f32, w: f32, h: f32) -> Option<u64> {
+    let best = 81.0f32
+    let hit: Option<u64> = .None
+    for i in 0..8u64 {
+        let b = cfg.bands[i]
+        if b.kind == .Off { continue }
+        let dx = x - eq_x(b.freq_hz, w)
+        let dy = y - eq_y(band_db(b), h)
+        let d = dx * dx + dy * dy
+        if d <= best { hit = .Some(i); best = d }
+    }
+    hit
+}
+
+priv fn edit_eq(mut s: StudioState, ev: ui.DragEvent) {
+    let ti = s.session.selected_track
+    let w = ev.rect.w
+    let h = ev.rect.h
+    if ev.kind == .Cancel { s.eq_band = .None; return }
+    let cfg = s.session.tracks[ti].inst.eq_config()
+    if ev.kind == .Start {
+        s.eq_band = .None
+        if ev.x > w - EQ_METER_W { return }
+        if band_at(cfg, ev.x, ev.y, w, h) is .Some(idx) {
+            let b = cfg.bands[idx]
+            s.eq_band = .Some(idx)
+            s.eq_offset_x = ev.x - eq_x(b.freq_hz, w)
+            s.eq_offset_y = ev.y - eq_y(band_db(b), h)
+            return
+        }
+        // Empty space inserts a bell without replacing a preset filter.
+        for idx in 0..8u64 {
+            if cfg.bands[idx].kind == .Off { s.eq_band = .Some(idx); break }
+        }
+        s.eq_offset_x = 0.0f32
+        s.eq_offset_y = 0.0f32
+    }
+    let .Some(idx) = s.eq_band else { return }
+    if ev.kind == .End { s.eq_band = .None }
+    let frac = audio.clamp_f32((ev.x - s.eq_offset_x - 7.0f32) / (w - EQ_METER_W - 14.0f32), 0.0f32, 1.0f32)
+    let hz = (20.0 * std.f64.pow(1000.0, frac.to_f64())).to_f32()
+    let gain = audio.clamp_f32((h * 0.5f32 - ev.y + s.eq_offset_y) * 24.0f32 / (h - 14.0f32), -12.0f32, 12.0f32)
+    let band = cfg.bands[idx]
+    if band.kind == .Off { band.kind = .Bell }
+    band.freq_hz = hz
+    band.gain_db = gain
+    if band.kind == .HiPass || band.kind == .LoPass {
+        band.q = std.f64.pow(10.0, gain.to_f64() / 20.0).to_f32()
+    }
+    s.session.tracks[ti].inst.set_eq_band_full(idx, band)
+    s.session.status_msg = "EQ ${idx + 1u64}   ${hz.to_u32()} Hz   ${std.f32.round(gain).to_i32()} dB"
+}
+
+priv fn refresh_eq(mut tr: DawTrack) {
+    tr.inst.refresh_eq()
+}
+
+priv fn get_knob_norm(s: StudioState, param: KnobParam) -> f32 {
+    let ti = s.session.selected_track
+    if ti >= s.session.tracks.len() { return 0.5f32 }
+    match param {
+        .WtPos     => s.session.tracks[ti].inst.get_synth_knob(0u64)
+        .WarpAmt   => s.session.tracks[ti].inst.get_synth_knob(1u64)
+        .Cutoff    => s.session.tracks[ti].inst.get_synth_knob(2u64)
+        .Resonance => s.session.tracks[ti].inst.get_synth_knob(3u64)
+        .Drive     => s.session.tracks[ti].inst.get_synth_knob(4u64)
+        .OttDepth  => s.session.tracks[ti].inst.get_fx_knob(0u64)
+        .CrunchMix => s.session.tracks[ti].inst.get_fx_knob(1u64)
+        .EchoMix   => s.session.tracks[ti].inst.get_fx_knob(2u64)
+        .ReverbMix => s.session.tracks[ti].inst.get_fx_knob(3u64)
+    }
+}
+
+priv fn set_knob_norm(mut s: StudioState, param: KnobParam, val: f32) {
+    let ti = s.session.selected_track
+    if ti >= s.session.tracks.len() { return }
+    match param {
+        .WtPos     => s.session.tracks[ti].inst.set_synth_knob(0u64, val)
+        .WarpAmt   => s.session.tracks[ti].inst.set_synth_knob(1u64, val)
+        .Cutoff    => s.session.tracks[ti].inst.set_synth_knob(2u64, val)
+        .Resonance => s.session.tracks[ti].inst.set_synth_knob(3u64, val)
+        .Drive     => s.session.tracks[ti].inst.set_synth_knob(4u64, val)
+        .OttDepth  => s.session.tracks[ti].inst.set_fx_knob(0u64, val)
+        .CrunchMix => s.session.tracks[ti].inst.set_fx_knob(1u64, val)
+        .EchoMix   => s.session.tracks[ti].inst.set_fx_knob(2u64, val)
+        .ReverbMix => s.session.tracks[ti].inst.set_fx_knob(3u64, val)
+    }
+}
+
+// =============================================================================
+// CANVAS DRAWING PRIMITIVES (ZERO-ALLOC GPU TRIS & STROKES)
+// =============================================================================
+
+priv fn canvas_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    if w <= 0.0f32 || h <= 0.0f32 { return }
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(p0, p1, p2, ink, 0u32)
+    c.tri_solid(p0, p2, p3, ink, 0u32)
+}
+
+priv fn stroke_line(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle { width, ink })
+}
+
+priv fn paint_grid(mut c: ui.canvas.Ctx, s: StudioState, pitches: [u8], w: f32, h: f32, accent: ui.Color) {
+    let row_h = h / pitches.len().to_f32()
+    for i in 0..pitches.len() {
+        let p = pitches[i]
+        let y = i.to_f32() * row_h
+        let base = ui.Color.from_rgb(if s.session.is_in_scale(p) { BG_GRID_IN } else { BG_GRID_OUT }, 1.0f32)
+        let bg = if p % 12u8 == s.session.root_pc { ui.Color.mix_srgb(base, accent, 0.15f32) } else { base }
+        canvas_rect(mut c, KEY_GUTTER_W, y, grid_w(w), row_h, bg)
+        stroke_line(mut c, KEY_GUTTER_W, y, w, y, 0.7f32, ui.Color.from_rgb(0x252A39u32, 1.0f32))
+    }
+    // Coarsen only the painted subdivisions. At most 193 vertical + 32 horizontal strokes.
+    let step = std.num.max(s.session.grid_ticks, 60u32)
+    while step < BAR_TICKS && (s.view_span_ticks / step.to_f32() > 192.0f32 || step.to_f32() * grid_w(w) < 7.0f32 * s.view_span_ticks) {
+        step *= 2u32
+    }
+    let t = s.view_start_tick.to_u32() / step * step
+    while t.to_f32() <= s.view_start_tick + s.view_span_ticks {
+        let x = tick_to_x(s, t.to_f32(), w)
+        if x >= KEY_GUTTER_W {
+            let bar = t % BAR_TICKS == 0u32
+            let col = if bar { 0x535D7Cu32 } else if t % DAW_PPQN == 0u32 { 0x363D51u32 } else { 0x252A39u32 }
+            stroke_line(mut c, x, 0.0f32, x, h, if bar { 1.4f32 } else { 0.8f32 }, ui.Color.from_rgb(col, 1.0f32))
+        }
+        t += step
+    }
+}
+
+priv fn paint_keys(mut c: ui.canvas.Ctx, s: StudioState, pitches: [u8], h: f32, accent: ui.Color) {
+    let row_h = h / pitches.len().to_f32()
+    for i in 0..pitches.len() {
+        let p = pitches[i]
+        let y = i.to_f32() * row_h
+        let root = p % 12u8 == s.session.root_pc
+        let black = is_black_key(p)
+        let white = ui.Color.from_rgb(if s.session.is_in_scale(p) { 0xD2DAE8u32 } else { 0x8992A5u32 }, 1.0f32)
+        canvas_rect(mut c, 0.0f32, y, KEY_GUTTER_W - 2.0f32, row_h - 0.7f32, if root && !black { accent } else { white })
+        if black {
+            let ink = if root { ui.Color.mix_srgb(ui.Color.from_rgb(BG_ROOT, 1.0f32), accent, 0.3f32) } else { ui.Color.from_rgb(BG_ROOT, 1.0f32) }
+            canvas_rect(mut c, 0.0f32, y, KEY_GUTTER_W - 17.0f32, row_h - 0.7f32, ink)
+        }
+        if root { stroke_line(mut c, 52.0f32, y + 1.0f32, 52.0f32, y + row_h - 1.0f32, 3.0f32, accent) }
+    }
+}
+
+priv fn paint_notes(mut c: ui.canvas.Ctx, s: StudioState, pitches: [u8], w: f32, h: f32, ti: u64, first: u64, count: u64) {
+    let tr = s.session.tracks[ti]
+    let ghost = ti != s.session.selected_track
+    let row_h = h / pitches.len().to_f32()
+    let accent = ui.Color.from_rgb(tr.color_rgb, 1.0f32)
+    let hi = ui.Color.from_rgb(INK_TEXT, 1.0f32)
+    for i in first..std.num.min(first + count, tr.notes.len()) {
+        let n = tr.notes[i]
+        let left = tick_to_x(s, n.start_tick.to_f32(), w)
+        let right = tick_to_x(s, (n.start_tick + n.dur_tick).to_f32(), w)
+        if right <= KEY_GUTTER_W || left >= w { continue }
+        let .Some(row) = pitch_to_row(n.pitch, pitches) else { continue }
+        let x0 = std.num.max(KEY_GUTTER_W, left)
+        let x1 = std.num.min(w, right)
+        let y = row.to_f32() * row_h + 1.0f32
+        let nh = row_h - 2.0f32
+        if ghost {
+            let cy = y + nh * 0.5f32
+            stroke_line(mut c, x0, cy, x1, cy, nh * 0.48f32, accent.with_alpha(0.24f32))
+            continue
+        }
+        let col = ui.Color.mix_srgb(ui.Color.from_rgb(BG_GRID_IN, 1.0f32), accent, 0.45f32 + 0.55f32 * n.velocity.to_f32() / 127.0f32)
+        let gap = if x1 - x0 > 4.0f32 { 0.6f32 } else { 0.0f32 }
+        canvas_rect(mut c, x0 + gap, y, x1 - x0 - gap * 2.0f32, nh, col)
+        if x1 - x0 > 14.0f32 {
+            let grip = if n.selected { hi } else { ui.Color.from_rgb(BG_ROOT, 0.52f32) }
+            if x0 == left { stroke_line(mut c, x0 + 3.5f32, y + 2.0f32, x0 + 3.5f32, y + nh - 2.0f32, 1.5f32, grip) }
+            if x1 == right { stroke_line(mut c, x1 - 3.5f32, y + 2.0f32, x1 - 3.5f32, y + nh - 2.0f32, 1.5f32, grip) }
+        }
+        if n.selected {
+            stroke_line(mut c, x0, y, x1, y, 1.6f32, hi)
+            stroke_line(mut c, x0, y + nh, x1, y + nh, 1.6f32, hi)
+        }
+    }
+}
+
+priv fn paint_head(mut c: ui.canvas.Ctx, s: StudioState, w: f32, h: f32) {
+    let x = tick_to_x(s, s.session.playhead_tick, w)
+    if x < KEY_GUTTER_W || x > w { return }
+    let col = ui.Color.from_rgb(ACCENT_PLAY, if s.session.playing { 1.0f32 } else { 0.65f32 })
+    stroke_line(mut c, x, 0.0f32, x, h, 1.8f32, col)
+    c.tri_solid(ui.canvas.Pt.new(x - 4.5f32, 0.0f32), ui.canvas.Pt.new(x + 4.5f32, 0.0f32), ui.canvas.Pt.new(x, 6.0f32), col, 0u32)
+}
+
+priv fn paint_velocity(mut c: ui.canvas.Ctx, s: StudioState, w: f32, h: f32, first: u64) {
+    let tr = s.session.tracks[s.session.selected_track]
+    for i in first..std.num.min(first + 128u64, tr.notes.len()) {
+        let n = tr.notes[i]
+        let .Some(x) = velocity_x(s, n.start_tick, w) else { continue }
+        let y = velocity_y(n.velocity, h)
+        let col = ui.Color.from_rgb(if n.selected { INK_TEXT } else { tr.color_rgb }, 1.0f32)
+        stroke_line(mut c, x, h - 4.0f32, x, y, 2.4f32, col)
+        c.ring(ui.canvas.Pt.new(x, y), 2.0f32, 0.0f32, 6.283185f32, 1.0f32, ui.canvas.StrokeStyle { width: 3.2f32, ink: col })
+    }
+}
+
+priv fn paint_ruler(mut c: ui.canvas.Ctx, s: StudioState, w: f32) {
+    let cyan = ui.Color.from_rgb(ACCENT_CYAN, 1.0f32)
+    canvas_rect(mut c, 0.0f32, 0.0f32, w, RULER_H, ui.Color.from_rgb(BG_CARD, 1.0f32))
+    let left = std.num.max(KEY_GUTTER_W, tick_to_x(s, (s.session.loop_start_bar * BAR_TICKS).to_f32(), w))
+    let right = std.num.min(w, tick_to_x(s, (s.session.loop_end_bar * BAR_TICKS).to_f32(), w))
+    if right > left {
+        canvas_rect(mut c, left, 0.0f32, right - left, RULER_H, cyan.with_alpha(0.12f32))
+        canvas_rect(mut c, left, 0.0f32, right - left, 4.0f32, cyan.with_alpha(0.86f32))
+        if right - left > 8.0f32 {
+            canvas_rect(mut c, left, 4.0f32, 3.0f32, 4.0f32, cyan)
+            canvas_rect(mut c, right - 3.0f32, 4.0f32, 3.0f32, 4.0f32, cyan)
+        }
+    }
+    for b in 0..s.session.song_bars.to_u64() {
+        let x = tick_to_x(s, b.to_f32() * BAR_TICKS.to_f32(), w)
+        if x >= KEY_GUTTER_W && x < w {
+            stroke_line(mut c, x, 7.0f32, x, RULER_H, 1.0f32, ui.Color.from_rgb(INK_MUTED, 1.0f32))
+        }
+    }
+    paint_head(mut c, s, w, RULER_H)
+}
+
+priv fn paint_overview(mut c: ui.canvas.Ctx, s: StudioState, w: f32) {
+    let px = grid_w(w) / s.session.song_ticks().to_f32()
+    let x = KEY_GUTTER_W + s.view_start_tick * px
+    let width = s.view_span_ticks * px
+    canvas_rect(mut c, KEY_GUTTER_W, 0.0f32, grid_w(w), OVERVIEW_H, ui.Color.from_rgb(BG_ROOT, 1.0f32))
+    canvas_rect(mut c, x, 1.0f32, width, OVERVIEW_H - 2.0f32, ui.Color.from_rgb(BORDER_HI, 1.0f32))
+    let mid = x + width * 0.5f32
+    for i in 0..3u64 {
+        let gx = mid + (i.to_f32() - 1.0f32) * 3.0f32
+        stroke_line(mut c, gx, 4.0f32, gx, 8.0f32, 1.0f32, ui.Color.from_rgb(INK_MUTED, 1.0f32))
+    }
+    let pos = KEY_GUTTER_W + s.session.playhead_tick * px
+    stroke_line(mut c, pos, 1.0f32, pos, 11.0f32, 1.8f32, ui.Color.from_rgb(ACCENT_PLAY, 1.0f32))
+}
+
+priv fn paint_eq(mut c: ui.canvas.Ctx, w: f32, cfg: tympanic.synth.VisualEqConfig, curve: [f32], tel: tympanic.synth.FxTelemetry, active: Option<u64>) {
+    let width = w - EQ_METER_W
+    let mid = EQ_H * 0.5f32
+    let dim = ui.Color.from_rgb(BORDER_DIM, 1.0f32)
+    let gold = ui.Color.from_rgb(ACCENT_GOLD, 1.0f32)
+    canvas_rect(mut c, 0.0f32, 0.0f32, w, EQ_H, ui.Color.from_rgb(0x0E1118u32, 1.0f32))
+    stroke_line(mut c, 0.0f32, mid, width, mid, 1.0f32, ui.Color.from_rgb(BORDER_HI, 1.0f32))
+    let decades: [f32; 3] = [100.0f32, 1000.0f32, 10000.0f32]
+    for hz in decades {
+        let x = eq_x(hz, w)
+        stroke_line(mut c, x, 0.0f32, x, EQ_H, 0.8f32, dim)
+    }
+    let step = (width - 14.0f32) / (curve.len() - 1u64).to_f32()
+    for i in 1..curve.len() {
+        let x = 7.0f32 + i.to_f32() * step
+        stroke_line(mut c, x - step, eq_y(curve[i - 1u64], EQ_H), x, eq_y(curve[i], EQ_H), 1.8f32, gold)
+    }
+    for i in 0..8u64 {
+        let b = cfg.bands[i]
+        if b.kind == .Off { continue }
+        let p = ui.canvas.Pt.new(eq_x(b.freq_hz, w), eq_y(band_db(b), EQ_H))
+        let color = if active == .Some(i) { ui.Color.from_rgb(ACCENT_CYAN, 1.0f32) } else { gold }
+        c.ring(p, 3.0f32, 0.0f32, 6.283185f32, 1.0f32, ui.canvas.StrokeStyle { width: 5.8f32, ink: ui.Color.from_rgb(BG_ROOT, 1.0f32) })
+        c.ring(p, 3.5f32, 0.0f32, 6.283185f32, 1.0f32, ui.canvas.StrokeStyle { width: 2.3f32, ink: color })
+    }
+    stroke_line(mut c, width, 0.0f32, width, EQ_H, 1.0f32, dim)
+    let colors: [u32; 3] = [ACCENT_MUTE, ACCENT_GOLD, ACCENT_CYAN]
+    for b in 0..3u64 {
+        let x = width + 5.0f32 + b.to_f32() * 10.0f32
+        canvas_rect(mut c, x, 8.0f32, 7.0f32, 86.0f32, ui.Color.from_rgb(0x1B1F2Cu32, 1.0f32))
+        let db = audio.clamp_f32(tel.ott_gr_db[b], -12.0f32, 12.0f32)
+        let h = std.f32.abs(db) * 3.3f32
+        let y = if db >= 0.0f32 { mid - h } else { mid }
+        canvas_rect(mut c, x, y, 7.0f32, std.num.max(h, 2.0f32), ui.Color.from_rgb(colors[b], 0.92f32))
+    }
+}
+
+priv fn grid_label(ticks: u32) -> str {
+    if ticks >= 480u32 { return "1/4" }
+    if ticks >= 240u32 { return "1/8" }
+    if ticks >= 120u32 { return "1/16" }
+    "1/32"
+}
+
+priv fn next_mode(m: tympanic.theory.Mode) -> tympanic.theory.Mode {
+    match m {
+        .Dorian        => .Lydian
+        .Lydian        => .Aeolian
+        .Aeolian       => .Phrygian
+        .Phrygian      => .Mixolydian
+        .Mixolydian    => .Ionian
+        .Ionian        => .HarmonicMinor
+        .HarmonicMinor    => .PhrygianDominant
+        .PhrygianDominant => .Locrian
+        .Locrian          => .Dorian
+    }
+}
+
+priv fn pct_str(v: f32) -> str {
+    "${audio.clamp_f32(v * 100.0f32, 0.0f32, 100.0f32).to_u32()}%"
+}
+
+// =============================================================================
+// INTERACTIVE WIDGET HELPERS
+// =============================================================================
+
+priv fn draw_knob(mut v: ui.View<StudioMsg>, key: str, label: str, param: KnobParam, val: f32, val_txt: str, accent: ui.Color) {
+    let f_lbl = ui.Font { size_pt: 9.5f32, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
+    let f_val = ui.Font { size_pt: 9.5f32, face: ui.FACE_TABULAR_MONO, explicit_face: true, align: .Center }
+    let st_lbl = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_MUTED, 1.0f32)), font: f_lbl })
+    let st_val = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_TEXT, 1.0f32)), font: f_val })
+    let st_box = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(BG_CARD, 1.0f32))
+        hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0f32))
+        border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0f32))
+        border_w: 1.0f32, radius: 6.0f32, pad: ui.Insets.xy(4.0f32, 5.0f32),
+    })
+    v.col(key, ui.Box { w: ui.Sizing.fixed(56.0f32), h: ui.Sizing.fixed(82.0f32), align: .Center, justify: .SpaceBetween, style: st_box }) { mut v =>
+        v.text("lbl", label, st_lbl)
+        v.canvas_static("dial", ui.Size.new(40.0f32, 40.0f32)) { mut c =>
+            let ctr = ui.canvas.Pt.new(20.0f32, 20.0f32)
+            let a0 = 2.356194f32 // 135 deg
+            let a1 = 7.068583f32 // 405 deg (270 deg sweep)
+            c.ring(ctr, 15.0f32, a0, a1, 1.0f32, ui.canvas.StrokeStyle { width: 3.5f32, ink: ui.Color.from_rgb(0x2D3348u32, 1.0f32) })
+            c.ring(ctr, 15.0f32, a0, a1, audio.clamp_f32(val, 0.02f32, 1.0f32), ui.canvas.StrokeStyle { width: 3.5f32, ink: accent })
+            let ang = a0 + (a1 - a0) * audio.clamp_f32(val, 0.0f32, 1.0f32)
+            let px = 20.0f32 + 12.0f32 * std.f64.cos(ang.to_f64()).to_f32()
+            let py = 20.0f32 + 12.0f32 * std.f64.sin(ang.to_f64()).to_f32()
+            stroke_line(mut c, 20.0f32, 20.0f32, px, py, 2.2f32, ui.Color.from_rgb(INK_TEXT, 1.0f32))
+        }
+        v.text("val", val_txt, st_val)
+    }
+    v.on_drag { ev => .Some(StudioMsg.KnobDrag { param, ev }) }
+}
+
+priv fn pill_btn(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, accent_rgb: u32, move msg: StudioMsg) {
+    let f = ui.Font { size_pt: 11.0f32, face: ui.FACE_SEMIBOLD, explicit_face: true, align: .Center }
+    let bg = if active { ui.Color.from_rgb(accent_rgb, 1.0f32) } else { ui.Color.from_rgb(BG_CARD, 1.0f32) }
+    let hbg = if active { ui.Color.from_rgb(accent_rgb, 0.85f32) } else { ui.Color.from_rgb(BG_CARD_HI, 1.0f32) }
+    let fg = if active { ui.Color.from_rgb(0x101319u32, 1.0f32) } else { ui.Color.from_rgb(INK_TEXT, 1.0f32) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(hbg), border: .Some(ui.Color.from_rgb(if active { accent_rgb } else { BORDER_DIM }, 1.0f32)),
+        border_w: 1.0f32, radius: 4.0f32, pad: ui.Insets.xy(7.0f32, 4.0f32), color: .Some(fg), font: f,
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+// =============================================================================
+// TOP-LEVEL STUDIO VIEW (`draw_studio`)
+// =============================================================================
+
+priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], w: f32, h: f32, vel_h: f32, label: ui.StyleId, mono: ui.StyleId, accent: ui.Color) {
+    let ti = s.session.selected_track
+    let row_h = h / pitches.len().to_f32()
+    let size = ui.Size.new(w, h)
+    v.stack("ruler", ui.Box.fixed(w, RULER_H)) { mut v =>
+        v.canvas_static("strip", ui.Size.new(w, RULER_H)) { mut c => paint_ruler(mut c, s, w) }
+        v.row("legend", ui.Box { pad: ui.Insets { left: 6.0f32, top: 5.0f32 } }) { mut v =>
+            v.text("bars", "BARS", label)
+        }
+        let stride = 1u64
+        while stride.to_f32() * BAR_TICKS.to_f32() * grid_w(w) < 32.0f32 * s.view_span_ticks { stride *= 2u64 }
+        let b = 0u64
+        while b < s.session.song_bars.to_u64() {
+            let x = tick_to_x(s, b.to_f32() * BAR_TICKS.to_f32(), w)
+            if x >= KEY_GUTTER_W && x < w - 22.0f32 {
+                v.row_ix(b, ui.Box { pad: ui.Insets { left: x + 5.0f32, top: 5.0f32 } }) { mut v =>
+                    v.text("number", "${b + 1u64}", mono)
+                }
+            }
+            b += stride
+        }
+    }
+    v.on_drag { ev => .Some(StudioMsg.RulerDrag { ev: local_drag(ev) }) }
+
+    v.stack("roll_stack", ui.Box.fixed(w, h)) { mut v =>
+        v.canvas_static("grid", size) { mut c => paint_grid(mut c, s, pitches, w, h, accent) }
+        // Layer batches are bounded by the actual per-canvas limits (128 tris, 256 strokes).
+        // Draw the selected track last, regardless of its position in the mixer.
+        for layer in 0..(s.session.tracks.len() + 1u64) {
+            if layer == ti { continue }
+            let active = layer == s.session.tracks.len()
+            let idx = if active { ti } else { layer }
+            if !active && s.session.tracks[idx].muted { continue }
+            let count = if active { 64u64 } else { 256u64 }
+            let first = 0u64
+            while first < s.session.tracks[idx].notes.len() {
+                v.canvas_static("notes-${idx}-$first", size) { mut c => paint_notes(mut c, s, pitches, w, h, idx, first, count) }
+                first += count
+            }
+        }
+        v.canvas_static("head", size) { mut c => paint_head(mut c, s, w, h) }
+        v.canvas_static("keys", size) { mut c => paint_keys(mut c, s, pitches, h, accent) }
+        let font = ui.Font { size_pt: std.num.min(10.5f32, row_h * 0.82f32), face: ui.FACE_BOLD, explicit_face: true }
+        let light = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_TEXT, 1.0f32)), font })
+        let dark = v.style(ui.Style { color: .Some(ui.Color.from_rgb(BG_ROOT, 1.0f32)), font })
+        for i in 0..pitches.len() {
+            let pitch = pitches[i]
+            if pitch % 12u8 != 0u8 && pitch % 12u8 != s.session.root_pc { continue }
+            let top = i.to_f32() * row_h
+            v.row_ix(i, ui.Box { w: ui.Sizing.fixed(KEY_GUTTER_W), h: ui.Sizing.fixed(top + row_h), align: .Center, pad: ui.Insets { top, left: 6.0f32 } }) { mut v =>
+                v.text("pitch", pitch_label(pitch), if is_black_key(pitch) { light } else { dark })
+            }
+        }
+    }
+    v.on_input { move ev => roll_input(move ev) }
+    v.on_drag { ev => .Some(StudioMsg.RollDrag { ev: local_drag(ev) }) }
+
+    v.stack("vel_lane", ui.Box.fixed(w, vel_h)) { mut v =>
+        v.canvas_static("lane", ui.Size.new(w, vel_h)) { mut c =>
+            canvas_rect(mut c, 0.0f32, 0.0f32, w, vel_h, ui.Color.from_rgb(BG_ROOT, 1.0f32))
+            stroke_line(mut c, KEY_GUTTER_W, 0.0f32, KEY_GUTTER_W, vel_h, 1.2f32, ui.Color.from_rgb(BORDER_HI, 1.0f32))
+            stroke_line(mut c, KEY_GUTTER_W, vel_h * 0.5f32, w, vel_h * 0.5f32, 0.8f32, ui.Color.from_rgb(BORDER_DIM, 1.0f32))
+            paint_head(mut c, s, w, vel_h)
+        }
+        v.row("legend", ui.Box { pad: ui.Insets { left: 6.0f32, top: 17.0f32 } }) { mut v => v.text("vel", "VEL", label) }
+        let first = 0u64
+        while first < s.session.tracks[ti].notes.len() {
+            v.canvas_static("vel-$first", ui.Size.new(w, vel_h)) { mut c => paint_velocity(mut c, s, w, vel_h, first) }
+            first += 128u64
+        }
+    }
+    v.on_drag { ev => .Some(StudioMsg.VelEdit { ev: local_drag(ev) }) }
+    v.canvas_static("overview", ui.Size.new(w, OVERVIEW_H)) { mut c => paint_overview(mut c, s, w) }
+    v.on_drag { ev => .Some(StudioMsg.OverviewDrag { ev: local_drag(ev) }) }
+}
+
+priv fn studio_keys(mut v: ui.View<StudioMsg>) {
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(.Space, plain, .TogglePlay)
+    v.key(.Home, plain, .Rewind)
+    v.key(.Delete, plain, .DeleteSel)
+    v.key(.Backspace, plain, .DeleteSel)
+    v.key(.Up, plain, .TransposeSel { semis: 1i32 })
+    v.key(.Down, plain, .TransposeSel { semis: -1i32 })
+    v.key(.Up, shift, .TransposeSel { semis: 12i32 })
+    v.key(.Down, shift, .TransposeSel { semis: -12i32 })
+    v.key(.Left, plain, .NudgeSel { steps: -1i32 })
+    v.key(.Right, plain, .NudgeSel { steps: 1i32 })
+    v.key(.Char { ch: 'f' }, plain, .ToggleScaleFold)
+    // Linux Ctrl is MOD_PRIMARY, represented by cmd in ui.Mods.
+    let primary: [ui.Mods; 2] = [ui.Mods { cmd: true }, ui.Mods { ctrl: true }]
+    for mods in primary {
+        let shifted = ui.Mods { cmd: mods.cmd, ctrl: mods.ctrl, shift: true }
+        v.key(.Char { ch: 'z' }, mods, .Undo)
+        v.key(.Char { ch: 'z' }, shifted, .Redo)
+        v.key(.Char { ch: 'y' }, mods, .Redo)
+        v.key(.Char { ch: 'd' }, mods, .DuplicateSel)
+        v.key(.Char { ch: 'u' }, mods, .QuantizeSel)
+        v.key(.Char { ch: 'a' }, mods, .SelectAll)
+        v.key(.Char { ch: 'f' }, mods, .ToggleScaleFold)
+        let closer = StudioMsg.Zoom { closer: true, anchor: 0.5f32 }
+        v.key(.Char { ch: '=' }, mods, closer)
+        v.key(.Char { ch: '+' }, mods, closer)
+        v.key(.Char { ch: '=' }, shifted, closer)
+        v.key(.Char { ch: '+' }, shifted, closer)
+        v.key(.Char { ch: '-' }, mods, .Zoom { closer: false, anchor: 0.5f32 })
+        for idx in 0..5u64 {
+            v.key(.Char { ch: 49u32 + idx.to_u32() }, mods, .SelectTrack { idx })
+        }
+    }
+}
+
+pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
+    let vp = v.vp()
+    let vw = if vp.w > 200.0f32 { vp.w } else { 1320.0f32 }
+    let vh = if vp.h > 200.0f32 { vp.h } else { 820.0f32 }
+
+    let st_root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BG_ROOT, 1.0f32)) })
+    let st_topbar = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(BG_PANEL, 1.0f32))
+        border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0f32))
+        border_w: 1.0f32, pad: ui.Insets.xy(12.0f32, 8.0f32),
+    })
+    let st_panel = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(BG_PANEL, 1.0f32))
+        border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0f32))
+        border_w: 1.0f32, radius: 8.0f32, pad: ui.Insets.all(8.0f32),
+    })
+    let f_brand = ui.Font { size_pt: 13.0f32, face: ui.FACE_BOLD, explicit_face: true }
+    let f_sec = ui.Font { size_pt: 10.5f32, face: ui.FACE_BOLD, explicit_face: true }
+    let f_mono = ui.Font { size_pt: 11.5f32, face: ui.FACE_TABULAR_MONO, explicit_face: true }
+    let st_brand = v.style(ui.Style { color: .Some(ui.Color.from_rgb(ACCENT_GOLD, 1.0f32)), font: f_brand })
+    let st_sec = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_MUTED, 1.0f32)), font: f_sec })
+    let st_mono = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_TEXT, 1.0f32)), font: f_mono })
+    let st_live = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(if s.audio_live { 0x173B2Eu32 } else { 0x262934u32 }, 1.0f32))
+        border: .Some(ui.Color.from_rgb(if s.audio_live { ACCENT_PLAY } else { BORDER_DIM }, 1.0f32))
+        border_w: 1.0f32, radius: 4.0f32, pad: ui.Insets.xy(7.0f32, 3.0f32),
+        color: .Some(ui.Color.from_rgb(if s.audio_live { ACCENT_PLAY } else { INK_MUTED }, 1.0f32)),
+        font: f_sec,
+    })
+
+    // No open container means window-wide bindings, including after clicking a control.
+    studio_keys(mut v)
+
+    let sel_ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
+    let sel_tr = s.session.tracks[sel_ti]
+    let sel_accent = ui.Color.from_rgb(sel_tr.color_rgb, 1.0f32)
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: st_root }) { mut v =>
+        // ---------------------------------------------------------------------
+        // 1. TOP TRANSPORT & ABLETON-12 SCALE BAR
+        // ---------------------------------------------------------------------
+        v.row("topbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(48.0f32), align: .Center, justify: .SpaceBetween, gap: 8.0f32, style: st_topbar }) { mut v =>
+            v.row("brand_grp", ui.Box { w: .Hug, align: .Center, gap: 10.0f32 }) { mut v =>
+                v.text("brand", if vw >= 1220.0f32 { "TYMPANIC STUDIO" } else { "TYMPANIC" }, st_brand)
+                if vw >= 1180.0f32 { v.text("live", if s.audio_live { "PIPEWIRE LIVE" } else { "OFFLINE AUDIO" }, st_live) }
+            }
+
+            v.row("transport_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
+                pill_btn(mut v, "play", if s.session.playing { "STOP" } else { "PLAY" }, s.session.playing, ACCENT_PLAY, .TogglePlay)
+                pill_btn(mut v, "rew", "|<", false, BORDER_HI, .Rewind)
+                let beat_i = (s.session.playhead_tick / 480.0f32).to_u32()
+                let bar_num = (beat_i / 4u32) + 1u32
+                let beat_num = (beat_i % 4u32) + 1u32
+                v.text("pos", "BAR $bar_num.$beat_num", st_mono)
+                pill_btn(mut v, "bpm_m", "-", false, BORDER_HI, .BpmDelta { delta: -2i32 })
+                v.text("bpm", "${s.session.bpm.to_u32()} BPM", st_mono)
+                pill_btn(mut v, "bpm_p", "+", false, BORDER_HI, .BpmDelta { delta: 2i32 })
+                pill_btn(mut v, "shorter", "-4", false, BORDER_HI, .LengthDelta { bars: -4i32 })
+                pill_btn(mut v, "bars", "${s.session.song_bars} BARS", false, ACCENT_CYAN, .CycleLoopBars)
+                pill_btn(mut v, "longer", "+4", false, BORDER_HI, .LengthDelta { bars: 4i32 })
+                pill_btn(mut v, "drums", if s.session.drums_on { "DRUMS ON" } else { "DRUMS OFF" }, s.session.drums_on, ACCENT_GOLD, .ToggleDrums)
+            }
+
+            v.row("scale_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
+                pill_btn(mut v, "root_pc", tympanic.theory.pitch_name(s.session.root_pc), false, ACCENT_CYAN, .CycleRoot)
+                pill_btn(mut v, "mode", s.session.mode.label(), false, ACCENT_CYAN, .CycleMode)
+                pill_btn(mut v, "fold", "F  FOLD", s.session.scale_fold, ACCENT_CYAN, .ToggleScaleFold)
+                pill_btn(mut v, "grid", grid_label(s.session.grid_ticks), false, ACCENT_GOLD, .CycleGrid)
+                pill_btn(mut v, "undo", "UNDO", false, BORDER_HI, .Undo)
+                pill_btn(mut v, "redo", "REDO", false, BORDER_HI, .Redo)
+                pill_btn(mut v, "exp", "EXPORT MIDI", false, ACCENT_GOLD, .ExportMidi)
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // 2. CENTER WORKSPACE: TRACK MIXER + ABLETON-12 PIANO ROLL
+        // ---------------------------------------------------------------------
+        v.row("center", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, pad: ui.Insets.all(8.0f32) }) { mut v =>
+            // LEFT SIDEBAR: TRACK MIXER & CLIP TOOLS
+            v.col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
+                v.text("tr_hdr", "TRACKS (WT • FM • VA • DX7)", st_sec)
+                for ti in 0..s.session.tracks.len() {
+                    let tr = s.session.tracks[ti]
+                    let is_sel = ti == sel_ti
+                    let st_card = v.style(ui.Style {
+                        bg: .Some(ui.Color.from_rgb(if is_sel { BG_CARD_HI } else { BG_CARD }, 1.0f32))
+                        hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0f32))
+                        border: .Some(ui.Color.from_rgb(if is_sel { tr.color_rgb } else { BORDER_DIM }, 1.0f32))
+                        border_w: if is_sel { 1.5f32 } else { 1.0f32 }
+                        radius: 6.0f32, pad: ui.Insets.xy(8.0f32, 6.0f32),
+                    })
+                    let f_tr = ui.Font { size_pt: 11.5f32, face: ui.FACE_SEMIBOLD, explicit_face: true }
+                    let st_tr_name = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if is_sel { INK_TEXT } else { 0xC8D0E2u32 }, 1.0f32)), font: f_tr })
+                    let tr_color = ui.Color.from_rgb(tr.color_rgb, 1.0f32)
+                    let tr_vol = tr.volume
+                    let tr_pk = std.num.max(tr.peak_l, tr.peak_r)
+
+                    v.col_ix(ti, ui.Box { w: .Fill, gap: 4.0f32, style: st_card }) { mut v =>
+                        v.row("top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0f32 }) { mut v =>
+                            v.text("nm", tr.name, st_tr_name)
+                            v.row("ms", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
+                                pill_btn(mut v, "m", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: ti })
+                                pill_btn(mut v, "s", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: ti })
+                            }
+                        }
+                        v.canvas_static("fader", ui.Size.new(216.0f32, 12.0f32)) { mut c =>
+                            canvas_rect(mut c, 0.0f32, 2.0f32, 216.0f32, 8.0f32, ui.Color.from_rgb(0x11141Cu32, 1.0f32))
+                            let vw_bar = audio.clamp_f32(tr_vol / 1.25f32, 0.0f32, 1.0f32) * 216.0f32
+                            canvas_rect(mut c, 0.0f32, 2.0f32, vw_bar, 8.0f32, tr_color.with_alpha(0.55f32))
+                            let pk_w = audio.clamp_f32(tr_pk, 0.0f32, 1.0f32) * 216.0f32
+                            canvas_rect(mut c, 0.0f32, 4.0f32, pk_w, 4.0f32, ui.Color.from_rgb(ACCENT_PLAY, 0.95f32))
+                            stroke_line(mut c, vw_bar, 1.0f32, vw_bar, 11.0f32, 2.0f32, ui.Color.from_rgb(INK_TEXT, 1.0f32))
+                        }
+                        v.on_drag { ev => fader_message(ti, ev) }
+                    }
+                    v.on_click(.SelectTrack { idx: ti })
+                }
+
+                // ABLETON-12 CLIP ACTIONS
+                v.text("clip_hdr", "CLIP ACTIONS", st_sec)
+                v.row("act1", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+                    pill_btn(mut v, "leg", "LEGATO", false, ACCENT_CYAN, .LegatoSel)
+                    pill_btn(mut v, "qnt", "QUANT", false, ACCENT_CYAN, .QuantizeSel)
+                    pill_btn(mut v, "dup", "DUP", false, ACCENT_GOLD, .DuplicateSel)
+                }
+                v.row("act2", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+                    pill_btn(mut v, "oct_d", "-12", false, BORDER_HI, .TransposeSel { semis: -12i32 })
+                    pill_btn(mut v, "oct_u", "+12", false, BORDER_HI, .TransposeSel { semis: 12i32 })
+                    pill_btn(mut v, "del", "DEL", false, ACCENT_MUTE, .DeleteSel)
+                    pill_btn(mut v, "clr", "CLEAR", false, ACCENT_MUTE, .ClearTrack)
+                }
+            }
+
+            let roll_w = std.num.max(400.0f32, vw - SIDEBAR_W - 40.0f32)
+            let vel_h = 50.0f32
+            // Transport, rack, panel padding, header, ruler, velocity and overview.
+            let roll_h = std.num.max(144.0f32, vh - 48.0f32 - 198.0f32 - 32.0f32 - 26.0f32 - RULER_H - vel_h - OVERVIEW_H - 16.0f32)
+            let pitches = pitch_window(s)
+            let n_rows = pitches.len()
+            v.col("piano_panel", ui.Box { w: .Fill, h: .Fill, gap: 4.0f32, style: st_panel }) { mut v =>
+                v.row("pr_hdr", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0f32), align: .Center, justify: .SpaceBetween }) { mut v =>
+                    let hi_lbl = pitch_label(pitches[0])
+                    let lo_lbl = pitch_label(pitches[n_rows - 1u64])
+                    v.text("pr_title", "${sel_tr.name}  •  ${sel_tr.notes.len()} notes  •  $lo_lbl–$hi_lbl", st_mono)
+                    v.row("pr_scroll", ui.Box { w: .Hug, align: .Center, gap: 4.0f32 }) { mut v =>
+                        if roll_w > 880.0f32 { v.text("hint", "Drag blue strip to loop", st_sec) }
+                        pill_btn(mut v, "loop", "LOOP ${s.session.loop_start_bar + 1u32}–${s.session.loop_end_bar}", false, ACCENT_CYAN, .ResetLoop)
+                        pill_btn(mut v, "zoom_out", "Z-", false, BORDER_HI, .Zoom { closer: false, anchor: 0.5f32 })
+                        pill_btn(mut v, "zoom_in", "Z+", false, BORDER_HI, .Zoom { closer: true, anchor: 0.5f32 })
+                        pill_btn(mut v, "rows_out", "V-", false, BORDER_HI, .ZoomRows { delta: 4i32 })
+                        pill_btn(mut v, "rows_in", "V+", false, BORDER_HI, .ZoomRows { delta: -4i32 })
+                        pill_btn(mut v, "sc_up", "UP", false, BORDER_HI, .ScrollPitch { delta_rows: -4i32 })
+                        pill_btn(mut v, "sc_dn", "DOWN", false, BORDER_HI, .ScrollPitch { delta_rows: 4i32 })
+                        pill_btn(mut v, "sel_all", "ALL", false, BORDER_HI, .SelectAll)
+                    }
+                }
+                draw_timeline(mut v, s, pitches.view_of(), roll_w, roll_h, vel_h, st_sec, st_mono, sel_accent)
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // 3. BOTTOM ABLETON-STYLE VISUAL DEVICE RACK (3-SYNTH + 64-DX7 + VISUAL EQ/OTT + MASTER SCOPE)
+        // ---------------------------------------------------------------------
+        // Let the two scopes give up width before any knob has to clip.
+        let rack_inner = (vw - 252.0f32) * 0.5f32 - 16.0f32
+        let wt_w = audio.clamp_f32(rack_inner - 310.0f32, 40.0f32, 168.0f32)
+        let eq_w = audio.clamp_f32(rack_inner - 248.0f32, 102.0f32, EQ_W)
+        let wt_wave = sel_tr.inst.scope_waveform(72u64)
+        let eq_cfg = sel_tr.inst.eq_config()
+        let eq_curve = sel_tr.inst.eq_curve_snapshot(20.0f32, 20000.0f32, 72u64)
+        let fx_tel = sel_tr.inst.fx_telemetry()
+        let is_wt = sel_tr.preset is .Wt { .. }
+        let is_fm = sel_tr.preset is .Fm { .. }
+        let is_va = sel_tr.preset is .Va { .. }
+        let is_dx = sel_tr.preset is .Dx7 { .. }
+
+        v.row("rack", ui.Box { w: .Fill, h: ui.Sizing.fixed(198.0f32), gap: 8.0f32, pad: ui.Insets { left: 8.0f32, top: 0.0f32, right: 8.0f32, bottom: 8.0f32 } }) { mut v =>
+            // PANEL A: UNIFIED 3-SYNTH (TympWT / TympFM / TympVA) + 64-VOICE JRPG DX7 RACK
+            v.col("rack_wt", ui.Box { w: .Fill, h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
+                v.row("wt_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("wt_t", if rack_inner < 440.0f32 { sel_tr.inst.bank_label() } else { sel_tr.inst.header_label() }, st_sec)
+                    v.row("presets", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
+                        pill_btn(mut v, "e_wt", "WT", is_wt, sel_tr.color_rgb, .SwitchEngine { engine: .Wavetable })
+                        pill_btn(mut v, "e_fm", "FM", is_fm, sel_tr.color_rgb, .SwitchEngine { engine: .Fm })
+                        pill_btn(mut v, "e_va", "VA", is_va, sel_tr.color_rgb, .SwitchEngine { engine: .Analog })
+                        pill_btn(mut v, "e_dx", "DX7", is_dx, ACCENT_GOLD, .ToggleDx7Bank)
+                        pill_btn(mut v, "p_prev", "<", false, BORDER_HI, .StepPreset { delta: -1i64 })
+                        pill_btn(mut v, "p_next", ">", false, BORDER_HI, .StepPreset { delta: 1i64 })
+                    }
+                }
+                v.row("wt_body", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0f32 }) { mut v =>
+                    // Live Single-Cycle Synth Waveform Scope (WT / FM / VA / DX7)!
+                    v.canvas_static("wt_scope", ui.Size.new(wt_w, 102.0f32)) { mut c =>
+                        canvas_rect(mut c, 0.0f32, 0.0f32, wt_w, 102.0f32, ui.Color.from_rgb(0x0E1118u32, 1.0f32))
+                        stroke_line(mut c, 0.0f32, 51.0f32, wt_w, 51.0f32, 0.8f32, ui.Color.from_rgb(0x252B3Bu32, 1.0f32))
+                        stroke_line(mut c, wt_w * 0.5f32, 0.0f32, wt_w * 0.5f32, 102.0f32, 0.8f32, ui.Color.from_rgb(0x252B3Bu32, 1.0f32))
+                        if wt_wave.len() >= 2u64 {
+                            let step_x = (wt_w - 8.0f32) / (wt_wave.len() - 1u64).to_f32()
+                            for i in 0..(wt_wave.len() - 1u64) {
+                                let x0 = 4.0f32 + i.to_f32() * step_x
+                                let x1 = 4.0f32 + (i + 1u64).to_f32() * step_x
+                                let y0 = 51.0f32 - audio.clamp_f32(wt_wave[i], -1.1f32, 1.1f32) * 39.0f32
+                                let y1 = 51.0f32 - audio.clamp_f32(wt_wave[i + 1u64], -1.1f32, 1.1f32) * 39.0f32
+                                stroke_line(mut c, x0, y0, x1, y1, 2.2f32, sel_accent)
+                            }
+                        }
+                    }
+                    let lbls = sel_tr.inst.synth_knob_labels()
+                    let k_pos = get_knob_norm(s, .WtPos)
+                    let k_wrp = get_knob_norm(s, .WarpAmt)
+                    let k_cut = get_knob_norm(s, .Cutoff)
+                    let k_res = get_knob_norm(s, .Resonance)
+                    let k_drv = get_knob_norm(s, .Drive)
+                    draw_knob(mut v, "k_pos", lbls[0], .WtPos, k_pos, sel_tr.inst.knob_value_text(0u64), sel_accent)
+                    draw_knob(mut v, "k_wrp", lbls[1], .WarpAmt, k_wrp, sel_tr.inst.knob_value_text(1u64), ui.Color.from_rgb(ACCENT_GOLD, 1.0f32))
+                    draw_knob(mut v, "k_cut", lbls[2], .Cutoff, k_cut, sel_tr.inst.knob_value_text(2u64), ui.Color.from_rgb(ACCENT_CYAN, 1.0f32))
+                    draw_knob(mut v, "k_res", lbls[3], .Resonance, k_res, sel_tr.inst.knob_value_text(3u64), ui.Color.from_rgb(ACCENT_CYAN, 1.0f32))
+                    draw_knob(mut v, "k_drv", lbls[4], .Drive, k_drv, sel_tr.inst.knob_value_text(4u64), ui.Color.from_rgb(ACCENT_MUTE, 1.0f32))
+                }
+            }
+
+            // PANEL B: VISUAL 8-BAND PARAMETRIC EQ + 3-BAND OTT + FX
+            v.col("rack_fx", ui.Box { w: .Fill, h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
+                v.text("fx_t", "8-BAND EQ   •   Click to add, drag to tune, right-click to remove", st_sec)
+                v.row("fx_body", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0f32 }) { mut v =>
+                    v.canvas_static("eq_scope", ui.Size.new(eq_w, EQ_H)) { mut c =>
+                        paint_eq(mut c, eq_w, eq_cfg, eq_curve.view_of(), fx_tel, s.eq_band)
+                    }
+                    v.on_input { move ev =>
+                        if ev.kind is .Down { button, .. } && button == .Right {
+                            if band_at(eq_cfg, ev.x, ev.y, ev.rect.w, ev.rect.h) is .Some(idx) {
+                                ui.Reply.Send(StudioMsg.DisableBand { idx })
+                            } else { ui.Reply.Take }
+                        } else { ui.Reply.Pass }
+                    }
+                    v.on_drag { ev => .Some(StudioMsg.EqDrag { ev: local_drag(ev) }) }
+                    let k_ott = get_knob_norm(s, .OttDepth)
+                    let k_crn = get_knob_norm(s, .CrunchMix)
+                    let k_ech = get_knob_norm(s, .EchoMix)
+                    let k_rev = get_knob_norm(s, .ReverbMix)
+                    draw_knob(mut v, "k_ott", "OTT", .OttDepth, k_ott, pct_str(k_ott), ui.Color.from_rgb(ACCENT_MUTE, 1.0f32))
+                    draw_knob(mut v, "k_crn", "CRUNCH", .CrunchMix, k_crn, pct_str(k_crn), ui.Color.from_rgb(ACCENT_GOLD, 1.0f32))
+                    draw_knob(mut v, "k_ech", "ECHO", .EchoMix, k_ech, pct_str(k_ech), ui.Color.from_rgb(ACCENT_CYAN, 1.0f32))
+                    draw_knob(mut v, "k_rev", "REVERB", .ReverbMix, k_rev, pct_str(k_rev), ui.Color.from_rgb(0xA078FFu32, 1.0f32))
+                }
+            }
+
+            // PANEL C: LIVE MASTER OSCILLOSCOPE & PEAK METERS
+            v.col("rack_master", ui.Box { w: ui.Sizing.fixed(220.0f32), h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
+                v.text("m_t", "MASTER SCOPE & METER", st_sec)
+                v.canvas_static("m_scope", ui.Size.new(200.0f32, 94.0f32)) { mut c =>
+                    canvas_rect(mut c, 0.0f32, 0.0f32, 200.0f32, 94.0f32, ui.Color.from_rgb(0x0E1118u32, 1.0f32))
+                    stroke_line(mut c, 0.0f32, 47.0f32, 168.0f32, 47.0f32, 0.7f32, ui.Color.from_rgb(0x252B3Bu32, 1.0f32))
+                    if s.session.scope.len() >= 2u64 {
+                        let nsc = std.num.min(s.session.scope.len(), 96u64)
+                        let dx = 160.0f32 / (nsc - 1u64).to_f32()
+                        for i in 0..(nsc - 1u64) {
+                            let x0 = 4.0f32 + i.to_f32() * dx
+                            let x1 = 4.0f32 + (i + 1u64).to_f32() * dx
+                            let y0 = 47.0f32 - audio.clamp_f32(s.session.scope[i], -1.0f32, 1.0f32) * 38.0f32
+                            let y1 = 47.0f32 - audio.clamp_f32(s.session.scope[i + 1u64], -1.0f32, 1.0f32) * 38.0f32
+                            stroke_line(mut c, x0, y0, x1, y1, 1.9f32, ui.Color.from_rgb(ACCENT_PLAY, 0.95f32))
+                        }
+                    }
+                    // Dual Stereo L/R Master Peak Bars
+                    stroke_line(mut c, 170.0f32, 0.0f32, 170.0f32, 94.0f32, 1.0f32, ui.Color.from_rgb(BORDER_DIM, 1.0f32))
+                    let pks: [f32; 2] = [s.session.master_peak_l, s.session.master_peak_r]
+                    for ch in 0..2u64 {
+                        let mx = 176.0f32 + ch.to_f32() * 11.0f32
+                        canvas_rect(mut c, mx, 7.0f32, 8.0f32, 80.0f32, ui.Color.from_rgb(0x1B1F2Cu32, 1.0f32))
+                        let lv = audio.clamp_f32(pks[ch], 0.0f32, 1.0f32)
+                        let mh = lv * 80.0f32
+                        let mcol = if lv > 0.92f32 { ACCENT_MUTE } else if lv > 0.72f32 { ACCENT_GOLD } else { ACCENT_PLAY }
+                        canvas_rect(mut c, mx, 87.0f32 - mh, 8.0f32, mh, ui.Color.from_rgb(mcol, 0.95f32))
+                    }
+                }
+                v.text("status", s.session.status_msg, st_sec)
+            }
+        }
+    }
+}
+
+// =============================================================================
+// STATE UPDATE & LIVE AUDIO PUMP (`update_studio`)
+// =============================================================================
+
+pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds<StudioMsg>)
+    needs { LiveAudio, std.sys.Fs }
+{
+    let ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
+    match move msg {
+        .AudioTick => {
+            if s.audio_live && LiveAudio.is_open() != 0i32 {
+                let target = if s.session.playing { 2560u32 } else { 1024u32 }
+                let pumped = 0u64
+                while LiveAudio.queued_frames() < target && pumped < 6u64 {
+                    let blk = s.session.render_block_interleaved()
+                    let written = LiveAudio.write(blk)
+                    if written == 0u32 { break }
+                    pumped += 1u64
+                }
+            }
+        }
+        .TogglePlay => {
+            s.session.toggle_play()
+            if !s.session.playing && s.audio_live { LiveAudio.clear() }
+            s.session.status_msg = if s.session.playing { "Playing live..." } else { "Stopped" }
+        }
+        .Rewind => {
+            s.session.rewind()
+            if s.audio_live { LiveAudio.clear() }
+            let start = s.session.playhead_tick
+            let span = s.view_span_ticks
+            set_view(mut s, start, span)
+            s.session.status_msg = "Rewound to bar ${s.session.loop_start_bar + 1u32}"
+        }
+        .ToggleDrums => {
+            s.session.drums_on = !s.session.drums_on
+            s.session.status_msg = if s.session.drums_on { "Drum groove ON" } else { "Drum groove muted" }
+        }
+        .BpmDelta { delta } => {
+            s.session.set_bpm(s.session.bpm + delta.to_f32())
+            s.session.status_msg = "Tempo ${s.session.bpm.to_u32()} BPM"
+        }
+        .CycleLoopBars => {
+            // The first four presets plus the stepper can reach every length up to 64.
+            let n = s.session.song_bars
+            let next = if n < 4u32 { n + 1u32 } else if n < 8u32 { 8u32 } else if n < 16u32 { 16u32 }
+                else if n < 32u32 { 32u32 } else if n < 64u32 { 64u32 } else { 1u32 }
+            set_length(mut s, next)
+            if s.audio_live { LiveAudio.clear() }
+        }
+        .LengthDelta { bars } => {
+            let next = std.num.clamp(s.session.song_bars.to_i32() + bars, 1i32, 64i32)
+            set_length(mut s, next.to_u32())
+            if s.audio_live { LiveAudio.clear() }
+        }
+        .Zoom { closer, anchor } => {
+            let old = s.view_span_ticks
+            let span = audio.clamp_f32(if closer { old * 0.5f32 } else { old * 2.0f32 }, BAR_TICKS.to_f32(), s.session.song_ticks().to_f32())
+            let start = s.view_start_tick + (old - span) * anchor
+            set_view(mut s, start, span)
+        }
+        .ZoomRows { delta } => {
+            let all = s.session.visible_pitches(24u8, 108u8)
+            let center = pitch_start(s, all.view_of()) + s.visible_rows / 2u64
+            s.visible_rows = std.num.clamp(s.visible_rows.to_i32() + delta, 12i32, 32i32).to_u64()
+            s.scroll_top_midi = all[center - std.num.min(center, s.visible_rows / 2u64)]
+        }
+        .Pan { fraction } => {
+            let span = s.view_span_ticks
+            let start = s.view_start_tick + fraction * span
+            set_view(mut s, start, span)
+        }
+        .OverviewDrag { ev } => {
+            if ev.kind == .Cancel || ev.start_x < KEY_GUTTER_W { return }
+            let at = grid_frac(ev.x, ev.rect.w) * s.session.song_ticks().to_f32()
+            let span = s.view_span_ticks
+            if ev.kind == .Start {
+                let dx = at - s.view_start_tick
+                s.pan_offset = if dx >= 0.0f32 && dx <= span { dx } else { span * 0.5f32 }
+            }
+            let start = at - s.pan_offset
+            set_view(mut s, start, span)
+        }
+        .ResetLoop => {
+            s.session.set_loop(0u32, s.session.song_bars)
+            s.session.status_msg = "Loop entire song"
+        }
+        .RulerDrag { ev } => {
+            if ev.kind == .Cancel || ev.start_x < KEY_GUTTER_W { return }
+            let t = x_to_tick(s, ev.x, ev.rect.w)
+            if ev.start_y < 8.0f32 && std.f32.abs(ev.x - ev.start_x) >= 2.0f32 {
+                let a = x_to_tick(s, ev.start_x, ev.rect.w) / BAR_TICKS
+                let b = t / BAR_TICKS
+                s.session.set_loop(std.num.min(a, b), std.num.max(a, b) + 1u32)
+                s.session.status_msg = "Loop  ${s.session.loop_start_bar + 1u32}–${s.session.loop_end_bar}"
+            } else if ev.kind != .End {
+                s.session.seek(t)
+                s.session.status_msg = "Bar ${t / BAR_TICKS + 1u32}"
+            }
+            if s.audio_live { LiveAudio.clear() }
+        }
+        .EqDrag { ev } => edit_eq(mut s, ev)
+        .DisableBand { idx } => {
+            s.session.tracks[ti].inst.disable_eq_band(idx)
+            s.session.status_msg = "EQ ${idx + 1u64} off"
+        }
+        .CycleRoot => {
+            s.session.root_pc = (s.session.root_pc + 1u8) % 12u8
+            s.session.status_msg = "Scale: ${tympanic.theory.pitch_name(s.session.root_pc)} ${s.session.mode.label()}"
+        }
+        .CycleMode => {
+            s.session.mode = next_mode(s.session.mode)
+            s.session.status_msg = "Scale: ${tympanic.theory.pitch_name(s.session.root_pc)} ${s.session.mode.label()}"
+        }
+        .ToggleScaleFold => {
+            s.session.scale_fold = !s.session.scale_fold
+            s.session.status_msg = if s.session.scale_fold { "Scale fold on" } else { "Chromatic rows" }
+        }
+        .CycleGrid => {
+            s.session.grid_ticks = if s.session.grid_ticks >= 480u32 { 240u32 }
+                else if s.session.grid_ticks >= 240u32 { 120u32 }
+                else if s.session.grid_ticks >= 120u32 { 60u32 }
+                else { 480u32 }
+            s.session.status_msg = "Grid snap: ${grid_label(s.session.grid_ticks)}"
+        }
+        .SelectTrack { idx } => {
+            if idx < s.session.tracks.len() {
+                s.grip = .None
+                s.eq_band = .None
+                s.session.selected_track = idx
+                // Auto-frame the selected track's note register cleanly in the piano roll!
+                if !s.session.tracks[idx].notes.is_empty() {
+                    let hi = 0u8
+                    for n in s.session.tracks[idx].notes { if n.pitch > hi { hi = n.pitch } }
+                    s.scroll_top_midi = std.num.clamp(hi + 4u8, 24u8, 108u8)
+                }
+                s.session.status_msg = "Track: ${s.session.tracks[idx].name}"
+            }
+        }
+        .ToggleMute { idx } => {
+            if idx < s.session.tracks.len() { s.session.tracks[idx].muted = !s.session.tracks[idx].muted }
+        }
+        .ToggleSolo { idx } => {
+            if idx < s.session.tracks.len() { s.session.tracks[idx].soloed = !s.session.tracks[idx].soloed }
+        }
+        .TrackVolume { idx, vol } => {
+            if idx < s.session.tracks.len() { s.session.tracks[idx].volume = audio.clamp_f32(vol, 0.0f32, 1.25f32) }
+        }
+        .SwapPreset { kind } => {
+            s.eq_band = .None
+            s.session.tracks[ti].swap_preset(kind, s.session.bpm)
+            s.session.status_msg = "Loaded ${s.session.tracks[ti].name}"
+        }
+        .SwapDawPreset { preset } => {
+            s.eq_band = .None
+            s.session.tracks[ti].swap_daw_preset(preset, s.session.bpm)
+            s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
+        }
+        .StepPreset { delta } => {
+            s.eq_band = .None
+            let next = step_preset_in_bank(s.session.tracks[ti].preset, delta)
+            s.session.tracks[ti].swap_daw_preset(next, s.session.bpm)
+            s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
+        }
+        .SwitchEngine { engine } => {
+            s.eq_band = .None
+            let target = match engine {
+                .Wavetable => DawPresetId.Wt { kind: s.session.tracks[ti].preset_kind }
+                .Fm        => DawPresetId.Fm { kind: .CrystalEp }
+                .Analog    => DawPresetId.Va { kind: .JunoWarmPad }
+            }
+            s.session.tracks[ti].swap_daw_preset(target, s.session.bpm)
+            s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
+        }
+        .ToggleDx7Bank => {
+            s.eq_band = .None
+            let next = match s.session.tracks[ti].preset {
+                .Dx7 { cart: .SnesJrpg, .. } => DawPresetId.Dx7 { cart: .Ps1Jrpg, voice_idx: 0u8 }
+                _ => DawPresetId.Dx7 { cart: .SnesJrpg, voice_idx: 0u8 }
+            }
+            s.session.tracks[ti].swap_daw_preset(next, s.session.bpm)
+            s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
+        }
+        .ScrollPitch { delta_rows } => {
+            let all = s.session.visible_pitches(24u8, 108u8)
+            let start = pitch_start(s, all.view_of()).to_i32()
+            let last = std.num.max(0i32, all.len().to_i32() - s.visible_rows.to_i32())
+            s.scroll_top_midi = all[std.num.clamp(start + delta_rows, 0i32, last).to_u64()]
+        }
+        .RollPointerDown { x, y, w, h, delete } => {
+            if hit_test_note(s, x, y, w, h) is .Some(hit) {
+                if delete {
+                    let _ = s.session.delete_note_id(ti, hit.note.id)
+                    s.session.status_msg = "Deleted note"
+                } else {
+                    s.session.tracks[ti].notes[hit.index].selected = !hit.note.selected
+                    s.session.preview_note(ti, hit.note.pitch, hit.note.velocity)
+                }
+            }
+        }
+        .RollDrag { ev } => edit_roll(mut s, ev)
+        .VelEdit { ev } => edit_velocity(mut s, ev)
+        .KnobDrag { param, ev } => {
+            if ev.kind == .Start { s.drag_knob_start = get_knob_norm(s, param) }
+            if ev.kind != .Cancel {
+                let next = s.drag_knob_start - ev.dy / 140.0f32
+                set_knob_norm(mut s, param, next)
+            }
+        }
+        .NudgeSel { steps } => {
+            s.session.nudge_selected(ti, steps)
+            s.session.status_msg = "Nudged by ${s.session.grid_ticks} ticks"
+        }
+        .TransposeSel { semis } => {
+            s.session.transpose_selected(ti, semis)
+            s.session.status_msg = "Transposed $semis st"
+        }
+        .DeleteSel => {
+            let n = s.session.delete_selected(ti)
+            s.session.status_msg = "Deleted $n note(s)"
+        }
+        .DuplicateSel => {
+            s.session.duplicate_selected(ti)
+            s.session.status_msg = "Duplicated selection"
+        }
+        .QuantizeSel => {
+            s.session.quantize_selected(ti)
+            s.session.status_msg = "Quantized to ${grid_label(s.session.grid_ticks)}"
+        }
+        .LegatoSel => {
+            s.session.legato_selected(ti)
+            s.session.status_msg = "Applied Legato"
+        }
+        .SelectAll => {
+            s.session.select_all(ti)
+            s.session.status_msg = "Selected all notes on track"
+        }
+        .ClearTrack => {
+            if s.session.tracks[ti].notes.is_empty() { return }
+            s.session.tracks[ti].push_undo()
+            s.session.tracks[ti].notes.clear()
+            s.session.status_msg = "Cleared track notes"
+        }
+        .Undo => {
+            if s.session.tracks[ti].undo_last() {
+                s.session.status_msg = "Undid edit"
+            } else {
+                s.session.status_msg = "Nothing to undo"
+            }
+        }
+        .Redo => {
+            s.session.status_msg = if s.session.tracks[ti].redo_last() { "Redid edit" } else { "Nothing to redo" }
+        }
+        .ExportMidi => {
+            let mid = s.session.to_midi_file()
+            let ok = try {
+                std.sys.Fs.make_dir_all("out")?
+                tympanic.midi.write_midi("out/studio_session.mid", mid)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            s.session.status_msg = if ok { "Saved out/studio_session.mid!" } else { "Export failed" }
+        }
+    }
+}
+
+// =============================================================================
+// LIVE DESKTOP LAUNCHER & HEADLESS GPU PNG SCREENSHOT EXPORTER
+// =============================================================================
+
+/// Launch the interactive Vulkan/Metal/D3D12 `Tympanic Studio` desktop window with live PipeWire audio.
+pub fn run_studio_app() -> u8 needs { ui.WindowHost, LiveAudio, std.sys.Fs } {
+    let audio_live = LiveAudio.open(audio.SR) != 0i32
+    defer { if audio_live { LiveAudio.close() } }
+
+    let state = StudioState.new(audio_live)
+    let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
+    defer r.close()
+    let spec = ui.app.WindowSpec.standard(1320.0f32, 820.0f32)
+    spec.capacity = 512u64
+    while r.next(
+        mut state,
+        |s, mut sh| {
+            sh.window_with(ui.app.MAIN, "Tympanic Studio — Pure-Blood Native DAW", spec)
+            sh.every("audio", std.time.Duration { ns: 8_000_000i64 }, StudioMsg.AudioTick)
+            if s.session.playing { sh.frame() }
+        },
+        |_wid, s, mut v| draw_studio(s, mut v),
+        |mut s, move msg, mut cmds| update_studio(mut s, move msg, mut cmds),
+    ) {}
+    0u8
+}
+
+impl ui.App<StudioMsg> for StudioState {
+    fn draw(s: StudioState, mut v: ui.View<StudioMsg>) { draw_studio(s, mut v) }
+    fn on(mut _s: StudioState, _msg: StudioMsg, mut _cmds: ui.Cmds<StudioMsg>) {}
+}
+
+/// Render a real offscreen GPU screenshot of `Tympanic Studio` to `out_png` (no window popup!).
+pub fn capture_studio_screenshot(out_png: str) -> bool needs { ui.WindowHost } {
+    let state = StudioState.new(true)
+    // Simulate a few live playback blocks so oscilloscope, peak meters, & playhead show real live energy!
+    state.session.playing = true
+    for _ in 0..140u64 { let _ = state.session.render_block_interleaved() }
+    // Highlight one note so the Ableton-12 selection outline + resize handle are clearly visible!
+    if !state.session.tracks[3].notes.is_empty() {
+        state.session.tracks[3].notes[2].selected = true
+    }
+
+    let w_pt = 1320.0f32
+    let h_pt = 820.0f32
+    let sh = ui.Window.open(w_pt, h_pt, "Tympanic Studio", .Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() { return false }
+    defer sh.close()
+
+    let scene = ui.Scene.open<StudioMsg>(512u64, w_pt, h_pt)
+    for _ in 0..2u64 {
+        let kind = scene.step_host(state, mut sh)
+        let _ = sh.present_offscreen(mut scene, kind, true)
+    }
+    sh.screenshot(out_png)
+}
+
+priv fn drag_at(kind: ui.DragKind, rect: ui.Rect, sx: f32, sy: f32, x: f32, y: f32) -> ui.DragEvent {
+    ui.DragEvent { kind, rect, x: x + rect.x, y: y + rect.y, start_x: sx + rect.x, start_y: sy + rect.y, dx: x - sx, dy: y - sy }
+}
+
+test "Tympanic Studio UI builds cleanly headless, handles Piano Roll clicks, drags, scale fold, and knobs" {
+    let state = StudioState.new(false)
+    let v = ui.View.new<StudioMsg>(256u64, 1320.0f32, 820.0f32)
+    v.begin()
+    draw_studio(state, mut v)
+    assert v.node_count() > 40u64
+
+    provide { LiveAudio, std.sys.MemFs } {
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let before_n = state.session.tracks[3].notes.len()
+        let rect = ui.Rect.new(276.0f32, 92.0f32, 980.0f32, 400.0f32)
+        update_studio(mut state, .RollDrag { ev: local_drag(drag_at(.Start, rect, 120.0f32, 120.0f32, 120.0f32, 120.0f32)) }, mut cmds)
+        assert state.session.tracks[3].notes.len() == before_n + 1u64
+        update_studio(mut state, .RollDrag { ev: local_drag(drag_at(.End, rect, 120.0f32, 120.0f32, 260.0f32, 80.0f32)) }, mut cmds)
+        let pos0 = get_knob_norm(state, .WtPos)
+        update_studio(mut state, .KnobDrag { param: .WtPos, ev: drag_at(.Start, rect, 0.0f32, 42.0f32, 0.0f32, 42.0f32) }, mut cmds)
+        update_studio(mut state, .KnobDrag { param: .WtPos, ev: drag_at(.End, rect, 0.0f32, 42.0f32, 0.0f32, 0.0f32) }, mut cmds)
+        assert get_knob_norm(state, .WtPos) > pos0
+        // Scale Fold + Undo
+        update_studio(mut state, .ToggleScaleFold, mut cmds)
+        assert state.session.scale_fold
+        update_studio(mut state, .Undo, mut cmds)
+        assert state.session.tracks[3].notes.len() == before_n
+    }
+}
+
+// Scene.input_with callbacks are pure. Capture the routed message, then apply it
+// with the same service bindings as the live runner, using an in-memory filesystem.
+priv struct StudioProbe {
+    state: StudioState
+    pending: Option<StudioMsg> = .None
+}
+
+priv fn studio_input(mut scene: ui.Scene<StudioMsg>, mut probe: StudioProbe, move event: ui.Input) needs { LiveAudio, std.sys.Fs } {
+    probe.pending = .None
+    scene.input_with(mut probe, event, |p, mut v| draw_studio(p.state, mut v), |mut p, move msg, move cmds| {
+        p.pending = .Some(msg)
+        cmds
+    })
+    if probe.pending is .Some(msg) {
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut probe.state, move msg, mut cmds)
+    }
+}
+
+test "Studio window bindings dispatch Linux primary and control shortcuts even with piano roll focus" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioProbe { state: StudioState.new(false) }
+        let scene = ui.Scene.open<StudioMsg>(512u64, 1320.0f32, 820.0f32)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(s.state, mut shell, ui.OutlineText {})
+        let primary = ui.Mods { cmd: true }
+        let ctrl = ui.Mods { ctrl: true }
+        let shift = ui.Mods { shift: true }
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: '5' }, mods: primary })
+        assert s.state.session.selected_track == 4u64
+        let _ = scene.step(s.state, mut shell, ui.OutlineText {})
+        let panel = ui.Id.root().child("root").child("center").child("piano_panel")
+        let .Some(r) = scene.rect_of(panel.child("roll_stack")) else { assert false; return }
+        assert r.x == 276.0f32 && r.y > 92.0f32
+        let x = r.x + KEY_GUTTER_W + grid_w(r.w) * 0.125f32
+        let y = r.y + r.h * 0.225f32
+        studio_input(mut scene, mut s, .Down { x, y })
+        studio_input(mut scene, mut s, .Up { x, y })
+        assert s.state.session.tracks[4].notes.len() == 1u64
+        assert s.state.session.tracks[4].notes[0].start_tick == 960u32
+        assert s.state.session.tracks[4].notes[0].pitch == 80u8
+        studio_input(mut scene, mut s, .Key { key: .Right })
+        assert s.state.session.tracks[4].notes[0].start_tick == 1080u32
+        studio_input(mut scene, mut s, .Key { key: .Left })
+        assert s.state.session.tracks[4].notes[0].start_tick == 960u32
+        studio_input(mut scene, mut s, .Key { key: .Up })
+        studio_input(mut scene, mut s, .Key { key: .Down, mods: shift })
+        assert s.state.session.tracks[4].notes[0].pitch == 69u8
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: 'z' }, mods: primary })
+        assert s.state.session.tracks[4].notes[0].pitch == 81u8
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true, shift: true } })
+        assert s.state.session.tracks[4].notes[0].pitch == 69u8
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: 'z' }, mods: ctrl })
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: 'y' }, mods: primary })
+        assert s.state.session.tracks[4].notes[0].pitch == 69u8
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: 'd' }, mods: primary })
+        assert s.state.session.tracks[4].notes.len() == 2u64
+        s.state.session.tracks[4].notes[1].start_tick = 1250u32
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: 'u' }, mods: primary })
+        assert s.state.session.tracks[4].notes[1].start_tick == 1200u32
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: 'a' }, mods: primary })
+        studio_input(mut scene, mut s, .Key { key: .Backspace })
+        assert s.state.session.tracks[4].notes.is_empty()
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: 'z' }, mods: primary })
+        assert s.state.session.tracks[4].notes.len() == 2u64
+        studio_input(mut scene, mut s, .Key { key: .Up, mods: shift })
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: 'y' }, mods: ctrl })
+        assert s.state.session.tracks[4].notes.len() == 2u64 && s.state.session.tracks[4].notes[1].pitch == 81u8
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: 'f' }, mods: primary })
+        assert s.state.session.scale_fold
+        studio_input(mut scene, mut s, .Commit { text: "f" })
+        assert !s.state.session.scale_fold
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: '=' }, mods: ui.Mods { cmd: true, shift: true } })
+        assert s.state.view_span_ticks == 3840.0f32 && s.state.view_start_tick == 1920.0f32
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: '+' }, mods: ctrl })
+        assert s.state.view_span_ticks == 1920.0f32
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: '-' }, mods: primary })
+        assert s.state.view_span_ticks == 3840.0f32
+        studio_input(mut scene, mut s, .Key { key: .Space })
+        assert s.state.session.playing
+        s.state.session.seek(1920u32)
+        studio_input(mut scene, mut s, .Key { key: .Home })
+        assert s.state.session.playhead_tick == 0.0f32
+        studio_input(mut scene, mut s, .Key { key: .Delete })
+        assert s.state.session.tracks[4].notes.is_empty()
+        studio_input(mut scene, mut s, .Key { key: .Char { ch: '1' }, mods: ctrl })
+        assert s.state.session.selected_track == 0u64
+    }
+}
+
+test "Studio nonzero window origin maps gutter, placement, both resize edges, velocity and fader exactly" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        s.session.selected_track = 4u64
+        s.session.default_dur_ticks = 480u32
+        let cmds = ui.Cmds.new<StudioMsg>()
+        // 8 ticks/pt, 20 pt/row, and 15 pt per grid step.
+        let r = ui.Rect.new(276.0f32, 92.0f32, 1016.0f32, 400.0f32)
+        let key = local_drag(drag_at(.Start, r, 16.0f32, 90.0f32, 16.0f32, 90.0f32))
+        update_studio(mut s, .RollDrag { ev: key }, mut cmds)
+        assert s.session.tracks[4].notes.is_empty() && s.session.status_msg == "Audition Ab5"
+        let down = local_drag(drag_at(.Start, r, 179.0f32, 90.0f32, 179.0f32, 90.0f32))
+        update_studio(mut s, .RollDrag { ev: down }, mut cmds)
+        assert s.session.tracks[4].notes[0].start_tick == 960u32 && s.session.tracks[4].notes[0].pitch == 80u8
+        let moved = local_drag(drag_at(.End, r, 179.0f32, 90.0f32, 209.0f32, 110.0f32))
+        update_studio(mut s, .RollDrag { ev: moved }, mut cmds)
+        assert s.session.tracks[4].notes[0].start_tick == 1200u32 && s.session.tracks[4].notes[0].pitch == 79u8
+        let .Some(left) = hit_test_note(s, 213.0f32, 110.0f32, r.w, r.h) else { assert false; return }
+        let .Some(middle) = hit_test_note(s, 214.0f32, 110.0f32, r.w, r.h) else { assert false; return }
+        let .Some(right) = hit_test_note(s, 256.0f32, 110.0f32, r.w, r.h) else { assert false; return }
+        assert left.mode == .Left && middle.mode == .Move && right.mode == .Right
+        assert hit_test_note(s, 266.0f32, 110.0f32, r.w, r.h) is .None
+        edit_roll(mut s, local_drag(drag_at(.Start, r, 213.0f32, 110.0f32, 213.0f32, 110.0f32)))
+        edit_roll(mut s, local_drag(drag_at(.End, r, 213.0f32, 110.0f32, 198.0f32, 110.0f32)))
+        assert s.session.tracks[4].notes[0].start_tick == 1080u32 && s.session.tracks[4].notes[0].dur_tick == 600u32
+        edit_roll(mut s, local_drag(drag_at(.Start, r, 257.0f32, 110.0f32, 257.0f32, 110.0f32)))
+        edit_roll(mut s, local_drag(drag_at(.End, r, 257.0f32, 110.0f32, 287.0f32, 110.0f32)))
+        assert s.session.tracks[4].notes[0].start_tick == 1080u32 && s.session.tracks[4].notes[0].dur_tick == 840u32
+        let lane = ui.Rect.new(276.0f32, 502.0f32, r.w, 50.0f32)
+        edit_velocity(mut s, local_drag(drag_at(.Start, lane, 194.0f32, 26.0f32, 194.0f32, 26.0f32)))
+        assert s.session.tracks[4].notes[0].velocity == 64u8
+        edit_velocity(mut s, local_drag(drag_at(.Move, lane, 194.0f32, 26.0f32, 194.0f32, 6.0f32)))
+        assert s.session.tracks[4].notes[0].velocity == 127u8
+        assert s.session.tracks[4].undo_last() && s.session.tracks[4].notes[0].velocity == 106u8
+        let fader = ui.Rect.new(276.0f32, 92.0f32, 216.0f32, 12.0f32)
+        let .Some(msg) = fader_message(4u64, drag_at(.Start, fader, 54.0f32, 5.0f32, 54.0f32, 5.0f32)) else { assert false; return }
+        update_studio(mut s, move msg, mut cmds)
+        assert s.session.tracks[4].volume == 0.3125f32
+        // InputEvent is already local, unlike DragEvent. Neither selection nor deletion subtracts the origin again.
+        let ev = ui.InputEvent { kind: .Down { button: .Right, clicks: 1u32 }, x: 231.0f32, y: 110.0f32, rect: r, mods: ui.Mods {}, time_ns: 0u64 }
+        let .Send(del) = roll_input(move ev) else { assert false; return }
+        update_studio(mut s, move del, mut cmds)
+        assert s.session.tracks[4].notes.is_empty() && !s.session.tracks[4].redo_last()
+    }
+}
+
+test "Studio zoom, mouse anchor, pan, overview and independent 64 bar ruler use one viewport" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let r = ui.Rect.new(276.0f32, 92.0f32, 1016.0f32, RULER_H)
+        for _ in 0..16u64 { update_studio(mut s, .LengthDelta { bars: 4i32 }, mut cmds) }
+        assert s.session.song_bars == 64u32 && s.view_span_ticks == 122880.0f32
+        let wheel = ui.InputEvent { kind: .Wheel { dx: 0.0f32, dy: -120.0f32, precise: false }, x: 296.0f32, y: 8.0f32, rect: r, mods: ui.Mods { cmd: true }, time_ns: 1u64 }
+        let .Send(zoom) = roll_input(move wheel) else { assert false; return }
+        update_studio(mut s, move zoom, mut cmds)
+        assert s.view_start_tick == 15360.0f32 && x_to_tick(s, 296.0f32, r.w) == 30720u32
+        let pan = ui.InputEvent { kind: .Wheel { dx: 0.0f32, dy: 120.0f32, precise: false }, x: 296.0f32, y: 8.0f32, rect: r, mods: ui.Mods { shift: true }, time_ns: 2u64 }
+        let .Send(scroll) = roll_input(move pan) else { assert false; return }
+        update_studio(mut s, move scroll, mut cmds)
+        assert s.view_start_tick == 23040.0f32
+        set_view(mut s, 0.0f32, 7680.0f32)
+        let bar = ui.Rect.new(276.0f32, 570.0f32, r.w, OVERVIEW_H)
+        let grab = local_drag(drag_at(.Start, bar, 66.0f32, 6.0f32, 66.0f32, 6.0f32))
+        let drag = local_drag(drag_at(.Move, bar, 66.0f32, 6.0f32, 966.0f32, 6.0f32))
+        update_studio(mut s, .OverviewDrag { ev: grab }, mut cmds)
+        update_studio(mut s, .OverviewDrag { ev: drag }, mut cmds)
+        assert s.view_start_tick == 115200.0f32
+        let seek = local_drag(drag_at(.Start, r, 416.0f32, 15.0f32, 416.0f32, 15.0f32))
+        update_studio(mut s, .RulerDrag { ev: seek }, mut cmds)
+        assert s.session.playhead_tick == 118080.0f32
+        let brace = local_drag(drag_at(.End, r, 775.0f32, 2.0f32, 305.0f32, 2.0f32))
+        update_studio(mut s, .RulerDrag { ev: brace }, mut cmds)
+        assert s.session.loop_start_bar == 61u32 && s.session.loop_end_bar == 63u32
+        for _ in 0..8u64 {
+            update_studio(mut s, .Zoom { closer: true, anchor: 0.5f32 }, mut cmds)
+            update_studio(mut s, .ZoomRows { delta: -4i32 }, mut cmds)
+        }
+        assert s.view_span_ticks == 1920.0f32 && pitch_window(s).len() == 12u64
+        for _ in 0..8u64 { update_studio(mut s, .ZoomRows { delta: 4i32 }, mut cmds) }
+        assert pitch_window(s).len() == 32u64
+        update_studio(mut s, .CycleLoopBars, mut cmds)
+        assert s.session.song_bars == 1u32 && s.view_start_tick == 0.0f32 && s.session.loop_ticks() == BAR_TICKS
+    }
+}
+
+test "Studio EQ drag at a nonzero origin updates live filter response and preserves the other bands" {
+    let s = StudioState.new(false)
+    let rect = ui.Rect.new(562.0f32, 674.0f32, EQ_W, EQ_H)
+    let bell = s.session.tracks[3].inst.eq_config().bands[1]
+    let other = s.session.tracks[3].inst.eq_config().bands[0]
+    let x = eq_x(bell.freq_hz, EQ_W)
+    let y = eq_y(bell.gain_db, EQ_H)
+    let hz = 632.4555f32
+    let before = s.session.tracks[3].inst.eq_response_db(hz)
+    edit_eq(mut s, local_drag(drag_at(.Start, rect, x, y, x, y)))
+    assert s.eq_band == .Some(1u64)
+    edit_eq(mut s, local_drag(drag_at(.Move, rect, x, y, 88.0f32, 29.0f32)))
+    let band = s.session.tracks[3].inst.eq_config().bands[1]
+    assert std.f32.abs(band.freq_hz - hz) < 0.01f32 && std.f32.abs(band.gain_db - 6.0f32) < 0.001f32
+    assert band.q == bell.q && band.kind == bell.kind
+    assert s.session.tracks[3].inst.eq_response_db(hz) > before + 4.0f32
+    assert s.session.tracks[3].inst.eq_config().bands[0].freq_hz == other.freq_hz
+    edit_eq(mut s, local_drag(drag_at(.Move, rect, x, y, -5.0f32, 120.0f32)))
+    assert s.session.tracks[3].inst.eq_config().bands[1].freq_hz == 20.0f32
+    assert s.session.tracks[3].inst.eq_config().bands[1].gain_db == -12.0f32
+    edit_eq(mut s, local_drag(drag_at(.End, rect, x, y, 225.0f32, -30.0f32)))
+    assert s.eq_band is .None && s.session.tracks[3].inst.eq_config().bands[1].freq_hz == 20000.0f32
+    assert s.session.tracks[3].inst.eq_config().bands[1].gain_db == 12.0f32
+    edit_eq(mut s, local_drag(drag_at(.Start, rect, 70.0f32, 30.0f32, 70.0f32, 30.0f32)))
+    assert s.session.tracks[3].inst.eq_config().bands[3].kind == .Bell
+}
+
+test "Studio dense 64 bar roll and eight EQ nodes stay within every canvas budget" {
+    let s = StudioState.new(false)
+    set_length(mut s, 64u32)
+    s.visible_rows = 32u64
+    s.session.grid_ticks = 60u32
+    s.session.selected_track = 4u64
+    for i in 0..512u64 {
+        let n = DawNote { id: 100u64 + i, start_tick: i.to_u32() * 240u32, dur_tick: 1920u32, pitch: (60u64 + i % 20u64).to_u8(), selected: true }
+        s.session.tracks[4].notes.push(n)
+        s.session.tracks[2].notes.push(n)
+    }
+    for i in 0..8u64 {
+        s.session.tracks[4].inst.set_eq_band_full(i, tympanic.synth.VisualEqBand { kind: .Bell, freq_hz: 50.0f32 * std.f64.pow(2.0, i.to_f64()).to_f32() })
+    }
+    refresh_eq(mut s.session.tracks[4])
+    let bounds = ui.Rect.new(0.0f32, 0.0f32, 1028.0f32, 416.0f32)
+    let pitches = pitch_window(s)
+    let accent = ui.Color.from_rgb(ACCENT_CYAN, 1.0f32)
+    let c = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_grid(mut c, s, pitches.view_of(), bounds.w, bounds.h, accent)
+    assert c.dropped() == 0u64 && c.tri_len() == 64u64
+    c = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_keys(mut c, s, pitches.view_of(), bounds.h, accent)
+    assert c.dropped() == 0u64 && c.tri_len() > 64u64
+    c = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_notes(mut c, s, pitches.view_of(), bounds.w, bounds.h, 4u64, 0u64, 64u64)
+    assert c.dropped() == 0u64 && c.tri_len() == 128u64 && c.len() == 256u64
+    c = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_notes(mut c, s, pitches.view_of(), bounds.w, bounds.h, 2u64, 16u64, 256u64)
+    assert c.dropped() == 0u64 && c.len() == 256u64
+    c = ui.canvas.Ctx.new(bounds, 0u64)
+    paint_velocity(mut c, s, bounds.w, 50.0f32, 0u64)
+    assert c.dropped() == 0u64 && c.len() == 256u64
+    let v = ui.View.new<StudioMsg>(512u64, 1320.0f32, 820.0f32)
+    v.begin()
+    draw_studio(s, mut v)
+    assert v.decl.canvases.len() > 30u64
+    for rec in v.decl.canvases { assert rec.dropped == 0u32 }
+}
+
+test "Studio presented mixer, EQ, ruler, roll and velocity targets align at desktop and compact widths" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let sizes: [ui.Size; 2] = [ui.Size.new(1320.0f32, 820.0f32), ui.Size.new(1024.0f32, 720.0f32)]
+        for size in sizes {
+            let app = StudioProbe { state: StudioState.new(false) }
+            let w = ui.Scene.open<StudioMsg>(512u64, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = w.step(app.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root")
+            let center = root.child("center")
+            let roll = center.child("piano_panel")
+            let rack = root.child("rack")
+            let wt = rack.child("rack_wt")
+            let fx = rack.child("rack_fx")
+            let .Some(g) = w.rect_of(roll.child("roll_stack")) else { assert false; return }
+            let .Some(r) = w.rect_of(roll.child("ruler")) else { assert false; return }
+            let .Some(v) = w.rect_of(roll.child("vel_lane")) else { assert false; return }
+            let .Some(o) = w.rect_of(roll.child("overview")) else { assert false; return }
+            let .Some(a) = w.rect_of(wt.child("wt_body").child("k_drv")) else { assert false; return }
+            let .Some(b) = w.rect_of(fx.child("fx_body").child("k_rev")) else { assert false; return }
+            let .Some(e) = w.rect_of(fx.child("fx_body").child("eq_scope")) else { assert false; return }
+            let .Some(f) = w.rect_of(center.child("sidebar").index(3u64).child("fader")) else { assert false; return }
+            let .Some(master) = w.rect_of(rack.child("rack_master")) else { assert false; return }
+            assert r.h == 22.0f32 && o.h == 12.0f32 && g.x == r.x && r.x == v.x && v.x == o.x
+            assert g.w == r.w && r.w == v.w && v.w == o.w && g.x + g.w <= size.w
+            assert o.y + o.h <= master.y && a.x + a.w < e.x && b.x + b.w < master.x
+            assert a.y + a.h <= size.h && b.y + b.h <= size.h
+            studio_input(mut w, mut app, .Down { x: f.x + 0.5f32 * f.w, y: f.y + 4.0f32 })
+            studio_input(mut w, mut app, .Up { x: f.x + 0.5f32 * f.w, y: f.y + 4.0f32 })
+            assert app.state.session.tracks[3].volume == 0.625f32
+            let tick_x = r.x + KEY_GUTTER_W + grid_w(r.w) * 0.5f32
+            studio_input(mut w, mut app, .Down { x: tick_x, y: r.y + 16.0f32 })
+            studio_input(mut w, mut app, .Up { x: tick_x, y: r.y + 16.0f32 })
+            assert app.state.session.playhead_tick == 3840.0f32
+            let vx = v.x + tick_to_x(app.state, 240.0f32, v.w) + 3.0f32
+            studio_input(mut w, mut app, .Down { x: vx, y: v.y + 26.0f32 })
+            studio_input(mut w, mut app, .Up { x: vx, y: v.y + 26.0f32 })
+            assert app.state.session.tracks[3].notes[0].velocity == 64u8
+            let band = app.state.session.tracks[3].inst.eq_config().bands[0]
+            let x = e.x + eq_x(band.freq_hz, e.w)
+            let y = e.y + eq_y(band_db(band), e.h)
+            let prev = app.state.session.tracks[3].inst.eq_response_db(band.freq_hz)
+            studio_input(mut w, mut app, .Down { x, y })
+            assert app.state.eq_band == .Some(0u64)
+            studio_input(mut w, mut app, .Move { x, y: y - 22.0f32 })
+            studio_input(mut w, mut app, .Up { x, y: y - 22.0f32 })
+            let now = app.state.session.tracks[3].inst.eq_response_db(band.freq_hz)
+            assert std.f32.abs(now - prev - 6.0f32) < 0.1f32
+        }
+    }
+}
+
+test "Studio switches live between TympWT, TympFM, TympVA, and 64 DX7 JRPG voices with knobs and EQ" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let rect = ui.Rect.new(562.0f32, 674.0f32, EQ_W, EQ_H)
+        update_studio(mut s, .SwitchEngine { engine: .Fm }, mut cmds)
+        assert s.session.tracks[3].inst.engine_kind() == .Fm && s.session.tracks[3].inst.bank_label() == "TYMPFM"
+        update_studio(mut s, .StepPreset { delta: 1i64 }, mut cmds)
+        assert s.session.tracks[3].preset == .Fm { kind: .SlapFmBass }
+        update_studio(mut s, .SwitchEngine { engine: .Analog }, mut cmds)
+        assert s.session.tracks[3].inst.engine_kind() == .Analog && s.session.tracks[3].inst.bank_label() == "TYMPVA"
+        let cut0 = get_knob_norm(s, .Cutoff)
+        set_knob_norm(mut s, .Cutoff, audio.clamp_f32(cut0 + 0.15f32, 0.0f32, 1.0f32))
+        assert get_knob_norm(s, .Cutoff) != cut0
+        update_studio(mut s, .ToggleDx7Bank, mut cmds)
+        assert s.session.tracks[3].inst.bank_label() == "DX7 SNES"
+        update_studio(mut s, .StepPreset { delta: 5i64 }, mut cmds)
+        assert s.session.tracks[3].preset == .Dx7 { cart: .SnesJrpg, voice_idx: 5u8 }
+        update_studio(mut s, .ToggleDx7Bank, mut cmds)
+        assert s.session.tracks[3].inst.bank_label() == "DX7 PS1"
+        // Live EQ drag works identically on DX7 / FM tracks.
+        let hz = 1000.0f32
+        let before = s.session.tracks[3].inst.eq_response_db(hz)
+        let b1 = s.session.tracks[3].inst.eq_config().bands[1]
+        let bx = eq_x(b1.freq_hz, EQ_W)
+        let by = eq_y(b1.gain_db, EQ_H)
+        edit_eq(mut s, local_drag(drag_at(.Start, rect, bx, by, bx, by)))
+        edit_eq(mut s, local_drag(drag_at(.End, rect, bx, by, eq_x(hz, EQ_W), eq_y(8.0f32, EQ_H))))
+        assert s.session.tracks[3].inst.eq_response_db(hz) > before + 4.0f32
+        // Audio block renders cleanly with mixed WT + DX7 tracks playing.
+        s.session.playing = true
+        let blk = s.session.render_block_interleaved()
+        for x in blk { assert std.f32.is_finite(x) }
+    }
+}

@@ -1,0 +1,567 @@
+/// Shared zero-allocation modulation engine for Tympanic's native synth suite
+/// (`TympWT`, `TympFM`, `TympVA`).
+///
+/// Provides curved DAHDSR envelopes, drawable breakpoint MSEG/LFOs (free or BPM-synced),
+/// 8 macro controls, and a 32-slot bipolar modulation matrix with optional aux depth scaling.
+namespace tympanic.synth
+
+pub const MOD_MAX_SLOTS: u64 = 32u64
+pub const MSEG_MAX_POINTS: u64 = 8u64
+pub const SYNTH_QUANTUM: u64 = 32u64
+
+/// Fast branchless rational tension bend for envelope & MSEG segments (`u in 0..1`, `curve in -1..1`).
+/// Negative curve = snappy concave/exponential drop; positive curve = convex slow bloom.
+@inline(always)
+pub fn shape_curve(u: f32, curve: f32) -> f32 {
+    let t = audio.clamp_f32(u, 0.0f32, 1.0f32)
+    let c = audio.clamp_f32(curve, -0.95f32, 0.95f32)
+    if std.f32.abs(c) < 0.001f32 { return t }
+    let k = c * 0.92f32
+    let denom = 1.0f32 + k - 2.0f32 * k * t
+    if std.f32.abs(denom) < 1.0e-5f32 { return t }
+    audio.clamp_f32((t * (1.0f32 - k)) / denom, 0.0f32, 1.0f32)
+}
+
+// =============================================================================
+// CURVED DAHDSR ENVELOPE
+// =============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct EnvConfig {
+    pub delay_ms: f32 = 0.0f32
+    pub attack_ms: f32 = 4.0f32
+    pub hold_ms: f32 = 0.0f32
+    pub decay_ms: f32 = 280.0f32
+    pub sustain: f32 = 0.75f32
+    pub release_ms: f32 = 160.0f32
+    pub attack_curve: f32 = -0.25f32
+    pub decay_curve: f32 = -0.58f32
+    pub release_curve: f32 = -0.58f32
+}
+
+pub fn EnvConfig.pluck(decay_ms: f32) -> EnvConfig {
+    EnvConfig {
+        attack_ms: 1.5f32, decay_ms, sustain: 0.0f32, release_ms: 90.0f32,
+        attack_curve: -0.4f32, decay_curve: -0.68f32, release_curve: -0.65f32,
+    }
+}
+
+pub fn EnvConfig.pad() -> EnvConfig {
+    EnvConfig {
+        attack_ms: 320.0f32, decay_ms: 600.0f32, sustain: 0.85f32, release_ms: 780.0f32,
+        attack_curve: 0.25f32, decay_curve: -0.35f32, release_curve: -0.45f32,
+    }
+}
+
+pub fn EnvConfig.bass() -> EnvConfig {
+    EnvConfig {
+        attack_ms: 2.0f32, hold_ms: 8.0f32, decay_ms: 240.0f32, sustain: 0.88f32, release_ms: 95.0f32,
+        attack_curve: -0.35f32, decay_curve: -0.55f32, release_curve: -0.60f32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DahdsrStage {
+    Idle, Delay, Attack, Hold, Decay, Sustain, Release
+}
+
+@derive(Copy)
+pub struct DahdsrEnv {
+    pub stage: DahdsrStage = .Idle
+    pub value: f32 = 0.0f32
+    priv phase: f32 = 0.0f32
+    priv start_val: f32 = 0.0f32
+}
+
+pub fn DahdsrEnv.is_active(e: DahdsrEnv) -> bool {
+    e.stage != .Idle
+}
+
+pub fn DahdsrEnv.trigger(mut e: DahdsrEnv, cfg: EnvConfig) {
+    e.start_val = e.value
+    e.phase = 0.0f32
+    if cfg.delay_ms > 0.2f32 {
+        e.stage = .Delay
+    } else if cfg.attack_ms > 0.1f32 {
+        e.stage = .Attack
+    } else {
+        e.value = 1.0f32
+        e.stage = if cfg.hold_ms > 0.2f32 { .Hold } else { .Decay }
+    }
+}
+
+pub fn DahdsrEnv.release(mut e: DahdsrEnv) {
+    if e.stage == .Idle || e.stage == .Release { return }
+    e.start_val = e.value
+    e.phase = 0.0f32
+    e.stage = .Release
+}
+
+pub fn DahdsrEnv.reset(mut e: DahdsrEnv) {
+    e.stage = .Idle
+    e.value = 0.0f32
+    e.phase = 0.0f32
+    e.start_val = 0.0f32
+}
+
+@inline(always)
+priv fn ms_inc(ms: f32, sr_hz: f32, step_frames: u64) -> f32 {
+    let denom = audio.clamp_f32(ms, 0.25f32, 30000.0f32) * 0.001f32 * sr_hz
+    step_frames.to_f32() / denom
+}
+
+/// Advance the envelope by `step_frames` samples (supports both sample-rate and quantum updates).
+@inline(always)
+pub fn DahdsrEnv.advance(mut e: DahdsrEnv, cfg: EnvConfig, sr_hz: f32, step_frames: u64) -> f32 {
+    let sus = audio.clamp_f32(cfg.sustain, 0.0f32, 1.0f32)
+    match e.stage {
+        .Idle => {
+            e.value = 0.0f32
+            0.0f32
+        }
+        .Delay => {
+            e.phase += ms_inc(cfg.delay_ms, sr_hz, step_frames)
+            if e.phase >= 1.0f32 {
+                e.phase = 0.0f32
+                e.start_val = e.value
+                e.stage = if cfg.attack_ms > 0.1f32 { .Attack } else { .Hold }
+                if e.stage == .Hold { e.value = 1.0f32 }
+            }
+            e.value
+        }
+        .Attack => {
+            e.phase += ms_inc(cfg.attack_ms, sr_hz, step_frames)
+            if e.phase >= 1.0f32 {
+                e.value = 1.0f32
+                e.phase = 0.0f32
+                e.stage = if cfg.hold_ms > 0.2f32 { .Hold } else { .Decay }
+            } else {
+                let s = shape_curve(e.phase, cfg.attack_curve)
+                e.value = e.start_val + (1.0f32 - e.start_val) * s
+            }
+            e.value
+        }
+        .Hold => {
+            e.value = 1.0f32
+            e.phase += ms_inc(cfg.hold_ms, sr_hz, step_frames)
+            if e.phase >= 1.0f32 {
+                e.phase = 0.0f32
+                e.stage = .Decay
+            }
+            e.value
+        }
+        .Decay => {
+            e.phase += ms_inc(cfg.decay_ms, sr_hz, step_frames)
+            if e.phase >= 1.0f32 {
+                e.value = sus
+                e.phase = 0.0f32
+                e.stage = .Sustain
+            } else {
+                let s = shape_curve(e.phase, cfg.decay_curve)
+                e.value = 1.0f32 + (sus - 1.0f32) * s
+            }
+            e.value
+        }
+        .Sustain => {
+            e.value = sus
+            e.value
+        }
+        .Release => {
+            e.phase += ms_inc(cfg.release_ms, sr_hz, step_frames)
+            if e.phase >= 1.0f32 {
+                e.value = 0.0f32
+                e.phase = 0.0f32
+                e.stage = .Idle
+            } else {
+                let s = shape_curve(e.phase, cfg.release_curve)
+                e.value = e.start_val * (1.0f32 - s)
+            }
+            e.value
+        }
+    }
+}
+
+// =============================================================================
+// DRAWABLE BREAKPOINT MSEG / LFO (SERUM-STYLE SHAPEABLE LFO)
+// =============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LfoMode {
+    Trigger
+    OneShot
+    Free
+}
+
+@derive(Copy, std.Json)
+pub struct MsegPoint {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub curve: f32 = 0.0f32
+}
+
+pub struct MsegConfig {
+    pub mode: LfoMode = .Trigger
+    pub rate_hz: f32 = 2.0f32
+    /// When `> 0.0`, locks cycle duration to `sync_beats` quarter-note beats at session BPM
+    /// (e.g., `0.5` = 1/8 wobble, `0.25` = 1/16, `1.0` = 1/4, `4.0` = 1 bar in 4/4).
+    pub sync_beats: f32 = 0.0f32
+    pub bipolar: bool = false
+    pub smooth_ms: f32 = 1.5f32
+    pub count: u8 = 3u8
+    pub points: [MsegPoint; 8] = [
+        MsegPoint { x: 0.0f32, y: 0.0f32, curve: 0.0f32 }
+        MsegPoint { x: 0.5f32, y: 1.0f32, curve: 0.0f32 }
+        MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+        MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+        MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+        MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+        MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+        MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+    ]
+}
+
+pub fn MsegConfig.triangle(rate_hz: f32, bipolar: bool) -> MsegConfig {
+    MsegConfig { mode: .Free, rate_hz, bipolar }
+}
+
+/// Classic Serum-style bass growl/wobble shape: sharp concave rise -> biting peak -> curved drop.
+pub fn MsegConfig.wobble(sync_beats: f32) -> MsegConfig {
+    MsegConfig {
+        mode: .Trigger, sync_beats, bipolar: false, smooth_ms: 1.0f32, count: 4u8,
+        points: [
+            MsegPoint { x: 0.0f32, y: 0.0f32, curve: -0.45f32 }
+            MsegPoint { x: 0.22f32, y: 1.0f32, curve: 0.15f32 }
+            MsegPoint { x: 0.52f32, y: 0.72f32, curve: -0.55f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+        ]
+    }
+}
+
+/// Snappy one-shot pluck ramp (great for FM burst / comb sweep / transient punch).
+pub fn MsegConfig.pluck(sync_beats: f32) -> MsegConfig {
+    MsegConfig {
+        mode: .OneShot, sync_beats, bipolar: false, smooth_ms: 0.5f32, count: 3u8,
+        points: [
+            MsegPoint { x: 0.0f32, y: 1.0f32, curve: -0.72f32 }
+            MsegPoint { x: 0.55f32, y: 0.14f32, curve: -0.5f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+        ]
+    }
+}
+
+/// Smooth slow evolving sweep for vocal/glass wavetable pads.
+pub fn MsegConfig.swell(sync_beats: f32) -> MsegConfig {
+    MsegConfig {
+        mode: .Trigger, sync_beats, bipolar: false, smooth_ms: 4.0f32, count: 4u8,
+        points: [
+            MsegPoint { x: 0.0f32, y: 0.10f32, curve: 0.25f32 }
+            MsegPoint { x: 0.45f32, y: 0.92f32, curve: 0.0f32 }
+            MsegPoint { x: 0.72f32, y: 0.65f32, curve: -0.25f32 }
+            MsegPoint { x: 1.0f32, y: 0.10f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+        ]
+    }
+}
+
+/// Rhythmic 2-pulse gate/stutter shape (trance / cyberpunk arps & chords).
+pub fn MsegConfig.rhythmic_gate(sync_beats: f32) -> MsegConfig {
+    MsegConfig {
+        mode: .Trigger, sync_beats, bipolar: false, smooth_ms: 1.0f32, count: 6u8,
+        points: [
+            MsegPoint { x: 0.0f32, y: 1.0f32, curve: -0.55f32 }
+            MsegPoint { x: 0.36f32, y: 0.12f32, curve: 0.0f32 }
+            MsegPoint { x: 0.46f32, y: 0.95f32, curve: -0.45f32 }
+            MsegPoint { x: 0.74f32, y: 0.20f32, curve: 0.0f32 }
+            MsegPoint { x: 0.82f32, y: 0.80f32, curve: -0.60f32 }
+            MsegPoint { x: 1.0f32, y: 0.05f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+            MsegPoint { x: 1.0f32, y: 0.0f32, curve: 0.0f32 }
+        ]
+    }
+}
+
+/// Evaluate an `MsegConfig` cleanly at normalized cycle phase `phase01 in 0..1` (used by DSP & UI).
+@inline(always)
+pub fn MsegConfig.eval(cfg: MsegConfig, phase01: f32) -> f32 {
+    let n = std.num.clamp(cfg.count.to_u64(), 2u64, MSEG_MAX_POINTS)
+    let p = audio.clamp_f32(phase01, 0.0f32, 1.0f32)
+    let y = cfg.points[n - 1u64].y
+    for i in 0..(n - 1u64) {
+        let a = cfg.points[i]
+        let b = cfg.points[i + 1u64]
+        if p <= b.x || i + 2u64 == n {
+            let span = b.x - a.x
+            let u = if span > 1.0e-5f32 { (p - a.x) / span } else { 1.0f32 }
+            let s = shape_curve(u, a.curve)
+            y = a.y + (b.y - a.y) * s
+            break
+        }
+    }
+    let clamped = audio.clamp_f32(y, 0.0f32, 1.0f32)
+    if cfg.bipolar { clamped * 2.0f32 - 1.0f32 } else { clamped }
+}
+
+@derive(Copy)
+pub struct MsegLfo {
+    pub phase: f32 = 0.0f32
+    pub value: f32 = 0.0f32
+    priv finished: bool = false
+}
+
+pub fn MsegLfo.trigger(mut lfo: MsegLfo, cfg: MsegConfig) {
+    if cfg.mode != .Free {
+        lfo.phase = 0.0f32
+        lfo.finished = false
+        lfo.value = cfg.eval(0.0f32)
+    }
+}
+
+@inline(always)
+pub fn MsegLfo.advance(mut lfo: MsegLfo, cfg: MsegConfig, bpm: f32, sr_hz: f32, step_frames: u64) -> f32 {
+    let hz = if cfg.sync_beats > 0.001f32 {
+        (audio.clamp_f32(bpm, 30.0f32, 300.0f32) / 60.0f32) / cfg.sync_beats
+    } else {
+        audio.clamp_f32(cfg.rate_hz, 0.01f32, 80.0f32)
+    }
+    if !lfo.finished {
+        let next = lfo.phase + (hz * step_frames.to_f32()) / sr_hz
+        if cfg.mode == .OneShot {
+            if next >= 1.0f32 {
+                lfo.phase = 1.0f32
+                lfo.finished = true
+            } else {
+                lfo.phase = next
+            }
+        } else {
+            lfo.phase = audio.wrap01(next)
+        }
+    }
+    let target = cfg.eval(lfo.phase)
+    let tau = audio.clamp_f32(cfg.smooth_ms, 0.1f32, 50.0f32)
+    let alpha = audio.clamp_f32((step_frames.to_f32() / sr_hz) / (tau * 0.001f32 + step_frames.to_f32() / sr_hz), 0.05f32, 1.0f32)
+    lfo.value = lfo.value + (target - lfo.value) * alpha
+    lfo.value
+}
+
+// =============================================================================
+// 32-SLOT BIPOLAR MODULATION MATRIX
+// =============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModSource {
+    None
+    Env1, Env2, Env3
+    Lfo1, Lfo2, Lfo3, Lfo4
+    Velocity, KeyTrack, ModWheel, Aftertouch, PitchBend, NoteRand
+    Macro1, Macro2, Macro3, Macro4, Macro5, Macro6, Macro7, Macro8
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModTarget {
+    None
+    OscAPos, OscAWarp, OscALevel, OscAPitch, OscADetune, OscAPan
+    OscBPos, OscBWarp, OscBLevel, OscBPitch, OscBDetune, OscBPan
+    SubLevel, NoiseLevel
+    FilterCutoff, FilterRes, FilterDrive, FilterMix
+    FxDistDrive, FxOttDepth, FxEchoMix, FxReverbMix, MasterGain
+}
+
+@derive(Copy, std.Json)
+pub struct ModSlot {
+    pub src: ModSource = .None
+    pub dst: ModTarget = .None
+    pub amount: f32 = 0.0f32
+    pub bipolar: bool = false
+    pub aux: ModSource = .None
+}
+
+pub struct ModMatrix {
+    pub count: u8 = 0u8
+    pub slots: [ModSlot; 32] = [ModSlot {}; 32]
+}
+
+pub fn ModMatrix.new() -> ModMatrix {
+    ModMatrix {}
+}
+
+pub fn ModMatrix.add(mut m: ModMatrix, slot: ModSlot) {
+    let idx = m.count.to_u64()
+    if idx < MOD_MAX_SLOTS {
+        m.slots[idx] = slot
+        m.count = (idx + 1u64).to_u8()
+    }
+}
+
+pub fn ModMatrix.route(mut m: ModMatrix, src: ModSource, dst: ModTarget, amount: f32) {
+    m.add(ModSlot { src, dst, amount })
+}
+
+/// Live modulation source readings for one voice on one control quantum.
+pub struct ModValues {
+    pub env1: f32 = 0.0f32
+    pub env2: f32 = 0.0f32
+    pub env3: f32 = 0.0f32
+    pub lfo1: f32 = 0.0f32
+    pub lfo2: f32 = 0.0f32
+    pub lfo3: f32 = 0.0f32
+    pub lfo4: f32 = 0.0f32
+    pub velocity: f32 = 0.0f32
+    pub key_track: f32 = 0.0f32
+    pub mod_wheel: f32 = 0.0f32
+    pub aftertouch: f32 = 0.0f32
+    pub pitch_bend: f32 = 0.0f32
+    pub note_rand: f32 = 0.0f32
+    pub macros: [f32; 8] = [0.0f32; 8]
+}
+
+@inline(always)
+pub fn ModValues.read(v: ModValues, src: ModSource) -> f32 {
+    match src {
+        .None       => 0.0f32
+        .Env1       => v.env1
+        .Env2       => v.env2
+        .Env3       => v.env3
+        .Lfo1       => v.lfo1
+        .Lfo2       => v.lfo2
+        .Lfo3       => v.lfo3
+        .Lfo4       => v.lfo4
+        .Velocity   => v.velocity
+        .KeyTrack   => v.key_track
+        .ModWheel   => v.mod_wheel
+        .Aftertouch => v.aftertouch
+        .PitchBend  => v.pitch_bend
+        .NoteRand   => v.note_rand
+        .Macro1     => v.macros[0]
+        .Macro2     => v.macros[1]
+        .Macro3     => v.macros[2]
+        .Macro4     => v.macros[3]
+        .Macro5     => v.macros[4]
+        .Macro6     => v.macros[5]
+        .Macro7     => v.macros[6]
+        .Macro8     => v.macros[7]
+    }
+}
+
+/// Accumulated modulation offsets applied to synth parameters for one quantum.
+pub struct ModAccum {
+    pub osc_a_pos: f32 = 0.0f32
+    pub osc_a_warp: f32 = 0.0f32
+    pub osc_a_level: f32 = 0.0f32
+    pub osc_a_pitch: f32 = 0.0f32
+    pub osc_a_detune: f32 = 0.0f32
+    pub osc_a_pan: f32 = 0.0f32
+    pub osc_b_pos: f32 = 0.0f32
+    pub osc_b_warp: f32 = 0.0f32
+    pub osc_b_level: f32 = 0.0f32
+    pub osc_b_pitch: f32 = 0.0f32
+    pub osc_b_detune: f32 = 0.0f32
+    pub osc_b_pan: f32 = 0.0f32
+    pub sub_level: f32 = 0.0f32
+    pub noise_level: f32 = 0.0f32
+    pub filter_cutoff_oct: f32 = 0.0f32
+    pub filter_res: f32 = 0.0f32
+    pub filter_drive: f32 = 0.0f32
+    pub filter_mix: f32 = 0.0f32
+    pub fx_dist_drive: f32 = 0.0f32
+    pub fx_ott_depth: f32 = 0.0f32
+    pub fx_echo_mix: f32 = 0.0f32
+    pub fx_reverb_mix: f32 = 0.0f32
+    pub master_gain: f32 = 0.0f32
+}
+
+/// Zero-allocation evaluation of all active slots in `ModMatrix`.
+@inline(always)
+pub fn ModMatrix.eval(m: ModMatrix, vals: ModValues) -> ModAccum {
+    let acc = ModAccum {}
+    let n = std.num.min(m.count.to_u64(), MOD_MAX_SLOTS)
+    for i in 0..n {
+        let s = m.slots[i]
+        if s.src == .None || s.dst == .None { continue }
+        let raw = vals.read(s.src)
+        let shaped = if s.bipolar { raw * 2.0f32 - 1.0f32 } else { raw }
+        let scale = if s.aux == .None { 1.0f32 } else { vals.read(s.aux) }
+        let delta = shaped * s.amount * scale
+        match s.dst {
+            .None         => ()
+            .OscAPos      => acc.osc_a_pos += delta
+            .OscAWarp     => acc.osc_a_warp += delta
+            .OscALevel    => acc.osc_a_level += delta
+            .OscAPitch    => acc.osc_a_pitch += delta
+            .OscADetune   => acc.osc_a_detune += delta
+            .OscAPan      => acc.osc_a_pan += delta
+            .OscBPos      => acc.osc_b_pos += delta
+            .OscBWarp     => acc.osc_b_warp += delta
+            .OscBLevel    => acc.osc_b_level += delta
+            .OscBPitch    => acc.osc_b_pitch += delta
+            .OscBDetune   => acc.osc_b_detune += delta
+            .OscBPan      => acc.osc_b_pan += delta
+            .SubLevel     => acc.sub_level += delta
+            .NoiseLevel   => acc.noise_level += delta
+            .FilterCutoff => acc.filter_cutoff_oct += delta
+            .FilterRes    => acc.filter_res += delta
+            .FilterDrive  => acc.filter_drive += delta
+            .FilterMix    => acc.filter_mix += delta
+            .FxDistDrive  => acc.fx_dist_drive += delta
+            .FxOttDepth   => acc.fx_ott_depth += delta
+            .FxEchoMix    => acc.fx_echo_mix += delta
+            .FxReverbMix  => acc.fx_reverb_mix += delta
+            .MasterGain   => acc.master_gain += delta
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mod_eval_zero_alloc(matrix: ModMatrix, cfg_e: EnvConfig, cfg_l: MsegConfig) -> f32 {
+    let e = DahdsrEnv {}
+    let l = MsegLfo {}
+    e.trigger(cfg_e)
+    l.trigger(cfg_l)
+    let sum = 0.0f32
+    for step in 0..256u64 {
+        if step == 128u64 { e.release() }
+        let ev = e.advance(cfg_e, audio.SR_F32, SYNTH_QUANTUM)
+        let lv = l.advance(cfg_l, 128.0f32, audio.SR_F32, SYNTH_QUANTUM)
+        let vals = ModValues { env1: ev, lfo1: lv, mod_wheel: 0.5f32, velocity: 0.9f32 }
+        let acc = matrix.eval(vals)
+        sum += acc.osc_a_pos + acc.filter_cutoff_oct
+    }
+    sum
+}
+
+test "DAHDSR envelope, MSEG wobble, and 32-slot ModMatrix run with zero allocations" {
+    let env_cfg = EnvConfig.bass()
+    let lfo_cfg = MsegConfig.wobble(0.5f32)
+    assert lfo_cfg.eval(0.0f32) < 0.01f32
+    assert lfo_cfg.eval(0.22f32) > 0.99f32
+    assert lfo_cfg.eval(1.0f32) < 0.01f32
+
+    let m = ModMatrix.new()
+    m.route(.Lfo1, .OscAPos, 0.65f32)
+    m.add(ModSlot { src: .Env1, dst: .FilterCutoff, amount: 3.5f32, aux: .Velocity })
+    m.add(ModSlot { src: .Lfo1, dst: .OscAPitch, amount: 0.3f32, bipolar: true, aux: .ModWheel })
+
+    let total = mod_eval_zero_alloc(m, env_cfg, lfo_cfg)
+    assert std.f32.is_finite(total) && total > 50.0f32
+
+    // Confirm release reaches Idle cleanly.
+    let e = DahdsrEnv {}
+    e.trigger(EnvConfig.pluck(20.0f32))
+    assert e.is_active()
+    for _ in 0..400u64 { let _ = e.advance(EnvConfig.pluck(20.0f32), audio.SR_F32, 32u64) }
+    e.release()
+    for _ in 0..400u64 { let _ = e.advance(EnvConfig.pluck(20.0f32), audio.SR_F32, 32u64) }
+    assert !e.is_active() && e.value == 0.0f32
+}

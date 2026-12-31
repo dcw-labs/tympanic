@@ -1,5 +1,24 @@
 namespace tympanic.seed
 
+/// Options controlling sketch arrangement (`arrange-midi`).
+pub struct ArrangeOptions {
+    pub style: tympanic.corpus.Style = .Auto
+    pub fx_profile: tympanic.fx.FxProfile = .Lush
+    pub key_override: Option<(u8, tympanic.theory.Mode)> = .None
+    pub chords_override: Vec<tympanic.theory.Chord> = []
+    pub humanize: bool = true
+}
+
+/// Complete output of `arrange_with`, including the detected harmony chart and companion MIDI.
+pub struct ArrangeResult {
+    pub project: tympanic.reaper.RppProject
+    pub midi: tympanic.midi.MidiFile
+    pub tonic_pc: u8
+    pub mode: tympanic.theory.Mode
+    pub style: tympanic.corpus.Style
+    pub chords: Vec<tympanic.theory.Chord>
+}
+
 // Keep the performance on its native clock. Only the backing patterns use 480 PPQN.
 @derive(Copy)
 priv struct Form {
@@ -9,6 +28,7 @@ priv struct Form {
     den: u8
     first: u64
     second: Option<u64>
+    lead_idx: u64
 }
 
 priv fn form(file: tympanic.midi.MidiFile) -> Form fails { tympanic.midi.MidiError } {
@@ -40,6 +60,7 @@ priv fn form(file: tympanic.midi.MidiFile) -> Form fails { tympanic.midi.MidiErr
             length = std.num.max(length, n.start_tick.to_u64() + n.dur_tick.to_u64())
         }
         for cc in tr.ccs { length = std.num.max(length, cc.tick.to_u64()) }
+        for pb in tr.pitch_bends { length = std.num.max(length, pb.tick.to_u64()) }
     }
     if sources.is_empty() || sources.len() > 2 {
         fail tympanic.midi.MidiError { detail: "use one or two pitched MIDI tracks with notes" }
@@ -48,7 +69,19 @@ priv fn form(file: tympanic.midi.MidiFile) -> Form fails { tympanic.midi.MidiErr
         fail tympanic.midi.MidiError { detail: "sketch exceeds eight bars, including trailing silence" }
     }
     let bars = std.num.max(4u32, (length.to_u32() + bar - 1) / bar)
-    Form { bar, pattern_bar, bars, den: den.to_u8(), first: sources[0], second: sources.get_cloned(1) }
+    let first = sources[0]
+    let second = sources.get_cloned(1)
+    let lead_idx = first
+    if second is .Some(other) {
+        let s0 = 0.0
+        for n in file.tracks[first].notes { s0 += n.note.to_f64() }
+        let s1 = 0.0
+        for n in file.tracks[other].notes { s1 += n.note.to_f64() }
+        if s1 / file.tracks[other].notes.len().to_f64() > s0 / file.tracks[first].notes.len().to_f64() {
+            lead_idx = other
+        }
+    }
+    Form { bar, pattern_bar, bars, den: den.to_u8(), first, second, lead_idx }
 }
 
 priv struct Evidence {
@@ -78,100 +111,281 @@ priv fn evidence(notes: [tympanic.midi.MidiNote], start: u32, stop: u32) -> Evid
     e
 }
 
-priv fn key_mask(root: u8, minor: bool) -> [bool; 12] {
-    let pitches = tympanic.theory.scale(root, if minor { .Aeolian } else { .Ionian })
+priv fn mode_mask(root: u8, mode: tympanic.theory.Mode) -> [bool; 12] {
+    let pitches = tympanic.theory.scale(root % 12u8, mode)
     let mask: [bool; 12] = [false, false, false, false, false, false, false, false, false, false, false, false]
-    for pitch in pitches { mask[(pitch % 12).to_u64()] = true }
+    for pitch in pitches { mask[(pitch % 12u8).to_u64()] = true }
     mask
 }
 
-priv fn key(file: tympanic.midi.MidiFile, whole: Evidence) -> (u8, bool) {
-    if file.has_key_signature && file.key_sharps >= -7 && file.key_sharps <= 7 {
-        let tonic = (84 + file.key_sharps.to_i32() * 7 + (if file.is_minor { 9 } else { 0 })) % 12
-        return (tonic.to_u8(), file.is_minor)
+/// Detect tonic and best-fitting mode across all 9 Tympanic modes, honoring an explicit
+/// SMF key signature as a soft anchor while allowing modal colors (Lydian, Dorian, Mixolydian, etc.).
+priv fn detect_key_mode(
+    file: tympanic.midi.MidiFile,
+    whole: Evidence,
+    notes: [tympanic.midi.MidiNote],
+    opts: ArrangeOptions,
+) -> (u8, tympanic.theory.Mode) {
+    if opts.key_override is .Some(pair) {
+        return (pair.0 % 12u8, pair.1)
     }
-    let best = -1i64
-    let result = (0u8, false)
-    for candidate in 0..24u64 {
-        let root = candidate % 12
-        let minor = candidate >= 12
-        let mask = key_mask(root.to_u8(), minor)
-        let score = 2 * whole.weight[root] + whole.weight[(root + 7) % 12]
-        for pc in 0..12 {
-            if mask[pc] { score += 8 * whole.weight[pc] }
-        }
-        if score > best {
-            best = score
-            result = (root.to_u8(), minor)
+    let has_sig = file.has_key_signature && file.key_sharps >= -7 && file.key_sharps <= 7
+    let sig_tonic = if has_sig {
+        ((84 + file.key_sharps.to_i32() * 7 + (if file.is_minor { 9 } else { 0 })) % 12).to_u8()
+    } else {
+        0u8
+    }
+    let sig_mask = if has_sig {
+        mode_mask(sig_tonic, if file.is_minor { .Aeolian } else { .Ionian })
+    } else {
+        mode_mask(0u8, .Ionian)
+    }
+    let first_pc = if notes.is_empty() { 0u8 } else { notes[0].note % 12u8 }
+    let last_pc = if notes.is_empty() { 0u8 } else { notes[notes.len() - 1].note % 12u8 }
+    let modes = tympanic.theory.all_modes()
+
+    let best = -9_000_000_000i64
+    let result = (sig_tonic, if file.is_minor { tympanic.theory.Mode.Aeolian } else { tympanic.theory.Mode.Ionian })
+    for root in 0..12u64 {
+        let r = root.to_u8()
+        for mi in 0..9u64 {
+            let m = modes[mi]
+            let mask = mode_mask(r, m)
+            let score = 3 * whole.weight[root] + 2 * whole.weight[(root + 7) % 12]
+            for pc in 0..12u64 {
+                if mask[pc] { score += 10 * whole.weight[pc] }
+            }
+            if whole.lowest < 255u8 && (whole.lowest % 12u8) == r {
+                score += whole.total / 3
+            }
+            if last_pc == r { score += whole.total / 3 }
+            if first_pc == r { score += whole.total / 6 }
+            if has_sig {
+                // Match the key signature's scale collection (supports relative modes like Eb Lydian / C Dorian).
+                let shared = 0i64
+                for pc in 0..12u64 {
+                    if mask[pc] && sig_mask[pc] { shared += 1 }
+                }
+                if shared == 7 { score += whole.total / 2 }
+                if r == sig_tonic {
+                    let exact = (file.is_minor && m == .Aeolian) || (!file.is_minor && m == .Ionian)
+                    score += if exact { whole.total } else { whole.total / 2 }
+                }
+            }
+            // Apply VGMIDI corpus modal prior gently so authentic VGM modes win ties.
+            let mp = tympanic.corpus.mode_prior(opts.style, m)
+            score += (mp * std.num.max(whole.total, 480i64)) / 1800
+            if score > best {
+                best = score
+                result = (r, m)
+            }
         }
     }
     result
 }
 
-// Rank chord fits against played pitches, using the key only as a preference.
-// A complete chromatic triad can outweigh the key, including an inverted one.
-priv fn harmony(e: Evidence, scale: [bool; 12], previous: tympanic.theory.Chord) -> tympanic.theory.Chord {
-    if e.total == 0 { return previous }
-    let winner = previous
-    let best = -100 * e.total
-    for pc in 0..12u64 {
-        let r = 48 + pc.to_u8()
-        let bass = tympanic.theory.nearest_octave(r, 40)
-        let options = [
-            tympanic.theory.maj(bass, r), tympanic.theory.min(bass, r),
-            tympanic.theory.sus4(bass, r), tympanic.theory.dim7(bass, r)
-        ]
-        for candidate in options {
-            let third = (pc + candidate.third.to_u64()) % 12
-            let fifth = (pc + candidate.fifth.to_u64()) % 12
-            let hits = e.weight[pc] + e.weight[third] + e.weight[fifth]
-            let score = 24 * hits + 3 * e.weight[pc] + e.weight[third]
-            for tone in [pc, third, fifth] {
-                if !scale[tone] { score -= 2 * e.total }
-            }
-            if candidate.third == 5 || candidate.fifth == 6 { score -= e.total }
-            if candidate.root == previous.root { score += e.total / 2 }
-            if e.polyphonic && pc == (e.lowest % 12).to_u64() { score += e.total }
-            if score > best {
-                best = score
-                winner = candidate
-            }
-        }
-    }
-    let root = winner.root.to_u64()
-    if e.polyphonic {
-        winner.bass = tympanic.theory.nearest_octave(e.lowest, 40)
-        if winner.sev == 12 && e.weight[root % 12] > 0 {
-            if e.weight[(root + 10) % 12] > 0 { winner.sev = 10 }
-            else if e.weight[(root + 11) % 12] > 0 { winner.sev = 11 }
-        }
-    }
-    winner
+priv fn infer_style(bpm: f64, mode: tympanic.theory.Mode, requested: tympanic.corpus.Style) -> tympanic.corpus.Style {
+    if requested != .Auto { return requested }
+    let dark = mode == .Phrygian || mode == .PhrygianDominant || mode == .HarmonicMinor || mode == .Locrian
+    let minorish = dark || mode == .Aeolian || mode == .Dorian
+    if bpm >= 142.0 { return if dark || minorish { .Boss } else { .Battle } }
+    if bpm >= 132.0 && minorish { return .Battle }
+    if bpm <= 98.0 && minorish { return .Dungeon }
+    if bpm <= 106.0 { return .Town }
+    .Field
 }
 
-priv fn chart(file: tympanic.midi.MidiFile, grid: Form) -> Vec<tympanic.theory.Chord> {
+// 6 core chord templates per root pitch class -> 72 Viterbi states per harmonic slot.
+priv fn state_chord(state: u64) -> tympanic.theory.Chord {
+    let pc = (state / 6u64).to_u8()
+    let q = state % 6u64
+    let r = 48u8 + pc
+    let bass = tympanic.theory.nearest_octave(r, 40)
+    if q == 0u64 { return tympanic.theory.maj(bass, r) }
+    if q == 1u64 { return tympanic.theory.min(bass, r) }
+    if q == 2u64 { return tympanic.theory.sus4(bass, r) }
+    if q == 3u64 { return tympanic.theory.sus2(bass, r) }
+    if q == 4u64 { return tympanic.theory.m7b5(bass, r) }
+    tympanic.theory.dim7(bass, r)
+}
+
+priv fn emission_score(e: Evidence, scale: [bool; 12], ch: tympanic.theory.Chord) -> i64 {
+    if e.total == 0 { return 0 }
+    let pc = (ch.root % 12u8).to_u64()
+    let third = (pc + ch.third.to_u64()) % 12u64
+    let fifth = (pc + ch.fifth.to_u64()) % 12u64
+    let hits = e.weight[pc] + e.weight[third] + e.weight[fifth]
+    let score = 24 * hits + 3 * e.weight[pc] + e.weight[third]
+    for tone in [pc, third, fifth] {
+        if !scale[tone] { score -= 2 * e.total }
+    }
+    // Prefer standard major/minor triads unless played evidence justifies sus/dim/half-dim.
+    if ch.third == 5u8 || ch.third == 2u8 || ch.fifth == 6u8 {
+        score -= e.total
+    }
+    if e.polyphonic && pc == (e.lowest % 12u8).to_u64() {
+        score += e.total
+    }
+    score
+}
+
+priv fn enrich_chord(mut ch: tympanic.theory.Chord, e: Evidence, scale: [bool; 12]) -> tympanic.theory.Chord {
+    let root = (ch.root % 12u8).to_u64()
+    if e.polyphonic && e.lowest < 255u8 {
+        ch.bass = tympanic.theory.nearest_octave(e.lowest, 40)
+        if ch.sev == 12u8 && e.weight[root] > 0 {
+            if e.weight[(root + 10u64) % 12u64] > 0 { ch.sev = 10u8 }
+            else if e.weight[(root + 11u64) % 12u64] > 0 { ch.sev = 11u8 }
+        }
+    } else if ch.sev == 12u8 && e.total > 0 {
+        // Add diatonic color 7th gently when the melody sustains it.
+        if e.weight[(root + 10u64) % 12u64] * 3 >= e.total && scale[(root + 10u64) % 12u64] {
+            ch.sev = 10u8
+        } else if e.weight[(root + 11u64) % 12u64] * 3 >= e.total && scale[(root + 11u64) % 12u64] {
+            ch.sev = 11u8
+        }
+    }
+    ch
+}
+
+/// Viterbi harmonic decoder using duration-weighted pitch evidence + VGMIDI corpus transition priors.
+/// Uses meter-aware `bar_split` so triple and odd meters (3/4, 5/4, 7/8) never split off the beat.
+priv fn viterbi_chart(
+    file: tympanic.midi.MidiFile,
+    grid: Form,
+    tonic: u8,
+    mode: tympanic.theory.Mode,
+    style: tympanic.corpus.Style,
+    override_chords: [tympanic.theory.Chord],
+) -> Vec<tympanic.theory.Chord> {
+    let total_slots = (2u32 * grid.bars).to_u64()
+    if !override_chords.is_empty() {
+        let out: Vec<tympanic.theory.Chord> = Vec.with_capacity(total_slots)
+        for b in 0..grid.bars.to_u64() {
+            let ch = override_chords[b % override_chords.len()]
+            out.push(ch)
+            out.push(ch)
+        }
+        return out
+    }
+
     let notes = file.notes_by_time()
-    let whole = evidence(notes, 0, grid.bars * grid.bar)
-    let (pc, minor) = key(file, whole)
-    let mask = key_mask(pc, minor)
-    let bass = tympanic.theory.nearest_octave(pc, 40)
-    let prev = if minor { tympanic.theory.min(bass, 48 + pc) } else { tympanic.theory.maj(bass, 48 + pc) }
-    let chords: Vec<tympanic.theory.Chord> = []
+    let scale = mode_mask(tonic, mode)
+    let split_native = tympanic.arrange.bar_split(file.time_num, grid.den, grid.bar)
+
+    let slot_ev: Vec<Evidence> = Vec.with_capacity(total_slots)
+    let bar_locked: Vec<bool> = Vec.with_capacity(grid.bars.to_u64())
     for i in 0..grid.bars {
         let a = i * grid.bar
         let b = a + grid.bar
-        let mid = a + grid.bar / 2
+        let mid = a + split_native
         let left = evidence(notes, a, mid)
         let right = evidence(notes, mid, b)
         if left.polyphonic && right.polyphonic {
-            let first = harmony(left, mask, prev)
-            chords.push(first)
-            prev = harmony(right, mask, first)
+            slot_ev.push(left)
+            slot_ev.push(right)
+            bar_locked.push(false)
         } else {
-            prev = harmony(evidence(notes, a, b), mask, prev)
-            chords.push(prev)
+            let full = evidence(notes, a, b)
+            slot_ev.push(full)
+            slot_ev.push(Evidence {})
+            bar_locked.push(true)
         }
-        chords.push(prev)
+    }
+
+    let states = 72u64
+    let neg_inf = -9_000_000_000_000i64
+    let prev_dp: Vec<i64> = Vec.filled(states, neg_inf)
+    let back: Vec<u64> = Vec.filled(total_slots * states, 0u64)
+
+    // Initial slot: favor tonic chord gently via VGMIDI overall transition from tonic.
+    let e0 = slot_ev[0]
+    let w0 = std.num.max(e0.total, grid.bar.to_i64())
+    for s in 0..states {
+        let ch = state_chord(s)
+        let rel = ((ch.root % 12u8) + 12u8 - tonic) % 12u8
+        let init_bonus = if rel == 0u8 { w0 / 2 } else { 0i64 }
+        prev_dp[s] = emission_score(e0, scale, ch) + init_bonus
+    }
+
+    for t in 1..total_slots {
+        let cur_dp: Vec<i64> = Vec.filled(states, neg_inf)
+        let is_second_half = (t % 2u64) == 1u64
+        let bar_idx = t / 2u64
+        if is_second_half && bar_locked[bar_idx] {
+            // Single-chord bar: carry exact same harmonic state across both slots.
+            for s in 0..states {
+                cur_dp[s] = prev_dp[s]
+                back[t * states + s] = s
+            }
+            prev_dp = cur_dp
+            continue
+        }
+
+        let et = slot_ev[t]
+        let scale_w = std.num.max(et.total, (grid.bar / 2u32).to_i64())
+        // Keep corpus transition weight gentle enough that explicit played chords always win,
+        // while guiding single-note melodies along authentic VGM harmonic progressions!
+        let prior_div = if et.polyphonic { 420i64 } else { 150i64 }
+
+        for s in 0..states {
+            let ch = state_chord(s)
+            let emit = emission_score(et, scale, ch)
+            let next_rel = ((ch.root % 12u8) + 12u8 - tonic) % 12u8
+            let best_score = neg_inf
+            let best_prev = 0u64
+            for p in 0..states {
+                let p_score = prev_dp[p]
+                if p_score <= neg_inf / 2 { continue }
+                let prev_pc = (p / 6u64).to_u8()
+                let prev_rel = (prev_pc + 12u8 - tonic) % 12u8
+                let tr_log = tympanic.corpus.transition_prior(style, is_second_half, prev_rel, next_rel)
+                let cand = p_score + (tr_log * scale_w) / prior_div
+                if et.total == 0 && p == s {
+                    // Empty bar/slot holds previous harmony cleanly.
+                    cand += scale_w * 4
+                }
+                if cand > best_score {
+                    best_score = cand
+                    best_prev = p
+                }
+            }
+            cur_dp[s] = best_score + emit
+            back[t * states + s] = best_prev
+        }
+        prev_dp = cur_dp
+    }
+
+    // Backtrack best state sequence.
+    let best_end = 0u64
+    let best_val = neg_inf
+    for s in 0..states {
+        if prev_dp[s] > best_val {
+            best_val = prev_dp[s]
+            best_end = s
+        }
+    }
+    let path: Vec<u64> = Vec.filled(total_slots, 0u64)
+    let cur = best_end
+    let idx = total_slots
+    while idx > 0u64 {
+        idx -= 1u64
+        path[idx] = cur
+        cur = back[idx * states + cur]
+    }
+
+    let chords: Vec<tympanic.theory.Chord> = Vec.with_capacity(total_slots)
+    for t in 0..total_slots {
+        let is_second_half = (t % 2u64) == 1u64
+        let bar_idx = t / 2u64
+        if (is_second_half && bar_locked[bar_idx])
+            || (t > 0u64 && slot_ev[t].total == 0 && path[t] == path[t - 1u64])
+        {
+            chords.push(chords[t - 1u64])
+        } else {
+            let base = state_chord(path[t])
+            chords.push(enrich_chord(mut base, slot_ev[t], scale))
+        }
     }
     chords
 }
@@ -191,10 +405,18 @@ priv fn rescale(mut line: tympanic.arrange.Part, ppqn: u16) {
 }
 
 // Keep the actual takes in the opening and return, including pickups, releases,
-// channel assignments and pedal moves. The two middle passes use separate voices.
-priv fn original(src: tympanic.midi.MidiTrack, span: u32, index: u8, fx: tympanic.reaper.RppClapFx) -> tympanic.reaper.RppTrackSpec {
+// channel assignments, pedal moves, pitch bends, and aftertouch.
+priv fn original(
+    src: tympanic.midi.MidiTrack,
+    span: u32,
+    index: u8,
+    vol_lin: f64,
+    fx: tympanic.reaper.RppClapFx,
+) -> tympanic.reaper.RppTrackSpec {
     let notes = src.notes.clone()
     let ccs: Vec<tympanic.midi.MidiCc> = []
+    let pbs: Vec<tympanic.midi.MidiPitchBend> = []
+    let ats: Vec<tympanic.midi.MidiAftertouch> = []
     for n in src.notes {
         notes.push(tympanic.midi.MidiNote { start_tick: 3 * span + n.start_tick, ..n })
     }
@@ -202,42 +424,44 @@ priv fn original(src: tympanic.midi.MidiTrack, span: u32, index: u8, fx: tympani
     for c in src.ccs {
         if c.cc == 64 { pedal[(c.channel & 15).to_u64()] = c.value >= 64 }
     }
+    let bent = Vec.filled(16, false)
+    for pb in src.pitch_bends {
+        bent[(pb.channel & 15).to_u64()] = pb.value != 0i16
+    }
     for offset in [0u32, 3 * span] {
         for c in src.ccs {
             ccs.push(tympanic.midi.MidiCc { tick: offset + c.tick, ..c })
         }
-        // A recording stopped with the pedal down must leave room for the variations.
+        for pb in src.pitch_bends {
+            pbs.push(tympanic.midi.MidiPitchBend { tick: offset + pb.tick, ..pb })
+        }
+        for at in src.aftertouches {
+            ats.push(tympanic.midi.MidiAftertouch { tick: offset + at.tick, ..at })
+        }
+        // Release held pedals & recenter pitch bend at section boundaries.
         for ch in 0..16u64 {
             if pedal[ch] {
                 ccs.push(tympanic.midi.MidiCc { tick: offset + span, channel: ch.to_u8(), cc: 64, value: 0 })
+            }
+            if bent[ch] {
+                pbs.push(tympanic.midi.MidiPitchBend { tick: offset + span, channel: ch.to_u8(), value: 0i16 })
             }
         }
     }
     let name = if src.name.is_empty() { "Sketch" } else { src.name.clone() }
     tympanic.reaper.RppTrackSpec {
         name: "0$index. Original — $name", color_rgb: 0xE6B559,
-        vol_lin: if index == 1 { 0.74 } else { 0.31 },
-        notes, ccs, midi_channel: src.channel, preserve_channels: true,
+        vol_lin, notes, ccs, pitch_bends: pbs, aftertouches: ats,
+        midi_channel: src.channel, preserve_channels: true,
         fx: [fx.clone()], aux_recvs: []
     }
 }
 
 priv fn upper_line(file: tympanic.midi.MidiFile, grid: Form) -> Vec<tympanic.midi.MidiNote> {
-    // The higher part carries the motif. For a chord take, trace its soprano.
-    let leader = grid.first
-    if grid.second is .Some(other) {
-        let avg: Vec<f64> = []
-        for idx in [grid.first, other] {
-            let sum = 0.0
-            for n in file.tracks[idx].notes { sum += n.note.to_f64() }
-            avg.push(sum / file.tracks[idx].notes.len().to_f64())
-        }
-        if avg[1] > avg[0] { leader = other }
-    }
     let top: Vec<tympanic.midi.MidiNote> = []
     let onset = 0u32
     let spread = file.ppqn.to_u32() / 16
-    for n in file.tracks[leader].notes {
+    for n in file.tracks[grid.lead_idx].notes {
         if !top.is_empty() {
             let i = top.len() - 1
             // Treat small hand spreads in a held chord as a single attack.
@@ -268,11 +492,33 @@ priv fn register(melody: [tympanic.midi.MidiNote], center: u8) -> i32 {
     shift
 }
 
-priv fn kit(mut kick: tympanic.arrange.Part, mut snare: tympanic.arrange.Part,
-            mut shaker: tympanic.arrange.Part, tick: u32, grid: Form, num: u8, lift: bool) {
+priv fn kit(
+    mut kick: tympanic.arrange.Part,
+    mut snare: tympanic.arrange.Part,
+    mut shaker: tympanic.arrange.Part,
+    tick: u32,
+    grid: Form,
+    num: u8,
+    style: tympanic.corpus.Style,
+    lift: bool,
+) {
     if grid.den == 4 && num == 4 {
-        tympanic.arrange.kick_snare(mut kick, mut snare, tick, if lift { .March4 } else { .Folk4 })
-        shaker.shaker_4_4(tick, 85, if lift { 87 } else { 73 }, 51)
+        let groove = match style {
+            .Boss    => if lift { tympanic.arrange.Groove.DoubleKick4 } else { tympanic.arrange.Groove.Rock4 }
+            .Battle  => if lift { tympanic.arrange.Groove.Rock4 } else { tympanic.arrange.Groove.March4 }
+            .Dungeon => tympanic.arrange.Groove.HalfTime4
+            .Town    => tympanic.arrange.Groove.Dance4
+            _        => if lift { tympanic.arrange.Groove.March4 } else { tympanic.arrange.Groove.Folk4 }
+        }
+        tympanic.arrange.kick_snare(mut kick, mut snare, tick, groove)
+        let strong: u8 = if style == .Boss || style == .Battle { 94u8 } else if lift { 86u8 } else { 74u8 }
+        shaker.shaker_4_4(tick, 85, strong, 54u8)
+    } else if grid.den == 4 && num == 3 {
+        tympanic.arrange.kick_snare(mut kick, mut snare, tick, .Waltz3)
+        shaker.shaker(tick, 85, [76u8, 48u8, 58u8, 46u8, 60u8, 48u8])
+    } else if grid.den == 4 && num == 5 {
+        tympanic.arrange.kick_snare(mut kick, mut snare, tick, .Odd5)
+        shaker.shaker(tick, 85, [84u8, 48u8, 58u8, 48u8, 54u8, 46u8, 78u8, 48u8, 58u8, 48u8])
     } else if grid.den == 8 && num == 6 {
         tympanic.arrange.kick_snare(mut kick, mut snare, tick, .Lilt6)
         shaker.shaker(tick, 85, [80, 49, 50, 74, 47, 56])
@@ -281,49 +527,135 @@ priv fn kit(mut kick: tympanic.arrange.Part, mut snare: tympanic.arrange.Part,
         shaker.shaker(tick, 80, [86, 48, 80, 47, 82, 51, 58])
     } else {
         let beat = grid.pattern_bar / num.to_u32()
+        let split = tympanic.arrange.bar_split(num, grid.den, grid.pattern_bar)
         kick.note(tick, std.num.min(200u32, beat), 36, 93)
-        snare.note(tick + grid.pattern_bar - beat, std.num.min(150u32, beat), 52, 79)
+        snare.note(tick + split, std.num.min(150u32, beat), 52, 79)
         for i in 0..num.to_u32() {
             shaker.note(tick + i * beat, 85, 74, if i == 0 { 80 } else { 55 })
         }
     }
 }
 
-priv fn picking(mut guitar: tympanic.arrange.Part, tick: u32, bar: u32,
-                ch: tympanic.theory.Chord, next: tympanic.theory.Chord) {
-    if ch == next && bar == 1920 {
+priv fn picking(
+    mut guitar: tympanic.arrange.Part,
+    tick: u32,
+    bar: u32,
+    split: u32,
+    ch: tympanic.theory.Chord,
+    next: tympanic.theory.Chord,
+    num: u8,
+    den: u8,
+) {
+    if ch == next && bar == 1920 && num == 4 && den == 4 {
         guitar.guitar_pick(tick, ch, 390, 68)
-    } else if ch == next && bar == 1440 {
+    } else if ch == next && bar == 1440 && num == 6 && den == 8 {
         let v = ch.open_voicing()
         guitar.arp6(tick, [v[0], v[1], v[2], v[3], v[1], v[2]], 350, 69)
     } else {
-        for step in 0..(bar / 240) {
-            let offset = step * 240
-            let c = if offset < bar / 2 { ch } else { next }
+        let steps = bar / 240u32
+        for step in 0..steps {
+            let offset = step * 240u32
+            let c = if offset < split { ch } else { next }
             let voice = c.open_voicing()
-            let accent = offset == 0 || offset == bar / 2 || (bar == 1680 && step % 2 == 0 && step < 6)
-            guitar.note(tick + offset, 300, voice[(step % 4).to_u64()], if accent { 77 } else { 60 })
+            let accent = offset == 0u32 || offset == split || (bar == 1680u32 && step % 2u32 == 0u32 && step < 6u32)
+            guitar.note(tick + offset, 300u32, voice[(step % 4u32).to_u64()], if accent { 77u8 } else { 60u8 })
         }
     }
 }
 
-pub fn arrange(file: tympanic.midi.MidiFile) -> tympanic.reaper.RppProject
+priv fn tonic_to_key_sig(tonic: u8, mode: tympanic.theory.Mode) -> (i8, bool) {
+    let minor = mode == .Aeolian || mode == .Dorian || mode == .Phrygian || mode == .HarmonicMinor || mode == .Locrian
+    let major_pc = if minor { (tonic + 3u8) % 12u8 } else { tonic % 12u8 }
+    let sharps: [i8; 12] = [0i8, -5i8, 2i8, -3i8, 4i8, -1i8, 6i8, 1i8, -4i8, 3i8, -2i8, 5i8]
+    (sharps[major_pc.to_u64()], minor)
+}
+
+priv fn build_companion_midi(
+    proj: tympanic.reaper.RppProject,
+    den_pow2: u8,
+    tonic: u8,
+    mode: tympanic.theory.Mode,
+    hall_sends: [f64; 16],
+    echo_sends: [f64; 16],
+    fx_scale: f64,
+    total_ticks: u32,
+) -> tympanic.midi.MidiFile {
+    let (key_sharps, is_minor) = tonic_to_key_sig(tonic, mode)
+    let tracks: Vec<tympanic.midi.MidiTrack> = []
+    for ti in 0..proj.tracks.len() {
+        let tr = proj.tracks[ti]
+        if tr.notes.is_empty() && tr.ccs.is_empty() { continue }
+        let ch: u8 = if ti >= 12u64 { 9u8 } else { (ti % 9u64).to_u8() }
+        let notes_ch: Vec<tympanic.midi.MidiNote> = Vec.with_capacity(tr.notes.len())
+        for n in tr.notes {
+            let nc = if tr.preserve_channels { n.channel } else { ch }
+            notes_ch.push(tympanic.midi.MidiNote { channel: nc, ..n })
+        }
+        let ccs_ch: Vec<tympanic.midi.MidiCc> = Vec.with_capacity(tr.ccs.len() + 16u64)
+        // Emit standard MIDI spatial/FX mix CCs (CC10 Pan, CC91 Reverb, CC93 Chorus, CC94 Delay, CC74 Brightness)
+        // so standalone .mid files carry the spatial arrangement into any GM/GS/XG DAW or synth!
+        if ti < 16u64 && !tr.preserve_channels {
+            let rev_cc = std.num.clamp(std.f64.round(hall_sends[ti] * fx_scale * 118.0).to_i32(), 0i32, 127i32).to_u8()
+            let dly_cc = std.num.clamp(std.f64.round(echo_sends[ti] * fx_scale * 118.0).to_i32(), 0i32, 127i32).to_u8()
+            let chr_cc: u8 = if ti == 7u64 || ti == 8u64 { 42u8 } else if ti == 5u64 { 28u8 } else { 0u8 }
+            let brt_cc: u8 = if ti == 2u64 || ti == 3u64 || ti == 6u64 { 92u8 } else { 80u8 }
+            let init_fx = tympanic.fx.init_track_ccs(tympanic.fx.MidiFxInit {
+                channel: ch, pan: tr.pan, reverb: rev_cc, chorus: chr_cc, delay: dly_cc, brightness: brt_cc,
+            })
+            tympanic.fx.append_ccs(mut ccs_ch, init_fx.view_of())
+            // Dynamic section CC91 reverb swell & CC74 brightness arc on melodic/pad voices.
+            if ti == 2u64 || ti == 3u64 || ti == 7u64 || ti == 8u64 {
+                let rev_hi = std.num.min(127u8, rev_cc + 24u8)
+                let rev_lo = if rev_cc > 14u8 { rev_cc - 14u8 } else { 0u8 }
+                let rev_arc = tympanic.fx.cc_curve(total_ticks, tympanic.fx.CC_REVERB, ch, [rev_lo, rev_cc, rev_hi, rev_cc])
+                tympanic.fx.append_ccs(mut ccs_ch, rev_arc.view_of())
+                let brt_arc = tympanic.fx.cc_curve(total_ticks, tympanic.fx.CC_BRIGHT, ch, [72u8, 88u8, 76u8, 102u8])
+                tympanic.fx.append_ccs(mut ccs_ch, brt_arc.view_of())
+            }
+        }
+        for c in tr.ccs {
+            let cc_ch = if tr.preserve_channels { c.channel } else { ch }
+            ccs_ch.push(tympanic.midi.MidiCc { channel: cc_ch, ..c })
+        }
+        tracks.push(tympanic.midi.MidiTrack {
+            name: tr.name.clone(), channel: ch, program: .None,
+            notes: notes_ch, ccs: ccs_ch,
+            pitch_bends: tr.pitch_bends.clone(),
+            aftertouches: tr.aftertouches.clone(),
+        })
+    }
+    tympanic.midi.MidiFile {
+        title: proj.title.clone(), ppqn: proj.ppqn, bpm: proj.bpm,
+        time_num: proj.time_num, time_den_pow2: den_pow2,
+        has_key_signature: true, key_sharps, is_minor, tracks
+    }
+}
+
+pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> ArrangeResult
     needs { std.sys.Fs, std.sys.Env } fails { tympanic.midi.MidiError }
 {
     let grid = form(file)?
     let span = grid.bars * grid.bar
     let bar = grid.pattern_bar
-    let chords = chart(file, grid)
+    let split = tympanic.arrange.bar_split(file.time_num, grid.den, bar)
+    let tail = bar - split
+    let notes_all = file.notes_by_time()
+    let whole = evidence(notes_all.view_of(), 0u32, span)
+    let (tonic, mode) = detect_key_mode(file, whole, notes_all.view_of(), opts)
+    let style = infer_style(file.bpm, mode, opts.style)
+    let chords = viterbi_chart(file, grid, tonic, mode, style, opts.chords_override.view_of())
+    let scale_pitches = tympanic.theory.scale(60u8 + tonic, mode)
     let pal = tympanic.ps1.load_palette()
+
     let cello = tympanic.arrange.Part {}
-    let whistle = tympanic.arrange.Part {}
-    let fiddle = tympanic.arrange.Part {}
-    let nylon = tympanic.arrange.Part {}
-    let twelve = tympanic.arrange.Part {}
+    let lead2 = tympanic.arrange.Part {}
+    let lead3 = tympanic.arrange.Part {}
+    let rhythm1 = tympanic.arrange.Part {}
+    let rhythm2 = tympanic.arrange.Part {}
     let harp = tympanic.arrange.Part {}
     let strings = tympanic.arrange.Part {}
     let glass = tympanic.arrange.Part {}
-    let kalimba = tympanic.arrange.Part {}
+    let sparkle = tympanic.arrange.Part {}
     let reeds = tympanic.arrange.Part {}
     let bass = tympanic.arrange.Part {}
     let kick = tympanic.arrange.Part {}
@@ -331,21 +663,38 @@ pub fn arrange(file: tympanic.midi.MidiFile) -> tympanic.reaper.RppProject
     let shaker = tympanic.arrange.Part {}
     let timpani = tympanic.arrange.Part {}
 
-    // Keep the motif's actual onset spacing, alternating air and bow. Leave the
-    // last quarter of the bowed notes free for the harp to come through.
+    // Keep the motif's onset spacing & intervals cleanly in Sections II & III,
+    // using singing legato (92%) so bowed/wind phrases never sound chopped.
     let melody = upper_line(file, grid)
-    let high = register(melody, 76)
-    let low = register(melody, 65)
+    let center2: u8 = if style == .Boss { 69u8 } else if style == .Dungeon { 64u8 } else { 76u8 }
+    let center3: u8 = if style == .Boss || style == .Battle { 67u8 } else { 66u8 }
+    let high = register(melody.view_of(), center2)
+    let low = register(melody.view_of(), center3)
     for i in 0..melody.len() {
         let n = melody[i]
         let space = if i + 1 < melody.len() { melody[i + 1].start_tick } else { span }
         let len = std.num.min(n.dur_tick, space - n.start_tick)
-        let v = std.num.clamp(n.velocity, 44u8, 112u8)
-        whistle.note(span + n.start_tick, std.num.max(1u32, len * 9 / 10),
+        let v = std.num.clamp(n.velocity, 46u8, 112u8)
+        lead2.note(span + n.start_tick, std.num.max(1u32, len * 92u32 / 100u32),
             (n.note.to_i32() + high).to_u8(), v)
-        fiddle.note(2 * span + n.start_tick, std.num.max(1u32, len * 3 / 4),
+        lead3.note(2 * span + n.start_tick, std.num.max(1u32, len * 90u32 / 100u32),
             (n.note.to_i32() + low).to_u8(), v - 6)
     }
+
+    // Build genuine call-and-response countermelody for Section II (on Cello when single-track)
+    // and Section IV (answering the returning original take!).
+    let ctr = tympanic.arrange.counter_line(melody.view_of(), scale_pitches, span, 58u8)
+    for cn in ctr.notes {
+        if grid.second.is_none() {
+            cello.note(span + cn.start_tick, cn.dur_tick, cn.note, cn.velocity)
+            cello.note(3 * span + cn.start_tick, cn.dur_tick, cn.note, std.num.min(110u8, cn.velocity + 6u8))
+        }
+    }
+
+    // Voice-lead open pad/string voicings strictly above C4 (MIDI 60) — avoiding the
+    // muddy low-triad pileup (< C4) observed in our corpus comparison!
+    let pad_voice = chords[0].pad_voicing()
+    let str_voice = chords[0].pad_voicing()
 
     for section in 0..4u32 {
         for b in 0..grid.bars {
@@ -354,94 +703,206 @@ pub fn arrange(file: tympanic.midi.MidiFile) -> tympanic.reaper.RppProject
             let next = chords[2 * b.to_u64() + 1]
             let final_bar = b + 1 == grid.bars
             let lift = section == 3
-            let half = bar / 2
+            let intense = style == .Boss || style == .Battle
+            let sparse_style = style == .Dungeon || style == .Town
+
             if section == 2 {
-                // Drop all percussion and rhythm guitars for one complete pass.
-                glass.chord(bt, half - 32, ch.triad(), 66, 12)
-                glass.chord(bt + half, half - 32, next.triad(), 61, 12)
-                harp.note(bt + half, half / 2, next.root + next.fifth + 12, 73)
+                // Section III: drop percussion and rhythm guitars; float open >=C4 glass pads + harp!
+                pad_voice = ch.voice_lead(pad_voice, 60u8, 86u8)
+                glass.chord(bt, std.num.max(60u32, split - 32u32), pad_voice, 64u8, 16u32)
+                if next != ch {
+                    pad_voice = next.voice_lead(pad_voice, 60u8, 86u8)
+                    glass.chord(bt + split, std.num.max(60u32, tail - 32u32), pad_voice, 60u8, 16u32)
+                } else {
+                    glass.chord(bt + split, std.num.max(60u32, tail - 32u32), pad_voice, 54u8, 14u32)
+                }
+                let harp_hi = tympanic.theory.nearest_octave(next.root + next.fifth, 76u8)
+                harp.note(bt + split, std.num.max(120u32, tail / 2u32), harp_hi, 72u8)
                 if b % 2 == 0 {
-                    harp.note(bt + 3 * bar / 4, bar / 4, next.root + 24, 62)
+                    let harp_top = tympanic.theory.nearest_octave(next.root, 81u8)
+                    harp.note(bt + split + tail / 2u32, std.num.max(120u32, tail / 2u32), harp_top, 62u8)
                 } else if grid.second.is_none() {
-                    cello.note(bt, half, ch.root, 77)
-                    cello.note(bt + half, half - 60, next.root + next.third, 70)
+                    let c_low = tympanic.theory.nearest_octave(ch.root, 52u8)
+                    let c_hi = tympanic.theory.nearest_octave(next.root + next.third, 55u8)
+                    cello.note(bt, std.num.max(120u32, split - 30u32), c_low, 76u8)
+                    cello.note(bt + split, std.num.max(120u32, tail - 60u32), c_hi, 70u8)
                 }
                 continue
             }
 
-            if !lift || !final_bar { picking(mut nylon, bt, bar, ch, next) }
+            if !lift || !final_bar {
+                if intense {
+                    // Driving spiccato/16th pulse for Battle & Boss!
+                    let v = ch.open_voicing()
+                    let v2 = next.open_voicing()
+                    let steps = bar / 240u32
+                    for st in 0..steps {
+                        let off = st * 240u32
+                        let vv = if off < split { v } else { v2 }
+                        let acc: u8 = if off == 0u32 || off == split { 88u8 } else { 72u8 }
+                        rhythm1.note(bt + off, 150u32, vv[(st % 4u32).to_u64()], acc)
+                    }
+                } else {
+                    picking(mut rhythm1, bt, bar, split, ch, next, file.time_num, grid.den)
+                }
+            }
+
             if section == 0 && b < 2 { continue }
-            bass.note(bt, half - 30, ch.bass, if lift { 92 } else { 80 })
+            bass.note(bt, std.num.max(120u32, split - 30u32), ch.bass, if lift { 92u8 } else { 80u8 })
             if !final_bar || next != ch {
-                bass.note(bt + half, half - 60, next.bass, 75)
+                bass.note(bt + split, std.num.max(120u32, tail - 60u32), next.bass, if intense { 84u8 } else { 75u8 })
             }
             if section == 0 { continue }
 
             if final_bar && lift {
-                kick.note(bt, 200, 36, 104)
-                timpani.note(bt, half, ch.bass, 96)
+                kick.note(bt, 200u32, 36u8, 104u8)
+                timpani.note(bt, split, ch.bass, 96u8)
+            } else if !sparse_style || lift || b % 2 == 0 {
+                kit(mut kick, mut snare, mut shaker, bt, grid, file.time_num, style, lift)
             } else {
-                kit(mut kick, mut snare, mut shaker, bt, grid, file.time_num, lift)
+                // Sparse town/dungeon breathing bar: subtle shaker + timpani heartbeat.
+                shaker.note(bt, 85u32, 74u8, 66u8)
+                shaker.note(bt + split, 85u32, 74u8, 56u8)
             }
+
             if b % 2 == 0 || lift {
-                kalimba.note(bt + bar / 4, 110, ch.root + ch.third + 12, 64)
-                if !final_bar { kalimba.note(bt + 3 * bar / 4, 110, next.root + 12, 56) }
+                let sp_p = tympanic.theory.nearest_octave(ch.root + ch.third, 76u8)
+                sparkle.note(bt + split / 2u32, 120u32, sp_p, 66u8)
+                if !final_bar {
+                    let sp_n = tympanic.theory.nearest_octave(next.root, 79u8)
+                    sparkle.note(bt + split + tail / 2u32, 120u32, sp_n, 58u8)
+                }
             }
             if lift || b % 2 == 1 {
-                twelve.chord(bt, half - 45, ch.open_voicing(), 69, 12)
-                twelve.chord(bt + half, half - 45, next.open_voicing(), 61, 10)
+                rhythm2.chord(bt, std.num.max(120u32, split - 45u32), ch.open_voicing(), 68u8, 12u32)
+                rhythm2.chord(bt + split, std.num.max(120u32, tail - 45u32), next.open_voicing(), 60u8, 10u32)
             }
             if lift {
-                strings.chord(bt, half, [ch.root + ch.third, ch.root + ch.fifth, ch.root + ch.sev], 78, 6)
-                strings.chord(bt + half, half - 40, [next.root + next.third, next.root + next.fifth, next.root + next.sev], 74, 6)
-                if b % 2 == 0 && !final_bar { timpani.note(bt, half, ch.bass, 87) }
+                str_voice = ch.voice_lead(str_voice, 60u8, 86u8)
+                strings.chord(bt, split, str_voice, 76u8, 8u32)
+                if next != ch { str_voice = next.voice_lead(str_voice, 60u8, 86u8) }
+                strings.chord(bt + split, std.num.max(120u32, tail - 40u32), str_voice, 72u8, 8u32)
+                if b % 2 == 0 && !final_bar { timpani.note(bt, split, ch.bass, 88u8) }
             } else if b % 2 == 1 {
-                reeds.chord(bt + half, half - 60, next.triad(), 71, 8)
+                let reed_v = next.pad_voicing()
+                reeds.chord(bt + split, std.num.max(120u32, tail - 60u32), [reed_v[0], reed_v[1], reed_v[2]], 68u8, 10u32)
             }
         }
     }
 
-    // The source, whistle and fiddle are already at the native resolution.
+    // Subtle deterministic humanization on organic plucked/shaker textures (never moves kick/snare downbeats!).
+    if opts.humanize {
+        let seed_base = (tonic.to_u64() << 8u64) ^ (grid.bars.to_u64() << 16u64) ^ file.ppqn.to_u64()
+        rhythm1.humanize(seed_base ^ 0x11u64, 5u32, 5u8)
+        rhythm2.humanize(seed_base ^ 0x22u64, 6u32, 5u8)
+        harp.humanize(seed_base ^ 0x33u64, 5u32, 4u8)
+        sparkle.humanize(seed_base ^ 0x44u64, 4u32, 5u8)
+        shaker.humanize(seed_base ^ 0x55u64, 4u32, 6u8)
+    }
+
+    // The source takes, lead2, lead3, and cello countermelody are already at native PPQN.
     let no_cc: Vec<tympanic.midi.MidiCc> = []
     let dynamics = tympanic.arrange.expression_curve(4 * grid.bars * bar, [80, 94, 106, 77, 72, 112, 96])
     for c in mut dynamics { c.tick = native_tick(c.tick, file.ppqn) }
-    rescale(mut cello, file.ppqn)
-    rescale(mut nylon, file.ppqn)
-    rescale(mut twelve, file.ppqn)
+    rescale(mut rhythm1, file.ppqn)
+    rescale(mut rhythm2, file.ppqn)
     rescale(mut harp, file.ppqn)
     rescale(mut strings, file.ppqn)
     rescale(mut glass, file.ppqn)
-    rescale(mut kalimba, file.ppqn)
+    rescale(mut sparkle, file.ppqn)
     rescale(mut reeds, file.ppqn)
     rescale(mut bass, file.ppqn)
     rescale(mut kick, file.ppqn)
     rescale(mut snare, file.ppqn)
     rescale(mut shaker, file.ppqn)
     rescale(mut timpani, file.ppqn)
-    let second = if grid.second is .Some(idx) {
-        original(file.tracks[idx], span, 2, pal.d_rhodes)
-    } else {
-        tympanic.ps1.track("02. Cello reply", 0x45878C, 0.19, 0.40, move cello, dynamics, pal.s_cello)
+
+    // Style-specific instrument selection across all 16 slots!
+    let fx_lead2 = match style {
+        .Boss    => pal.s_lead.clone()
+        .Battle  => pal.s_brass.clone()
+        .Dungeon => pal.d_panflute.clone()
+        _        => pal.s_whistle.clone()
     }
+    let name_lead2 = match style {
+        .Boss    => "03. Overdrive lead"
+        .Battle  => "03. Heroic brass"
+        .Dungeon => "03. Pan flute"
+        _        => "03. Whistle variation"
+    }
+    let fx_lead3 = match style {
+        .Dungeon => pal.s_cello.clone()
+        _        => pal.s_fiddle.clone()
+    }
+    let name_lead3 = match style {
+        .Dungeon => "04. Cello solo"
+        _        => "04. Fiddle variation"
+    }
+    let fx_r1 = if style == .Boss || style == .Battle { pal.s_spicc.clone() } else { pal.s_nylon.clone() }
+    let name_r1 = if style == .Boss || style == .Battle { "05. Spiccato pulse" } else { "05. Nylon guitar" }
+    let fx_r2 = if style == .Boss { pal.d_pipeorg.clone() } else if style == .Dungeon { pal.d_nylon.clone() } else { pal.s_twelve.clone() }
+    let name_r2 = if style == .Boss { "06. Pipe organ" } else if style == .Dungeon { "06. Acoustic lute" } else { "06. Twelve-string" }
+    let fx_pad = if style == .Boss || style == .Dungeon { pal.d_darkchoir.clone() } else { pal.s_glasspad.clone() }
+    let name_pad = if style == .Boss || style == .Dungeon { "09. Dark choir" } else { "09. Glass pad" }
+    let fx_reeds = if style == .Boss || style == .Battle { pal.d_progorg.clone() } else { pal.s_accordion.clone() }
+    let name_reeds = if style == .Boss || style == .Battle { "11. Prog organ" } else { "11. Accordion" }
+    let fx_bass = if style == .Boss { pal.d_slapbass.clone() } else { pal.s_fretless.clone() }
+    let name_bass = if style == .Boss { "12. Slap bass" } else { "12. Fretless bass" }
+
+    // Respect which track is actually the melody vs accompaniment in 2-track sketches!
+    let first_is_lead = grid.first == grid.lead_idx
+    let first_fx = if first_is_lead { pal.d_piano.clone() } else { pal.d_rhodes.clone() }
+    let first_vol = if first_is_lead { 0.72 } else { 0.36 }
+    let second_spec = if grid.second is .Some(idx) {
+        let second_is_lead = idx == grid.lead_idx
+        original(file.tracks[idx], span, 2, if second_is_lead { 0.72 } else { 0.36 },
+                 if second_is_lead { pal.d_piano.clone() } else { pal.d_rhodes.clone() })
+    } else {
+        tympanic.ps1.track("02. Cello counter", 0x45878C, 0.19, 0.42, move cello, dynamics, pal.s_cello)
+    }
+
+    let vol_lead2 = if style == .Boss { 0.62 } else { 0.52 }
+    let vol_lead3 = 0.54
+    let vol_r1 = if style == .Boss || style == .Battle { 0.52 } else { 0.38 }
+    let vol_pad = if style == .Boss || style == .Dungeon { 0.38 } else { 0.28 }
+    let vol_bass = if style == .Boss { 0.48 } else { 0.36 }
+
+    let hall_decay = if style == .Boss || style == .Battle { "2.0" } else if style == .Dungeon { "3.4" } else { "2.6" }
+    let plate_decay = if style == .Boss || style == .Battle { "1.4" } else if style == .Dungeon { "2.4" } else { "1.8" }
+    let fx_hint = tympanic.fx.analyze_sketch_fx(file)
+    let prof_scale = opts.fx_profile.return_scale()
+    let rev_scale = prof_scale * fx_hint.reverb_scale
+    let dly_scale = prof_scale * fx_hint.delay_scale
+
+    // 4-bus studio FX sends across the 16 instrument tracks:
+    //   0:Orig1, 1:Orig2/Cello, 2:Lead2, 3:Lead3, 4:Rhythm1, 5:Rhythm2, 6:Harp, 7:Strings,
+    //   8:Pad, 9:Kalimba, 10:Reeds, 11:Bass, 12:Kick, 13:Snare, 14:Shaker, 15:Timpani
+    let room_sends: [f64; 16] = [0.34, 0.30, 0.30, 0.34, 0.48, 0.46, 0.34, 0.22, 0.14, 0.36, 0.34, 0.08, 0.26, 0.46, 0.42, 0.44]
+    let hall_sends: [f64; 16] = [0.46, 0.40, 0.58, 0.56, 0.30, 0.34, 0.64, 0.68, 0.74, 0.42, 0.38, 0.04, 0.04, 0.18, 0.14, 0.28]
+    let plate_sends: [f64; 16] = [0.44, 0.28, 0.62, 0.60, 0.20, 0.24, 0.52, 0.32, 0.26, 0.48, 0.26, 0.00, 0.00, 0.52, 0.24, 0.20]
+    let echo_sends: [f64; 16] = [0.34, 0.16, 0.50, 0.44, 0.24, 0.22, 0.54, 0.14, 0.22, 0.56, 0.18, 0.00, 0.00, 0.08, 0.06, 0.08]
+
     let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
-        original(file.tracks[grid.first], span, 1, pal.d_piano)
-        second
-        tympanic.ps1.track("03. Whistle variation", 0x59AD83, -0.12, 0.54, move whistle, dynamics, pal.s_whistle)
-        tympanic.ps1.track("04. Fiddle variation", 0x428893, 0.08, 0.68, move fiddle, dynamics, pal.s_fiddle)
-        tympanic.ps1.track("05. Nylon guitar", 0xD6A246, -0.46, 0.38, move nylon, no_cc, pal.s_nylon)
-        tympanic.ps1.track("06. Twelve-string", 0xE8B93C, 0.52, 0.27, move twelve, no_cc, pal.s_twelve)
-        tympanic.ps1.track("07. Harp", 0x9061AC, -0.32, 0.55, move harp, no_cc, pal.d_harp)
-        tympanic.ps1.track("08. Strings", 0x3B73B8, -0.20, 0.28, move strings, dynamics, pal.s_strings)
-        tympanic.ps1.track("09. Glass pad", 0x9775BC, 0.22, 0.28, move glass, dynamics, pal.s_glasspad)
-        tympanic.ps1.track("10. Kalimba", 0x4EA8DE, 0.38, 0.40, move kalimba, no_cc, pal.d_kalimba)
-        tympanic.ps1.track("11. Accordion", 0xBF8326, -0.24, 0.27, move reeds, dynamics, pal.s_accordion)
-        tympanic.ps1.track("12. Fretless bass", 0x2B4C7E, 0.00, 0.34, move bass, no_cc, pal.s_fretless)
-        tympanic.ps1.track("13. Kick", 0xCC5858, 0.00, 0.46, move kick, no_cc, pal.s_kick)
-        tympanic.ps1.track("14. Snare", 0xB84646, -0.10, 0.39, move snare, no_cc, pal.s_snare)
-        tympanic.ps1.track("15. Shaker", 0x5CA88C, 0.36, 0.48, move shaker, no_cc, pal.s_shaker)
-        tympanic.ps1.track("16. Timpani", 0xA86A3A, -0.28, 0.35, move timpani, no_cc, pal.s_timpani)
-        tympanic.ps1.room_bus([0.28, 0.24, 0.25, 0.28, 0.41, 0.40, 0.28, 0.16, 0.08, 0.28, 0.26, 0.07, 0.20, 0.36, 0.32, 0.38], 0.54)
-        tympanic.ps1.hall_bus([0.30, 0.24, 0.42, 0.40, 0.16, 0.18, 0.45, 0.48, 0.55, 0.25, 0.25, 0.05, 0.06, 0.13, 0.10, 0.16], 0.58, "2.4")
+        original(file.tracks[grid.first], span, 1, first_vol, first_fx)
+        second_spec
+        tympanic.ps1.track(name_lead2, 0x59AD83, -0.12, vol_lead2, move lead2, dynamics, fx_lead2)
+        tympanic.ps1.track(name_lead3, 0x428893, 0.08, vol_lead3, move lead3, dynamics, fx_lead3)
+        tympanic.ps1.track(name_r1, 0xD6A246, -0.46, vol_r1, move rhythm1, no_cc, fx_r1)
+        tympanic.ps1.track(name_r2, 0xE8B93C, 0.52, 0.28, move rhythm2, no_cc, fx_r2)
+        tympanic.ps1.track("07. Harp", 0x9061AC, -0.32, 0.54, move harp, no_cc, pal.d_harp)
+        tympanic.ps1.track("08. Strings", 0x3B73B8, -0.20, 0.32, move strings, dynamics, pal.s_strings)
+        tympanic.ps1.track(name_pad, 0x9775BC, 0.22, vol_pad, move glass, dynamics, fx_pad)
+        tympanic.ps1.track("10. Kalimba", 0x4EA8DE, 0.38, 0.40, move sparkle, no_cc, pal.d_kalimba)
+        tympanic.ps1.track(name_reeds, 0xBF8326, -0.24, 0.28, move reeds, dynamics, fx_reeds)
+        tympanic.ps1.track(name_bass, 0x2B4C7E, 0.00, vol_bass, move bass, no_cc, fx_bass)
+        tympanic.ps1.track("13. Kick", 0xCC5858, 0.00, 0.48, move kick, no_cc, pal.s_kick)
+        tympanic.ps1.track("14. Snare", 0xB84646, -0.10, 0.44, move snare, no_cc, pal.s_snare)
+        tympanic.ps1.track("15. Shaker", 0x5CA88C, 0.36, 0.50, move shaker, no_cc, pal.s_shaker)
+        tympanic.ps1.track("16. Timpani", 0xA86A3A, -0.28, 0.36, move timpani, no_cc, pal.s_timpani)
+        tympanic.ps1.room_bus(room_sends, 0.72 * rev_scale)
+        tympanic.ps1.hall_bus_eq(hall_sends, 0.88 * rev_scale, hall_decay)
+        tympanic.ps1.plate_bus(plate_sends, 0.76 * rev_scale, plate_decay)
+        tympanic.ps1.echo_bus(echo_sends, 0.52 * dly_scale, file.bpm, file.time_num, grid.den, style)
     ]
     for tr in tracks {
         if tr.fx[0].state_bytes.is_empty() {
@@ -449,17 +910,52 @@ pub fn arrange(file: tympanic.midi.MidiFile) -> tympanic.reaper.RppProject
         }
     }
     let seconds = span.to_f64() * 60.0 / (file.ppqn.to_f64() * file.bpm)
-    tympanic.reaper.RppProject {
-        title: "${file.title} — MIDI sketch arrangement", ppqn: file.ppqn, bpm: file.bpm,
+    let m2_name = match style {
+        .Boss    => "II. Overdrive lead"
+        .Battle  => "II. Brass charge"
+        .Dungeon => "II. Echoing flute"
+        _        => "II. Whistle"
+    }
+    let m3_name = match style {
+        .Dungeon => "III. Cello and harp"
+        _        => "III. Fiddle and harp"
+    }
+    let master_levels = tympanic.reaper.MasterMeLevels { input_gain_db: "2.7", ceiling_dbfs: "-2.0" }
+    let project = tympanic.reaper.RppProject {
+        title: "${file.title} — ${style.label()} arrangement", ppqn: file.ppqn, bpm: file.bpm,
         time_num: file.time_num, time_den: grid.den, sample_rate: audio.SR, total_bars: 4 * grid.bars,
         markers: [
             tympanic.reaper.RppMarker { id: 1, time_sec: 0.0, name: "I. Sketch", color_rgb: 0xE6B559 }
-            tympanic.reaper.RppMarker { id: 2, time_sec: seconds, name: "II. Whistle", color_rgb: 0x59AD83 }
-            tympanic.reaper.RppMarker { id: 3, time_sec: 2.0 * seconds, name: "III. Fiddle and harp", color_rgb: 0x9775BC }
+            tympanic.reaper.RppMarker { id: 2, time_sec: seconds, name: m2_name, color_rgb: 0x59AD83 }
+            tympanic.reaper.RppMarker { id: 3, time_sec: 2.0 * seconds, name: m3_name, color_rgb: 0x9775BC }
             tympanic.reaper.RppMarker { id: 4, time_sec: 3.0 * seconds, name: "IV. Return", color_rgb: 0x3B73B8 }
         ]
-        tracks, master_fx: tympanic.ps1.master_chain("3")
+        tracks, master_fx: tympanic.ps1.master_chain_studio(master_levels)
     }
+    let midi = build_companion_midi(project, file.time_den_pow2, tonic, mode, hall_sends, echo_sends, prof_scale, 4u32 * span)
+    ArrangeResult { project, midi, tonic_pc: tonic, mode, style, chords }
+}
+
+pub fn arrange(file: tympanic.midi.MidiFile) -> tympanic.reaper.RppProject
+    needs { std.sys.Fs, std.sys.Env } fails { tympanic.midi.MidiError }
+{
+    arrange_with(file, ArrangeOptions {})?.project
+}
+
+/// Format a compact bar-by-bar chord chart string for CLI feedback.
+pub fn format_chart(chords: [tympanic.theory.Chord]) -> str {
+    let bars = chords.len() / 2u64
+    let parts: Vec<str> = Vec.with_capacity(bars)
+    for b in 0..bars {
+        let a = chords[2u64 * b]
+        let c = chords[2u64 * b + 1u64]
+        if a == c {
+            parts.push(a.label())
+        } else {
+            parts.push("${a.label()} ${c.label()}")
+        }
+    }
+    std.text.join(parts, " | ")
 }
 
 test "a held F major inversion wins over the key and spans the bar line" {
@@ -471,7 +967,11 @@ test "a held F major inversion wins over the key and spans the bar line" {
             tympanic.midi.MidiNote { start_tick: 100, dur_tick: 2900, note: 65 }
         ] }]
     }
-    let chords = chart(file, form(file)?)
+    let grid = form(file)?
+    let notes = file.notes_by_time()
+    let whole = evidence(notes.view_of(), 0, grid.bars * grid.bar)
+    let (tonic, mode) = detect_key_mode(file, whole, notes.view_of(), ArrangeOptions {})
+    let chords = viterbi_chart(file, grid, tonic, mode, .Auto, [])
     assert chords[0].root == 53 && chords[0].bass % 12 == 9 && chords[0].third == 4
     assert chords[2] == chords[0]
     assert chords[7] == chords[0]
@@ -549,7 +1049,8 @@ test "arrange MIDI preserves expressive channels and native ticks through a 960 
         let decoded = tympanic.midi.decode_smf(tympanic.midi.encode_smf(file))?
         let project = arrange(decoded)?
         assert project.total_bars == 16 && project.ppqn == 960 && project.bpm == 125.0
-        assert project.time_num == 7 && project.time_den == 8 && project.tracks.len() == 18
+        assert project.time_num == 7 && project.time_den == 8 && project.tracks.len() == 20
+        assert project.tracks[17].fx.len() == 2 && project.tracks[18].fx.len() == 2 && project.tracks[19].fx[0].clap_id == "in.lsp-plug.art_delay_stereo"
         assert project.tracks[0].notes[0] == lead.notes[0] && project.tracks[0].notes[1] == lead.notes[1]
         assert project.tracks[0].ccs[0] == lead.ccs[0]
         assert project.tracks[0].notes[2].start_tick == 3 * 4 * 3360 + 117
@@ -563,5 +1064,48 @@ test "arrange MIDI preserves expressive channels and native ticks through a 960 
         assert text.contains("HASDATA 1 960 QN") && text.contains("TEMPO 125.0000 7 8")
         assert text.contains("E 65 93 41 56") && text.contains("95 46 67")
         assert !text.contains(".wav")
+    }
+}
+
+test "3/4 and 7/8 sketches split on real beat boundaries, keep pads above C4, and honor style/chord overrides" {
+    provide { std.sys.Host } {
+        let waltz = tympanic.midi.MidiFile {
+            title: "Lantern Waltz", ppqn: 480, bpm: 102.0, time_num: 3, time_den_pow2: 2
+            has_key_signature: false
+            tracks: [tympanic.midi.MidiTrack { name: "Melody", notes: [
+                tympanic.midi.MidiNote { start_tick: 0, dur_tick: 960, note: 63, velocity: 88 }
+                tympanic.midi.MidiNote { start_tick: 960, dur_tick: 480, note: 69, velocity: 92 }
+                tympanic.midi.MidiNote { start_tick: 1440, dur_tick: 960, note: 70, velocity: 90 }
+                tympanic.midi.MidiNote { start_tick: 2400, dur_tick: 480, note: 67, velocity: 84 }
+            ], pitch_bends: [
+                tympanic.midi.MidiPitchBend { tick: 480, value: 512i16 }
+            ] }]
+        }
+        let ch_ov: Vec<tympanic.theory.Chord> = [
+            tympanic.theory.maj7(39, 51),
+            tympanic.theory.maj(39, 53),
+            tympanic.theory.min7(36, 48),
+            tympanic.theory.maj(34, 58),
+        ]
+        let res = arrange_with(waltz, ArrangeOptions {
+            style: .Boss
+            key_override: .Some((3u8, .Lydian))
+            chords_override: ch_ov
+            humanize: false
+        })?
+        assert res.tonic_pc == 3u8 && res.mode == .Lydian && res.style == .Boss
+        assert format_chart(res.chords.view_of()) == "Ebmaj7 | F/Eb | Cm7 | Bb"
+        // In 3/4 (1440 ticks/bar), second bass hit in bar 2 lands on beat 3 (2*1440 + 960 = 3840), NOT 2.5 (3600)!
+        assert res.project.tracks[11].notes[0].start_tick == 2 * 1440
+        assert res.project.tracks[11].notes[1].start_tick == 2 * 1440 + 960
+        // Section III pads stay strictly >= C4 (MIDI 60), avoiding muddy octave-3 closed triads.
+        for n in res.project.tracks[8].notes {
+            assert n.note >= 60u8
+        }
+        // Pitch bend is preserved and recentered at section end (4 * 1440 = 5760).
+        assert res.project.tracks[0].pitch_bends.len() == 4
+        assert res.project.tracks[0].pitch_bends[1].tick == 4 * 1440
+        assert res.project.tracks[0].pitch_bends[1].value == 0i16
+        assert res.midi.tracks.len() == 16
     }
 }

@@ -133,11 +133,114 @@ pub fn Part.snare_roll(mut part: Part, tick: u32, hits: u8, dur: u32, vel: u8) {
     }
 }
 
+/// Meter-aware primary harmonic split inside one bar.
+/// Avoids offbeat half-bar splits in triple/odd meters (3/4 -> 2+1, 5/4 -> 3+2, 7/8 -> 4+3).
+pub fn bar_split(num: u8, den: u8, bar_ticks: u32) -> u32 {
+    let n = num.to_u32()
+    if n <= 1u32 { return bar_ticks }
+    if n == 3u32 { return bar_ticks * 2u32 / 3u32 }
+    if n == 5u32 { return bar_ticks * 3u32 / 5u32 }
+    if n == 7u32 { return bar_ticks * 4u32 / 7u32 }
+    if n == 9u32 && den == 8u8 { return bar_ticks * 6u32 / 9u32 }
+    if n % 2u32 == 1u32 { return bar_ticks * ((n + 1u32) / 2u32) / n }
+    bar_ticks / 2u32
+}
+
+@overflow(wrap)
+priv fn splitmix64(x0: u64) -> u64 {
+    let z = x0 + 0x9E37_79B9_7F4A_7C15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Deterministic micro-timing and velocity humanization so repeated patterns breathe
+/// while builds stay 100% reproducible.
+pub fn Part.humanize(mut part: Part, seed: u64, max_tick: u32, max_vel: u8) {
+    let state = seed ^ 0xA24B_AED4_963E_E407u64
+    for i in 0..part.notes.len() {
+        state = splitmix64(state ^ i)
+        let n = part.notes[i]
+        let t_off: i64 = if max_tick > 0u32 {
+            let span = (2u32 * max_tick + 1u32).to_u64()
+            (state % span).to_i64() - max_tick.to_i64()
+        } else {
+            0i64
+        }
+        state = splitmix64(state)
+        let v_off: i32 = if max_vel > 0u8 {
+            let span = (2u32 * max_vel.to_u32() + 1u32).to_u64()
+            (state % span).to_i32() - max_vel.to_i32()
+        } else {
+            0i32
+        }
+        let next_tick = std.num.max(0i64, n.start_tick.to_i64() + t_off).to_u32()
+        let next_vel = std.num.clamp(n.velocity.to_i32() + v_off, 1i32, 127i32).to_u8()
+        part.notes[i].start_tick = next_tick
+        part.notes[i].velocity = next_vel
+    }
+}
+
+/// Build a singing countermelody (thirds/sixths + contrary fills during melodic rests)
+/// snapped cleanly to the supplied modal scale.
+pub fn counter_line(
+    melody: [tympanic.midi.MidiNote],
+    scale_pitches: [u8; 7],
+    span: u32,
+    center: u8,
+) -> Part {
+    let out = Part {}
+    if melody.is_empty() { return out }
+    let prev: Option<u8> = .None
+    for i in 0..melody.len() {
+        let n = melody[i]
+        let next_start = if i + 1 < melody.len() { melody[i + 1].start_tick } else { span }
+        let gap_start = n.start_tick + n.dur_tick
+        // Find closest scale degree index for melody pitch.
+        let deg = 0u64
+        let best_dist = 12u8
+        let mpc = n.note % 12u8
+        for d in 0..7u64 {
+            let spc = scale_pitches[d] % 12u8
+            let diff = if mpc >= spc { mpc - spc } else { spc - mpc }
+            let wrap = std.num.min(diff, 12u8 - diff)
+            if wrap < best_dist {
+                best_dist = wrap
+                deg = d
+            }
+        }
+        // Favor diatonic 3rd below (deg + 5) or 6th below (deg + 2) for smooth contrary motion.
+        let target_deg = if i % 2 == 0 { (deg + 5u64) % 7u64 } else { (deg + 2u64) % 7u64 }
+        let anchor = prev ?? center
+        let pitch = tympanic.theory.nearest_octave(scale_pitches[target_deg], anchor)
+        // Avoid unison collision with lead pitch class if close.
+        if pitch == n.note && pitch >= 12u8 { pitch -= 12u8 }
+        // Play on held/accented notes (every second note or long notes) so texture stays open.
+        let is_long = n.dur_tick >= EIGHTH * 2u32
+        if is_long || i % 2 == 0 {
+            let dur = std.num.max(1u32, std.num.min(n.dur_tick, next_start - n.start_tick) * 7u32 / 8u32)
+            let vel = std.num.clamp(n.velocity.to_i32() - 12i32, 42i32, 96i32).to_u8()
+            out.note(n.start_tick, dur, pitch, vel)
+            prev = .Some(pitch)
+        }
+        // If the melody leaves a real breathing rest (>= quarter), answer with a gentle stepwise bridge.
+        if next_start > gap_start + EIGHTH * 2u32 {
+            let rest_len = next_start - gap_start
+            let step_dur = std.num.min(rest_len / 2u32, EIGHTH * 2u32)
+            let ans_deg = (deg + 6u64) % 7u64
+            let ans_p = tympanic.theory.nearest_octave(scale_pitches[ans_deg], prev ?? center)
+            out.note(gap_start + EIGHTH / 2u32, std.num.max(1u32, step_dur * 3u32 / 4u32), ans_p, 74u8)
+            prev = .Some(ans_p)
+        }
+    }
+    out
+}
+
 /// One bar of the PS1 kit, independent of shaker, pitched drums and fills.
-/// Suffixes 4, 6 and 7 indicate 4/4, 6/8 and 7/8 (2+2+3) respectively.
+/// Suffixes 3, 4, 5, 6 and 7 indicate 3/4, 4/4, 5/4, 6/8 and 7/8 (2+2+3) respectively.
 @derive(Copy)
 pub enum Groove {
-    Folk4, Dance4, Rock4, DoubleKick4, March4, HalfTime4, Lilt6, Prog7
+    Folk4, Dance4, Rock4, DoubleKick4, March4, HalfTime4, Lilt6, Prog7, Waltz3, Odd5
 }
 
 pub fn kick_snare(mut kick: Part, mut snare: Part, tick: u32, groove: Groove) {
@@ -199,6 +302,18 @@ pub fn kick_snare(mut kick: Part, mut snare: Part, tick: u32, groove: Groove) {
             kick.note(tick + 1440, 160, 36, 102)
             snare.note(tick + 240, 150, 50, 104)
             snare.note(tick + 1200, 160, 50, 118)
+        }
+        .Waltz3 => {
+            kick.note(tick, 220, 36, 98)
+            snare.note(tick + 480, 150, 55, 72)
+            snare.note(tick + 960, 150, 55, 66)
+        }
+        .Odd5 => {
+            kick.note(tick, 200, 36, 112)
+            kick.note(tick + 720, 180, 36, 92)
+            kick.note(tick + 1440, 200, 36, 106)
+            snare.note(tick + 480, 150, 50, 96)
+            snare.note(tick + 1920, 160, 50, 108)
         }
     }
 }
@@ -305,4 +420,32 @@ test "expression sends matching CC11 and CC1 only on changes and includes the la
     assert expression_curve(480, [255])[0].value == 127
     assert expression_curve(1440, [70]).len() == 2
     assert expression_curve(1440, []).is_empty()
+}
+
+test "bar_split aligns odd and triple meters on beat boundaries and humanize is deterministic" {
+    assert bar_split(4, 4, 1920) == 960
+    assert bar_split(6, 8, 1440) == 720
+    assert bar_split(3, 4, 1440) == 960
+    assert bar_split(5, 4, 2400) == 1440
+    assert bar_split(7, 8, 1680) == 960
+    assert bar_split(9, 8, 2160) == 1440
+    let a = Part {}
+    let b = Part {}
+    a.arp8(0, [60, 64, 67, 72, 67, 64, 60, 64], 200, 80)
+    b.arp8(0, [60, 64, 67, 72, 67, 64, 60, 64], 200, 80)
+    a.humanize(42, 8, 6)
+    b.humanize(42, 8, 6)
+    assert a.notes == b.notes
+    let moved = false
+    for i in 0..a.notes.len() {
+        assert a.notes[i].velocity >= 1 && a.notes[i].velocity <= 127
+        if a.notes[i].start_tick != i.to_u32() * EIGHTH { moved = true }
+    }
+    assert moved
+    let mel = [
+        tympanic.midi.MidiNote { start_tick: 0, dur_tick: 480, note: 72, velocity: 90 }
+        tympanic.midi.MidiNote { start_tick: 1200, dur_tick: 480, note: 74, velocity: 92 }
+    ]
+    let ctr = counter_line(mel, tympanic.theory.scale(60, .Dorian), 1920, 62)
+    assert ctr.notes.len() >= 2
 }

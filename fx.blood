@@ -1,0 +1,203 @@
+namespace tympanic.fx
+
+// Standard MIDI Effect & Mix Control Change numbers.
+pub const CC_MOD: u8 = 1u8
+pub const CC_VOL: u8 = 7u8
+pub const CC_PAN: u8 = 10u8
+pub const CC_EXPR: u8 = 11u8
+pub const CC_SUSTAIN: u8 = 64u8
+pub const CC_RESO: u8 = 71u8
+pub const CC_BRIGHT: u8 = 74u8
+pub const CC_REVERB: u8 = 91u8
+pub const CC_CHORUS: u8 = 93u8
+pub const CC_DELAY: u8 = 94u8
+
+/// Overall wet-effect depth preset for Tympanic studio sessions (`--fx`).
+@derive(Copy, Eq, Show)
+pub enum FxProfile {
+    Dry, Subtle, Lush, Dreamy
+}
+
+pub fn FxProfile.label(p: FxProfile) -> str {
+    match p {
+        .Dry    => "dry"
+        .Subtle => "subtle"
+        .Lush   => "lush"
+        .Dreamy => "dreamy"
+    }
+}
+
+pub fn parse_fx_profile(raw: str) -> Option<FxProfile> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "dry" { return .Some(.Dry) }
+    if s == "subtle" || s == "tight" { return .Some(.Subtle) }
+    if s == "lush" || s == "studio" || s == "normal" { return .Some(.Lush) }
+    if s == "dreamy" || s == "wet" || s == "huge" { return .Some(.Dreamy) }
+    .None
+}
+
+/// Multiplier applied to parallel Room, Hall, Plate, and Stereo Echo return volumes.
+pub fn FxProfile.return_scale(p: FxProfile) -> f64 {
+    match p {
+        .Dry    => 0.0
+        .Subtle => 0.62
+        .Lush   => 1.00
+        .Dreamy => 1.38
+    }
+}
+
+/// Convert REAPER pan (`-1.0..+1.0`) to standard MIDI CC10 (`0..127`, center = `64`).
+pub fn pan_to_cc10(pan: f64) -> u8 {
+    let clamped = std.num.clamp(pan, -1.0, 1.0)
+    if clamped < 0.0 {
+        std.num.clamp(std.f64.round(64.0 + clamped * 64.0).to_i32(), 0i32, 64i32).to_u8()
+    } else {
+        std.num.clamp(std.f64.round(64.0 + clamped * 63.0).to_i32(), 64i32, 127i32).to_u8()
+    }
+}
+
+/// Initial static MIDI FX / spatial mix state emitted at tick 0 for a track.
+@derive(Copy)
+pub struct MidiFxInit {
+    pub channel: u8 = 0u8
+    pub pan: f64 = 0.0
+    pub reverb: u8 = 48u8
+    pub chorus: u8 = 0u8
+    pub delay: u8 = 0u8
+    pub brightness: u8 = 84u8
+}
+
+pub fn init_track_ccs(cfg: MidiFxInit) -> Vec<tympanic.midi.MidiCc> {
+    let ch = cfg.channel & 0x0Fu8
+    let out: Vec<tympanic.midi.MidiCc> = [
+        tympanic.midi.MidiCc { tick: 0u32, channel: ch, cc: CC_PAN, value: pan_to_cc10(cfg.pan) }
+        tympanic.midi.MidiCc { tick: 0u32, channel: ch, cc: CC_REVERB, value: std.num.min(cfg.reverb, 127u8) }
+        tympanic.midi.MidiCc { tick: 0u32, channel: ch, cc: CC_BRIGHT, value: std.num.min(cfg.brightness, 127u8) }
+    ]
+    if cfg.chorus > 0u8 {
+        out.push(tympanic.midi.MidiCc { tick: 0u32, channel: ch, cc: CC_CHORUS, value: std.num.min(cfg.chorus, 127u8) })
+    }
+    if cfg.delay > 0u8 {
+        out.push(tympanic.midi.MidiCc { tick: 0u32, channel: ch, cc: CC_DELAY, value: std.num.min(cfg.delay, 127u8) })
+    }
+    out
+}
+
+/// Smooth cosine-interpolated MIDI CC automation curve (e.g., CC91 reverb swells,
+/// CC94 stereo echo throws, or CC74 brightness sweeps) sampled every quarter note.
+pub fn cc_curve(end_tick: u32, cc: u8, channel: u8, knots: [u8]) -> Vec<tympanic.midi.MidiCc> {
+    let out: Vec<tympanic.midi.MidiCc> = []
+    if knots.is_empty() { return out }
+    let ch = channel & 0x0Fu8
+    let last = knots.len() - 1u64
+    let segment = if last == 0u64 { 1.0 } else { end_tick.to_f64() / last.to_f64() }
+    let step = tympanic.arrange.PPQN.to_u32()
+    let tick = 0u32
+    let prev: Option<u8> = .None
+    while true {
+        let pos = if tick == end_tick { last.to_f64() } else { tick.to_f64() / segment }
+        let i = std.num.min(last, pos.to_u64())
+        let a = std.num.min(knots[i], 127u8).to_f64()
+        let b = std.num.min(knots[std.num.min(last, i + 1u64)], 127u8).to_f64()
+        let sm = 0.5 - 0.5 * std.f64.cos((pos - i.to_f64()) * 3.14159265359)
+        let v = std.f64.round(a + (b - a) * sm).to_u8()
+        if prev != .Some(v) {
+            out.push(tympanic.midi.MidiCc { tick, channel: ch, cc, value: v })
+            prev = .Some(v)
+        }
+        if tick == end_tick || last == 0u64 { break }
+        tick += std.num.min(step, end_tick - tick)
+    }
+    out
+}
+
+/// Append `extra` CC events onto `dst`.
+pub fn append_ccs(mut dst: Vec<tympanic.midi.MidiCc>, extra: [tympanic.midi.MidiCc]) {
+    for c in extra { dst.push(c) }
+}
+
+/// Spatial FX hints extracted from explicit CC91/CC93/CC94 events inside an imported sketch.
+@derive(Copy)
+pub struct SketchFxHint {
+    pub reverb_scale: f64 = 1.0
+    pub delay_scale: f64 = 1.0
+    pub has_reverb_cc: bool = false
+    pub has_delay_cc: bool = false
+}
+
+/// Inspect a sketch's explicit CC91 (reverb) and CC94 (delay) writes so a composer can steer
+/// session wetness directly from MIDI (`0` -> 0.30x tight, `64` -> 1.0x nominal, `127` -> 1.60x lush).
+pub fn analyze_sketch_fx(file: tympanic.midi.MidiFile) -> SketchFxHint {
+    let rev_sum = 0.0
+    let rev_n = 0u64
+    let dly_sum = 0.0
+    let dly_n = 0u64
+    for tr in file.tracks {
+        for c in tr.ccs {
+            if c.cc == CC_REVERB {
+                rev_sum += c.value.to_f64()
+                rev_n += 1u64
+            } else if c.cc == CC_DELAY {
+                dly_sum += c.value.to_f64()
+                dly_n += 1u64
+            }
+        }
+    }
+    let rev_scale = if rev_n > 0u64 {
+        0.30 + ((rev_sum / rev_n.to_f64()) / 127.0) * 1.30
+    } else {
+        1.0
+    }
+    let dly_scale = if dly_n > 0u64 {
+        0.30 + ((dly_sum / dly_n.to_f64()) / 127.0) * 1.30
+    } else {
+        1.0
+    }
+    SketchFxHint {
+        reverb_scale: rev_scale
+        delay_scale: dly_scale
+        has_reverb_cc: rev_n > 0u64
+        has_delay_cc: dly_n > 0u64
+    }
+}
+
+/// Compute tempo-synced stereo ping-pong delay times (seconds) for the given BPM and meter.
+/// Uses eighth + dotted-eighth in 4/4/5/4/7/8, and quarter + dotted-quarter in compound 6/8 or 3/4.
+pub fn stereo_echo_times(bpm: f64, time_num: u8, time_den: u8) -> (f64, f64) {
+    let safe_bpm = std.num.clamp(bpm, 40.0, 240.0)
+    let qtr = 60.0 / safe_bpm
+    if time_num == 6u8 && time_den == 8u8 {
+        // Dotted-quarter pulse lilt: eighth (L) vs dotted-eighth (R) stays crisp in 6/8.
+        return (std.num.clamp(qtr * 0.5, 0.12, 0.65), std.num.clamp(qtr * 0.75, 0.18, 0.90))
+    }
+    if time_num == 3u8 && time_den == 4u8 {
+        // Waltz bounce: eighth (L) vs quarter (R).
+        return (std.num.clamp(qtr * 0.5, 0.14, 0.65), std.num.clamp(qtr * 1.0, 0.25, 0.95))
+    }
+    // Straight / odd meters: classic JRPG eighth (L) + dotted-eighth (R) stereo ping-pong!
+    (std.num.clamp(qtr * 0.5, 0.12, 0.65), std.num.clamp(qtr * 0.75, 0.18, 0.90))
+}
+
+test "MIDI FX helpers convert pan, emit standard FX CCs, and read sketch CC91/CC94 hints" {
+    assert pan_to_cc10(-1.0) == 0u8 && pan_to_cc10(0.0) == 64u8 && pan_to_cc10(1.0) == 127u8
+    assert parse_fx_profile("dreamy") == .Some(.Dreamy)
+    assert FxProfile.Dry.return_scale() == 0.0 && FxProfile.Dreamy.return_scale() > FxProfile.Lush.return_scale()
+    let init = init_track_ccs(MidiFxInit { channel: 2u8, pan: -0.5, reverb: 72u8, chorus: 24u8, delay: 56u8, brightness: 92u8 })
+    assert init.len() == 5 && init[0].cc == CC_PAN && init[0].value == 32u8
+    assert init[1].cc == CC_REVERB && init[1].value == 72u8
+    assert init[4].cc == CC_DELAY && init[4].value == 56u8
+    let sweep = cc_curve(1920u32, CC_REVERB, 0u8, [40u8, 88u8])
+    assert sweep[0].value == 40u8 && sweep[sweep.len() - 1u64].value == 88u8
+    let f = tympanic.midi.MidiFile { tracks: [tympanic.midi.MidiTrack {
+        name: "Wet", notes: [],
+        ccs: [
+            tympanic.midi.MidiCc { tick: 0u32, cc: CC_REVERB, value: 127u8 }
+            tympanic.midi.MidiCc { tick: 0u32, cc: CC_DELAY, value: 0u8 }
+        ]
+    }] }
+    let hint = analyze_sketch_fx(f)
+    assert hint.has_reverb_cc && hint.has_delay_cc
+    assert hint.reverb_scale > 1.5 && hint.delay_scale < 0.35
+    let (dl, dr) = stereo_echo_times(120.0, 4u8, 4u8)
+    assert std.f64.abs(dl - 0.25) < 0.001 && std.f64.abs(dr - 0.375) < 0.001
+}
