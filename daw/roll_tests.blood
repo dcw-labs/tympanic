@@ -1,0 +1,172 @@
+namespace tympanic.daw
+
+test "Roll box selects visible notes with group moves, edge clamps, flip back and one undo" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1320.0, 820.0), ui.Size.new(1024.0, 720.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            p.state.session.selected_track = 4
+            let _ = p.state.session.add_note(4, 480, 480, 80, 111)
+            let _ = p.state.session.add_note(4, 720, 360, 77, 97)
+            let _ = p.state.session.add_note(4, 2400, 120, 80, 103)
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let panel = ui.Id.root().child("root").child("center").child("piano_panel")
+            let .Some(r) = scene.rect_of(panel.child("roll_stack")) else { assert false; return }
+            let .Some(box) = scene.rect_of(panel.child("pr_hdr").child("tools").child("Box")) else { assert false; return }
+            studio_input(mut scene, mut p, .Down { x: box.x + 4.0, y: box.y + 8.0 })
+            studio_input(mut scene, mut p, .Up { x: box.x + 4.0, y: box.y + 8.0 })
+            assert p.state.roll.tool == .Box
+            let px = grid_w(r.w) / p.state.view_span_ticks
+            let row = r.h / 20.0f32
+            let left = r.x + KEY_GUTTER_W
+            let start = left + 1530.0 * px
+            let stop = left + 330.0 * px
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Down { x: start, y: r.y + row * 8.5 })
+            studio_input(mut scene, mut p, .Move { x: stop, y: r.y + row * 3.5 })
+            assert p.state.roll.box_rect.is_some()
+            studio_input(mut scene, mut p, .Up { x: stop, y: r.y + row * 3.5 })
+            assert p.state.roll.box_rect.is_none() && !p.state.session.modified()
+            assert p.state.session.tracks[4].notes[0].selected && p.state.session.tracks[4].notes[1].selected
+            assert !p.state.session.tracks[4].notes[2].selected
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let x = left + 720.0 * px
+            let y = r.y + 4.5 * row
+            studio_input(mut scene, mut p, .Down { x, y })
+            studio_input(mut scene, mut p, .Move { x: left - 10.0, y })
+            assert p.state.session.tracks[4].notes[0].start_tick == 0
+            assert p.state.session.tracks[4].notes[1].start_tick == 240
+            studio_input(mut scene, mut p, .Up { x: x + 360.0 * px, y: y - 2.0 * row })
+            assert p.state.session.tracks[4].notes[0].start_tick == 840 && p.state.session.tracks[4].notes[0].pitch == 82
+            assert p.state.session.tracks[4].notes[1].start_tick == 1080 && p.state.session.tracks[4].notes[1].pitch == 79
+            assert p.state.session.tracks[4].notes[2].start_tick == 2400 && p.state.session.tracks[4].notes[2].pitch == 80
+            assert p.state.session.revision() == 1
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { ctrl: true } })
+            assert !p.state.session.modified() && p.state.session.tracks[4].notes[0].start_tick == 480
+            assert p.state.session.tracks[4].notes[1].pitch == 77 && p.state.session.tracks[4].notes[1].selected
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'x' } })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(bigger) = scene.rect_of(panel.child("roll_stack")) else { assert false; return }
+            assert bigger.h == r.h + 198.0 && !p.state.session.modified()
+        }
+    }
+}
+
+test "Roll clipboard cuts, retains off-grid timing and crosses tracks, with undoable growth and no partial overflow" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        p.state.session.selected_track = 4
+        let a = p.state.session.add_note(4, 135, 542, 80, 78)
+        let b = p.state.session.add_note(4, 455, 390, 74, 107)
+        p.state.session.select_all(4)
+        let scene = ui.Scene.open<StudioMsg>(1024, 1320.0, 820.0)
+        let shell = ui.FakeShell {}
+        let ctrl = ui.Mods { cmd: true }
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: 'x' }, mods: ctrl })
+        assert p.state.session.tracks[4].notes.is_empty() && p.state.roll.clipboard.notes.len() == 2
+        assert p.state.session.history_step(false) && !p.state.session.modified()
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: '1' }, mods: ctrl })
+        p.state.session.seek(7650)
+        let count = p.state.session.tracks[0].notes.len()
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: 'v' }, mods: ctrl })
+        assert p.state.session.song_bars == 5 && p.state.session.tracks[0].notes.len() == count + 2
+        let x = p.state.session.tracks[0].notes[count]
+        let y = p.state.session.tracks[0].notes[count + 1]
+        assert x.selected && y.selected && x.id != a && y.id != b
+        assert x.start_tick == 7560 && y.start_tick == 7880 && y.velocity == 107
+        assert p.state.session.history_step(false) && p.state.session.song_bars == 4
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true, shift: true } })
+        assert p.state.session.tracks[0].notes[count].start_tick == 135
+        assert p.state.session.tracks[0].notes[count + 1].start_tick == 455
+        p.state.session.set_song_bars(64)
+        p.state.session.seek(TIMELINE_END - 2)
+        let before = std.json.encode(StudioSessionDoc.from_session(p.state.session))
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut p.state, .Roll { action: .Paste { at_source: false } }, mut cmds)
+        assert p.state.session.status_msg.contains("64 bars")
+        assert std.json.encode(StudioSessionDoc.from_session(p.state.session)) == before
+    }
+}
+
+test "Roll knife, join and a fast erase sweep are reversible and leave neighboring pitches alone" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        s.session.selected_track = 4
+        let id = s.session.add_note(4, 120, 600, 80, 101)
+        let _ = s.session.add_note(4, 500, 120, 79, 95)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let r = ui.Rect.new(276.0, 92.0, 1016.0, 400.0)
+        s.roll.tool = .Slice
+        for phase in [ui.DragKind.Start, .End] {
+            update_studio(mut s, .RollDrag { ev: local_drag(drag_at(phase, r, 115.0, 90.0, 115.0, 90.0)) }, mut cmds)
+        }
+        assert s.session.revision() == 1 && s.session.tracks[4].notes.len() == 3
+        assert s.session.tracks[4].notes[0].id == id && s.session.tracks[4].notes[0].dur_tick == 360
+        assert s.session.tracks[4].notes[2].start_tick == 480 && s.session.tracks[4].notes[2].dur_tick == 240
+        update_studio(mut s, .Roll { action: .Join }, mut cmds)
+        assert s.session.tracks[4].notes.len() == 2 && s.session.tracks[4].notes[0].dur_tick == 600
+        assert s.session.tracks[4].notes[0].velocity == 101 && s.session.tracks[4].notes[0].id == id
+        update_studio(mut s, .Undo, mut cmds)
+        assert s.session.tracks[4].notes.len() == 3
+        s.roll.tool = .Erase
+        update_studio(mut s, .RollDrag { ev: local_drag(drag_at(.Start, r, 58.0, 90.0, 58.0, 90.0)) }, mut cmds)
+        update_studio(mut s, .RollDrag { ev: local_drag(drag_at(.End, r, 58.0, 90.0, 200.0, 90.0)) }, mut cmds)
+        assert s.session.tracks[4].notes.len() == 1 && s.session.tracks[4].notes[0].pitch == 79
+        update_studio(mut s, .Undo, mut cmds)
+        assert s.session.tracks[4].notes.len() == 3
+        update_studio(mut s, .Undo, mut cmds)
+        assert s.session.tracks[4].notes.len() == 2 && !s.session.modified()
+    }
+}
+
+test "Roll group resize clamps every note by the shortest duration and cancels without a revision" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        s.session.selected_track = 4
+        let _ = s.session.add_note(4, 240, 480, 80, 106)
+        let _ = s.session.add_note(4, 120, 240, 79, 85)
+        s.session.select_all(4)
+        let before = s.session.tracks[4].notes.clone()
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let r = ui.Rect.new(276.0, 92.0, 1016.0, 400.0)
+        let down = local_drag(drag_at(.Start, r, 143.0, 90.0, 143.0, 90.0))
+        let offset = local_drag(drag_at(.Move, r, 143.0, 90.0, 72.0, 90.0))
+        update_studio(mut s, .RollDrag { ev: down }, mut cmds)
+        update_studio(mut s, .RollDrag { ev: offset }, mut cmds)
+        assert s.session.tracks[4].notes[0].dur_tick == 360 && s.session.tracks[4].notes[1].dur_tick == 120
+        update_studio(mut s, .RollDrag { ev: local_drag(drag_at(.Cancel, r, 143.0, 90.0, 72.0, 90.0)) }, mut cmds)
+        assert s.session.tracks[4].notes == before && !s.session.in_gesture() && !s.session.can_undo()
+        s.roll.snap = false
+        update_studio(mut s, .RollDrag { ev: down }, mut cmds)
+        update_studio(mut s, .RollDrag { ev: local_drag(drag_at(.End, r, 143.0, 90.0, 149.0, 90.0)) }, mut cmds)
+        assert s.session.tracks[4].notes[0].dur_tick == 528 && s.session.tracks[4].notes[1].dur_tick == 288
+        update_studio(mut s, .Roll { action: .Velocity { delta: -4 } }, mut cmds)
+        assert s.session.tracks[4].notes[0].velocity == 102 && s.session.tracks[4].notes[1].velocity == 81
+    }
+}
+
+test "Roll straight, dotted, triplet and custom grid labels stay exact and bounded at full zoom" {
+    let s = StudioState.new(false)
+    s.session.set_song_bars(64)
+    s.view_span_ticks = s.session.song_ticks().to_f32()
+    s.visible_rows = 32
+    let pitches = pitch_window(s)
+    let area = ui.Rect.new(0.0, 0.0, 1320.0, 620.0)
+    for ticks in [30u32, 40, 45, 60, 80, 90, 120, 160, 180, 240, 320, 360, 480, 640, 720, 960, 1280, 1440, 1920, 123] {
+        s.session.grid_ticks = ticks
+        let c = ui.canvas.Ctx.new(area, 0)
+        paint_grid(mut c, s, pitches.view_of(), area.w, area.h, ui.Color.from_rgb(ACCENT_CYAN, 1.0))
+        assert c.dropped() == 0
+        assert next_grid(ticks) >= 30 && next_grid(ticks) <= BAR_TICKS
+        assert other_grid_family(ticks) >= 30 && other_grid_family(ticks) <= BAR_TICKS
+    }
+    assert grid_label(80) == "1/16T" && grid_label(180) == "1/16." && grid_label(123) == "123t"
+    assert other_grid_family(120) == 80 && other_grid_family(80) == 180 && other_grid_family(180) == 120
+}

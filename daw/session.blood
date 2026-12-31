@@ -371,10 +371,15 @@ pub fn DawSession.transpose_selected(mut s: DawSession, track_idx: u64, semis: i
     if track_idx >= s.tracks.len() { return }
     let changed = false
     let end = s.song_ticks()
+    let shift = semis
+    for n in s.tracks[track_idx].notes {
+        if !n.selected || n.start_tick >= end { continue }
+        shift = std.num.clamp(shift, 24 - n.pitch.to_i32(), 108 - n.pitch.to_i32())
+    }
     for i in 0..s.tracks[track_idx].notes.len() {
         let note = s.tracks[track_idx].notes[i]
         if !note.selected || note.start_tick >= end { continue }
-        let p = std.num.clamp(note.pitch.to_i32() + semis, 24i32, 108i32).to_u8()
+        let p = (note.pitch.to_i32() + shift).to_u8()
         if p == note.pitch { continue }
         if !changed { s.tracks[track_idx].push_undo(); changed = true }
         if s.playing { s.tracks[track_idx].inst.note_off(note.pitch) }

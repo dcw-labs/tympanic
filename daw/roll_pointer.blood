@@ -1,0 +1,228 @@
+/// Pointer gesture state belongs to Studio, never to the audio renderer.
+/// Original note positions stay fixed for the duration of a group gesture.
+namespace tympanic.daw
+
+priv fn roll_select_box(mut s: StudioState, ev: ui.DragEvent, pitches: [u8]) {
+    let x1 = std.num.max(KEY_GUTTER_W, std.num.min(ev.x, ev.start_x))
+    let x2 = std.num.min(ev.rect.w, std.num.max(ev.x, ev.start_x))
+    let y1 = std.num.max(0.0f32, std.num.min(ev.y, ev.start_y))
+    let y2 = std.num.min(ev.rect.h, std.num.max(ev.y, ev.start_y))
+    let low = y_to_pitch(y2, ev.rect.h, pitches)
+    let high = y_to_pitch(y1, ev.rect.h, pitches)
+    let ti = s.session.selected_track
+    let chosen = 0u64
+    let folded = s.session.scale_fold
+    let row = [false; 128]
+    for p in pitches { row[p.to_u64()] = true }
+    let first = x_to_tick(s, x1, ev.rect.w)
+    let last = x_to_tick(s, x2, ev.rect.w)
+    for n in mut s.session.tracks[ti].notes {
+        n.selected = (!folded || row[n.pitch.to_u64()]) && n.pitch >= low && n.pitch <= high &&
+            n.start_tick <= last && n.start_tick + n.dur_tick > first
+        if n.selected { chosen += 1 }
+    }
+    s.roll.box_rect = if ev.kind == .End { .None } else { .Some(ui.Rect.new(x1, y1, x2 - x1, y2 - y1)) }
+    s.session.status_msg = "$chosen selected"
+}
+
+priv fn draw_roll_box(mut c: ui.canvas.Ctx, rect: ui.Rect) {
+    let ink = ui.Color.from_rgb(ACCENT_CYAN, 0.93)
+    canvas_rect(mut c, rect.x, rect.y, rect.w, rect.h, ink.with_alpha(0.15))
+    for x in [rect.x, rect.x + rect.w] {
+        stroke_line(mut c, x, rect.y, x, rect.y + rect.h, 1.3, ink)
+    }
+    for y in [rect.y, rect.y + rect.h] {
+        stroke_line(mut c, rect.x, y, rect.x + rect.w, y, 1.3, ink)
+    }
+}
+
+priv fn erase_stroke(mut s: StudioState, ev: ui.DragEvent, pitches: [u8]) {
+    let ti = s.session.selected_track
+    let x0 = s.roll.prev_x
+    let y0 = s.roll.prev_y
+    let x1 = ev.x
+    let y1 = ev.y
+    s.roll.prev_x = x1
+    s.roll.prev_y = y1
+    let top = std.num.min(y0, y1)
+    let bottom = std.num.max(y0, y1)
+    let row_h = ev.rect.h / pitches.len().to_f32()
+    let erase: Set<u64> = Set.new()
+    // Intersect the swept line with each note rectangle. Sparse mouse moves
+    // must not leave gaps in a fast erase gesture.
+    for n in s.session.tracks[ti].notes {
+        let .Some(row) = pitch_to_row(n.pitch, pitches) else { continue }
+        let y = row.to_f32() * row_h
+        if bottom < y || top >= y + row_h { continue }
+        let a = x0
+        let b = x1
+        if (y1 - y0).abs() > 0.0001 {
+            a = std.f32.lerp(x0, x1, audio.clamp_f32((y - y0) / (y1 - y0), 0.0, 1.0))
+            b = std.f32.lerp(x0, x1, audio.clamp_f32((y + row_h - y0) / (y1 - y0), 0.0, 1.0))
+        }
+        let left = std.num.max(KEY_GUTTER_W, tick_to_x(s, n.start_tick.to_f32(), ev.rect.w))
+        let right = std.num.min(ev.rect.w, tick_to_x(s, (n.start_tick + n.dur_tick).to_f32(), ev.rect.w))
+        if right > left && std.num.max(a, b) >= left && std.num.min(a, b) < right { let _ = erase.insert(n.id) }
+    }
+    if erase.is_empty() { return }
+    if !s.saved_drag { s.session.tracks[ti].push_undo(); s.saved_drag = true }
+    let kept: Vec<DawNote> = []
+    for n in s.session.tracks[ti].notes {
+        if erase.contains(n.id) { s.session.tracks[ti].inst.note_off(n.pitch) }
+        else { kept.push(n) }
+    }
+    s.session.tracks[ti].notes = move kept
+    s.session.status_msg = "Erased notes"
+}
+
+priv fn begin_group(mut s: StudioState, hit: NoteGrip) {
+    let ti = s.session.selected_track
+    if !hit.note.selected { s.session.select_only(ti, hit.note.id) }
+    s.grip = .Some(hit)
+    let end = s.session.song_ticks()
+    for i in 0..s.session.tracks[ti].notes.len() {
+        let n = s.session.tracks[ti].notes[i]
+        if n.selected && n.start_tick < end { s.roll.originals.push((i, n)) }
+    }
+}
+
+priv fn clamped_note_delta(s: StudioState, mode: RollDragMode, shift: i32, grid: i32) -> i32 {
+    let dx = shift
+    let limit = s.session.song_ticks().to_i32()
+    for (_, n) in s.roll.originals {
+        let start = n.start_tick.to_i32()
+        let dur = n.dur_tick.to_i32()
+        let room = std.num.max(0i32, limit - start - dur)
+        let minimum = std.num.min(dur, grid)
+        dx = match mode {
+            .Move => std.num.clamp(dx, -start, room)
+            .Left => std.num.clamp(dx, -start, dur - minimum)
+            .Right => std.num.clamp(dx, minimum - dur, room)
+        }
+    }
+    dx
+}
+
+// Semitone steps in normal view, scale degrees in fold mode. A chord stops
+// as a unit at the pitch boundary instead of flattening into duplicate notes.
+priv fn pitch_map(s: StudioState, source: u8, dest: u8) -> [u8; 128] {
+    let out = [0u8; 128]
+    for i in 0..128 { out[i] = i.to_u8() }
+    if source == dest { return out }
+    let keys = s.session.visible_pitches(24, 108)
+    let .Some(from) = pitch_to_row(source, keys.view_of()) else { return out }
+    let .Some(to) = pitch_to_row(dest, keys.view_of()) else { return out }
+    let delta = to.to_i32() - from.to_i32()
+    let pos = [-1i32; 128]
+    for i in 0..keys.len() { pos[keys[i].to_u64()] = i.to_i32() }
+    for (_, n) in s.roll.originals {
+        let i = pos[n.pitch.to_u64()]
+        if i >= 0 { delta = std.num.clamp(delta, -i, keys.len().to_i32() - 1 - i) }
+    }
+    for i in 0..keys.len() {
+        let j = i.to_i32() + delta
+        if j >= 0 && j < keys.len().to_i32() { out[keys[i].to_u64()] = keys[j.to_u64()] }
+    }
+    out
+}
+
+priv fn move_group(mut s: StudioState, grip: NoteGrip, ev: ui.DragEvent, pitch: u8) {
+    let ti = s.session.selected_track
+    if grip.index >= s.session.tracks[ti].notes.len() || s.session.tracks[ti].notes[grip.index].id != grip.note.id { return }
+    let grid = if s.roll.snap { s.session.grid_ticks.to_i32() } else { 1i32 }
+    let dx = (ev.x - ev.start_x) * s.view_span_ticks / grid_w(ev.rect.w)
+    let steps = std.f32.round(audio.clamp_f32(dx, -122880.0, 122880.0) / grid.to_f32()).to_i32()
+    let delta = clamped_note_delta(s, grip.mode, steps * grid, grid)
+    let pitches = pitch_map(s, grip.note.pitch, pitch)
+    let changed = false
+    for (i, original) in s.roll.originals {
+        if i >= s.session.tracks[ti].notes.len() || s.session.tracks[ti].notes[i].id != original.id { continue }
+        let n = original
+        match grip.mode {
+            .Move => {
+                n.start_tick = (n.start_tick.to_i32() + delta).to_u32()
+                n.pitch = pitches[n.pitch.to_u64()]
+            }
+            .Left => {
+                n.start_tick = (n.start_tick.to_i32() + delta).to_u32()
+                n.dur_tick = (n.dur_tick.to_i32() - delta).to_u32()
+            }
+            .Right => n.dur_tick = (n.dur_tick.to_i32() + delta).to_u32()
+        }
+        if n == s.session.tracks[ti].notes[i] { continue }
+        if !s.saved_drag { s.session.tracks[ti].push_undo(); s.saved_drag = true }
+        s.session.tracks[ti].notes[i] = n
+        changed = true
+    }
+    if !changed { return }
+    let current = s.session.tracks[ti].notes[grip.index]
+    if grip.mode != .Move {
+        s.session.default_dur_ticks = current.dur_tick
+        s.session.status_msg = "Length  ${current.dur_tick} ticks"
+    } else if current.pitch != s.last_drag_pitch {
+        s.last_drag_pitch = current.pitch
+        s.session.preview_note(ti, current.pitch, current.velocity)
+    }
+}
+
+priv fn end_roll_gesture(mut s: StudioState) {
+    s.grip = .None
+    s.roll.box_rect = .None
+    s.roll.originals.clear()
+    s.saved_drag = false
+}
+
+priv fn edit_roll(mut s: StudioState, ev: ui.DragEvent) {
+    let ti = s.session.selected_track
+    if ev.kind == .Cancel { end_roll_gesture(mut s); return }
+    let pitches = pitch_window(s)
+    let pitch = y_to_pitch(ev.y, ev.rect.h, pitches.view_of())
+    if ev.kind == .Start {
+        end_roll_gesture(mut s)
+        s.roll.prev_x = ev.x
+        s.roll.prev_y = ev.y
+        if ev.x < KEY_GUTTER_W {
+            s.session.preview_note(ti, pitch, 108)
+            s.session.status_msg = "Audition ${pitch_label(pitch)}"
+            return
+        }
+        let hit = hit_test_note(s, ev.x, ev.y, ev.rect.w, ev.rect.h)
+        if s.roll.tool == .Slice {
+            if hit is .Some(note) {
+                let tick = x_to_tick(s, ev.x, ev.rect.w)
+                let g = if s.roll.snap { s.session.grid_ticks } else { 1u32 }
+                split_notes(mut s.session, (tick + g / 2) / g * g, .Some(note.note.id)) catch {
+                    StudioError { detail } => s.session.status_msg = detail
+                }
+            }
+            return
+        }
+        if s.roll.tool == .Erase { erase_stroke(mut s, ev, pitches.view_of()); return }
+        if hit is .Some(note) {
+            begin_group(mut s, note)
+            s.session.preview_note(ti, pitch, note.note.velocity)
+        } else if s.roll.tool == .Box {
+            roll_select_box(mut s, ev, pitches.view_of())
+        } else {
+            let tick = x_to_tick(s, ev.x, ev.rect.w)
+            let st = if s.roll.snap { s.session.snap_tick(tick) } else { tick }
+            if s.session.add_note(ti, st, s.session.default_dur_ticks, pitch, 106) == 0 {
+                s.session.status_msg = "Track note limit reached"
+                return
+            }
+            let index = s.session.tracks[ti].notes.len() - 1
+            let note = s.session.tracks[ti].notes[index]
+            begin_group(mut s, NoteGrip { note, mode: .Move, index })
+            s.saved_drag = true
+            s.session.preview_note(ti, pitch, 106)
+            s.session.status_msg = "Added ${pitch_label(pitch)}"
+        }
+        s.last_drag_pitch = pitch
+        return
+    }
+    if ev.start_x < KEY_GUTTER_W { return }
+    if s.roll.box_rect.is_some() { roll_select_box(mut s, ev, pitches.view_of()) }
+    else if s.roll.tool == .Erase { erase_stroke(mut s, ev, pitches.view_of()) }
+    else if s.grip is .Some(grip) { move_group(mut s, grip, ev, pitch) }
+    if ev.kind == .End { end_roll_gesture(mut s) }
+}
