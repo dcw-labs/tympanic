@@ -1,0 +1,109 @@
+namespace tympanic.daw
+
+test "Recovery waits for idle or fifteen seconds and skips gestures, live takes and preview revisions" {
+    provide { std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let log = start_recovery(mut s, "state/recovery", false)
+        defer { let _ = close_recovery(move log, true) }
+        assert !log.path.is_empty() && !recovery_due(mut log, s.session, 100)
+        s.session.begin_edit("change")
+        s.session.set_bpm(140.0)
+        assert !recovery_due(mut log, s.session, 100 + RECOVERY_IDLE)
+        assert s.session.finish_edit()
+        let start = 300 + RECOVERY_IDLE
+        assert !recovery_due(mut log, s.session, start)
+        assert !recovery_due(mut log, s.session, start + RECOVERY_IDLE - 1)
+        assert recovery_due(mut log, s.session, start + RECOVERY_IDLE)
+        s.session.take.active = true
+        assert !recovery_due(mut log, s.session, start + RECOVERY_LIMIT)
+        s.session.take.active = false
+        log.pending_since = .None
+        let now = 2 * RECOVERY_LIMIT
+        for i in 0..16 {
+            s.session.begin_edit("continuous edit")
+            s.session.set_bpm(120.0 + i.to_f32())
+            assert s.session.finish_edit()
+            let due = recovery_due(mut log, s.session, now + i * 1_000_000_000)
+            assert due == (i == 15)
+        }
+        let _ = s.session.suggest_part(PartRequest { expected_revision: s.session.revision(), kind: .Bass })?
+        s.session.review(1, .Preview)?
+        assert !recovery_due(mut log, s.session, now + RECOVERY_LIMIT * 2)
+        s.session.review(1, .Reject)?
+        assert recovery_due(mut log, s.session, now + RECOVERY_LIMIT * 2)
+        s.session.mark_saved()
+        assert !recovery_due(mut log, s.session, now + RECOVERY_LIMIT * 2)
+    }
+}
+
+test "Recovery lock separates simultaneous windows and restores an unsaved copy without losing the original" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let a = StudioState.new(false)
+        let b = StudioState.new(false)
+        a.session.title = "Rain & bells"
+        a.session.set_arpeggiator(1, ArpConfig { enabled: true, octaves: 3 })?
+        let first = start_recovery(mut a, "state/recovery", true)
+        defer { let _ = close_recovery(move first, false) }
+        let path = first.path.clone()
+        first.stamp = .Some(write_snapshot(path, .None, StudioSessionDoc.from_session(a.session))?)
+        let second = start_recovery(mut b, "state/recovery", true)
+        defer { let _ = close_recovery(move second, false) }
+        assert !path.is_empty() && second.path != path && b.recovery.cards.is_empty()
+        assert close_recovery(std.mem.replace(mut first, RecoveryLog { path: "", lock: .None, worker: .None }), false)
+        scan_recovery(mut b.recovery)?
+        assert b.recovery.cards.len() == 1 && b.recovery.cards[0].title == a.session.title
+        b.recovery.visible = true
+        let cmds = ui.Cmds.new<StudioMsg>()
+        b.session.begin_edit("title")
+        b.session.title = "Unfinished"
+        assert b.session.finish_edit()
+        file_action(mut b, .Recover, mut cmds)?
+        assert b.files.confirm == .Some(.Recover) && b.session.title == "Unfinished"
+        file_action(mut b, .Confirm, mut cmds)?
+        assert b.session.title == "Rain & bells" && b.session.tracks[1].arp.octaves == 3 && b.session.modified()
+        assert !b.recovery.visible && b.files.saved_path.is_empty() && std.sys.Fs.exists(path)?
+        let old = std.sys.Fs.read_text(path)?
+        b.files.path = "songs/restored.json"
+        file_action(mut b, .Save, mut cmds)?
+        assert !b.session.modified() && std.sys.Fs.read_text(path)? == old
+        file_action(mut b, .Backups, mut cmds)?
+        file_action(mut b, .DeleteRecovery, mut cmds)?
+        assert b.files.confirm == .Some(.DeleteRecovery) && std.sys.Fs.exists(path)?
+        file_action(mut b, .Confirm, mut cmds)?
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.exists(b.files.path)?
+        second.stamp = .Some(write_snapshot(second.path, .None, StudioSessionDoc.from_session(b.session))?)
+        let other = second.path.clone()
+        assert close_recovery(std.mem.replace(mut second, RecoveryLog { path: "", lock: .None, worker: .None }), true) && !std.sys.Fs.exists(other)?
+    }
+}
+
+test "Recovery never replaces or removes another file that has taken its name and respects opt-out" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let s = StudioState.new(false)
+        let disabled = start_recovery(mut s, "", false)
+        let empty = disabled.path.is_empty()
+        let closed = close_recovery(move disabled, true)
+        assert empty && closed
+        assert !studio_launch(["--no-recovery", "--midi"])?.recovery
+        assert (try studio_launch(["--no-recovery","--no-recovery"])).is_err()
+        let dir = "state/recovery"
+        let log = start_recovery(mut s, dir, false)
+        defer { let _ = close_recovery(move log, false) }
+        let path = log.path.clone()
+        let doc = StudioSessionDoc.from_session(s.session)
+        log.stamp = .Some(write_snapshot(path, .None, doc)?)
+        std.sys.Fs.write_atomic(path, "unrelated")?
+        let result = snapshot_worker(SnapshotJob { path: path.clone(), stamp: log.stamp, doc: .Some(move doc) })
+        assert !result.error.is_empty() && !close_recovery(std.mem.replace(mut log, RecoveryLog { path: "", lock: .None, worker: .None }), true)
+        assert std.sys.Fs.read_text(path)? == "unrelated"
+        scan_recovery(mut s.recovery)?
+        assert s.recovery.cards.len() == 1
+        s.recovery.visible = true
+        let before = s.session.revision()
+        let attempt: Option<()> = try recovery_action(mut s, true)
+        assert attempt.is_none() && s.session.revision() == before
+        std.sys.Fs.write_atomic(path, "new content")?
+        let deletion: Option<()> = try recovery_action(mut s, false)
+        assert deletion.is_none() && std.sys.Fs.read_text(path)? == "new content"
+    }
+}

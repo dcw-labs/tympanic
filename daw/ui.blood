@@ -148,6 +148,7 @@ pub struct StudioState {
     priv velocity_id: u64 = 0u64
     priv lane: LaneEditor = LaneEditor {}
     priv brush: ShapeEditor = ShapeEditor {}
+    priv recovery: RecoveryShelf = RecoveryShelf {}
     priv pan_offset: f32 = 0.0f32
     priv eq_band: Option<u64> = .None
     priv eq_offset_x: f32 = 0.0f32
@@ -811,6 +812,9 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     let primary: [ui.Mods; 2] = [ui.Mods { cmd: true }, ui.Mods { ctrl: true }]
     for mods in primary {
         v.key(.Char { ch: 's' }, mods, .File { action: .QuickSave })
+        let save_as = mods
+        save_as.shift = true
+        v.key(.Char { ch: 's' }, save_as, .File { action: .SaveAs })
         v.key(.Char { ch: 'o' }, mods, .Page { page: .Project })
         v.key(.Char { ch: 'n' }, mods, .File { action: .New })
         v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
@@ -1656,7 +1660,7 @@ priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
 // =============================================================================
 
 /// Launch the interactive Vulkan/Metal/D3D12 `Tympanic Studio` desktop window with live PipeWire audio.
-pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "") -> u8
+pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "", recovery_dir: str = "") -> u8
     needs { ui.WindowHost, LiveAudio, MidiPort, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads, std.sys.Process }
     fails { std.sys.IoError }
 {
@@ -1669,6 +1673,8 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
     let state = StudioState.new(audio_live)
     launch_project(mut state, opts.open)?
     state.session.sounds_path = sounds_path.clone()
+    let recovery = start_recovery(mut state, if opts.recovery { recovery_dir } else { "" }, opts.open.is_empty())
+    defer { let _ = close_recovery(move recovery, state.recovery.clean_exit) }
     state.keys.want_port = opts.midi
     defer MidiPort.close()
     state.model = ModelPanel { name: opts.model.clone(), port: opts.port }
@@ -1699,6 +1705,7 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
         if state.mcp_live { pump_link(mut link, mut state) }
         if state.offline.busy { pump_offline(mut state, mut worker) }
         if state.model.busy || call.is_some() { pump_model(mut state, mut call) }
+        pump_recovery(mut recovery, mut state)
     }
     0u8
 }
@@ -1726,6 +1733,14 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         set_view(mut state, 0.0, len)
         if page == "tempo" { open_page(mut state, .Tempo); state.tempo.tick = 3360 }
         if page == "mixed-arrange" { open_page(mut state, .Arrange) }
+    }
+    if page == "recovery" {
+        open_page(mut state, .Project)
+        state.recovery.status = "Recovery on"
+        state.recovery.visible = true
+        state.recovery.cards.push(RecoveryCard { path: "~/.local/state/tympanic/recovery/window-1.tympanic.json", title: "Aether Sketch — variation",
+            stamp: std.sys.Stat { kind: .File, len: 185734, modified: std.time.Timestamp { ns: 1798700400000000000 }, inode: 1 } })
+        state.session.status_msg = "Unsaved work from an earlier session is available"
     }
     if page == "stems" {
         open_page(mut state, .Project)
