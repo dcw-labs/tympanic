@@ -69,21 +69,23 @@ priv fn track_patch(tr: DawTrack) -> tympanic.synth.WtPresetDoc {
     tympanic.synth.factory_patch(tr.preset_kind).to_doc()
 }
 
+priv fn track_doc(tr: DawTrack) -> StudioTrackDoc {
+    let is_wt = tr.inst.engine_kind() == .Wavetable
+    StudioTrackDoc {
+        name: tr.name.clone(), color_rgb: tr.color_rgb, preset: tr.preset_kind,
+        max_voices: tr.inst.max_voices(), volume: tr.volume, pan: tr.pan,
+        muted: tr.muted, soloed: tr.soloed, notes: tr.notes.clone(), patch: track_patch(tr),
+        automation: tr.automation.clone(),
+        inserts: tr.inserts[0..4].to_vec(), sidechain: tr.sidechain,
+        send_room: tr.send_room, send_echo: tr.send_echo,
+        daw_preset: if is_wt { .None } else { .Some(tr.preset) },
+        custom_patch_json: if is_wt { .None } else { .Some(tr.inst.to_compact_preset_json()) },
+    }
+}
+
 pub fn StudioSessionDoc.from_session(s: DawSession) -> StudioSessionDoc {
     let tracks: Vec<StudioTrackDoc> = []
-    for tr in s.tracks {
-        let is_wt = tr.inst.engine_kind() == .Wavetable
-        tracks.push(StudioTrackDoc {
-            name: tr.name.clone(), color_rgb: tr.color_rgb, preset: tr.preset_kind,
-            max_voices: tr.inst.max_voices(), volume: tr.volume, pan: tr.pan,
-            muted: tr.muted, soloed: tr.soloed, notes: tr.notes.clone(), patch: track_patch(tr),
-            automation: tr.automation.clone(),
-            inserts: tr.inserts[0..4].to_vec(), sidechain: tr.sidechain,
-            send_room: tr.send_room, send_echo: tr.send_echo,
-            daw_preset: if is_wt { .None } else { .Some(tr.preset) },
-            custom_patch_json: if is_wt { .None } else { .Some(tr.inst.to_compact_preset_json()) },
-        })
-    }
+    for tr in s.tracks { tracks.push(track_doc(tr)) }
     StudioSessionDoc {
         schema: "tympanic.studio.v1", title: s.title.clone(), bpm: s.bpm, loop_bars: s.song_bars,
         loop_start_bar: s.loop_start_bar, loop_end_bar: .Some(s.loop_end_bar),

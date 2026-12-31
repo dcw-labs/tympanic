@@ -433,6 +433,10 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     match name {
+        "inspect_arrangement" => {
+            let ctx = read_music(s, std.json.decode<MusicRange>(json)?)?
+            std.json.encode(ctx.report)
+        }
         "list_library" => {
             let _ = std.json.decode<NoArgs>(json)?
             std.json.encode(LibraryInfo {
@@ -564,6 +568,7 @@ priv fn session_call(mut s: DawSession, name: str, json: str) -> str
 {
     if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
     if name == "propose_edits" { return propose_edits(mut s, std.json.decode<ProposalArgs>(json)?)? }
+    if name == "suggest_part" { return std.json.encode(s.suggest_part(std.json.decode<PartRequest>(json)?)?) }
     if name == "review_edits" {
         let args: ReviewArgs = std.json.decode(json)?
         s.review(args.id, args.action)?
@@ -631,6 +636,8 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
     }"#)?
     let catalog = mcp.Catalog.new(tools: [
         studio_tool<NoArgs>("session_info", "Inspect tempo, key, loop, grid and zero-based instrument tracks.")?
+        studio_tool<MusicRange>("inspect_arrangement", "Estimate harmony and key, count rests, check voice limits and note overlaps in the selected bars. Bar indices start at zero.")?
+        studio_tool<PartRequest>("suggest_part", "Stage an editable bass line, chord voicings, melodic answer or backing duo based on the sounding parts. Review with review_edits.")?
         propose_tool()?
         studio_tool<ReviewArgs>("review_edits", "Preview or return to the original. Apply the pending proposal as one undo step or reject it.")?
         studio_tool<NoArgs>("list_library", "List the 104 synthesized presets with identifiers, insert kinds and MIDI effects.")?
@@ -722,6 +729,8 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
         let tools = std.json.Value.parse(lines[1])?.get("result")?.get("tools")?
         let expected: Vec<(str, Vec<str>, Vec<str>)> = [
             ("session_info", [], [])
+            ("inspect_arrangement", [], ["start_bar", "bars"])
+            ("suggest_part", ["kind", "expected_revision"], ["track_idx", "start_bar", "bars", "seed", "preset_index"])
             ("propose_edits", ["title", "reason", "expected_revision", "edits"], [])
             ("review_edits", ["id", "action"], [])
             ("list_library", [], [])

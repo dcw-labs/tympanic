@@ -390,6 +390,31 @@ priv fn viterbi_chart(
     chords
 }
 
+/// Fit a pitched 4/4 selection at Studio resolution, without constructing
+/// backing parts, reading a palette or imposing the arranger's 8-bar limit.
+/// Report the independent key estimate and condition the chart on the user's key.
+pub fn read_harmony(move notes: Vec<tympanic.midi.MidiNote>, bars: u32, bpm: f32,
+    tonic: u8, mode: tympanic.theory.Mode) -> (u8, tympanic.theory.Mode, Vec<tympanic.theory.Chord>)
+    requires bars > 0 && bars <= 4096 && tonic < 12
+{
+    let end = bars * 1920u32
+    for n in mut notes {
+        n.start_tick = std.num.min(n.start_tick, end)
+        n.dur_tick = std.num.min(n.dur_tick, end - n.start_tick)
+    }
+    let file = tympanic.midi.MidiFile {
+        tracks: [tympanic.midi.MidiTrack { name: "", notes }], bpm: bpm.to_f64(),
+        has_key_signature: false, end_tick: end
+    }
+    let grid = Form { bar: 1920, pattern_bar: 1920, bars, den: 4, first: 0, second: .None, lead_idx: 0 }
+    let sorted = file.notes_by_time()
+    let whole = evidence(sorted.view_of(), 0, end)
+    if whole.total == 0 { return (tonic, mode, []) }
+    let (root, estimate) = detect_key_mode(file, whole, sorted.view_of(), ArrangeOptions {})
+    let style = infer_style(file.bpm, mode, .Auto)
+    (root, estimate, viterbi_chart(file, grid, tonic, mode, style, []))
+}
+
 // Round endpoints once, so adjacent notes stay adjacent even at an unusual PPQN.
 priv fn native_tick(tick: u32, ppqn: u16) -> u32 {
     ((tick.to_u64() * ppqn.to_u64() + 240) / 480).to_u32()

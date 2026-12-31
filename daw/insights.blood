@@ -1,0 +1,199 @@
+/// Read-only musical context shared by the piano roll, co-producer and MCP.
+/// Ticks remain in song time, except in the private harmony analysis window.
+namespace tympanic.daw
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MusicRange {
+    /// Zero-based first bar. Both fields omitted means the whole song.
+    pub start_bar: u32 = 0
+    pub bars: Option<u32> = .None
+}
+
+@derive(Copy, Eq)
+priv struct TickRange { start: u32, end: u32 }
+
+priv fn music_bounds(s: DawSession, args: MusicRange) -> TickRange fails { StudioError } {
+    let start = args.start_bar
+    if start >= s.song_bars { fail StudioError { detail: "Start bar outside the song" } }
+    let bars = args.bars ?? (s.song_bars - start)
+    if bars == 0 || bars > s.song_bars - start { fail StudioError { detail: "Range must fit inside the song" } }
+    TickRange { start: start * BAR_TICKS, end: (start + bars) * BAR_TICKS }
+}
+
+priv fn loop_range(s: DawSession) -> MusicRange {
+    MusicRange { start_bar: s.loop_start_bar, bars: .Some(s.loop_end_bar - s.loop_start_bar) }
+}
+
+@derive(std.Json)
+pub struct PartReading {
+    pub track_idx: u64
+    pub name: str
+    pub audible: bool
+    pub percussion: bool
+    pub notes: u64 = 0
+    pub low: Option<u8> = .None
+    pub high: Option<u8> = .None
+    pub mean_velocity: f32 = 0.0
+    pub out_of_scale: u64 = 0
+    pub same_pitch_overlaps: u64 = 0
+    /// Maximum simultaneous MIDI gates. Release tails and sustain are excluded.
+    pub max_polyphony: u64 = 0
+    pub rest_ticks: u32 = 0
+}
+
+@derive(std.Json)
+pub struct BarReading {
+    pub bar: u32
+    /// Blank for an unpitched or empty bar.
+    pub harmony: str = ""
+    pub attacks: u64 = 0
+    pub active_tracks: u64 = 0
+    pub bass_tracks: u64 = 0
+}
+
+@derive(std.Json)
+pub struct MusicReading {
+    pub revision: u64
+    pub start_bar: u32
+    pub bars: u32
+    pub key: str
+    pub estimated_key: Option<str> = .None
+    pub tracks: Vec<PartReading> = []
+    pub timeline: Vec<BarReading> = []
+    pub findings: Vec<str> = []
+}
+
+priv struct MusicContext {
+    report: MusicReading
+    bounds: TickRange
+    chart: Vec<tympanic.theory.Chord> = []
+    sounding: Vec<bool>
+}
+
+priv fn gate_count(notes: [DawNote]) -> u64 {
+    // Ordered release and onset streams avoid per-tick storage on long songs.
+    let ends: Vec<u32> = []
+    for n in notes { ends.push(n.start_tick + n.dur_tick) }
+    ends.sort()
+    let index = 0u64
+    let peak = 0u64
+    for i in 0..notes.len() {
+        while index < ends.len() && ends[index] <= notes[i].start_tick { index += 1 }
+        peak = std.num.max(peak, i + 1 - index)
+    }
+    peak
+}
+
+priv fn intersecting_notes(tr: DawTrack, b: TickRange) -> Vec<DawNote> {
+    let out: Vec<DawNote> = []
+    for n in tr.notes {
+        let start = std.num.max(b.start, n.start_tick)
+        let stop = std.num.min(b.end, n.start_tick + n.dur_tick)
+        if start < stop {
+            let note = n
+            note.start_tick = start
+            note.dur_tick = stop - start
+            out.push(note)
+        }
+    }
+    sort_fx_notes(mut out)
+    out
+}
+
+priv fn read_part(s: DawSession, index: u64, audible: bool, mut ctx: MusicContext, mut pitched: Vec<tympanic.midi.MidiNote>) {
+    let tr = s.tracks[index]
+    let percussion = tr.inst.kind == .Drums
+    let b = ctx.bounds
+    let part = PartReading { track_idx: index, name: tr.name.clone(), audible, percussion }
+    let notes = intersecting_notes(tr, b)
+    part.notes = notes.len()
+    part.max_polyphony = gate_count(notes.view_of())
+    let until = b.start
+    let pitch_end: [u32; 128] = [0; 128]
+    let velocity = 0u64
+    let last_bar = std.u64.MAX
+    let last_bass = std.u64.MAX
+    for n in notes {
+        let off = n.start_tick + n.dur_tick
+        let key = n.pitch.to_u64()
+        if pitch_end[key] > n.start_tick { part.same_pitch_overlaps += 1 }
+        pitch_end[key] = std.num.max(pitch_end[key], off)
+        if n.start_tick > until { part.rest_ticks += n.start_tick - until }
+        until = std.num.max(until, off)
+        part.low = .Some(std.num.min(part.low ?? n.pitch, n.pitch))
+        part.high = .Some(std.num.max(part.high ?? n.pitch, n.pitch))
+        velocity += n.velocity.to_u64()
+        if !percussion && !s.is_in_scale(n.pitch) { part.out_of_scale += 1 }
+        if !audible { continue }
+        let t = n.start_tick - b.start
+        let first = (t / BAR_TICKS).to_u64()
+        let last = ((off - 1 - b.start) / BAR_TICKS).to_u64()
+        // Count each track just once per bar, including long notes across the boundary.
+        for j in first..(last + 1) {
+            if last_bar == std.u64.MAX || j > last_bar {
+                ctx.report.timeline[j].active_tracks += 1
+                last_bar = j
+            }
+            if !percussion && n.pitch < 48 && (last_bass == std.u64.MAX || j > last_bass) {
+                ctx.report.timeline[j].bass_tracks += 1
+                last_bass = j
+            }
+        }
+        if !percussion {
+            pitched.push(tympanic.midi.MidiNote { start_tick: t, dur_tick: n.dur_tick, note: n.pitch, velocity: n.velocity })
+            let half = BAR_TICKS / 2
+            for j in (t / half).to_u64()..(((off - 1 - b.start) / half).to_u64() + 1) { ctx.sounding[j] = true }
+        }
+    }
+    if audible {
+        for n in tr.notes {
+            if n.start_tick >= b.start && n.start_tick < b.end {
+                ctx.report.timeline[((n.start_tick - b.start) / BAR_TICKS).to_u64()].attacks += 1
+            }
+        }
+    }
+    part.rest_ticks += b.end - until
+    if part.notes > 0 { part.mean_velocity = velocity.to_f32() / part.notes.to_f32() }
+    if audible && part.max_polyphony > tr.inst.max_voices() {
+        ctx.report.findings.push("Track ${index + 1} reaches ${part.max_polyphony} held notes with ${tr.inst.max_voices()} voices.")
+    }
+    if audible && !percussion && part.same_pitch_overlaps > 0 {
+        ctx.report.findings.push("Track ${index + 1} has ${part.same_pitch_overlaps} overlapping attacks on the same key.")
+    }
+    ctx.report.tracks.push(move part)
+}
+
+priv fn read_music(s: DawSession, args: MusicRange) -> MusicContext fails { StudioError } {
+    let bounds = music_bounds(s, args)?
+    let bars = (bounds.end - bounds.start) / BAR_TICKS
+    let key = "${tympanic.theory.pitch_name(s.root_pc)} ${studio_mode(s.mode)}"
+    let report = MusicReading { revision: s.revision(), start_bar: args.start_bar, bars, key }
+    for i in 0..bars { report.timeline.push(BarReading { bar: i + args.start_bar }) }
+    let ctx = MusicContext { report, bounds, sounding: Vec.filled(2 * bars.to_u64(), false) }
+    let solo = for tr in s.tracks { if tr.soloed { break true } } else { false }
+    let pitched: Vec<tympanic.midi.MidiNote> = []
+    for i in 0..s.tracks.len() {
+        let tr = s.tracks[i]
+        read_part(s, i, !tr.muted && (!solo || tr.soloed), mut ctx, mut pitched)
+    }
+    if s.drums_on && !solo { ctx.report.findings.push("The starter beat is outside the MIDI tracks. Print drums to include it.") }
+    if pitched.is_empty() {
+        ctx.report.findings.push("No audible pitched MIDI in this range.")
+        return ctx
+    }
+    let (root, mode, chart) = tympanic.seed.read_harmony(move pitched, bars, s.bpm, s.root_pc, s.mode)
+    ctx.report.estimated_key = .Some("${tympanic.theory.pitch_name(root)} ${studio_mode(mode)}")
+    ctx.chart = move chart
+    let busy = 0u32
+    for i in 0..bars.to_u64() {
+        let slot = 2 * i
+        let left = if ctx.sounding[slot] { ctx.chart[slot].label() } else { "" }
+        let right = if ctx.sounding[slot + 1] { ctx.chart[slot + 1].label() } else { "" }
+        ctx.report.timeline[i].harmony = if left == right || right.is_empty() { left }
+            else if left.is_empty() { right } else { "$left · $right" }
+        if ctx.report.timeline[i].bass_tracks > 1 { busy += 1 }
+    }
+    if busy > 0 { ctx.report.findings.push("$busy of $bars bars use more than one part below C3. Check the bass register.") }
+    ctx
+}

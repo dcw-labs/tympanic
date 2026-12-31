@@ -1,0 +1,100 @@
+namespace tympanic.daw
+
+test "Arrangement inspection counts clipped gates and real rests, ignoring drums and muted guide notes in harmony" {
+    let s = DawSession.new_project()
+    s.set_song_bars(4)
+    let _ = s.add_note(0, 1800, 360, 60, 90)
+    let _ = s.add_note(0, 1920, 960, 64, 95)
+    let _ = s.add_note(0, 1920, 960, 67, 90)
+    let _ = s.add_note(0, 2100, 240, 60, 80)
+    let _ = s.add_note(0, 2880, 120, 66, 78)
+    let _ = s.add_track(.Drums { kind: .DeepCircuit }, "")?
+    let _ = s.add_note(1, 3900, 80, 37, 95)
+    let _ = s.add_track(.Modal { kind: .FeltPiano }, "Guide")?
+    let _ = s.add_note(2, 1920, 3840, 25, 100)
+    s.tracks[2].muted = true
+    let args = MusicRange { start_bar: 1, bars: .Some(2) }
+    let view = read_music(s, args)?
+    let part = view.report.tracks[0]
+    assert part.notes == 5 && part.low == .Some(60) && part.high == .Some(67)
+    assert part.rest_ticks == 2760 && part.max_polyphony == 4 && part.same_pitch_overlaps == 1
+    assert part.out_of_scale == 1 && view.report.tracks[1].out_of_scale == 0
+    assert !view.report.tracks[2].audible
+    assert view.report.timeline[0].attacks == 4 && view.report.timeline[0].active_tracks == 1
+    assert view.report.timeline[1].attacks == 1 && view.report.timeline[1].harmony.is_empty()
+    assert view.chart.len() == 4 && view.chart[0].root % 12 == 0 && view.chart[0].third == 4
+    assert view.report.estimated_key.is_some() && !s.modified()
+    s.tracks[1].soloed = true
+    let kit = read_music(s, args)?
+    assert kit.chart.is_empty() && kit.report.estimated_key.is_none()
+    assert kit.report.timeline[0].active_tracks == 0
+    assert (try read_music(s, MusicRange { start_bar: 1, bars: .Some(std.u32.MAX) })).is_err()
+}
+
+test "Co-producer learns intervals, answers in gaps, protects the source and repeats from the same seed" {
+    let s = starter_session()
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    let req = PartRequest { kind: .Answer, expected_revision: 0, seed: 91, bars: .Some(3) }
+    let line = intersecting_notes(s.tracks[3], TickRange { start: 0, end: 5760 })
+    let model = learn_intervals(line.view_of())
+    assert model.steps[15] > 0 && model.pairs[15 * 25 + 14] > 0
+    let p = s.suggest_part(req)?
+    assert !s.auditioning() && s.tracks.len() == 5
+    assert (try s.suggest_part(req)).is_err()
+    s.review(p.id, .Preview)?
+    let fresh = s.tracks[5].notes.clone()
+    assert !fresh.is_empty()
+    for note in fresh {
+        assert s.is_in_scale(note.pitch) && note.start_tick + note.dur_tick <= 5760
+        for call in line {
+            assert note.start_tick + note.dur_tick <= call.start_tick || note.start_tick >= call.start_tick + call.dur_tick
+        }
+    }
+    s.review(p.id, .Reject)?
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == before
+    let repeat = s.suggest_part(req)?
+    s.review(repeat.id, .Apply)?
+    assert s.tracks[5].notes == fresh && s.revision() == 1
+    assert (try s.suggest_part(req)).is_err()
+    assert s.history_step(false) && s.tracks.len() == 5
+}
+
+test "MCP stages voice-led backing for the requested bars with one undo and true empty bars" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        let _ = studio.session.add_note(0, 2040, 360, 60, 92)
+        let _ = studio.session.add_note(0, 2640, 720, 64, 100)
+        let _ = studio.session.add_note(0, 5760, 960, 67, 95)
+        let data = call_studio(mut studio, "inspect_arrangement", r#"{"start_bar":1,"bars":3}"#)?
+        let reading: MusicReading = std.json.decode(data)?
+        assert reading.timeline.len() == 3 && reading.timeline[1].active_tracks == 0
+        let pending: ProposalInfo = std.json.decode(call_studio(mut studio, "suggest_part",
+            r#"{"kind":"ensemble","expected_revision":0,"start_bar":1,"bars":3}"#)?)?
+        assert pending.steps.len() == 2 && !studio.session.modified()
+        let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"apply"}"#)?
+        assert studio.session.tracks.len() == 3 && studio.session.revision() == 1
+        for i in 1..3u64 {
+            assert !studio.session.tracks[i].notes.is_empty()
+            for n in studio.session.tracks[i].notes {
+                assert n.start_tick >= 1920 && n.start_tick + n.dur_tick <= 7680
+                assert n.start_tick + n.dur_tick <= 3840 || n.start_tick >= 5760
+                if i == 1 { assert n.pitch < 51 } else { assert n.pitch >= 55 && n.pitch <= 84 }
+            }
+        }
+        assert (try StudioSessionDoc.from_session(studio.session).validate()).is_ok()
+        assert studio.session.history_step(false) && studio.session.tracks.len() == 1
+        assert !studio.session.modified()
+    }
+}
+
+test "Co-producer rejects unavailable ideas before creating a project edit" {
+    let s = DawSession.new_project()
+    let req = PartRequest { kind: .Answer, expected_revision: 0 }
+    assert (try s.suggest_part(req)).is_err()
+    let _ = s.add_note(0, 0, s.song_ticks(), 61, 100)
+    assert (try s.suggest_part(req)).is_err()
+    req.kind = .Bass
+    req.preset_index = .Some(30)
+    assert (try s.suggest_part(req)).is_err()
+    assert !s.modified() && s.proposal_info().is_none()
+}
