@@ -5,7 +5,7 @@ priv const NAV_H: f32 = 38.0
 priv const ACCENT_VIOLET: u32 = 0xBBA1FF
 
 @derive(Copy, Eq)
-pub enum StudioPage { Project, Roll, Library, Mixer }
+pub enum StudioPage { Project, Roll, Library, Mixer, Master }
 
 @derive(Copy, Eq)
 pub enum TrackAction { Add, Duplicate, Up, Down, Delete, Rename, PrintGroove }
@@ -59,6 +59,7 @@ priv fn draw_navigation(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
             nav_tab(mut v, s, "roll", "Piano Roll", .Roll)
             nav_tab(mut v, s, "library", "Instruments", .Library, ACCENT_VIOLET)
             nav_tab(mut v, s, "mixer", "Mixer", .Mixer, ACCENT_PLAY)
+            nav_tab(mut v, s, "master", "Master", .Master, ACCENT_GOLD)
         }
         v.row("identity", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
             if s.mcp_live { v.text("link", "MCP •", live) }
@@ -142,4 +143,27 @@ priv fn track_header(mut v: ui.View<StudioMsg>, s: StudioState, start: u64, show
             pill_btn(mut v, "copy", "Copy", false, ACCENT_CYAN, .Track { action: .Duplicate })
         }
     }
+}
+
+/// Keep user or assistant text inside compact panels, even when pasted words
+/// are longer than a row. Bound layout work for very long untrusted messages.
+priv fn studio_lines(mut v: ui.View<StudioMsg>, key: str, text: str, style: ui.StyleId, width: f32, limit: u64 = 3) {
+    let count = std.num.max(12u64, (width / 6.7).to_u64())
+    let words = short_text(text, count * limit).split(" ")
+    let line = ""
+    let i = 0u64
+    for word in words {
+        if word.is_empty() { continue }
+        if !line.is_empty() && line.len() + word.len() + 1 > count {
+            if i + 1 == limit {
+                v.text("$key$i", short_text("$line $word", count), style)
+                return
+            }
+            v.text("$key$i", line, style)
+            i += 1
+            line = ""
+        }
+        if line.is_empty() { line = short_text(word, count) } else { line = "$line $word" }
+    }
+    if !line.is_empty() { v.text("$key$i", line, style) }
 }

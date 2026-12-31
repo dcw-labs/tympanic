@@ -60,6 +60,7 @@ pub enum StudioMsg {
     Page { page: StudioPage }
     Browse { action: BrowseAction }
     Mixer { action: MixerAction }
+    Master { action: MasterAction }
     Param { id: StudioParam, axis: SliderAxis, ev: ui.DragEvent }
     OpenLane { index: u64, target: LaneId }
     Track { action: TrackAction }
@@ -117,6 +118,7 @@ pub struct StudioState {
     priv files: ProjectForm = ProjectForm {}
     priv browser: InstrumentBrowser = instrument_browser()
     priv insert_slot: u64 = 0
+    priv desk: MasterForm = MasterForm {}
     pub audio_live: bool = false
     pub mcp_live: bool = false
     priv offline: OfflineQueue = OfflineQueue {}
@@ -1022,6 +1024,10 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
             draw_mixer(mut v, s, vw, vh)
             return
         }
+        if s.page == .Master {
+            draw_master(mut v, s, vw, vh)
+            return
+        }
         // 2. TRACKS AND PIANO ROLL
         // ---------------------------------------------------------------------
         v.row("center", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, pad: ui.Insets.all(8.0f32) }) { mut v =>
@@ -1245,6 +1251,7 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Track { .. } => ("track", .None)
         .Mixer { action: .SelectSlot { .. } } => ("", .None)
         .Mixer { .. } => ("mixer", .None)
+        .Master { action: .Apply } | .Master { action: .Enable } | .Master { action: .Reset } => ("master bus", .None)
         .Param { ev, .. } => ("parameter", .Some(ev.kind))
         .File { action: .Rename } => ("project name", .None)
         .Lane { action } => lane_identity(action)
@@ -1418,6 +1425,9 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .SelectTrack { idx } => select_track(mut s, idx)
         .Page { page } => open_page(mut s, page)
         .Mixer { action } => mixer_action(mut s, action)
+        .Master { action } => {
+            master_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
+        }
         .Param { id, axis, ev } => param_drag(mut s, id, axis, ev)
         .OpenLane { index, target } => {
             if index >= s.session.tracks.len() || !target.valid() { return }
@@ -1626,6 +1636,14 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     let state = StudioState.new(true)
     if page == "project" { open_page(mut state, .Project) }
     if page == "mixer" { mixer_fixture(mut state) }
+    if page == "master" {
+        open_page(mut state, .Master)
+        let doc = StudioSessionDoc.from_session(state.session)
+        let analysis = analyze_doc(doc, state.session.revision(), state.desk.args) catch { StudioError { .. } => return false }
+        state.session.monitor.suggestion = analysis.report.config.enabled
+        state.session.analysis = .Some(move analysis)
+        state.session.status_msg = "Master suggestion ready"
+    }
     if page == "library" || page == "kits" {
         open_page(mut state, .Library)
         if page == "kits" {

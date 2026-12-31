@@ -1,0 +1,461 @@
+/// The mastering desk keeps analysis goals and audition switches outside the
+/// saved project. A measured suggestion becomes one edit only on Apply.
+namespace tympanic.daw
+
+@derive(Copy)
+priv struct MasterForm {
+    args: AnalyzeArgs = AnalyzeArgs {}
+    loop_only: bool = false
+    reason: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum MasterKnob {
+    Trim, Ceiling, Low, Body, Presence, Air, Glue, Excite, Width, MonoBass
+}
+
+@derive(Copy, Eq)
+pub enum MasterGoal { Target, Limit, Strength }
+
+@derive(Copy, Eq)
+pub enum MasterAction {
+    Enable, Reset, ClearPeak, Dry, Match, Mono, Preview, Apply
+    Style { style: tympanic.synth.MasterStyle }
+    Range, Analyze, NextReason
+    Goal { goal: MasterGoal, ev: ui.DragEvent }
+}
+
+priv fn selected_master(s: StudioState) -> bool {
+    s.session.current_analysis() && s.session.analysis is .Some(a) && a.report.config.enabled
+}
+
+priv fn goal_norm(args: AnalyzeArgs, g: MasterGoal) -> f32 {
+    match g {
+        .Target => (args.target_lufs + 30.0) / 24.0
+        .Limit => (args.ceiling_dbtp + 12.0) / 12.0
+        .Strength => args.strength
+    }
+}
+
+priv fn master_goal(mut s: StudioState, goal: MasterGoal, ev: ui.DragEvent) {
+    if ev.kind == .Start { s.drag_knob_start = goal_norm(s.desk.args, goal) }
+    let value = if ev.kind == .Cancel { s.drag_knob_start }
+        else { audio.clamp_f32((ev.x - ev.rect.x) / std.num.max(1.0f32, ev.rect.w), 0.0, 1.0) }
+    match goal {
+        .Target => s.desk.args.target_lufs = std.f32.round(value * 48.0) * 0.5 - 30.0
+        .Limit => s.desk.args.ceiling_dbtp = (std.f32.round(value * 120.0) - 120.0) / 10.0
+        .Strength => s.desk.args.strength = std.f32.round(value * 100.0) / 100.0
+    }
+}
+
+priv fn master_action(mut s: StudioState, action: MasterAction) fails { StudioError } {
+    match action {
+        .Enable => {
+            s.session.monitor.suggestion = false
+            s.session.monitor.dry = false
+            s.session.master.enabled = !s.session.master.enabled
+        }
+        .Reset => {
+            s.session.master = tympanic.synth.MasterConfig {}
+            s.session.monitor = MasterMonitor {}
+        }
+        .ClearPeak => {
+            s.session.loudness.clipped = false
+            s.session.loudness.hold_db = -120.0
+        }
+        .Mono => s.session.monitor.mono = !s.session.monitor.mono
+        .Dry => s.session.monitor.dry = !s.session.monitor.dry
+        .Match => s.session.monitor.gain_match = !s.session.monitor.gain_match
+        .Goal { goal, ev } => master_goal(mut s, goal, ev)
+        .Range => s.desk.loop_only = !s.desk.loop_only
+        .Style { style } => s.desk.args.style = style
+        .Analyze => {
+            if s.session.auditioning() { fail StudioError { detail: "Finish reviewing the edit before analysis" } }
+            let args = s.desk.args
+            if s.desk.loop_only {
+                args.start_bar = s.session.loop_start_bar
+                args.bars = .Some(s.session.loop_end_bar - args.start_bar)
+            }
+            queue_offline(mut s, .Analyze { args }, false)?
+            s.desk.reason = 0
+        }
+        .NextReason => s.desk.reason += 1
+        .Preview => {
+            let mon = s.session.monitor
+            mon.suggestion = !mon.suggestion
+            mon.dry = false
+            s.session.monitor_master(mon)?
+        }
+        .Apply => {
+            if !selected_master(s) { fail StudioError { detail: "Analyze the current mix before applying a master" } }
+            if s.session.analysis is .Some(a) {
+                if !a.report.usable { fail StudioError { detail: "Check the analysis warnings and adjust the target" } }
+                s.session.master = a.report.config
+                s.session.monitor = MasterMonitor {}
+                s.session.status_msg = "${a.style.label()} master applied  •  Undo to revert"
+            }
+        }
+    }
+}
+
+priv fn master_value(c: tympanic.synth.MasterConfig, knob: MasterKnob) -> f32 {
+    match knob {
+        .Trim => (c.trim_db + 36.0) / 60.0
+        .Ceiling => (c.ceiling_dbtp + 12.0) / 12.0
+        .Low => (c.low_db + 4.0) / 8.0
+        .Body => (c.body_db + 4.0) / 8.0
+        .Presence => (c.presence_db + 4.0) / 8.0
+        .Air => (c.air_db + 4.0) / 8.0
+        .Glue => c.glue
+        .Excite => c.excite
+        .Width => c.width / 1.5
+        .MonoBass => c.mono_bass_hz / 200.0
+    }
+}
+
+priv fn set_master_value(mut s: StudioState, knob: MasterKnob, value: f32) {
+    if s.session.monitor.suggestion {
+        s.session.status_msg = "Return to Project or apply the preview before editing"
+        return
+    }
+    let boost = (std.f32.round(value * 80.0) - 40.0) / 10.0
+    match knob {
+        .Trim => s.session.master.trim_db = (std.f32.round(value * 600.0) - 360.0) / 10.0
+        .Ceiling => s.session.master.ceiling_dbtp = (std.f32.round(value * 120.0) - 120.0) / 10.0
+        .Low => s.session.master.low_db = boost
+        .Body => s.session.master.body_db = boost
+        .Presence => s.session.master.presence_db = boost
+        .Air => s.session.master.air_db = boost
+        .Glue => s.session.master.glue = value
+        .Excite => s.session.master.excite = value
+        .Width => s.session.master.width = std.f32.round(value * 150.0) / 100.0
+        .MonoBass => s.session.master.mono_bass_hz = std.f32.round(value * 200.0)
+    }
+}
+
+priv fn master_dial(mut v: ui.View<StudioMsg>, s: StudioState, knob: MasterKnob, color: u32, width: f32) {
+    let c = s.session.monitor_config()
+    let (key, label, text) = match knob {
+        .Trim => ("trim", "Input", "${audio.fmt_fixed(c.trim_db, 1)} dB")
+        .Ceiling => ("ceiling", "Ceiling", "${audio.fmt_fixed(c.ceiling_dbtp, 1)} dBTP")
+        .Low => ("low", "120 Hz", "${audio.fmt_fixed(c.low_db, 1)} dB")
+        .Body => ("body", "360 Hz", "${audio.fmt_fixed(c.body_db, 1)} dB")
+        .Presence => ("presence", "3.2 kHz", "${audio.fmt_fixed(c.presence_db, 1)} dB")
+        .Air => ("air", "8 kHz", "${audio.fmt_fixed(c.air_db, 1)} dB")
+        .Glue => ("glue", "Glue", "${audio.fmt_fixed(c.glue * 100.0, 0)}%")
+        .Excite => ("excite", "Exciter", "${audio.fmt_fixed(c.excite * 100.0, 0)}%")
+        .Width => ("width", "Width", "${audio.fmt_fixed(c.width * 100.0, 0)}%")
+        .MonoBass => ("mono_bass", "Mono bass", if c.mono_bass_hz == 0.0 { "Off" } else { "${audio.fmt_fixed(c.mono_bass_hz, 0)} Hz" })
+    }
+    param_dial(mut v, s, key, .Master { knob }, label, text, color, width)
+}
+
+priv fn master_button(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, color: u32, action: MasterAction) {
+    pill_btn(mut v, key, label, active, color, .Master { action })
+}
+
+priv fn goal_slider(mut v: ui.View<StudioMsg>, args: AnalyzeArgs, goal: MasterGoal, width: f32) {
+    let (key, name, text) = match goal {
+        .Target => ("target", "Target", "${audio.fmt_fixed(args.target_lufs, 1)} LUFS")
+        .Limit => ("limit", "Ceiling", "${audio.fmt_fixed(args.ceiling_dbtp, 1)} dBTP")
+        .Strength => ("strength", "Amount", "${audio.fmt_fixed(args.strength * 100.0, 0)}%")
+    }
+    let caption = studio_text(mut v, 10.5, INK_MUTED)
+    let data = studio_text(mut v, 10.5, INK_TEXT, true)
+    let norm = goal_norm(args, goal)
+    v.col(key, ui.Box { w: ui.Sizing.fixed(width), gap: 3.0 }) { mut v =>
+        v.row("readout", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+            v.text("label", name, caption)
+            v.text("value", text, data)
+        }
+        v.canvas_static("bar", ui.Size.new(width, 15.0)) { mut c =>
+            canvas_rect(mut c, 0.0, 5.0, width, 5.0, ui.Color.from_rgb(BG_ROOT, 1.0))
+            canvas_rect(mut c, 0.0, 5.0, width * norm, 5.0, ui.Color.from_rgb(ACCENT_VIOLET, 0.84))
+            stroke_line(mut c, width * norm, 1.0, width * norm, 14.0, 2.5, ui.Color.from_rgb(INK_TEXT, 1.0))
+        }
+    }
+    v.on_drag { ev => .Some(StudioMsg.Master { action: .Goal { goal, ev } }) }
+}
+
+priv fn meter_text(db: f32, digits: u32 = 1) -> str {
+    if db <= -119.9 { "–" } else { audio.fmt_fixed(db, digits) }
+}
+
+priv fn master_meters(mut v: ui.View<StudioMsg>, s: StudioState, width: f32) {
+    let meter = s.session.loudness
+    let text = studio_text(mut v, 11.0, INK_MUTED)
+    let reading = studio_text(mut v, 13.0, ACCENT_PLAY, true)
+    let other = studio_text(mut v, 12.0, INK_TEXT, true)
+    let cfg = s.session.monitor_config()
+    let limited = if cfg.enabled { s.session.master_chain.reduction_db() } else { 0.0f32 }
+    let hold = meter_text(meter.hold_db)
+    let bar_w = width - 42.0f32
+    v.row("meters", ui.Box { w: .Fill, h: ui.Sizing.fixed(91.0), gap: 12.0 }) { mut v =>
+        v.canvas_static("levels", ui.Size.new(30.0, 91.0)) { mut c =>
+            paint_meter(mut c, 1.0, 1.0, 11.0, 89.0, s.session.master_peak_l)
+            paint_meter(mut c, 16.0, 1.0, 11.0, 89.0, s.session.master_peak_r)
+        }
+        v.col("data", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween }) { mut v =>
+            v.row("lufs", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("short", "${meter_text(meter.short_term)} LUFS-S", reading)
+                v.text("moment", "${meter_text(meter.momentary)} LUFS-M", reading)
+                master_button(mut v, "clear", "$hold dBFS", meter.clipped, ACCENT_MUTE, .ClearPeak)
+            }
+            v.row("correlation", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("corr", "Correlation   ${audio.fmt_fixed(meter.correlation, 2)}", other)
+                v.text("limit", "Limiter   ${audio.fmt_fixed(limited, 2)} dB", other)
+            }
+            v.canvas_static("indicators", ui.Size.new(bar_w, 12.0)) { mut c =>
+                let span = bar_w * 0.46
+                let x = 0.5f32 * span * (1.0 + audio.clamp_f32(meter.correlation, -1.0, 1.0))
+                let ink = ui.Color.from_rgb(if meter.correlation < 0.0 { ACCENT_MUTE } else { ACCENT_CYAN }, 1.0)
+                canvas_rect(mut c, 0.0, 3.0, span, 6.0, ui.Color.from_rgb(BG_ROOT, 1.0))
+                canvas_rect(mut c, std.num.min(span * 0.5, x), 3.0, (x - span * 0.5).abs(), 6.0, ink)
+                stroke_line(mut c, x, 0.0, x, 12.0, 2.0, ui.Color.from_rgb(INK_TEXT, 1.0))
+                let reduction = span * audio.clamp_f32(limited / 12.0, 0.0, 1.0)
+                canvas_rect(mut c, bar_w - span, 3.0, span, 6.0, ui.Color.from_rgb(BG_ROOT, 1.0))
+                if reduction > 0.0 { canvas_rect(mut c, bar_w - reduction, 3.0, reduction, 6.0, ui.Color.from_rgb(ACCENT_GOLD, 1.0)) }
+            }
+            v.text("notes", if cfg.enabled { "4 ms lookahead    /    Wet and dry paths peak protected" } else { "Master off    /    Unprocessed stereo mix" }, text)
+        }
+    }
+}
+
+priv fn rack_row(mut v: ui.View<StudioMsg>, s: StudioState, key: str, label: str, color: u32,
+    knobs: [MasterKnob], width: f32) {
+    let title = studio_text(mut v, 11.0, color)
+    let dial_w = (width - 18.0) / 4.0f32
+    v.col(key, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.text("label", label, title)
+        v.row("knobs", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            for k in knobs { master_dial(mut v, s, k, color, dial_w) }
+            if knobs.len() == 2 {
+                let text = studio_text(mut v, 11.0, INK_MUTED)
+                let value = studio_text(mut v, 15.0, INK_TEXT, true)
+                let c = s.session.monitor_config()
+                v.col("calibration", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("label", "MATCH OFFSET", text)
+                    v.text("value", "${audio.fmt_fixed(c.match_offset_db + c.trim_db, 1)} dB", value)
+                    v.text("ref", if c.match_source_dbtp < -119.0 { "Trim estimate" } else { "From analysis" }, text)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_chain(mut v: ui.View<StudioMsg>, s: StudioState, width: f32) {
+    let panel = studio_card(mut v)
+    let title = studio_text(mut v, 14.0, INK_TEXT)
+    let label = studio_text(mut v, 11.0, if s.session.monitor.suggestion { ACCENT_CYAN } else { INK_MUTED })
+    let inner = width - 28.0f32
+    v.col("chain", ui.Box { w: ui.Sizing.fixed(width), h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
+        v.row("name", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Master bus", title)
+            v.text("source", if s.session.monitor.suggestion { "PREVIEW    /    READ ONLY" } else { "PROJECT" }, label)
+            master_button(mut v, "reset", "Reset", false, BORDER_HI, .Reset)
+        }
+        rack_row(mut v, s, "tone", "TONE    /    LOW SHELF     •     BODY     •     PRESENCE     •     AIR", ACCENT_CYAN,
+            [MasterKnob.Low, .Body, .Presence, .Air], inner)
+        rack_row(mut v, s, "color", "DYNAMICS    /    COLOR    /    STEREO IMAGE", ACCENT_VIOLET,
+            [MasterKnob.Glue, .Excite, .Width, .MonoBass], inner)
+        rack_row(mut v, s, "output", "GAIN    /    PEAK LIMITER", ACCENT_GOLD, [MasterKnob.Trim, .Ceiling], inner)
+        master_meters(mut v, s, inner)
+    }
+}
+
+priv fn master_compare(mut v: ui.View<StudioMsg>, a: MasterAnalysis, width: f32, h: f32) {
+    let caption = studio_text(mut v, 11.0, INK_MUTED)
+    let dry = studio_text(mut v, 11.5, ACCENT_CYAN, true)
+    let wet = studio_text(mut v, 11.5, ACCENT_GOLD, true)
+    let before = a.report.before
+    let after = a.report.after
+    let n = width / 6.0f32
+    let height = std.num.clamp(h - 652.0f32, 64.0f32, 165.0f32)
+    v.col("bands", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        v.canvas_static("spectrum", ui.Size.new(width, height)) { mut c =>
+            canvas_rect(mut c, 0.0, 0.0, width, height, ui.Color.from_rgb(BG_ROOT, 1.0))
+            for j in 1..4u64 {
+                let y = j.to_f32() * height / 4.0
+                stroke_line(mut c, 0.0, y, width, y, 1.0, ui.Color.from_rgb(BORDER_DIM, 0.8))
+            }
+            for i in 0..6u64 {
+                let x = n * (i.to_f32() + 0.5)
+                let left = audio.clamp_f32(1.0 + before.bands_db[i] / 48.0, 0.0, 1.0) * height
+                let right = audio.clamp_f32(1.0 + after.bands_db[i] / 48.0, 0.0, 1.0) * height
+                if left > 0.0 { canvas_rect(mut c, x - n * 0.25, height - left, n * 0.22, left, ui.Color.from_rgb(ACCENT_CYAN, 0.8)) }
+                if right > 0.0 { canvas_rect(mut c, x + n * 0.03, height - right, n * 0.22, right, ui.Color.from_rgb(ACCENT_GOLD, 0.95)) }
+            }
+        }
+        v.row("names", ui.Box { w: .Fill }) { mut v =>
+            for i in 0..6u64 {
+                v.col_ix(i, ui.Box { w: ui.Sizing.fixed(n), align: .Center }) { mut v =>
+                    v.text("name", ["Sub", "Bass", "Low mid", "Mid", "Presence", "Air"][i], caption)
+                }
+            }
+        }
+    }
+    v.row("measurements", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+        v.col("metric", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+            v.text("header", "BARS   ${a.start_bar + 1}–${a.start_bar + a.bars}", caption)
+            v.text("lufs", "Integrated  /  LUFS", caption)
+            v.text("peak", "True peak  /  dBTP", caption)
+            v.text("crest", "Crest  /  dB", caption)
+            v.text("phase", "Correlation", caption)
+        }
+        for i in 0..2u64 {
+            let m = if i == 0 { before } else { after }
+            let st = if i == 0 { dry } else { wet }
+            v.col_ix(i, ui.Box { w: .Hug, gap: 4.5, align: .End }) { mut v =>
+                v.text("name", if i == 0 { "Mix" } else { a.style.label() }, st)
+                v.text("lufs", meter_text(m.lufs_i, 2), st)
+                v.text("peak", meter_text(m.true_peak_dbtp, 2), st)
+                v.text("crest", audio.fmt_fixed(m.crest_db, 2), st)
+                v.text("phase", audio.fmt_fixed(m.correlation, 2), st)
+            }
+        }
+    }
+}
+
+priv fn draw_master_report(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, h: f32) {
+    let current = s.session.current_analysis()
+    let can_preview = selected_master(s)
+    let caption = studio_text(mut v, 11.0, INK_MUTED)
+    let note = studio_text(mut v, 11.0, INK_TEXT)
+    let warn = studio_text(mut v, 11.0, ACCENT_GOLD)
+    if s.session.analysis is .Some(a) {
+        master_compare(mut v, a, width, h)
+        if !a.report.reasons.is_empty() {
+            let n = a.report.reasons.len()
+            let i = s.desk.reason % n
+            v.col("reasons", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.row("header", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    let title = if !current { "PREVIOUS MEASUREMENT" } else if !a.report.usable { "REVIEW MIX" } else { "ANALYSIS NOTES" }
+                    v.text("label", title, if current && a.report.usable { caption } else { warn })
+                    master_button(mut v, "next", "Next    ${i + 1} / $n", false, BORDER_HI, .NextReason)
+                }
+                studio_lines(mut v, "reason", a.report.reasons[i], note, width)
+            }
+        }
+        v.row("actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            if can_preview {
+                let preview = s.session.monitor.suggestion
+                master_button(mut v, "preview", if preview { "Hear project" } else { "Hear suggestion" }, preview, ACCENT_CYAN, .Preview)
+                if a.report.usable {
+                    master_button(mut v, "apply", "Apply master", true, ACCENT_PLAY, .Apply)
+                } else { v.text("warning", "Preview only. Adjust goals and analyze again.", warn) }
+            } else {
+                v.text("stale", if !current { "Analyze again to update the comparison." } else { "No usable signal. Check the source mix." }, warn)
+            }
+        }
+    } else {
+        v.col("empty", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 18.0 }) { mut v =>
+            v.text("title", if s.offline.busy { "MEASURING THE MIX…" } else { "BEFORE AND AFTER" }, caption)
+            studio_lines(mut v, "measure", "Analyze a section or the full mix to compare loudness, true peak, dynamics and stereo balance.", note, width)
+            studio_lines(mut v, "listen", "Play the suggestion and switch between Wet and Dry with Match enabled. Apply saves the chain to this project.", note, width)
+            studio_lines(mut v, "scope", "Dry, Match, Mono and the preview affect listening only. Project exports always use the saved chain.", caption, width)
+        }
+    }
+}
+
+priv fn draw_master_assist(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, h: f32) {
+    let panel = studio_card(mut v)
+    let title = studio_text(mut v, 14.0, INK_TEXT)
+    let inner = width - 28.0f32
+    let args = s.desk.args
+    let slot_w = (inner - 28.0) / 3.0f32
+    v.col("assistant", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, gap: 12.0, style: panel }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("name", "Mastering assistant", title)
+            v.row("range", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                let range_text = if s.desk.loop_only { "Loop ${s.session.loop_start_bar + 1}–${s.session.loop_end_bar}" } else { "Full song" }
+                master_button(mut v, "scope", range_text, s.desk.loop_only, ACCENT_CYAN, .Range)
+                master_button(mut v, "analyze", if s.offline.busy { "Working…" } else { "Analyze" }, !s.offline.busy, ACCENT_VIOLET, .Analyze)
+            }
+        }
+        v.row("styles", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            for style in [tympanic.synth.MasterStyle.Balanced, .Warm, .Punch, .Open] {
+                master_button(mut v, style.label(), style.label(), args.style == style, ACCENT_VIOLET, .Style { style })
+            }
+        }
+        v.row("goals", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+            for goal in [MasterGoal.Target, .Limit, .Strength] { goal_slider(mut v, args, goal, slot_w) }
+        }
+        draw_master_report(mut v, s, inner, h)
+    }
+}
+
+priv fn draw_master(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
+    let width = (w - 30.0f32) * 0.5
+    let caption = studio_text(mut v, 11.0, INK_MUTED)
+    let mon = s.session.monitor
+    let on = s.session.master.enabled
+    v.col("master", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.row("toolbar", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, h: ui.Sizing.fixed(26.0) }) { mut v =>
+            v.row("switches", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                master_button(mut v, "enable", if on { "Master on" } else { "Master off" }, on, ACCENT_PLAY, .Enable)
+                v.text("monitor", "MONITOR", caption)
+                master_button(mut v, "dry", if mon.dry { "Dry" } else { "Wet" }, mon.dry, ACCENT_GOLD, .Dry)
+                master_button(mut v, "match", "Match", mon.gain_match, ACCENT_GOLD, .Match)
+                master_button(mut v, "mono", "Mono", mon.mono, ACCENT_GOLD, .Mono)
+            }
+            v.text("status", short_text(s.session.status_msg, ((w - 540.0) / 7.5).to_u64()), caption)
+            pill_btn(mut v, "bounce", "Export WAV", false, ACCENT_GOLD, .Page { page: .Project })
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            draw_chain(mut v, s, width)
+            draw_master_assist(mut v, s, width, h)
+        }
+    }
+}
+
+test "Mastering desk measures a loop, auditions, applies and undoes the result from the presented UI" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        let scene = ui.Scene.open<StudioMsg>(1024, 1024.0, 720.0)
+        let shell = ui.FakeShell {}
+        p.state.session.set_loop(1, 2)
+        open_page(mut p.state, .Master)
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let root = ui.Id.root().child("root").child("master")
+        let assistant = root.child("body").child("assistant")
+        let range = assistant.child("header").child("range")
+        let switches = root.child("toolbar").child("switches")
+        studio_input(mut scene, mut p, .Activate { id: range.child("scope") })
+        studio_input(mut scene, mut p, .Activate { id: assistant.child("styles").child("Warm") })
+        let .Some(rect) = scene.rect_of(assistant.child("goals").child("target")) else { assert false; return }
+        let x = rect.x + rect.w * (14.0f32 / 24.0)
+        let y = rect.y + rect.h - 5.0f32
+        studio_input(mut scene, mut p, .Down { x, y })
+        studio_input(mut scene, mut p, .Up { x, y })
+        assert p.state.desk.args.target_lufs == -16.0
+        studio_input(mut scene, mut p, .Activate { id: range.child("analyze") })
+        assert p.state.offline.busy && !p.state.session.modified()
+        let .Some(job) = std.mem.replace(mut p.state.offline.pending, .None) else { assert false; return }
+        offline_done(mut p.state, run_offline(move job))
+        assert selected_master(p.state)
+        let .Some(a) = p.state.session.analysis else { assert false; return }
+        assert a.report.usable && a.start_bar == 1 && a.bars == 1 && a.style == .Warm
+        assert a.report.config.target_lufs == -16.0
+        scene.invalidate()
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let actions = assistant.child("actions")
+        let .Some(apply) = scene.rect_of(actions.child("apply")) else { assert false; return }
+        assert apply.x + apply.w <= 1024.0 && apply.y + apply.h <= 720.0
+        studio_input(mut scene, mut p, .Activate { id: actions.child("preview") })
+        studio_input(mut scene, mut p, .Activate { id: switches.child("dry") })
+        studio_input(mut scene, mut p, .Activate { id: switches.child("match") })
+        studio_input(mut scene, mut p, .Activate { id: switches.child("mono") })
+        assert p.state.session.monitor_config().enabled && p.state.session.monitor_config().bypass
+        assert p.state.session.monitor_config().gain_match && p.state.session.monitor.mono
+        assert !p.state.session.master.enabled && !p.state.session.modified()
+        studio_input(mut scene, mut p, .Activate { id: actions.child("apply") })
+        assert p.state.session.master.enabled && p.state.session.master.target_lufs == -16.0
+        assert p.state.session.monitor == MasterMonitor {} && p.state.session.revision() == 1
+        assert !p.state.session.current_analysis()
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+        assert !p.state.session.master.enabled && !p.state.session.modified()
+        assert !selected_master(p.state)
+        studio_input(mut scene, mut p, .Activate { id: actions.child("apply") })
+        assert !p.state.session.master.enabled && !p.state.session.modified()
+    }
+}
