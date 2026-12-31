@@ -18,7 +18,7 @@ priv fn music_bounds(s: DawSession, args: MusicRange) -> TickRange fails { Studi
     if start >= s.song_bars { fail StudioError { detail: "Start bar outside the song" } }
     let bars = args.bars ?? (s.song_bars - start)
     if bars == 0 || bars > s.song_bars - start { fail StudioError { detail: "Range must fit inside the song" } }
-    TickRange { start: start * BAR_TICKS, end: (start + bars) * BAR_TICKS }
+    TickRange { start: s.bar_start(start), end: s.bar_start(start + bars) }
 }
 
 priv fn loop_range(s: DawSession) -> MusicRange {
@@ -45,6 +45,11 @@ pub struct PartReading {
 @derive(std.Json)
 pub struct BarReading {
     pub bar: u32
+    pub start_tick: u32
+    pub end_tick: u32
+    pub meter: str
+    /// Quarter notes per minute at the downbeat.
+    pub bpm: f32
     /// Blank for an unpitched or empty bar.
     pub harmony: str = ""
     pub attacks: u64 = 0
@@ -69,6 +74,20 @@ priv struct MusicContext {
     bounds: TickRange
     chart: Vec<tympanic.theory.Chord> = []
     sounding: Vec<bool>
+    slots: Vec<u32>
+}
+
+priv fn harmony_slot(slots: [u32], tick: u32) -> u64 {
+    slots.partition_point { t => t <= tick } - 1
+}
+
+// Select the nearest metronome boundary to mid-bar. Break ties to
+// the right, and bisect a single beat so even a 1/8 bar has two slots.
+priv fn harmony_split(m: MeterPoint) -> u32 {
+    let length = m.ticks_per_bar()
+    let half = length / 2
+    let (a, b) = m.beat_bounds(half)
+    if a == 0 && b == length { half } else if half - a < b - half { a } else { b }
 }
 
 priv fn gate_count(notes: [DawNote]) -> u64 {
@@ -126,9 +145,10 @@ priv fn read_part(s: DawSession, index: u64, audible: bool, mut ctx: MusicContex
         velocity += n.velocity.to_u64()
         if !percussion && !s.is_in_scale(n.pitch) { part.out_of_scale += 1 }
         if !audible { continue }
-        let t = n.start_tick - b.start
-        let first = (t / BAR_TICKS).to_u64()
-        let last = ((off - 1 - b.start) / BAR_TICKS).to_u64()
+        let from = harmony_slot(ctx.slots.view_of(), n.start_tick)
+        let to = harmony_slot(ctx.slots.view_of(), off - 1)
+        let first = from / 2
+        let last = to / 2
         // Count each track just once per bar, including long notes across the boundary.
         for j in first..(last + 1) {
             if last_bar == std.u64.MAX || j > last_bar {
@@ -141,15 +161,14 @@ priv fn read_part(s: DawSession, index: u64, audible: bool, mut ctx: MusicContex
             }
         }
         if !percussion {
-            pitched.push(tympanic.midi.MidiNote { start_tick: t, dur_tick: n.dur_tick, note: n.pitch, velocity: n.velocity })
-            let half = BAR_TICKS / 2
-            for j in (t / half).to_u64()..(((off - 1 - b.start) / half).to_u64() + 1) { ctx.sounding[j] = true }
+            pitched.push(tympanic.midi.MidiNote { start_tick: n.start_tick, dur_tick: n.dur_tick, note: n.pitch, velocity: n.velocity })
+            for j in from..(to + 1) { ctx.sounding[j] = true }
         }
     }
     if audible {
         for n in tr.notes {
             if n.start_tick >= b.start && n.start_tick < b.end {
-                ctx.report.timeline[((n.start_tick - b.start) / BAR_TICKS).to_u64()].attacks += 1
+                ctx.report.timeline[(s.bar_index(n.start_tick) - ctx.report.start_bar).to_u64()].attacks += 1
             }
         }
     }
@@ -166,11 +185,21 @@ priv fn read_part(s: DawSession, index: u64, audible: bool, mut ctx: MusicContex
 
 priv fn read_music(s: DawSession, args: MusicRange) -> MusicContext fails { StudioError } {
     let bounds = music_bounds(s, args)?
-    let bars = (bounds.end - bounds.start) / BAR_TICKS
+    let bars = args.bars ?? (s.song_bars - args.start_bar)
     let key = "${tympanic.theory.pitch_name(s.root_pc)} ${studio_mode(s.mode)}"
     let report = MusicReading { revision: s.revision(), start_bar: args.start_bar, bars, key }
-    for i in 0..bars { report.timeline.push(BarReading { bar: i + args.start_bar }) }
-    let ctx = MusicContext { report, bounds, sounding: Vec.filled(2 * bars.to_u64(), false) }
+    let slots: Vec<u32> = []
+    for i in 0..bars {
+        let bar = i + args.start_bar
+        let start_tick = s.bar_start(bar)
+        let m = s.conductor.meter_at(bar)
+        report.timeline.push(BarReading { bar, start_tick, end_tick: s.bar_start(bar + 1),
+            meter: "${m.num}/${m.den}", bpm: s.conductor.tempo_at(start_tick) })
+        slots.push(start_tick)
+        slots.push(start_tick + harmony_split(m))
+    }
+    slots.push(bounds.end)
+    let ctx = MusicContext { report, bounds, slots, sounding: Vec.filled(2 * bars.to_u64(), false) }
     let solo = for tr in s.tracks { if tr.soloed { break true } } else { false }
     let pitched: Vec<tympanic.midi.MidiNote> = []
     for i in 0..s.tracks.len() {
@@ -182,7 +211,8 @@ priv fn read_music(s: DawSession, args: MusicRange) -> MusicContext fails { Stud
         ctx.report.findings.push("No audible pitched MIDI in this range.")
         return ctx
     }
-    let (root, mode, chart) = tympanic.seed.read_harmony(move pitched, bars, s.bpm, s.root_pc, s.mode)
+    let (root, mode, chart) = tympanic.seed.read_harmony_slots(move pitched, ctx.slots.view_of(),
+        s.conductor.tempo_at(bounds.start), s.root_pc, s.mode)
     ctx.report.estimated_key = .Some("${tympanic.theory.pitch_name(root)} ${studio_mode(mode)}")
     ctx.chart = move chart
     let busy = 0u32

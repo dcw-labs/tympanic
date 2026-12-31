@@ -100,6 +100,21 @@ priv fn valid_conductor_bpm(bpm: f32) -> bool {
     std.f32.is_finite(bpm) && bpm >= 50.0 && bpm <= 220.0
 }
 
+// Input must already be ordered. Also used by the A/B project thumbnails.
+priv fn meter_starts(meters: [MeterPoint]) -> [u32; 65] {
+    let starts = [0u32; 65]
+    let length = BAR_TICKS
+    let next = 0u64
+    for bar in 0..STUDIO_MAX_BARS.to_u64() {
+        if next < meters.len() && meters[next].bar == bar.to_u32() {
+            length = meters[next].ticks_per_bar()
+            next += 1
+        }
+        starts[bar + 1] = starts[bar] + length
+    }
+    starts
+}
+
 /// Validate a complete candidate before replacing a live map. Keep hidden
 /// changes when the song shrinks, but never beyond its 64-bar capacity.
 pub fn Conductor.new(bpm: f32, tempos: [TempoPoint], meters: [MeterPoint]) -> Conductor fails { StudioError } {
@@ -118,17 +133,7 @@ pub fn Conductor.new(bpm: f32, tempos: [TempoPoint], meters: [MeterPoint]) -> Co
         if !m.valid() { fail StudioError { detail: "Unsupported meter ${m.num}/${m.den}. Use 1–8 over 4 or 1–16 over 8." } }
     }
     let c = Conductor { meters: meters.to_vec() }
-    if !meters.is_empty() {
-        let length = BAR_TICKS
-        let next = 0u64
-        for bar in 0..STUDIO_MAX_BARS.to_u64() {
-            if next < meters.len() && meters[next].bar == bar.to_u32() {
-                length = meters[next].ticks_per_bar()
-                next += 1
-            }
-            c.starts[bar + 1] = c.starts[bar] + length
-        }
-    }
+    if !meters.is_empty() { c.starts = meter_starts(meters) }
     let end = c.bar_start(STUDIO_MAX_BARS)
     for i in 0..tempos.len() {
         let p = tempos[i]

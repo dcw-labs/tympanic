@@ -44,7 +44,7 @@ priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                     let line = cell_w - 14.0f32
                     v.col_ix(i, ui.Box { w: ui.Sizing.fixed(cell_w), gap: 5.0, style }) { mut v =>
                         v.row("count", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
-                            v.text("bar", "Bar ${bar.bar + 1}", label)
+                            v.text("bar", "${bar.bar + 1}   ${bar.meter}", label)
                             v.text("notes", "${bar.attacks}", label)
                         }
                         let names = bar.harmony.split(" · ")
@@ -66,7 +66,7 @@ priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     v.col("track", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
         v.text("name", "TRACK ${idx + 1}    /    ${short_text(tr.name, 35)}", text)
         let pitches = if tr.low is .Some(low) && tr.high is .Some(high) { "${pitch_label(low)}–${pitch_label(high)}" } else { "–" }
-        let quiet = audio.fmt_fixed(tr.rest_ticks.to_f32() * 100.0 / (report.bars * BAR_TICKS).to_f32(), 0)
+        let quiet = audio.fmt_fixed(tr.rest_ticks.to_f32() * 100.0 / (report.timeline[n - 1].end_tick - report.timeline[0].start_tick).to_f32(), 0)
         v.row("metrics", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
             let values = ["${tr.notes}", pitches, "${tr.max_polyphony}", "$quiet%"]
             for i in 0..4u64 {
@@ -93,7 +93,7 @@ priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
 }
 
 priv fn render_note_strip(mut v: ui.View<StudioMsg>, key: str, notes: [DawNote], color: u32, span: u32,
-    head: f32, width: f32, height: f32) {
+    ticks: [u32], head: f32, width: f32, height: f32) {
     let low = 108u8
     let high = 24u8
     for n in notes {
@@ -104,8 +104,9 @@ priv fn render_note_strip(mut v: ui.View<StudioMsg>, key: str, notes: [DawNote],
     let xscale = width / span.to_f32()
     v.canvas_static(key, ui.Size.new(width, height)) { mut c =>
         canvas_rect(mut c, 0.0, 0.0, width, height, ui.Color.from_rgb(BG_ROOT, 1.0))
-        for i in 1..(span / BAR_TICKS) {
-            let x = (i * BAR_TICKS).to_f32() * xscale
+        for i in 1..ticks.len() {
+            if ticks[i] >= span { break }
+            let x = ticks[i].to_f32() * xscale
             stroke_line(mut c, x, 0.0, x, height, 1.0, ui.Color.from_rgb(BORDER_DIM, 1.0))
         }
         let y0 = (height - (high.to_f32() - low.to_f32()) * step) * 0.5
@@ -133,7 +134,8 @@ priv fn co_ideas(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     v.text("title", "Arrange from the music", title)
     v.col("source", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
         v.text("name", "SOURCE    /    ${short_text(tr.name, 30)}", data)
-        render_note_strip(mut v, "phrase", tr.notes.view_of(), tr.color_rgb, s.session.song_ticks(), s.session.playhead_tick, w,
+        let grid = meter_starts(s.session.conductor.meter_points())
+        render_note_strip(mut v, "phrase", tr.notes.view_of(), tr.color_rgb, s.session.song_ticks(), grid, s.session.playhead_tick, w,
             std.num.clamp(h - 612.0f32, 104.0f32, 200.0f32))
     }
     v.col("parts", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
@@ -348,13 +350,17 @@ priv fn co_review(mut v: ui.View<StudioMsg>, s: StudioState, p: StudioProposal, 
     }
     let a = p.original.tracks[p.original.selected_track]
     let b = p.proposed.tracks[p.proposed.selected_track]
-    let ticks = std.num.max(p.original.loop_bars, p.proposed.loop_bars) * BAR_TICKS
+    let a_ticks = meter_starts(p.original.meters.view_of())
+    let b_ticks = meter_starts(p.proposed.meters.view_of())
+    let a_end = p.original.loop_bars.to_u64()
+    let b_end = p.proposed.loop_bars.to_u64()
+    let ticks = std.num.max(a_ticks[a_end], b_ticks[b_end])
     let chart_h = std.num.clamp(h - 657.0f32, 52.0f32, 90.0f32)
     v.col("compare", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
         v.text("original", "A    ${short_text(a.name, 36)}    •    ${a.notes.len()} notes", before)
-        render_note_strip(mut v, "notes_a", a.notes.view_of(), ACCENT_CYAN, ticks, s.session.playhead_tick, w, chart_h)
+        render_note_strip(mut v, "notes_a", a.notes.view_of(), ACCENT_CYAN, ticks, a_ticks[0..a_end + 1], s.session.playhead_tick, w, chart_h)
         v.text("proposed", "B    ${short_text(b.name, 36)}    •    ${b.notes.len()} notes", after)
-        render_note_strip(mut v, "notes_b", b.notes.view_of(), ACCENT_GOLD, ticks, s.session.playhead_tick, w, chart_h)
+        render_note_strip(mut v, "notes_b", b.notes.view_of(), ACCENT_GOLD, ticks, b_ticks[0..b_end + 1], s.session.playhead_tick, w, chart_h)
     }
     v.row("actions", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
         co_button(mut v, "original", "A    Original", !info.previewing, ACCENT_CYAN, .Review { id, action: .Original })

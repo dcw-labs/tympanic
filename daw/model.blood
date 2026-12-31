@@ -60,7 +60,7 @@ priv struct ModelInput {
     start_tick: u32
     end_tick: u32
     channels: Vec<ModelChannel> = []
-    harmony: Vec<str> = []
+    timeline: Vec<BarReading> = []
     findings: Vec<str>
     source_notes: Vec<DawNote> = []
     master_analysis: Option<ModelMeasurement> = .None
@@ -112,14 +112,14 @@ For requested changes include reply and title plus the relevant optional fields 
 - "automation":[{"track_idx":0,"target":{"control":"pan"},"points":[{"tick":0,"value":0.5,"curve":"linear"},{"tick":960,"value":0.7}]}] merges points in order. Control volume, pan, expression, pitch_bend, mod_wheel. Values 0..1, pan and bend center 0.5. Curve linear, smooth, hold, ease_in, ease_out.
 - "fx":{"kind":"humanize","amount":0.32,"step_ticks":120} processes selected notes or the source in range. Kind humanize, swing, harmonize, arp_up, arp_down, repeat, velocity, reverse, scale, strum_up, strum_down. Amount 0..1.
 - "notes":[{"start_tick":0,"dur_tick":480,"pitch":60,"velocity":88}] adds up to 64 notes to source. MIDI pitch 24..108, velocity 1..127.
-Track indices start at zero. Absolute ticks from start_tick inclusive to end_tick exclusive, 480 per beat, 1920 per bar. Source notes are a partial excerpt. Never invent track indices."#
+Track indices start at zero. Absolute ticks from start_tick inclusive to end_tick exclusive, 480 per quarter note. Use timeline for bar boundaries, meter, downbeat bpm and harmony. Source notes are a partial excerpt. Never invent track indices."#
 }
 
 priv fn model_request(s: DawSession, model: str, span: MusicRange) -> str fails { StudioError } {
     let .Some(brief) = s.brief else { fail StudioError { detail: "Write a request first" } }
     let ctx = read_music(s, span)?
     let b = ctx.bounds
-    let input = ModelInput { request: brief.request.clone(), source: brief.track_idx, bpm: s.bpm, key: ctx.report.key.clone(),
+    let input = ModelInput { request: brief.request.clone(), source: brief.track_idx, bpm: s.conductor.tempo_at(b.start), key: ctx.report.key.clone(),
         start_tick: b.start, end_tick: b.end, findings: ctx.report.findings.clone() }
     if s.current_analysis() && s.analysis is .Some(a) {
         input.master_analysis = .Some(ModelMeasurement { start_bar: a.start_bar, bars: a.bars,
@@ -135,7 +135,7 @@ priv fn model_request(s: DawSession, model: str, span: MusicRange) -> str fails 
             audible: part.audible, percussion: part.percussion
         })
     }
-    for bar in ctx.report.timeline { input.harmony.push(bar.harmony.clone()) }
+    input.timeline = move ctx.report.timeline
     for n in s.tracks[brief.track_idx].notes {
         if n.start_tick >= b.start && n.start_tick < b.end && (brief.selected_ids.is_empty() || n.selected) {
             input.source_notes.push(n)

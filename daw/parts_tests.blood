@@ -98,3 +98,69 @@ test "Co-producer rejects unavailable ideas before creating a project edit" {
     assert (try s.suggest_part(req)).is_err()
     assert !s.modified() && s.proposal_info().is_none()
 }
+
+test "Co-producer and local brief share the conductor grid and clip source gates in mixed meters" {
+    let s = mixed_take()?
+    let _ = s.add_note(0, 1200, 360, 60, 99)
+    let _ = s.add_note(0, 2160, 120, 65, 100)
+    let _ = s.add_note(0, 3120, 960, 71, 92)
+    let range = MusicRange { start_bar: 1, bars: .Some(1) }
+    let ctx = read_music(s, range)?
+    assert ctx.bounds == TickRange { start: 1440, end: 3120 }
+    assert ctx.report.bars == 1 && ctx.report.timeline[0].attacks == 1
+    assert ctx.report.tracks[0].rest_ticks == 1440 && ctx.report.tracks[0].notes == 2
+    assert ctx.slots.len() == 3 && ctx.slots[1] == 2400 && ctx.chart.len() == 2
+    assert ctx.sounding[0] && !ctx.sounding[1]
+    post_brief(mut s, "What fits this bar?", range)?
+    let request: ModelRequest = std.json.decode(model_request(s, "local", range)?)?
+    let input: ModelInput = std.json.decode(request.messages[1].content)?
+    assert input.start_tick == 1440 && input.end_tick == 3120 && input.bpm == 150.0
+    assert input.timeline.len() == 1 && input.timeline[0].meter == "7/8" && input.timeline[0].bar == 1
+    assert input.source_notes.len() == 1 && input.source_notes[0].start_tick == 2160
+    assert s.brief is .Some(b) && b.bars == 1
+    for kind in [PartIdea.Answer, .Ensemble] {
+        let p = s.suggest_part(PartRequest { kind, expected_revision: s.revision(), start_bar: 1, bars: .Some(1) })?
+        s.review(p.id, .Preview)?
+        for i in 1..s.tracks.len() {
+            assert !s.tracks[i].notes.is_empty()
+            for n in s.tracks[i].notes {
+                let end = n.start_tick + n.dur_tick
+                assert n.start_tick >= 1440 && end <= 3120
+                if kind == .Answer { assert n.start_tick >= 1560 && (end <= 2160 || n.start_tick >= 2280) }
+                else { assert end <= 2400 }
+            }
+        }
+        s.review(p.id, .Reject)?
+    }
+}
+
+test "Co-producer keeps even short strummed voicings and pickups inside every supported signature" {
+    let s = DawSession.new_project()
+    let meters: Vec<MeterPoint> = []
+    for den in [4u8, 8u8] {
+        for i in 1..(if den == 4 { 9u64 } else { 17u64 }) {
+            meters.push(MeterPoint { bar: meters.len().to_u32(), num: i.to_u8(), den })
+        }
+    }
+    s.edit_conductor(ConductorEdit { meters: .Some(meters) })?
+    s.set_song_bars(24)
+    for bar in 0..24u32 {
+        let width = s.bar_ticks(bar)
+        let split = harmony_split(s.conductor.meter_at(bar))
+        assert split >= 120 && width - split >= 120
+        let _ = s.add_note(0, s.bar_start(bar) + (if bar % 2 == 0 { 0u32 } else { split }), 60,
+            60 + (bar % 7).to_u8(), 100)
+    }
+    let ctx = read_music(s, MusicRange {})?
+    assert ctx.chart.len() == 48 && ctx.report.timeline.len() == 24
+    for seed in 0..8 {
+        let rng = std.rand.seeded(seed)
+        for line in [groove_bass(ctx, mut rng), groove_chords(ctx, mut rng)] {
+            assert line.notes.len() >= 24
+            for n in line.notes {
+                let slot = harmony_slot(ctx.slots.view_of(), n.start_tick)
+                assert ctx.sounding[slot] && n.dur_tick > 0 && n.start_tick + n.dur_tick <= ctx.slots[slot + 1]
+            }
+        }
+    }
+}

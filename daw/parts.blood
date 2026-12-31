@@ -32,21 +32,21 @@ pub struct PartRequest {
 
 priv fn groove_bass(ctx: MusicContext, mut rng: std.rand.Rng) -> tympanic.arrange.Part {
     let part = tympanic.arrange.Part {}
-    let half = BAR_TICKS / 2
     for i in 0..ctx.chart.len() {
         if !ctx.sounding[i] { continue }
-        let t = ctx.bounds.start + i.to_u32() * half
+        let t = ctx.slots[i]
+        let width = ctx.slots[i + 1] - t
         let chord = ctx.chart[i]
         let bass = tympanic.theory.nearest_octave(chord.bass, 41)
         let same = i > 0 && ctx.sounding[i - 1] && ctx.chart[i - 1].bass == chord.bass
-        let delay = if same && i % 2 == 1 && rng.range_i32(0, 3) == 0 { 240u32 } else { 0u32 }
+        let delay = if same && i % 2 == 1 && rng.range_i32(0, 3) == 0 { width / 4 } else { 0u32 }
         let pickup = i + 1 < ctx.chart.len() && ctx.sounding[i + 1] && i % 2 == 1 &&
             bass % 12 != ctx.chart[i + 1].bass % 12 && rng.range_i32(0, 4) != 0
-        let stop = if pickup { 660u32 } else if i % 2 == 0 { 790u32 } else { 840u32 }
+        let stop = width * (if pickup { 660u32 } else if i % 2 == 0 { 790u32 } else { 840u32 }) / 960
         part.note(t + delay, stop - delay, bass, if i % 2 == 0 { 98 } else { 84 })
         if pickup {
             let fifth = tympanic.theory.nearest_octave(chord.root + chord.fifth, 45)
-            part.note(t + 720, 180, fifth, 71)
+            part.note(t + width * 3 / 4, width * 3 / 16, fifth, 71)
         }
     }
     part
@@ -84,16 +84,17 @@ priv fn groove_chords(ctx: MusicContext, mut rng: std.rand.Rng) -> tympanic.arra
     let i = 0u64
     while i < ctx.chart.len() {
         if !ctx.sounding[i] { i += 1; continue }
-        let t = ctx.bounds.start + i.to_u32() * (BAR_TICKS / 2)
+        let t = ctx.slots[i]
         let chord = ctx.chart[i]
         let together = i % 2 == 0 && ctx.sounding[i + 1] && ctx.chart[i + 1] == chord
-        let span = if together { BAR_TICKS } else { BAR_TICKS / 2 }
+        let span = ctx.slots[i + (if together { 2u64 } else { 1u64 })] - t
         previous = choose_voicing(chord, previous)
-        let offset = if i % 4 == 2 { 240u32 } else { 0u32 }
+        let offset = if i % 4 == 2 { std.num.min(span / 4, 240u32) } else { 0u32 }
         let count = if ctx.report.timeline[i / 2].active_tracks >= 4 { 3u64 } else { 4u64 }
-        let strum = rng.range_i32(3, 14).to_u32()
+        let strum = std.num.min(rng.range_i32(3, 14).to_u32(), span / 16)
+        let release = std.num.min(100u32, span / 4)
         let velocity = rng.range_i32(62, 78).to_u8()
-        part.chord(t + offset, span - offset - 100, previous[0..count], velocity, strum)
+        part.chord(t + offset, span - offset - release, previous[0..count], velocity, strum)
         i += if together { 2 } else { 1 }
     }
     part
@@ -175,17 +176,18 @@ priv fn groove_reply(s: DawSession, ctx: MusicContext, source: u64, mut rng: std
     for i in 0..notes.len() {
         let n = notes[i]
         until = std.num.max(until, n.start_tick + n.dur_tick)
-        let bar_end = ((until - 1) / BAR_TICKS + 1) * BAR_TICKS
+        let bar = s.bar_index(until - 1)
+        let bar_end = s.bar_start(bar + 1)
         let next = if i + 1 < notes.len() { notes[i + 1].start_tick } else { ctx.bounds.end }
         // An answer may cross a barline when the following bar contains
         // another call. Never fill an empty bar or trailing end silence.
-        let stop = if i + 1 < notes.len() && next < bar_end + BAR_TICKS { next } else { std.num.min(bar_end, next) }
+        let stop = if i + 1 < notes.len() && next < s.bar_start(bar + 2) { next } else { std.num.min(bar_end, next) }
         if stop < until + 300 { continue }
         let start = ((until + 59) / 60) * 60 + 30
         let count = std.num.clamp((stop - start) / 240, 1u32, 3u32)
         for j in 0..count {
             let t = start + j * 240
-            let slot = ((t - ctx.bounds.start) / (BAR_TICKS / 2)).to_u64()
+            let slot = harmony_slot(ctx.slots.view_of(), t)
             let fresh = reply_pitch(model, scale.view_of(), ctx.chart[slot], pitch, last, j + 1 == count, mut rng)
             let vel = std.num.clamp(n.velocity.to_i32() * 3 / 4 - j.to_i32() * 5, 38i32, 90i32).to_u8()
             let dur = std.num.min(stop - t - 24, if j + 1 == count { 355u32 } else { 212u32 })

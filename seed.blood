@@ -269,16 +269,29 @@ priv fn viterbi_chart(
         return out
     }
 
-    let notes = file.notes_by_time()
-    let scale = mode_mask(tonic, mode)
-    let split_native = tympanic.arrange.bar_split(file.time_num, grid.den, grid.bar)
-
-    let slot_ev: Vec<Evidence> = Vec.with_capacity(total_slots)
-    let bar_locked: Vec<bool> = Vec.with_capacity(grid.bars.to_u64())
+    let split = tympanic.arrange.bar_split(file.time_num, grid.den, grid.bar)
+    let slots: Vec<u32> = Vec.with_capacity(total_slots + 1)
     for i in 0..grid.bars {
-        let a = i * grid.bar
-        let b = a + grid.bar
-        let mid = a + split_native
+        slots.push(i * grid.bar)
+        slots.push(i * grid.bar + split)
+    }
+    slots.push(grid.bars * grid.bar)
+    let notes = file.notes_by_time()
+    decode_harmony(notes.view_of(), slots.view_of(), tonic, mode, style)
+}
+
+// A slot is a real time window, including through meter changes. Harmony
+// evidence and the prior use its actual duration without retiming notes.
+priv fn decode_harmony(notes: [tympanic.midi.MidiNote], slots: [u32], tonic: u8,
+    mode: tympanic.theory.Mode, style: tympanic.corpus.Style) -> Vec<tympanic.theory.Chord> {
+    let scale = mode_mask(tonic, mode)
+    let total_slots = slots.len() - 1
+    let slot_ev: Vec<Evidence> = Vec.with_capacity(total_slots)
+    let bar_locked: Vec<bool> = Vec.with_capacity(total_slots / 2)
+    for i in 0..(total_slots / 2) {
+        let a = slots[2 * i]
+        let b = slots[2 * i + 2]
+        let mid = slots[2 * i + 1]
         let left = evidence(notes, a, mid)
         let right = evidence(notes, mid, b)
         if left.polyphonic && right.polyphonic {
@@ -300,7 +313,7 @@ priv fn viterbi_chart(
 
     // Initial slot: favor tonic chord gently via VGMIDI overall transition from tonic.
     let e0 = slot_ev[0]
-    let w0 = std.num.max(e0.total, grid.bar.to_i64())
+    let w0 = std.num.max(e0.total, (slots[2] - slots[0]).to_i64())
     for s in 0..states {
         let ch = state_chord(s)
         let rel = ((ch.root % 12u8) + 12u8 - tonic) % 12u8
@@ -323,7 +336,7 @@ priv fn viterbi_chart(
         }
 
         let et = slot_ev[t]
-        let scale_w = std.num.max(et.total, (grid.bar / 2u32).to_i64())
+        let scale_w = std.num.max(et.total, ((slots[bar_idx * 2 + 2] - slots[bar_idx * 2]) / 2).to_i64())
         // Keep corpus transition weight gentle enough that explicit played chords always win,
         // while guiding single-note melodies along authentic VGM harmonic progressions!
         let prior_div = if et.polyphonic { 420i64 } else { 150i64 }
@@ -397,7 +410,22 @@ pub fn read_harmony(move notes: Vec<tympanic.midi.MidiNote>, bars: u32, bpm: f32
     tonic: u8, mode: tympanic.theory.Mode) -> (u8, tympanic.theory.Mode, Vec<tympanic.theory.Chord>)
     requires bars > 0 && bars <= 4096 && tonic < 12
 {
-    let end = bars * 1920u32
+    let slots: Vec<u32> = []
+    for i in 0..(2 * bars + 1) { slots.push(i * 960) }
+    read_harmony_slots(move notes, slots.view_of(), bpm, tonic, mode)
+}
+
+/// Read a mixed-meter selection in absolute ticks. Supply two slot starts
+/// per bar followed by one exclusive end tick. Invalid maps have no chart.
+pub fn read_harmony_slots(move notes: Vec<tympanic.midi.MidiNote>, slots: [u32], bpm: f32,
+    tonic: u8, mode: tympanic.theory.Mode) -> (u8, tympanic.theory.Mode, Vec<tympanic.theory.Chord>)
+    requires tonic < 12
+{
+    if slots.len() < 3 || slots.len() > 8193 || slots.len() % 2 == 0 { return (tonic, mode, []) }
+    for i in 1..slots.len() {
+        if slots[i] <= slots[i - 1] { return (tonic, mode, []) }
+    }
+    let end = slots[slots.len() - 1]
     for n in mut notes {
         n.start_tick = std.num.min(n.start_tick, end)
         n.dur_tick = std.num.min(n.dur_tick, end - n.start_tick)
@@ -406,13 +434,12 @@ pub fn read_harmony(move notes: Vec<tympanic.midi.MidiNote>, bars: u32, bpm: f32
         tracks: [tympanic.midi.MidiTrack { name: "", notes }], bpm: bpm.to_f64(),
         has_key_signature: false, end_tick: end
     }
-    let grid = Form { bar: 1920, pattern_bar: 1920, bars, den: 4, first: 0, second: .None, lead_idx: 0 }
     let sorted = file.notes_by_time()
-    let whole = evidence(sorted.view_of(), 0, end)
+    let whole = evidence(sorted.view_of(), slots[0], end)
     if whole.total == 0 { return (tonic, mode, []) }
     let (root, estimate) = detect_key_mode(file, whole, sorted.view_of(), ArrangeOptions {})
     let style = infer_style(file.bpm, mode, .Auto)
-    (root, estimate, viterbi_chart(file, grid, tonic, mode, style, []))
+    (root, estimate, decode_harmony(sorted.view_of(), slots, tonic, mode, style))
 }
 
 // Round endpoints once, so adjacent notes stay adjacent even at an unusual PPQN.
