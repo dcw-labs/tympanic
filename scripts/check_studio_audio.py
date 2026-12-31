@@ -51,7 +51,7 @@ def scenario(client, case):
     if case == "chamber":
         instruments = ["Upright Bass", "Concert Harp", "Silk Strings", "Felt Piano", "Glass Vibes", "Dust Room"]
         client.call("set_session", bpm=112)
-    elif case == "devices":
+    elif case in ("devices", "auto"):
         instruments = ["Moog Sub Bass", "Crystal EP", "Juno Warm Pad", "Nylon Guitar",
                        "Cyber Bell Pluck", "Prism Kit"]
         client.call("set_session", bpm=132)
@@ -59,6 +59,13 @@ def scenario(client, case):
                              (3, ["Amp", "DeEsser"]), (5, ["BitCrusher"])]:
             for slot, kind in enumerate(chain):
                 client.call("set_insert", track_idx=track, slot=slot, kind=kind)
+        if case == "auto":
+            client.call("edit_region", action="duplicate_time", start_bar=0, bars=4)
+            client.call("edit_region", action="mark", start_bar=4, label="Reprise")
+            client.call("edit_region", action="clear", start_bar=3, track_idx=0)
+            client.call("set_automation", track_idx=2, target={"control": "expression"},
+                        points=[{"tick": 0, "value": 0.15, "curve": "smooth"},
+                                {"tick": 8800, "value": 1}, {"tick": 15200, "value": 0.30}])
     elif case == "synth":
         instruments = ["Moog Sub Bass", "Crystal EP", "Juno Warm Pad", "Prog Lead FM", "Cyber Bell Pluck", "Neon Drive"]
         client.call("set_session", bpm=160)
@@ -84,6 +91,7 @@ def verify(binary, out):
         ("synth", "Punch", -14, -1.2),
         ("orchestra", "Warm", -16, -1.5),
         ("devices", "Balanced", -14, -1.2),
+        ("auto", "Auto", -14, -1.2),
     ]:
         with process(binary, "mcp") as proc:
             client = Client(proc)

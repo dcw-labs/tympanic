@@ -32,6 +32,8 @@ The detector splits both channels at 250 Hz and 4 kHz. It averages stereo power 
 
 ## Measured suggestions
 
+Choose **Auto** to compare five chains on the current mix, then measure the winner over your full range. **Balanced** remains the starting style. The [Auto and peak protection notes](MASTER_DSP.md) explain the scoring, safety margins and limits.
+
 `suggest_master(raw, style, target_lufs, ceiling_dbtp, strength)` measures the source, proposes tone and width, and runs the same band detectors at the initial peak-constrained trim. Read `report.reasons` for the measurements behind each proposed cut.
 
 - The probe ignores milliseconds below −50 dBFS stereo RMS. It skips band control for sparse transients, under 120 ms of active audio, or zero strength.
