@@ -158,6 +158,8 @@ def exercise(binary, work):
                 proposal = producer.call("propose_edits", title="Session check", reason="Test live editing.",
                                          expected_revision=0, edits=[
                     {"tool": "set_session", "arguments": {"bpm": 137, "title": "Live — Δ"}},
+                    {"tool": "draw_automation", "arguments": {"track_idx": 0, "target": {"control": "pan"},
+                     "start_tick": 0, "end_tick": 1920, "form": "triangle", "cycles": 2, "from_value": 0.4, "to_value": 0.6}},
                     {"tool": "set_automation", "arguments": {"track_idx": 0, "target": {"control": "expression"},
                      "points": [{"tick": i, "value": (i % 100) / 100} for i in range(4096)]}}
                 ])
@@ -167,7 +169,8 @@ def exercise(binary, work):
             assert observer.call("session_info")["bpm"] == 137
             observer.call("set_session", expect_error=True, bpm=159)
             producer.call("review_edits", id=proposal["id"], action="apply")
-            assert len(observer.call("get_automation", track_idx=0)["lanes"][0]["points"]) == 4096
+            lanes = observer.call("get_automation", track_idx=0)["lanes"]
+            assert len(lanes[1]["points"]) == 4096 and lanes[0]["points"][1]["tick"] == 480
             observer.call("history", action="undo")
             assert producer.call("session_info")["bpm"] == info["bpm"]
             observer.call("history", action="redo")

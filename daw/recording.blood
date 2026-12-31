@@ -120,22 +120,9 @@ priv fn capture_cc(mut take: MidiTake, target: LaneId, value: f32, tick: u32) {
 // A CC punch takes over at first touch and returns to the old curve at
 // punch-out. Preserve surrounding ramps with the region editor's splice rule.
 priv fn punched_lane(tr: DawTrack, source: AutomationLane, end: u32) -> AutomationLane fails { StudioError } {
-    let target = source.target
-    let begin = source.points[0].tick
-    let base = tr.lane_base(target)
-    let idx = tr.lane_index(target)
-    let result = AutomationLane { target }
-    if begin > 0 {
-        if idx is .Some(i) && !tr.automation[i].points.is_empty() {
-            copy_lane_piece(mut result, tr.automation[i], RegionPiece { track: 0, a: 0, b: begin, dst: 0 }, CONDUCTOR_END)?
-        } else { lane_anchor(mut result, begin - 1, base, .Hold)? }
-    }
-    for p in source.points { if p.tick < end { lane_anchor(mut result, p.tick, p.value, p.curve)? } }
-    if idx is .Some(i) && !tr.automation[i].points.is_empty() {
-        let old = tr.automation[i]
-        let stop = std.num.max(end, old.points[old.points.len() - 1].tick)
-        copy_lane_piece(mut result, old, RegionPiece { track: 0, a: end, b: stop + 1, dst: end }, CONDUCTOR_END)?
-    } else { lane_anchor(mut result, end, base, .Hold)? }
+    let prior = track_envelope(tr, source.target)
+    let result = splice_envelope(prior, source, end, tr.lane_base(source.target))?
+    result.enabled = true
     result
 }
 

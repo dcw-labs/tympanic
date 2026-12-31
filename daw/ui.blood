@@ -147,6 +147,7 @@ pub struct StudioState {
     priv saved_drag: bool = false
     priv velocity_id: u64 = 0u64
     priv lane: LaneEditor = LaneEditor {}
+    priv brush: ShapeEditor = ShapeEditor {}
     priv pan_offset: f32 = 0.0f32
     priv eq_band: Option<u64> = .None
     priv eq_offset_x: f32 = 0.0f32
@@ -759,6 +760,7 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
     v.on_drag { ev => .Some(StudioMsg.RollDrag { ev: local_drag(ev) }) }
 
     lane_toolbar(mut v, s, w, label, mono)
+    if shape_tools(s) { shape_toolbar(mut v, s, w, mono) }
     if s.lane.picker {
         lane_picker(mut v, s, w, vel_h, label)
     } else {
@@ -1101,7 +1103,8 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
             let vel_h = lane_height(s, vh)
             // Transport, rack, panel padding, header, ruler, velocity and overview.
             let rack_h = if s.roll.expanded { 0.0f32 } else { 198.0f32 }
-            let roll_h = std.num.max(120.0f32, vh - 48.0f32 - NAV_H - rack_h - 32.0f32 - 26.0f32 - RULER_H - vel_h - OVERVIEW_H - LANE_TOOLS_H - 20.0f32)
+            let tool_h = if shape_tools(s) { 2.0f32 * LANE_TOOLS_H + 4.0f32 } else { LANE_TOOLS_H }
+            let roll_h = std.num.max(120.0f32, vh - 48.0f32 - NAV_H - rack_h - 32.0f32 - 26.0f32 - RULER_H - vel_h - OVERVIEW_H - tool_h - 20.0f32)
             let pitches = pitch_window(s)
             v.col("piano_panel", ui.Box { w: .Fill, h: .Fill, gap: 4.0f32, style: st_panel }) { mut v =>
                 v.row("pr_hdr", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0f32), align: .Center, justify: .SpaceBetween }) { mut v =>
@@ -1318,6 +1321,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
         s.lane.grip = .None
         s.lane.selected = .None
         s.lane.previous = .None
+        s.brush.selection = .None
         s.beats.previous = .None
         s.tempo.anchor = .None
         s.tempo.initial.clear()
@@ -1783,7 +1787,7 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
             start_audition(mut state.session, .Drums { kind: .DeepCircuit }, 36)
         }
     }
-    if page == "automation" || page == "lanes" || page == "midi-learn" {
+    if page == "automation" || page == "lanes" || page == "midi-learn" || page == "shapes" {
         let target = LaneId { control: .Expression }
         choose_lane(mut state, .Some(target))
         state.lane.picker = page == "lanes"
@@ -1810,6 +1814,13 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         }
         state.lane.selected = .Some(2640)
         state.lane.shape = .EaseOut
+        if page == "shapes" {
+            state.brush = ShapeEditor { active: true, form: .Some(.Sine), cycles: 4,
+                selection: .Some(TickRange { start: 1920, end: 5760 }) }
+            state.session.draw_envelope(DrawEnvelope { track_idx: 3, target, form: .Sine, cycles: 4,
+                start_tick: 1920, end_tick: 5760, from_value: 0.28, to_value: 0.94 }) catch { StudioError { .. } => return false }
+            state.session.status_msg = "Drag across the lane to draw a shape"
+        }
     }
     // Simulate a few live playback blocks so oscilloscope, peak meters, & playhead show real live energy!
     state.session.playing = true

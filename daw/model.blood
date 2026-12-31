@@ -121,6 +121,7 @@ priv struct ModelPlan {
     automation: Vec<ModelCurve> = []
     notes: Vec<NoteInput> = []
     beats: Vec<BeatRow> = []
+    shapes: Vec<DrawEnvelope> = []
     inserts: Vec<InsertArgs> = []
     tempos: Vec<TempoPoint> = []
     use_measured_master: bool = false
@@ -133,6 +134,7 @@ For requested changes include reply and title plus the relevant optional fields 
 - "part":"bass" or "voicings" or "answer" or "ensemble" proposes a new complementary part using our harmony engine. Use part alone with title and reply.
 - "mix":[{"track_idx":0,"volume":0.7,"pan":-0.2,"send_room":0.1,"send_echo":0.0}] uses absolute linear values. All knobs optional. Pan -1..1, others 0..1.
 - "automation":[{"track_idx":0,"target":{"control":"pan"},"points":[{"tick":0,"value":0.5,"curve":"linear"},{"tick":960,"value":0.7}]}] merges points in order. Control volume, pan, expression, pitch_bend, mod_wheel, sustain, pressure. Include "slot" inside target for synth 0..4 (synth_knobs), macro 0..7, fx 0..3, send 0..1 or insert 0..15 (4*device slot + knob). Values 0..1, pan and bend center 0.5. Curve linear, smooth, hold, ease_in, ease_out.
+- "shapes":[{"track_idx":0,"target":{"control":"expression"},"start_tick":0,"end_tick":1920,"form":"sine","from_value":0.4,"to_value":0.9,"cycles":2}] replaces a half-open range with a line, smooth, sine, triangle, saw, pulse or stairs shape. Cycles 1..64.
 - "inserts":[{"track_idx":0,"slot":1,"kind":"Chorus"}] adds an effect with defaults. Use free slots 0..3, matching the exact insert_catalog kind. Optional params are four 0..1 values in listed order, last is wet. To edit an existing device, omit kind and send params or bypass boolean.
 - "beats":[{"track_idx":0,"bar":0,"pitch":36,"step_ticks":120,"swing":55,"hits":[{"step":0,"velocity":99},{"step":4,"velocity":80,"repeat":2}]}] edits GM notes 35..81 on percussion tracks only. Bar and step zero-based. Steps restart at each bar. Swing 50..75. Repeat 1..4. Velocity 0 erases a step. Omitted steps stay unless replace is true.
 - "tempos":[{"tick":0,"bpm":110}] merges ascending absolute changes in range, 50..220 BPM. Max 32.
@@ -272,7 +274,7 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
 {
     let span = MusicRange { start_bar: brief.start_bar, bars: .Some(brief.bars) }
     let b = music_bounds(s, span)?
-    let edits = plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.inserts.len() +
+    let edits = plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.inserts.len() + plan.shapes.len() +
         (if plan.tempos.is_empty() { 0u64 } else { 1u64 }) + (if plan.fx.is_some() { 1u64 } else { 0u64 }) +
         (if plan.notes.is_empty() { 0u64 } else { 1u64 })
     if plan.use_measured_master {
@@ -322,6 +324,13 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
         let _ = set_mix(mut trial, MixArgs { track_idx: m.track_idx, volume: m.volume, pan: m.pan,
             send_room: m.send_room, send_echo: m.send_echo })?
         steps.push("Mix track ${m.track_idx + 1}")
+    }
+    for shape in plan.shapes {
+        if shape.start_tick < b.start || shape.end_tick > b.end {
+            fail StudioError { detail: "Model shape outside the chosen range" }
+        }
+        trial.draw_envelope(shape)?
+        steps.push("Draw ${shape.form.label()} on track ${shape.track_idx + 1}")
     }
     for lane in plan.automation {
         model_curve_edit(mut trial, b, lane)?

@@ -47,14 +47,14 @@ priv fn lane_picker(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32, l
 priv fn lane_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, label: ui.StyleId, mono: ui.StyleId) {
     let tr = s.session.tracks[s.session.selected_track]
     let id = s.lane.target ?? s.lane.last
-    let name = tr.lane_label(id)
+    let name = short_text(tr.lane_label(id), if w < 850.0 { 13 } else { 22 })
     let slot = tr.lane_index(id)
     let enabled = if slot is .Some(i) { tr.automation[i].enabled } else { true }
     let automated = s.lane.target.is_some()
     v.row("lane_tools", ui.Box { w: .Fill, h: ui.Sizing.fixed(LANE_TOOLS_H), align: .Center, justify: .SpaceBetween, gap: 4.0f32 }) { mut v =>
         v.row("target", ui.Box { w: .Hug, align: .Center, gap: 4.0f32 }) { mut v =>
             lane_btn(mut v, "velocity", "Velocity", !automated && !s.lane.picker, tr.color_rgb, .Choose { target: .None })
-            lane_btn(mut v, "automation", "Automation  A", automated, ACCENT_CYAN, .Toggle)
+            lane_btn(mut v, "automation", if automated && w < 850.0 { "Auto  A" } else { "Automation  A" }, automated, ACCENT_CYAN, .Toggle)
             if automated {
                 lane_btn(mut v, "prev", "<", false, BORDER_HI, .Step { delta: -1 })
                 lane_btn(mut v, "pick", if s.lane.picker { "Close" } else { "$name  v" }, s.lane.picker, ACCENT_GOLD, .Pick)
@@ -68,7 +68,7 @@ priv fn lane_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, label: u
         if automated && !s.lane.picker {
             let tick = if s.lane.selected is .Some(t) { t.to_f32() } else { s.session.playhead_tick }
             let value = live_value(tr, id) ?? tr.control_at(id, tick, tr.lane_base(id))
-            if w > 1000.0 { v.text("reading", "${tick.to_u32()}t   ${lane_value_text(id, value)}", mono) }
+            if w > 1080.0 { v.text("reading", "${tick.to_u32()}t   ${lane_value_text(id, value)}", mono) }
             v.row("draw", ui.Box { w: .Hug, align: .Center, gap: 4.0f32 }) { mut v =>
                 let armed = s.keys.learn.is_some()
                 let bind = binding_for(tr, id)
@@ -76,8 +76,9 @@ priv fn lane_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, label: u
                 lane_btn(mut v, "learn", caption, armed || bind.is_some(), ACCENT_VIOLET, .Learn)
                 if bind.is_some() && !armed { lane_btn(mut v, "unmap", "×", false, ACCENT_MUTE, .Unlearn) }
                 lane_btn(mut v, "pen", if s.lane.pencil { "Draw  B" } else { "Point  B" }, s.lane.pencil, ACCENT_GOLD, .Pencil)
+                lane_btn(mut v, "shapes", "Shapes", s.brush.active, ACCENT_VIOLET, .Shapes)
                 lane_btn(mut v, "snap", "Snap", s.lane.snap, ACCENT_CYAN, .Snap)
-                lane_btn(mut v, "curve", s.lane.shape.label(), false, BORDER_HI, .Shape)
+                if !s.brush.active { lane_btn(mut v, "curve", s.lane.shape.label(), false, BORDER_HI, .Shape) }
                 if w > 900.0 { lane_btn(mut v, "add", "+ Point", false, BORDER_HI, .AddAtPlayhead) }
                 lane_btn(mut v, "bypass", if enabled { "Read" } else { "Off" }, enabled && slot.is_some(), ACCENT_PLAY, .Bypass)
                 lane_btn(mut v, "clear", "Clear", false, ACCENT_MUTE, .Clear)
@@ -85,6 +86,33 @@ priv fn lane_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, label: u
         } else if !s.lane.picker {
             if w > 770.0 { v.text("guide", "Drag velocity  •  Right-click any knob to automate", label) }
             else { v.text("count", "${tr.automation.len()} lanes", label) }
+        }
+    }
+}
+
+priv fn shape_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, mono: ui.StyleId) {
+    let selected = s.brush.form
+    v.row("shape_tools", ui.Box { w: .Fill, h: ui.Sizing.fixed(LANE_TOOLS_H), align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+        v.row("tools", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+            lane_btn(mut v, "select", "Range", selected.is_none(), ACCENT_CYAN, .Form { form: .None })
+            for form in [EnvelopeForm.Line, .Smooth, .Sine, .Triangle, .Saw, .Pulse, .Stairs] {
+                let name = form.label()
+                lane_btn(mut v, name, name, selected == .Some(form), ACCENT_VIOLET, .Form { form: .Some(form) })
+            }
+            if selected != .Some(.Line) && selected != .Some(.Smooth) && selected.is_some() {
+                lane_btn(mut v, "less", "−", false, BORDER_HI, .Cycles { up: false })
+                v.text("count", "${s.brush.cycles}x", mono)
+                lane_btn(mut v, "more", "+", false, BORDER_HI, .Cycles { up: true })
+            }
+        }
+        v.row("edits", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+            lane_btn(mut v, "loop", "Loop", false, BORDER_HI, .SelectLoop)
+            lane_btn(mut v, "copy", "Copy", false, BORDER_HI, .Range { op: .Copy })
+            lane_btn(mut v, "paste", "Paste", s.brush.clipboard.is_some(), ACCENT_CYAN, .Range { op: .Paste })
+            lane_btn(mut v, "dup", if w < 880.0 { "Dup" } else { "Duplicate" }, false, BORDER_HI, .Range { op: .Duplicate })
+            lane_btn(mut v, "flip", "Flip", false, BORDER_HI, .Range { op: .Flip })
+            lane_btn(mut v, "reverse", if w < 880.0 { "Rev" } else { "Reverse" }, false, BORDER_HI, .Range { op: .Reverse })
+            lane_btn(mut v, "reset", "Reset", false, ACCENT_MUTE, .Range { op: .Reset })
         }
     }
 }
@@ -141,6 +169,16 @@ priv fn paint_points(mut c: ui.canvas.Ctx, s: StudioState, lane: AutomationLane,
         if px < KEY_GUTTER_W || px > w { continue }
         let pt = ui.canvas.Pt.new(std.num.min(px, w - 3.0f32), lane_y(p.value, h))
         let chosen = s.lane.selected == .Some(p.tick)
+        if !chosen && i > 0 && i + 1 < lane.points.len() {
+            let a = lane.points[i - 1]
+            let b = lane.points[i + 1]
+            let width = (b.tick - a.tick).to_f32() * grid_w(w) / s.view_span_ticks
+            if width < 18.0 {
+                // Leave extrema visible. At overview zoom crowded handles
+                // would cover both the line and the shape of the gesture.
+                if width < 3.0 || (p.value - a.value) * (p.value - b.value) <= 0.0 { continue }
+            }
+        }
         c.ring(pt, if chosen { 4.3 } else { 3.4 }, 0.0, std.f32.TAU, 1.0,
             ui.canvas.StrokeStyle { width: 2.1, ink: if chosen { ui.Color.from_rgb(INK_TEXT, 1.0) } else { ink } })
         c.ring(pt, 1.6, 0.0, std.f32.TAU, 1.0, ui.canvas.StrokeStyle { width: 3.0,
@@ -155,6 +193,14 @@ priv fn draw_lane(mut v: ui.View<StudioMsg>, s: StudioState, id: LaneId, w: f32,
     let size = ui.Size.new(w, h)
     v.canvas_static("automation_grid", size) { mut c =>
         paint_measures(mut c, s, w, h, true)
+        if shape_tools(s) && s.brush.selection is .Some(b) {
+            let l = audio.clamp_f32(tick_to_x(s, b.start.to_f32(), w), KEY_GUTTER_W, w)
+            let r = audio.clamp_f32(tick_to_x(s, b.end.to_f32(), w), KEY_GUTTER_W, w)
+            if r > l {
+                canvas_rect(mut c, l, 0.0, r - l, h, ui.Color.from_rgb(ACCENT_VIOLET, 0.15))
+                canvas_rect(mut c, l, 0.0, r - l, 2.0, ui.Color.from_rgb(ACCENT_VIOLET, 0.9))
+            }
+        }
         for i in 0..5u64 {
             let y = lane_y(i.to_f32() * 0.25f32, h)
             stroke_line(mut c, KEY_GUTTER_W, y, w, y, 0.7, ui.Color.from_rgb(BORDER_DIM, 0.75))
@@ -191,7 +237,9 @@ priv fn draw_lane(mut v: ui.View<StudioMsg>, s: StudioState, id: LaneId, w: f32,
         }
     } else {
         v.row("guide", ui.Box { pad: ui.Insets { left: KEY_GUTTER_W + 12.0f32, top: if base >= 0.5 { h - 24.0f32 } else { 12.0f32 } } }) { mut v =>
-            v.text("hint", if s.lane.pencil { "Drag to draw a curve" } else { "Click to add a point   •   Drag to move   •   Right-click to remove" }, label)
+            let hint = if s.brush.active { "Drag to draw a shape or select a time range" }
+                else if s.lane.pencil { "Drag to draw a curve" } else { "Click to add a point   •   Drag to move   •   Right-click to remove" }
+            v.text("hint", hint, label)
         }
     }
     v.canvas_static("cursor", size) { mut c =>

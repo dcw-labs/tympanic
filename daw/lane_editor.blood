@@ -11,6 +11,11 @@ pub enum LaneAction {
     Choose { target: Option<LaneId> }
     Step { delta: i32 }
     Pencil
+    Shapes
+    Form { form: Option<EnvelopeForm> }
+    Cycles { up: bool }
+    SelectLoop
+    Range { op: RangeAction }
     Snap
     Shape
     Bypass
@@ -39,6 +44,8 @@ priv struct LaneEditor {
 priv fn lane_identity(action: LaneAction) -> (str, Option<ui.DragKind>) {
     match action {
         .Unlearn => ("remove MIDI assignment", .None)
+        .Range { op: .Copy } => ("", .None)
+        .Range { .. } => ("automation range", .None)
         .Drag { ev } => ("automation gesture", .Some(ev.kind))
         .Remove { .. } | .Delete | .Nudge { .. } | .Shape | .Bypass | .Clear | .AddAtPlayhead => ("automation", .None)
         _ => ("", .None)
@@ -131,6 +138,8 @@ priv fn choose_lane(mut s: StudioState, target: Option<LaneId>) {
     s.lane.grip = .None
     s.lane.previous = .None
     s.lane.picker = false
+    s.brush.selection = .None
+    if target.is_none() { s.brush.active = false }
     if target is .Some(id) {
         s.lane.last = id
         s.lane.shape = if id.control == .Sustain { .Hold } else { .Linear }
@@ -320,6 +329,30 @@ priv fn edit_lane(mut s: StudioState, action: LaneAction) {
                 choose_lane(mut s, .Some(id))
             }
             s.lane.pencil = !s.lane.pencil
+            s.brush.active = false
+        }
+        .Shapes => {
+            s.brush.active = !s.brush.active
+            s.lane.pencil = false
+            s.lane.selected = .None
+            s.session.status_msg = if s.brush.active { "Drag across the lane to draw a shape" } else { "Drag points to edit" }
+        }
+        .Form { form } => {
+            s.brush.form = form
+            s.session.status_msg = if form.is_some() { "Drag between two corners" } else { "Drag to select a time range" }
+        }
+        .Cycles { up } => {
+            if up && s.brush.cycles < 64 { s.brush.cycles += 1 }
+            if !up && s.brush.cycles > 1 { s.brush.cycles -= 1 }
+        }
+        .SelectLoop => {
+            s.brush.form = .None
+            s.brush.selection = .Some(TickRange { start: s.session.bar_start(s.session.loop_start_bar),
+                end: s.session.bar_start(s.session.loop_end_bar) })
+            s.session.status_msg = "Loop selected"
+        }
+        .Range { op } => if s.lane.target is .Some(id) {
+            edit_range(mut s, id, op) catch { StudioError { detail } => s.session.status_msg = detail }
         }
         .Snap => s.lane.snap = !s.lane.snap
         .Step { delta } => {
@@ -329,7 +362,10 @@ priv fn edit_lane(mut s: StudioState, action: LaneAction) {
             let next = (current + len + delta) % len
             choose_lane(mut s, if next == 0 { .None } else { .Some(ids[(next - 1).to_u64()]) })
         }
-        .Drag { ev } => if s.lane.target is .Some(id) { drag_point(mut s, id, ev) }
+        .Drag { ev } => if s.lane.target is .Some(id) {
+            if shape_tools(s) { drag_shape(mut s, id, ev) catch { StudioError { detail } => s.session.status_msg = detail } }
+            else { drag_point(mut s, id, ev) }
+        }
         _ => if s.lane.target is .Some(id) { change_point(mut s, id, action) }
     }
 }

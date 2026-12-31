@@ -1,0 +1,144 @@
+/// Time selections use the same half-open tick intervals as notes, matched
+/// across the lane editor, recording, co-producer, and the MCP server.
+namespace tympanic.daw
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum EnvelopeForm { Line, Smooth, Sine, Triangle, Saw, Pulse, Stairs }
+
+pub fn EnvelopeForm.label(form: EnvelopeForm) -> str {
+    match form {
+        .Line => "Line"
+        .Smooth => "Smooth"
+        .Sine => "Sine"
+        .Triangle => "Tri"
+        .Saw => "Saw"
+        .Pulse => "Pulse"
+        .Stairs => "Stairs"
+    }
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct DrawEnvelope {
+    pub track_idx: u64
+    pub target: LaneId
+    /// Replace [start_tick, end_tick) at 480 ticks per quarter note.
+    pub start_tick: u32
+    pub end_tick: u32
+    pub form: EnvelopeForm
+    /// Normalized starting value and opposite extreme, each 0..1.
+    pub from_value: f32
+    pub to_value: f32
+    /// 1..64 periods or stair divisions. Line and smooth draw a single ramp.
+    pub cycles: u32 = 1
+}
+
+priv fn track_envelope(tr: DawTrack, target: LaneId) -> AutomationLane {
+    if tr.lane_index(target) is .Some(i) { return tr.automation[i].clone() }
+    AutomationLane { target }
+}
+
+// Splice the curve outside the edited range, including ramps whose endpoints
+// both lie outside it. A new lane returns to its base setting at punch-out.
+priv fn splice_envelope(old: AutomationLane, source: AutomationLane, end: u32, base: f32) -> AutomationLane fails { StudioError } {
+    if source.points.is_empty() || source.points[0].tick >= end || end > CONDUCTOR_END {
+        fail StudioError { detail: "Empty automation range" }
+    }
+    let begin = source.points[0].tick
+    let result = AutomationLane { target: source.target, enabled: old.enabled }
+    if begin > 0 {
+        if !old.points.is_empty() {
+            copy_lane_piece(mut result, old, RegionPiece { track: 0, a: 0, b: begin, dst: 0 }, CONDUCTOR_END)?
+        } else { lane_anchor(mut result, begin - 1, base, .Hold)? }
+    }
+    for p in source.points { if p.tick < end { lane_anchor(mut result, p.tick, p.value, p.curve)? } }
+    if !old.points.is_empty() {
+        let stop = std.num.max(end, old.points[old.points.len() - 1].tick)
+        copy_lane_piece(mut result, old, RegionPiece { track: 0, a: end, b: stop + 1, dst: end }, CONDUCTOR_END)?
+    } else { lane_anchor(mut result, end, base, .Hold)? }
+    result
+}
+
+priv fn draw_value(id: LaneId, value: f32) -> f32 {
+    if id.control == .Sustain { return if value < 0.5 { 0.0 } else { 1.0 } }
+    audio.clamp_f32(value, 0.0, 1.0)
+}
+
+priv fn shape_segment(d: DrawEnvelope, limit: u32) -> AutomationLane fails { StudioError } {
+    if !d.target.valid() || d.start_tick >= d.end_tick || d.end_tick > limit || d.cycles == 0 || d.cycles > 64 ||
+        !(d.from_value >= 0.0 && d.from_value <= 1.0 && d.to_value >= 0.0 && d.to_value <= 1.0) {
+        fail StudioError { detail: "Choose a range inside the song, values 0–1 and 1–64 cycles" }
+    }
+    let len = d.end_tick - d.start_tick
+    let ramp = d.form == .Line || d.form == .Smooth
+    let n = if ramp { 1u32 } else { d.cycles }
+    if len < n * 2 { fail StudioError { detail: "Drag a wider range or reduce the cycle count" } }
+    let lane = AutomationLane { target: d.target }
+    let a = draw_value(d.target, d.from_value)
+    let b = draw_value(d.target, d.to_value)
+    for k in 0..n.to_u64() {
+        let index = k.to_u32()
+        let left = d.start_tick + index * len / n
+        let right = d.start_tick + (index + 1) * len / n
+        let width = right - left
+        match d.form {
+            .Line | .Smooth | .Saw => {
+                let curve = if d.form == .Smooth { Curve.Smooth } else { Curve.Linear }
+                lane_anchor(mut lane, left, a, curve)?
+                lane_anchor(mut lane, right - 1, b, .Hold)?
+            }
+            .Triangle | .Pulse => {
+                let curve = if d.form == .Pulse { Curve.Hold } else { Curve.Linear }
+                lane_anchor(mut lane, left, a, curve)?
+                lane_anchor(mut lane, left + width / 2, b, curve)?
+                if d.form == .Triangle && index + 1 == n && width > 2 {
+                    lane_anchor(mut lane, right - 1, a, .Hold)?
+                }
+            }
+            .Stairs => {
+                let x = index.to_f32() / std.num.max(1u32, n - 1).to_f32()
+                lane_anchor(mut lane, left, draw_value(d.target, std.f32.lerp(a, b, x)), .Hold)?
+                if n == 1 { lane_anchor(mut lane, left + width / 2, b, .Hold)? }
+            }
+            .Sine => {
+                // 32 knots per cycle at most. Always include the far
+                // extreme even on an odd or very short period.
+                let half = std.num.min(16u32, width / 2)
+                let count = 2 * half
+                for j in 0..count.to_u64() {
+                    let t = left + j.to_u32() * width / count
+                    let x = j.to_f32() / count.to_f32()
+                    let mix = 0.5f32 - 0.5f32 * std.f32.cos(6.283185307f32 * x)
+                    lane_anchor(mut lane, t, draw_value(d.target, std.f32.lerp(a, b, mix)), .Linear)?
+                }
+                if index + 1 == n && lane.points[lane.points.len() - 1].tick < right - 1 {
+                    lane_anchor(mut lane, right - 1, a, .Hold)?
+                }
+            }
+        }
+    }
+    let last = lane.points.len() - 1
+    lane.points[last].curve = .Hold
+    if d.target.control == .Sustain { for p in mut lane.points { p.curve = .Hold } }
+    lane
+}
+
+priv fn render_shape(old: AutomationLane, base: f32, d: DrawEnvelope, limit: u32) -> AutomationLane fails { StudioError } {
+    let source = shape_segment(d, limit)?
+    splice_envelope(old, source, d.end_tick, base)?
+}
+
+pub fn DawSession.draw_envelope(mut s: DawSession, d: DrawEnvelope) fails { StudioError } {
+    let i = checked_track(s, d.track_idx)?
+    if !d.target.valid() { fail StudioError { detail: "Invalid automation target" } }
+    if d.target.control == .Insert && s.tracks[i].inserts[d.target.slot.to_u64() / 4].kind == .Off {
+        fail StudioError { detail: "Choose an active insert slot" }
+    }
+    if d.target.control == .Macro && !s.tracks[i].inst.has_macros() {
+        fail StudioError { detail: "Choose an instrument with macros" }
+    }
+    let prior = track_envelope(s.tracks[i], d.target)
+    let result = render_shape(prior, s.tracks[i].lane_base(d.target), d, s.song_ticks())?
+    s.tracks[i].replace_lane(move result)?
+}

@@ -502,6 +502,11 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             if name == "get_inserts" { rack_info(s, i) } else { lane_info(s, i) }
         }
         "set_automation" => set_envelope(mut s, std.json.decode<LaneArgs>(json)?)?
+        "draw_automation" => {
+            let draw = std.json.decode<DrawEnvelope>(json)?
+            s.draw_envelope(draw)?
+            lane_info(s, draw.track_idx)
+        }
         "set_insert" => set_insert(mut s, std.json.decode<InsertArgs>(json)?)?
         "set_midi_mapping" => set_mapping(mut s, std.json.decode<MapArgs>(json)?)?
         "set_knob" => set_base_control(mut s, std.json.decode<SetKnobArgs>(json)?)?
@@ -608,7 +613,7 @@ priv fn is_edit_command(name: str) -> bool {
     match name {
         "edit_track" | "edit_region" | "edit_beats" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
         "set_session" | "set_conductor" | "set_track_mix" | "update_patch_json" | "load_user_sound" | "apply_midi_fx" |
-        "set_automation" | "set_midi_mapping" | "set_insert" | "set_knob" | "set_returns" | "set_master" => true
+        "set_automation" | "draw_automation" | "set_midi_mapping" | "set_insert" | "set_knob" | "set_returns" | "set_master" => true
         _ => false
     }
 }
@@ -707,6 +712,7 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<BeatRow>("edit_beats", "Write one GM kit row as MIDI. Bar and step start at zero. Velocity zero clears the cell. Supports 1–4 repeats, 50–75% swing and straight or triplet grids.")?
         studio_tool<MidiFxArgs>("apply_midi_fx", "Transform selected note IDs or an entire track with a deterministic MIDI effect. One undo restores the source.")?
         studio_tool<TrackArgs>("get_automation", "List supported lane targets, base and current values, and authored control points.")?
+        studio_tool<DrawEnvelope>("draw_automation", "Draw a ramp or 1–64 waveform cycles inside a half-open tick range. Restores the prior envelope outside the range.")?
         studio_tool<LaneArgs>("set_automation", "Write one control envelope at 480 PPQN. Values 0..1, pan and bend center 0.5. Use [] to remove, merge to preserve other points.")?
         studio_tool<MapArgs>("set_midi_mapping", "Bind a MIDI CC to one automation target on a track. The desktop MIDI input is opened only by the musician.")?
         studio_tool<SetKnobArgs>("set_knob", "Set a mixer, synth, send or insert knob using a normalized get_automation target.")?
@@ -833,6 +839,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("apply_midi_fx", ["track_idx", "config"], ["ids"])
             ("get_automation", ["track_idx"], [])
             ("set_automation", ["track_idx", "target", "points"], ["enabled", "merge"])
+            ("draw_automation", ["track_idx", "target", "start_tick", "end_tick", "form", "from_value", "to_value"], ["cycles"])
             ("set_midi_mapping", ["track_idx", "target"], ["cc", "low", "high", "remove", "reassign"])
             ("set_knob", ["track_idx", "target", "value"], [])
             ("get_inserts", ["track_idx"], [])

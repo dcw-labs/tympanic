@@ -1,0 +1,167 @@
+namespace tympanic.daw
+
+test "Shape editor draws all seven forms inside a mixed meter and preserves the surrounding nonlinear envelope" {
+    let s = starter_session()
+    let id = LaneId { control: .Expression }
+    s.edit_conductor(ConductorEdit { meters: .Some([MeterPoint { bar: 1, num: 7, den: 8 }]) })?
+    let before = AutomationLane { target: id, enabled: false, points: [
+        ControlPoint { tick: 0, value: 0.15, curve: .EaseIn }
+        ControlPoint { tick: 2487, value: 0.72, curve: .Smooth }
+        ControlPoint { tick: 6220, value: 0.37, curve: .Hold }
+    ] }
+    let start = s.bar_start(1)
+    let end = s.bar_start(2)
+    for form in [EnvelopeForm.Line, .Smooth, .Sine, .Triangle, .Saw, .Pulse, .Stairs] {
+        s.tracks[3].replace_lane(before.clone())?
+        s.draw_envelope(DrawEnvelope { track_idx: 3, target: id, start_tick: start, end_tick: end,
+            from_value: 0.1, to_value: 0.9, cycles: 7, form })?
+        let lane = s.tracks[3].automation[0]
+        assert lane.valid() && !lane.enabled && lane.curve_at(start.to_f32()) == 0.1
+        assert (lane.curve_at(end.to_f32()) - before.curve_at(end.to_f32())).abs() < 0.00001
+        for t in 0..s.song_ticks().to_u64() {
+            if t.to_u32() < start || t.to_u32() >= end {
+                assert (lane.curve_at(t.to_f32()) - before.curve_at(t.to_f32())).abs() < 0.0006
+            }
+        }
+        let y = lane.curve_at((start + 120).to_f32())
+        if form == .Sine || form == .Triangle || form == .Pulse { assert (y - 0.9f32).abs() < 0.0001 }
+        if form == .Stairs { assert y == 0.1 && (lane.curve_at((end - 10).to_f32()) - 0.9f32).abs() < 0.00001 }
+        if form == .Saw { assert lane.curve_at((start + 239).to_f32()) == 0.9 && lane.curve_at((start + 240).to_f32()) == 0.1 }
+        if form == .Line || form == .Smooth { assert y > 0.1 && y < 0.18 && lane.curve_at((end - 1).to_f32()) == 0.9 }
+    }
+}
+
+test "Shape editor reverses steps on exact ticks, copies across targets and preserves original state on invalid paste" {
+    let s = StudioState.new(false)
+    let id = LaneId { control: .Pan }
+    let prior = AutomationLane { target: id, points: [
+        ControlPoint { tick: 0, value: 0.11, curve: .Hold }
+        ControlPoint { tick: 80, value: 0.92, curve: .EaseIn }
+        ControlPoint { tick: 122, value: 0.20, curve: .EaseOut }
+        ControlPoint { tick: 197, value: 0.89, curve: .Smooth }
+        ControlPoint { tick: 233, value: 0.66, curve: .Linear }
+        ControlPoint { tick: 265, value: 0.22, curve: .Hold }
+    ] }
+    s.session.tracks[3].replace_lane(prior.clone())?
+    choose_lane(mut s, .Some(id))
+    s.brush.selection = .Some(TickRange { start: 0, end: 480 })
+    edit_range(mut s, id, .Copy)?
+    edit_range(mut s, id, .Reverse)?
+    for i in 0..480 {
+        assert (s.session.tracks[3].automation[0].curve_at(i.to_f32()) - prior.curve_at(479.0f32 - i.to_f32())).abs() < 0.00001
+    }
+    edit_range(mut s, id, .Flip)?
+    edit_range(mut s, id, .Duplicate)?
+    assert s.brush.selection == .Some(TickRange { start: 480, end: 960 })
+    for i in 0..480 {
+        assert (s.session.tracks[3].automation[0].curve_at(480.0f32 + i.to_f32()) + prior.curve_at(479.0f32 - i.to_f32()) - 1.0f32).abs() < 0.00001
+    }
+    edit_range(mut s, id, .Reset)?
+    assert s.session.tracks[3].automation[0].curve_at(567.0) == s.session.tracks[3].lane_base(id)
+    let out = LaneId { control: .Sustain }
+    select_track(mut s, 1)
+    choose_lane(mut s, .Some(out))
+    s.session.seek(480)
+    edit_range(mut s, out, .Paste)?
+    assert s.session.tracks[1].automation[0].curve_at(559.0) == 0.0
+    assert s.session.tracks[1].automation[0].curve_at(560.0) == 1.0
+    for p in s.session.tracks[1].automation[0].points { assert p.curve == .Hold && (p.value == 0.0 || p.value == 1.0) }
+    let saved = s.session.tracks[1].automation.clone()
+    s.session.seek(s.session.song_ticks() - 120)
+    assert (try edit_range(mut s, out, .Paste)).is_err() && s.session.tracks[1].automation == saved
+}
+
+test "Shape editor guards capacity and invalid ranges, including a maximum-resolution gesture" {
+    let s = starter_session()
+    let id = LaneId { control: .Volume }
+    let d = DrawEnvelope { track_idx: 2, target: id, form: .Sine, start_tick: 0, end_tick: s.song_ticks(), cycles: 64,
+        from_value: 0.2, to_value: 0.7 }
+    s.draw_envelope(d)?
+    let prior = s.tracks[2].automation.clone()
+    assert prior[0].valid() && prior[0].points.len() >= 2048
+    let bad = d
+    bad.end_tick = 7
+    assert (try s.draw_envelope(bad)).is_err()
+    bad = d
+    bad.end_tick += 1
+    assert (try s.draw_envelope(bad)).is_err()
+    bad = d
+    bad.to_value = 1.01
+    assert (try s.draw_envelope(bad)).is_err()
+    bad = d
+    bad.cycles = 65
+    assert (try s.draw_envelope(bad)).is_err()
+    assert s.tracks[2].automation == prior
+    let full = AutomationLane { target: id }
+    for i in 0..MAX_LANE_POINTS { full.points.push(ControlPoint { tick: i.to_u32(), value: 0.5 }) }
+    s.tracks[2].replace_lane(full.clone())?
+    d.start_tick = 4400
+    assert (try s.draw_envelope(d)).is_err() && s.tracks[2].automation[0] == full
+}
+
+test "Shape editor native toolbar and real pointer gestures keep a single undo frame even after shortening a drag" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let id = LaneId { control: .Expression }
+            choose_lane(mut p.state, .Some(id))
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let panel = ui.Id.root().child("root").child("center").child("piano_panel")
+            let toolbar = panel.child("shape_tools")
+            for button in [panel.child("lane_tools").child("draw").child("shapes"), toolbar.child("tools").child("Pulse"), toolbar.child("tools").child("more")] {
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(r) = scene.rect_of(button) else { assert false; return }
+                let x = r.x + r.w * 0.5f32
+                let y = r.y + r.h * 0.5f32
+                studio_input(mut scene, mut p, .Down { x, y })
+                studio_input(mut scene, mut p, .Up { x, y })
+            }
+            assert shape_tools(p.state) && p.state.brush.form == .Some(.Pulse) && p.state.brush.cycles == 3
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(lane) = scene.rect_of(panel.child("vel_lane")) else { assert false; return }
+            let .Some(last) = scene.rect_of(toolbar.child("edits").child("reset")) else { assert false; return }
+            assert last.x + last.w <= size.w && last.y + last.h <= lane.y
+            let x = lane.x + KEY_GUTTER_W
+            let dx = grid_w(lane.w) * 0.125f32
+            let hi = lane.y + lane_y(0.8, lane.h)
+            let lo = lane.y + lane_y(0.2, lane.h)
+            studio_input(mut scene, mut p, .Down { x: x + dx, y: hi })
+            studio_input(mut scene, mut p, .Move { x: x + dx * 7.0, y: lo })
+            studio_input(mut scene, mut p, .Move { x: x + dx * 3.0, y: lo })
+            studio_input(mut scene, mut p, .Up { x: x + dx * 3.0, y: lo })
+            assert p.state.session.revision() == 1 && p.state.brush.selection == .Some(TickRange { start: 960, end: 2880 })
+            let points = p.state.session.tracks[3].automation[0].points.clone()
+            assert points.len() == 8 && points[0].tick == 959 && points[7].tick == 2880
+            assert (points[1].value - 0.8f32).abs() < 0.0001 && (points[2].value - 0.2f32).abs() < 0.0001
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+            assert p.state.session.tracks[3].automation.is_empty() && !p.state.session.modified()
+            let cmds = ui.Cmds.new<StudioMsg>()
+            for kind in [ui.DragKind.Start, .Move, .Cancel] {
+                let ev = local_drag(drag_at(kind, lane, 550.0, 48.0, 260.0, 17.0))
+                update_studio(mut p.state, .Lane { action: .Drag { ev } }, mut cmds)
+            }
+            assert p.state.session.tracks[3].automation.is_empty() && p.state.brush.selection.is_none()
+        }
+    }
+}
+
+test "Shape editor MCP and local model share draw commands and proposal checks" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let command = r#"{"track_idx":0,"target":{"control":"expression"},"form":"smooth","start_tick":0,"end_tick":1920,"from_value":0.2,"to_value":1}"#
+        let _ = call_studio(mut studio, "draw_automation", command)?
+        let reference = studio.session.tracks[0].automation.clone()
+        assert studio.session.history_step(false)
+        let rev = studio.session.revision()
+        post_brief(mut studio.session, "A swell", MusicRange { bars: .Some(1) })?
+        let reply = mock_model("{\"reply\":\"Swell\",\"shapes\":[$command]}")
+        accept_model_reply(mut studio.session, 1, rev, reply.view_of())?
+        studio.session.review(1, .Preview)?
+        assert studio.session.tracks[0].automation == reference
+        assert handle_mcp_tool(mut studio, "draw_automation", command) is .Err(_)
+        studio.session.review(1, .Reject)?
+        assert studio.session.tracks[0].automation.is_empty()
+    }
+}
