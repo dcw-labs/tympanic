@@ -69,6 +69,7 @@ pub struct DawTrack {
     priv source_l: Vec<f32> = Vec.filled(DAW_BLOCK, 0.0f32)
     priv source_r: Vec<f32> = Vec.filled(DAW_BLOCK, 0.0f32)
     priv chase: bool = true
+    priv sequence: [u8; 128] = [0; 128]
     priv live: LiveNotes = LiveNotes {}
     priv preview_pitch: Option<u8> = .None
     priv preview_rem_frames: u64 = 0u64
@@ -119,14 +120,14 @@ pub fn DawTrack.push_undo(mut tr: DawTrack) {
 
 pub fn DawTrack.undo_last(mut tr: DawTrack) -> bool {
     let prev = tr.undo.pop() catch { NotFound { .. } => return false }
-    tr.inst.all_notes_off()
+    reset_track_voices(mut tr)
     tr.redo.push(std.mem.replace(mut tr.notes, move prev))
     true
 }
 
 pub fn DawTrack.redo_last(mut tr: DawTrack) -> bool {
     let next = tr.redo.pop() catch { NotFound { .. } => return false }
-    tr.inst.all_notes_off()
+    reset_track_voices(mut tr)
     tr.undo.push(std.mem.replace(mut tr.notes, move next))
     true
 }
@@ -137,7 +138,7 @@ pub fn DawTrack.swap_daw_preset(mut tr: DawTrack, preset: DawPresetId, bpm: f32)
     let floor = if preset is .Drums { .. } { 16u64 } else if preset is .Modal { .. } { 12u64 } else { 4u64 }
     let voices = std.num.max(tr.inst.max_voices(), floor)
     tr.inst = DawInstrument.from_preset(preset, bpm, voices)
-    tr.chase = true
+    reset_track_voices(mut tr)
     tr.name = match preset {
         .Dx7 { .. } => "DX7: ${tr.inst.patch_name()}"
         _ => tr.inst.patch_name()
@@ -291,7 +292,7 @@ pub fn DawSession.delete_note_id(mut s: DawSession, track_idx: u64, id: u64) -> 
     s.tracks[track_idx].push_undo()
     let kept: Vec<DawNote> = []
     for n in s.tracks[track_idx].notes {
-        if n.id != id { kept.push(n) } else { s.tracks[track_idx].inst.note_off(n.pitch) }
+        if n.id != id { kept.push(n) }
     }
     s.tracks[track_idx].notes = kept
     true
@@ -306,7 +307,7 @@ pub fn DawSession.delete_selected(mut s: DawSession, track_idx: u64) -> u64 {
     s.tracks[track_idx].push_undo()
     let kept: Vec<DawNote> = []
     for n in s.tracks[track_idx].notes {
-        if !n.selected || n.start_tick >= end { kept.push(n) } else { s.tracks[track_idx].inst.note_off(n.pitch) }
+        if !n.selected || n.start_tick >= end { kept.push(n) }
     }
     s.tracks[track_idx].notes = kept
     count
@@ -382,7 +383,6 @@ pub fn DawSession.transpose_selected(mut s: DawSession, track_idx: u64, semis: i
         let p = (note.pitch.to_i32() + shift).to_u8()
         if p == note.pitch { continue }
         if !changed { s.tracks[track_idx].push_undo(); changed = true }
-        if s.playing { s.tracks[track_idx].inst.note_off(note.pitch) }
         s.tracks[track_idx].notes[i].pitch = p
     }
 }
@@ -481,10 +481,9 @@ pub fn DawSession.duplicate_selected(mut s: DawSession, track_idx: u64) {
 
 /// Audition a note live on `track_idx` (e.g., when clicking a piano key or placing a note!).
 pub fn DawSession.preview_note(mut s: DawSession, track_idx: u64, pitch: u8, velocity: u8) {
-    if track_idx >= s.tracks.len() { return }
-    if s.tracks[track_idx].preview_pitch is .Some(prev) {
-        s.tracks[track_idx].inst.note_off(prev)
-    }
+    if track_idx >= s.tracks.len() || pitch > 127 || s.tracks[track_idx].live.held[pitch.to_u64()] != 0 { return }
+    release_audition(mut s.tracks[track_idx])
+    if s.tracks[track_idx].sequence[pitch.to_u64()] != 0 { s.tracks[track_idx].inst.note_off(pitch) }
     s.tracks[track_idx].inst.note_on(pitch, velocity.to_f32() / 127.0f32)
     s.tracks[track_idx].preview_pitch = .Some(pitch)
     s.tracks[track_idx].preview_rem_frames = 11520u64 // ~240 ms crisp audition
@@ -509,12 +508,7 @@ priv fn DawSession.release_voices(mut s: DawSession) {
     s.drums.kick_rem = 0u64
     s.drums.snare_rem = 0u64
     s.drums.hat_rem = 0u64
-    for i in 0..s.tracks.len() {
-        s.tracks[i].inst.all_notes_off()
-        s.tracks[i].chase = true
-        s.tracks[i].preview_pitch = .None
-        s.tracks[i].preview_rem_frames = 0u64
-    }
+    for tr in mut s.tracks { reset_track_voices(mut tr) }
 }
 
 pub fn DawSession.frame_at(s: DawSession, tick: f64) -> u64 {

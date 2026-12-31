@@ -1,0 +1,155 @@
+/// Sequenced notes can overlap or be edited while they sound. Each pitch
+/// owns one synth gate. A hardware key has priority, followed by audition.
+/// The sequence underneath keeps advancing, even while its gate is borrowed.
+namespace tympanic.daw
+
+priv struct SequenceGates {
+    held: [u8; 128] = [0; 128]
+    strike: [bool; 128] = [false; 128]
+}
+
+priv fn release_audition(mut tr: DawTrack) {
+    if tr.preview_pitch is .Some(pitch) {
+        tr.preview_pitch = .None
+        tr.preview_rem_frames = 0
+        let key = pitch.to_u64()
+        if tr.live.held[key] == 0 {
+            tr.inst.note_off(pitch)
+            if tr.sequence[key] != 0 { tr.inst.note_on(pitch, tr.sequence[key].to_f32() / 127.0f32) }
+        }
+    }
+}
+
+priv fn end_live_gate(mut tr: DawTrack, pitch: u8) {
+    let i = pitch.to_u64()
+    tr.inst.note_off(pitch)
+    if tr.sequence[i] != 0 && !tr.muted { tr.inst.note_on(pitch, tr.sequence[i].to_f32() / 127.0f32) }
+}
+
+priv fn take_live_gate(mut tr: DawTrack, pitch: u8, velocity: u8) {
+    let key = pitch.to_u64()
+    if tr.live.held[key] != 0 || tr.sequence[key] != 0 || tr.preview_pitch == .Some(pitch) {
+        tr.inst.note_off(pitch)
+    }
+    if tr.preview_pitch == .Some(pitch) {
+        tr.preview_pitch = .None
+        tr.preview_rem_frames = 0
+    }
+    tr.inst.note_on(pitch, velocity.to_f32() / 127.0f32)
+}
+
+priv fn sync_gates(mut tr: DawTrack, gates: SequenceGates) {
+    // Complete releases before new strikes, including adjacent repeated keys.
+    for key in 24..109 {
+        if tr.sequence[key] == 0 || (gates.held[key] != 0 && !gates.strike[key]) { continue }
+        if tr.live.held[key] == 0 && tr.preview_pitch != .Some(key.to_u8()) { tr.inst.note_off(key.to_u8()) }
+    }
+    for key in 24..109 {
+        if gates.held[key] == 0 || (tr.sequence[key] != 0 && !gates.strike[key]) { continue }
+        if tr.live.held[key] == 0 && tr.preview_pitch != .Some(key.to_u8()) {
+            tr.inst.note_on(key.to_u8(), gates.held[key].to_f32() / 127.0f32)
+        }
+    }
+    tr.sequence = gates.held
+}
+
+// Only exact event ticks are visited. A second onset of a held pitch
+// retriggers it. Its first release must not stop another overlapping note.
+priv fn play_tick(mut tr: DawTrack, tick: u32) {
+    let gates = SequenceGates {}
+    for note in tr.notes {
+        if note.start_tick > tick || note.start_tick + note.dur_tick <= tick { continue }
+        let key = note.pitch.to_u64()
+        if note.start_tick == tick {
+            if !gates.strike[key] { gates.held[key] = 0 }
+            gates.strike[key] = true
+        } else if gates.strike[key] { continue }
+        gates.held[key] = std.num.max(gates.held[key], note.velocity)
+    }
+    sync_gates(mut tr, gates)
+}
+priv fn reset_track_voices(mut tr: DawTrack) {
+    tr.inst.all_notes_off()
+    tr.sequence = [0; 128]
+    tr.chase = true
+    tr.preview_pitch = .None
+    tr.preview_rem_frames = 0
+    if tr.live.dirty && !tr.muted {
+        for key in 24..109 {
+            if tr.live.held[key] != 0 { tr.inst.note_on(key.to_u8(), tr.live.velocity[key].to_f32() / 127.0f32) }
+        }
+    }
+}
+
+test "Sequenced gates survive same-key overlap and live overrides then release in every melodic engine" {
+    let presets: [DawPresetId; 4] = [
+        .Wt { kind: .HyperSupersawLead }, .Fm { kind: .CathedralOrgan },
+        .Va { kind: .JunoWarmPad }, .Modal { kind: .SoloViolin }
+    ]
+    for preset in presets {
+        let s = DawSession.new_project()
+        s.tracks[0].swap_daw_preset(preset, 120.0)
+        let _ = s.add_note(0, 0, 48, 64, 81)
+        let _ = s.add_note(0, 24, 120, 64, 110)
+        s.playing = true
+        for _ in 0..11 { let _ = playback_budget(mut s) }
+        assert s.tracks[0].sequence[64] == 110
+        live_key(mut s, 0, 64, 104)
+        live_key(mut s, 7, 64, 85)
+        s.preview_note(0, 64, 73)
+        assert s.tracks[0].preview_pitch.is_none()
+        live_key(mut s, 0, 64, 0)
+        assert s.tracks[0].live.held[64] != 0
+        live_key(mut s, 7, 64, 0)
+        assert s.tracks[0].sequence[64] == 110 && s.tracks[0].inst.active_voices() > 0
+        for _ in 0..21 { let _ = playback_budget(mut s) }
+        assert s.tracks[0].sequence[64] == 0
+        // Stay inside the first pass and allow long releases to finish.
+        for _ in 0..1400 { let _ = playback_budget(mut s) }
+        assert s.tracks[0].inst.active_voices() == 0
+    }
+}
+
+test "Sequenced gates reconcile moved, shortened, cleared and auditioned notes before the next audio block" {
+    let s = DawSession.new_project()
+    s.tracks[0].swap_daw_preset(.Wt { kind: .HyperSupersawLead }, 120.0)
+    let id = s.add_note(0, 0, BAR_TICKS * 6, 60, 100)
+    s.playing = true
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].sequence[60] == 100
+    s.move_note(0, id, 0, 67)
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].sequence[60] == 0 && s.tracks[0].sequence[67] == 100
+    s.preview_note(0, 67, 100)
+    for _ in 0..48 { let _ = playback_budget(mut s) }
+    assert s.tracks[0].preview_pitch.is_none() && s.tracks[0].sequence[67] == 100
+    s.resize_note(0, id, 30)
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].sequence[67] == 0
+    s.resize_note(0, id, BAR_TICKS * 4)
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].sequence[67] == 100
+    live_key(mut s, 2, 67, 72)
+    s.tracks[0].notes.clear()
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].sequence[67] == 0 && s.tracks[0].live.held[67] != 0
+    live_key(mut s, 2, 67, 0)
+    for _ in 0..480 { let _ = playback_budget(mut s) }
+    assert s.tracks[0].inst.active_voices() == 0
+}
+
+test "Sequenced gates chase the exact first sample of a seek and release adjacent one-tick notes" {
+    let s = DawSession.new_project()
+    s.tracks[0].notes = [
+        DawNote { id: 1, start_tick: 4, dur_tick: 32, pitch: 60, velocity: 101 }
+        DawNote { id: 2, start_tick: 36, dur_tick: 1, pitch: 60, velocity: 88 }
+        DawNote { id: 3, start_tick: 37, dur_tick: 1, pitch: 60, velocity: 93 }
+    ]
+    let tpf = s.ticks_per_frame()
+    for (t, velocity) in [(35u32,101u8), (36,88), (37,93), (38,0)] {
+        s.seek(t)
+        let frame = s.playhead_frames
+        render_source(mut s.tracks[0], frame, 1, tpf, true)
+        assert s.tracks[0].sequence[60] == velocity
+    }
+}

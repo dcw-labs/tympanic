@@ -66,9 +66,9 @@ priv fn begin_recording(mut s: DawSession, settings: TakeSettings) fails { Studi
     let punch = s.playing && s.playhead_tick >= start.to_f32() && s.playhead_tick < end.to_f32()
     let first = if punch { s.playhead_tick.to_u32() } else { start }
     let count = if !punch && settings.count_in { s.frame_at(BAR_TICKS.to_f64()) } else { 0u64 }
-    if !punch { s.seek(first) }
     clear_input(mut s)
-    if punch && settings.mode == .Replace { s.tracks[ti].inst.all_notes_off() }
+    if !punch { s.seek(first) }
+    if punch && settings.mode == .Replace { reset_track_voices(mut s.tracks[ti]) }
     s.preview = .None
     s.take = MidiTake { active: true, first, end, count_left: count, settings, track: ti }
     s.playing = true
@@ -206,8 +206,8 @@ priv fn finish_recording(mut s: DawSession, discard: bool, latency: u64 = 0) fai
         if !lane.points.is_empty() { stop = std.num.max(stop, lane.points[lane.points.len() - 1].tick + 1) }
     }
     s.playing = false
-    s.seek(take.first)
     clear_input(mut s)
+    s.seek(take.first)
     if discard { s.status_msg = "Take discarded"; return }
     for i in 0..128 { capture_off(mut take, i.to_u8(), stop) }
     if !take.notes.is_empty() || !take.lanes.is_empty() {

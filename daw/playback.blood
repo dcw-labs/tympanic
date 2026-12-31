@@ -64,12 +64,6 @@ priv fn render_mix_block(mut s: DawSession, n: u64) {
                 s.playing = false
             } else {
                 s.rewind()
-                for tr in mut s.tracks {
-                    if !tr.live.dirty { continue }
-                    for i in 0..128 {
-                        if tr.live.held[i] != 0 { tr.inst.note_on(i.to_u8(), tr.live.velocity[i].to_f32() / 127.0f32) }
-                    }
-                }
             }
             if prefix + first < n { s.mix_span(prefix + first, n - prefix - first, any_solo) }
         }
@@ -170,17 +164,6 @@ priv fn perform_at(mut tr: DawTrack, tick: f32, playing: bool) {
     set_performance(mut tr.inst, p)
 }
 
-// Notes sharing a boundary release before re-attack. Scanning only exact event
-// ticks avoids moving a short note's release ahead of its own attack.
-priv fn play_tick(mut tr: DawTrack, tick: u32) {
-    for note in tr.notes {
-        if note.start_tick + note.dur_tick == tick && tr.live.held[note.pitch.to_u64()] == 0 { tr.inst.note_off(note.pitch) }
-    }
-    for note in tr.notes {
-        if note.start_tick == tick && tr.live.held[note.pitch.to_u64()] == 0 { tr.inst.note_on(note.pitch, note.velocity.to_f32() / 127.0f32) }
-    }
-}
-
 priv fn LiveDrums.trigger_step(mut d: LiveDrums, step_in_loop: u64) {
     let s = step_in_loop % 16u64
     let bar = step_in_loop / 16u64
@@ -241,17 +224,22 @@ priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: b
     // 256 frames at the maximum supported 220 BPM span fewer than 11 ticks.
     let events: [bool; 12] = [false; 12]
     let sequence = playing && !tr.muted
+    let expected = SequenceGates {}
     if sequence {
+        let clock = frame.to_f64() * tpf
         for note in tr.notes {
             let off = note.start_tick + note.dur_tick
+            // Reconcile active pitches at every block. Moving a sounding
+            // note changes its future release immediately, even mid-drag.
+            if note.start_tick < start && off.to_f64() > clock {
+                let key = note.pitch.to_u64()
+                expected.held[key] = std.num.max(expected.held[key], note.velocity)
+            }
             if note.start_tick >= start && note.start_tick < end { events[(note.start_tick - start).to_u64()] = true }
             if off >= start && off < end { events[(off - start).to_u64()] = true }
         }
     }
-    if tr.muted && !tr.chase {
-        tr.inst.all_notes_off()
-        tr.chase = true
-    }
+    if tr.muted && !tr.chase { reset_track_voices(mut tr) }
     let controlled = sequence && for lane in tr.automation {
         if !lane.enabled || lane.points.is_empty() { continue }
         match lane.target.control {
@@ -267,13 +255,9 @@ priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: b
         let clock = (frame + offset).to_f64() * tpf
         let stop = if controlled { std.num.min(offset + 32, n) } else { n }
         if controlled || offset == 0 { perform_at(mut tr, clock.to_f32(), sequence) }
-        if sequence && tr.chase {
-            // Chase only held notes, never a release or an exact retrigger.
-            for note in tr.notes {
-                if note.start_tick < start && (note.start_tick + note.dur_tick).to_f64() > clock && tr.live.held[note.pitch.to_u64()] == 0 {
-                    tr.inst.note_on(note.pitch, note.velocity.to_f32() / 127.0f32)
-                }
-            }
+        if sequence && offset == 0 {
+            if tr.chase { tr.sequence = [0; 128] }
+            sync_gates(mut tr, expected)
             tr.chase = false
         }
         while tick < end {
@@ -295,8 +279,7 @@ priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: b
         if tr.preview_rem_frames > 0 {
             tr.preview_rem_frames -= count
             if tr.preview_rem_frames == 0 {
-                if tr.preview_pitch is .Some(pitch) { tr.inst.note_off(pitch) }
-                tr.preview_pitch = .None
+                release_audition(mut tr)
             }
         }
         offset = stop

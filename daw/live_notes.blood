@@ -19,7 +19,7 @@ priv fn release_input(mut tr: DawTrack) {
     if !tr.live.dirty { return }
     set_performance(mut tr.inst, Performance {})
     for i in 0..128 {
-        if tr.live.held[i] != 0 { tr.inst.note_off(i.to_u8()) }
+        if tr.live.held[i] != 0 { end_live_gate(mut tr, i.to_u8()) }
     }
     tr.live = LiveNotes {}
 }
@@ -51,14 +51,9 @@ priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latenc
         if s.tracks[ti].muted { return }
         if s.tracks[ti].inst.kind == .Drums && (pitch < 35 || pitch > 81) { return }
         s.tracks[ti].live.dirty = true
+        take_live_gate(mut s.tracks[ti], pitch, velocity)
         s.tracks[ti].live.held[i] = old | mask
         s.tracks[ti].live.velocity[i] = velocity
-        if old != 0 { s.tracks[ti].inst.note_off(pitch) }
-        if s.tracks[ti].preview_pitch == .Some(pitch) {
-            s.tracks[ti].preview_pitch = .None
-            s.tracks[ti].preview_rem_frames = 0
-        }
-        s.tracks[ti].inst.note_on(pitch, velocity.to_f32() / 127.0f32)
         if record {
             let tick = capture_tick(s, latency)
             capture_on(mut s.take, pitch, velocity, tick)
@@ -68,7 +63,7 @@ priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latenc
         s.tracks[ti].live.held[i] = remaining
         if remaining != 0 { return }
         s.tracks[ti].live.velocity[i] = 0
-        s.tracks[ti].inst.note_off(pitch)
+        end_live_gate(mut s.tracks[ti], pitch)
         if record {
             let tick = capture_tick(s, latency)
             capture_off(mut s.take, pitch, tick)
