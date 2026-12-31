@@ -32,6 +32,7 @@ priv struct TrackInfo {
 @derive(std.Json)
 priv struct SessionInfo {
     priv revision: u64
+    priv status: str
     priv proposal: Option<ProposalInfo>
     priv modified: bool
     priv can_undo: bool
@@ -68,6 +69,7 @@ priv fn session_info(s: DawSession) -> str {
     let tracks: Vec<TrackInfo> = []
     for i in 0..s.tracks.len() { tracks.push(track_info(s.tracks[i], i)) }
     std.json.encode(SessionInfo {
+        status: s.status_msg.clone(),
         revision: s.revision(), proposal: s.proposal_info(), modified: s.modified(), can_undo: s.can_undo(), can_redo: s.can_redo(),
         playing: s.playing, playhead_tick: s.playhead_tick, selected_track: s.selected_track,
         loop_start_bar: s.loop_start_bar, loop_end_bar: s.loop_end_bar,
@@ -530,21 +532,17 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             let args: OutputArgs = std.json.decode(json)?
             check_path(args.out_path)?
             if name == "export_midi" {
-                let midi = s.to_midi_file()
-                midi.end_tick = s.song_ticks()
-                tympanic.midi.write_midi(args.out_path, midi)?
+                write_studio_midi(s, args.out_path)?
             } else {
                 save_project(s, args.out_path)?
                 s.mark_saved()
             }
             std.json.encode(args)
         }
-        "load_session_json" => {
+        "load_session_json" | "import_midi" => {
             let args: LoadArgs = std.json.decode(json)?
-            let loaded = load_project(args.in_path)?
-            loaded.history.revision = s.revision() + 1
-            loaded.proposal_seq = s.proposal_seq
-            s = move loaded
+            let loaded = if name == "import_midi" { read_studio_midi(args.in_path)? } else { load_project(args.in_path)? }
+            replace_studio_session(mut s, move loaded)
             session_info(s)
         }
         _ => fail StudioError { detail: "Unknown Tympanic tool $name" }
@@ -579,7 +577,7 @@ priv fn session_call(mut s: DawSession, name: str, json: str) -> str
         s.review(args.id, args.action)?
         return session_info(s)
     }
-    if s.auditioning() && (is_edit_command(name) || name == "history" || name == "load_session_json" ||
+    if s.auditioning() && (is_edit_command(name) || name == "history" || name == "load_session_json" || name == "import_midi" ||
         name == "save_session_json") {
         fail StudioError { detail: "Finish the proposal preview first" }
     }
@@ -672,7 +670,8 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<MasterArgs>("set_master", "Replace the mastering chain. Use the complete config from analyze_master or get_master. Consider propose_edits for review.")?
         studio_tool<MasterMonitor>("monitor_master", "Set temporary dry, gain-matched, mono or suggestion listening. Omitted switches default off. Exports ignore them.")?
         studio_tool<RenderArgs>("render_preview_wav", "Write a stereo 48 kHz float WAV with measured LUFS-I and dBTP. Preview uses the project master, or -14 LUFS and -1.2 dBTP normalization when disabled.")?
-        studio_tool<OutputArgs>("export_midi", "Write all instrument tracks as a Standard MIDI file.")?
+        studio_tool<LoadArgs>("import_midi", "Open a Type 0 or 1 MIDI file as an unsaved project with native instruments and automation. Constant tempo, 4/4. Check status for skipped events.")?
+        studio_tool<OutputArgs>("export_midi", "Write all tracks, enabled starter drums, GM programs and performance controls as Standard MIDI.")?
         studio_tool<OutputArgs>("save_session_json", "Save the editable session, including custom patches, as tympanic.studio.v1 JSON.")?
         studio_tool<LoadArgs>("load_session_json", "Replace this session from a tympanic.studio.v1 JSON file and return its summary.")?
     ])?
@@ -785,6 +784,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("monitor_master", [], ["dry", "gain_match", "mono", "suggestion"])
             ("render_preview_wav", ["out_path"], ["bars", "start_bar", "tail_seconds", "mode"])
             ("export_midi", ["out_path"], [])
+            ("import_midi", ["in_path"], [])
             ("save_session_json", ["out_path"], [])
             ("load_session_json", ["in_path"], [])
         ]
@@ -899,7 +899,8 @@ test "MCP co-producer edits TympWT, masters a WAV, exports MIDI and reopens an e
 
         let _ = call_studio(mut studio, "export_midi", r#"{"out_path":"take.mid"}"#)?
         let midi = tympanic.midi.read_midi("take.mid")?
-        assert midi.bpm == 150.0 && midi.tracks.len() == 5 && midi.ppqn == 480
+        assert midi.bpm == 150.0 && midi.tracks.len() == 6 && midi.ppqn == 480
+        assert midi.tracks[5].channel == 9 && !midi.tracks[5].notes.is_empty()
         assert midi.tracks[4].notes.len() == 2 && midi.tracks[4].notes[1].note == 71
         assert midi.tracks[4].notes[0].start_tick == 95 && midi.tracks[4].notes[1].velocity == 87
         let _ = call_studio(mut studio, "save_session_json", r#"{"out_path":"take.json"}"#)?

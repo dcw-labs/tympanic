@@ -519,40 +519,6 @@ pub fn DawSession.rewind(mut s: DawSession) {
     s.seek(s.loop_start_bar * BAR_TICKS)
 }
 
-/// Export the current multi-track session as a Standard MIDI (`.mid`) file.
-pub fn DawSession.to_midi_file(s: DawSession) -> tympanic.midi.MidiFile {
-    let end = s.song_ticks()
-    let out_tracks: Vec<tympanic.midi.MidiTrack> = []
-    let melodic = 0u64
-    for i in 0..s.tracks.len() {
-        let tr = s.tracks[i]
-        let ch = if tr.inst.kind == .Drums { 9u8 } else {
-            let channel = if melodic < 9 { melodic } else if melodic < 15 { melodic + 1 } else { 9u64 }
-            melodic += 1
-            channel.to_u8()
-        }
-        let notes: Vec<tympanic.midi.MidiNote> = []
-        for n in tr.notes {
-            if n.start_tick >= end { continue }
-            notes.push(tympanic.midi.MidiNote {
-                start_tick: n.start_tick, dur_tick: std.num.min(n.dur_tick, end - n.start_tick), channel: ch, note: n.pitch, velocity: n.velocity
-            })
-        }
-        let track = tympanic.midi.MidiTrack { name: tr.name.clone(), channel: ch, notes }
-        for lane in tr.automation { lane.emit_controls(mut track, end) }
-        out_tracks.push(move track)
-    }
-    tympanic.midi.MidiFile {
-        title: s.title.clone()
-        ppqn: DAW_PPQN.to_u16()
-        bpm: s.bpm.to_f64()
-        time_num: 4u8
-        time_den_pow2: 2u8
-        end_tick: end
-        tracks: out_tracks
-    }
-}
-
 /// Allocate scratch space once, independently of the starter arrangement.
 pub fn DawSession.from_tracks(move tracks: Vec<DawTrack>) -> DawSession {
     DawSession {
@@ -663,7 +629,7 @@ test "DawSession edits notes, folds scales, undoes cleanly, and renders live mul
     }
     assert energy > 1.0 && sess.playhead_tick > 0.0f32
     let mid = sess.to_midi_file()
-    assert mid.tracks.len() == 5u64
+    assert mid.tracks.len() == 6u64 && mid.tracks[5].channel == 9
 }
 
 test "DawSession independent nonzero loop splits a live block and preserves notes through length and tempo changes" {

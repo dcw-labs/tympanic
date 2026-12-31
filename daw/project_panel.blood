@@ -4,7 +4,7 @@ namespace tympanic.daw
 
 @derive(Copy, Eq)
 pub enum FileAction {
-    New, Example, Open, Save, QuickSave, ExportMidi, Render, Quit, Rename,
+    New, Example, Open, Save, QuickSave, ImportMidi, ExportMidi, Render, Quit, Rename,
     Confirm, Cancel, CycleMode, CycleTail
 }
 
@@ -53,14 +53,12 @@ priv fn output_parent(path: str) needs { std.sys.Fs } fails { StudioError, std.s
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
 }
 
-priv fn adopt_project(mut s: StudioState, move session: DawSession, path: str) needs { LiveAudio } {
-    session.history.revision = s.session.revision() + 1
-    session.proposal_seq = s.session.proposal_seq
-    s.session = move session
-    project_opened(mut s, path)
+priv fn adopt_project(mut s: StudioState, move session: DawSession, path: str, imported: bool = false) needs { LiveAudio } {
+    replace_studio_session(mut s.session, move session)
+    project_opened(mut s, path, imported)
 }
 
-priv fn project_opened(mut s: StudioState, path: str) needs { LiveAudio } {
+priv fn project_opened(mut s: StudioState, path: str, imported: bool = false) needs { LiveAudio } {
     s.files = ProjectForm {}
     if !path.is_empty() {
         s.files.saved_path = path.clone()
@@ -68,16 +66,19 @@ priv fn project_opened(mut s: StudioState, path: str) needs { LiveAudio } {
     }
     s.lane = LaneEditor {}
     s.co = AssistPanel {}
+    s.model.pending = .None
+    s.model.busy = false
     s.desk = MasterForm { args: AnalyzeArgs { target_lufs: s.session.master.target_lufs, ceiling_dbtp: s.session.master.ceiling_dbtp } }
     s.offline.bounce = .None
     s.page = .Roll
+    let message = if imported { s.session.status_msg.clone() } else { s.session.title.clone() }
     let selected = s.session.selected_track
     select_track(mut s, selected)
     let span = std.num.min(8 * BAR_TICKS, s.session.song_ticks()).to_f32()
     let start = s.session.playhead_tick
     set_view(mut s, start, span)
     if s.audio_live { LiveAudio.clear() }
-    s.session.status_msg = s.session.title.clone()
+    s.session.status_msg = move message
 }
 
 priv fn confirm_text(action: FileAction) -> str {
@@ -85,6 +86,7 @@ priv fn confirm_text(action: FileAction) -> str {
         .New => "Discard changes and start a new project?"
         .Example => "Discard changes and load the example?"
         .Open => "Discard changes and open this project?"
+        .ImportMidi => "Discard changes and import the MIDI file as a new project?"
         .Quit => "Discard changes and quit Studio?"
         .Save => "Replace the existing project file?"
         .ExportMidi => "Replace the existing MIDI file?"
@@ -95,7 +97,7 @@ priv fn confirm_text(action: FileAction) -> str {
 
 priv fn needs_confirm(s: StudioState, action: FileAction) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     match action {
-        .New | .Example | .Open | .Quit => s.session.modified() || s.session.proposal.is_some()
+        .New | .Example | .Open | .ImportMidi | .Quit => s.session.modified() || s.session.proposal.is_some()
         .Save => s.files.path != s.files.saved_path && std.sys.Fs.exists(s.files.path)?
         .ExportMidi => std.sys.Fs.exists(s.files.midi)?
         .Render => std.sys.Fs.exists(s.files.wav)?
@@ -129,7 +131,7 @@ priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds
         s.files.revision = s.session.revision()
         return
     }
-    if s.offline.busy && (action == .Quit || action == .New || action == .Example || action == .Open) {
+    if s.offline.busy && (action == .Quit || action == .New || action == .Example || action == .Open || action == .ImportMidi) {
         fail StudioError { detail: "A background render is still running" }
     }
     match action {
@@ -141,6 +143,10 @@ priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds
             let session = load_project(path)?
             adopt_project(mut s, move session, path)
         }
+        .ImportMidi => {
+            let session = read_studio_midi(s.files.midi)?
+            adopt_project(mut s, move session, "", true)
+        }
         .Save => {
             if s.session.auditioning() || s.session.in_gesture() { fail StudioError { detail: "Finish editing or auditioning before saving" } }
             output_parent(s.files.path)?
@@ -151,7 +157,7 @@ priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds
         }
         .ExportMidi => {
             output_parent(s.files.midi)?
-            tympanic.midi.write_midi(s.files.midi, s.session.to_midi_file())?
+            write_studio_midi(s.session, s.files.midi)?
             s.session.status_msg = "Exported ${s.files.midi}"
         }
         .Render => {
@@ -244,12 +250,14 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 }
             }
             v.col("export", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: panel }) { mut v =>
-                v.text("title", "Export", title)
+                v.text("title", "MIDI and audio", title)
                 v.text("midi_hdr", "STANDARD MIDI    /    480 PPQN", caption)
                 project_field(mut v, "midi_path", "MIDI file path", s.files.midi, .MidiPath)
                 v.row("midi_actions", ui.Box { w: .Fill, gap: 9.0, align: .Center }) { mut v =>
+                    pill_btn(mut v, "import", "Import MIDI", false, BORDER_HI, .File { action: .ImportMidi })
                     pill_btn(mut v, "export", "Export MIDI", true, ACCENT_CYAN, .File { action: .ExportMidi })
-                    v.text("length", "${s.session.tracks.len()} tracks   •   ${s.session.song_bars} bars", note)
+                    let count = s.session.tracks.len() + (if s.session.drums_on { 1u64 } else { 0u64 })
+                    v.text("length", "$count tracks   •   ${s.session.song_bars} bars", note)
                 }
                 v.text("audio_hdr", "STEREO WAV    /    48 kHz    /    32-BIT FLOAT", caption)
                 project_field(mut v, "wav_path", "WAV file path", s.files.wav, .WavPath)

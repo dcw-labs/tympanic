@@ -98,7 +98,8 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
     }
     let revision = state.session.revision()
     let selected = state.session.selected_track
-    if call.tool == "load_session_json" && state.session.modified() {
+    let replace_project = call.tool == "load_session_json" || call.tool == "import_midi"
+    if replace_project && (state.session.modified() || state.session.proposal.is_some() || state.offline.busy) {
         return .Some(LinkReply { ok: false, text: "Save the open Studio project before replacing it" })
     }
     let result = match handle_session_tool(mut state.session, call.tool, call.arguments) {
@@ -106,6 +107,7 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
         .Ok(text) => {
             if call.tool == "propose_edits" || call.tool == "suggest_part" { state.co.change_page = 0 }
             if call.tool == "reply_to_artist" { state.co.reply_page = 0 }
+            if call.tool == "import_midi" { project_opened(mut state, "", true) }
             if call.tool == "load_session_json" {
                 let input: LoadArgs = std.json.decode(call.arguments) catch {
                     std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid project path" })
@@ -134,7 +136,7 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
                 set_view(mut state, start, span)
                 if state.audio_live { LiveAudio.clear() }
             }
-            if revision != state.session.revision() && call.tool != "review_edits" {
+            if revision != state.session.revision() && call.tool != "review_edits" && call.tool != "import_midi" {
                 state.session.status_msg = "MCP  •  ${call.tool}"
             }
             LinkReply { ok: true, text }

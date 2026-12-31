@@ -136,8 +136,8 @@ pub fn DawSession.duplicate_track(mut s: DawSession, index: u64) fails { StudioE
     s.move_track(last, index + 1)?
 }
 
-priv fn append_hit(mut tr: DawTrack, mut next: u64, tick: u32, pitch: u8, velocity: u8) {
-    tr.notes.push(DawNote { id: next, start_tick: tick, dur_tick: 60, pitch, velocity })
+priv fn append_hit(mut notes: Vec<DawNote>, mut next: u64, tick: u32, pitch: u8, velocity: u8) {
+    notes.push(DawNote { id: next, start_tick: tick, dur_tick: 60, pitch, velocity })
     next += 1
 }
 
@@ -147,17 +147,23 @@ pub fn DawSession.print_groove(mut s: DawSession) fails { StudioError } {
     if s.next_note_id >= std.u64.MAX - STUDIO_MAX_NOTES { fail StudioError { detail: "Note IDs exhausted" } }
     let i = s.add_track(.Drums { kind: .DeepCircuit }, "Circuit drums")?
     s.tracks[i].volume = s.drum_vol
-    for step in 0..(s.song_bars * 16).to_u64() {
+    s.tracks[i].notes = starter_beats(s.song_bars, mut s.next_note_id)
+    s.drums_on = false
+}
+
+priv fn starter_beats(bars: u32, mut next: u64) -> Vec<DawNote> {
+    let notes: Vec<DawNote> = []
+    for step in 0..(bars * 16).to_u64() {
         let grid = step % 16
         let tick = step.to_u32() * 120
         if grid == 0 || grid == 6 || grid == 10 || (grid == 14 && (step / 16) % 2 == 1) {
-            append_hit(mut s.tracks[i], mut s.next_note_id, tick, 36, if grid == 0 { 118 } else { 106 })
+            append_hit(mut notes, mut next, tick, 36, if grid == 0 { 118 } else { 106 })
         }
-        if grid == 4 || grid == 12 { append_hit(mut s.tracks[i], mut s.next_note_id, tick, 38, 108) }
+        if grid == 4 || grid == 12 { append_hit(mut notes, mut next, tick, 38, 108) }
         let vel = if grid % 4 == 2 { 90u8 } else if grid % 2 == 0 { 66u8 } else { 40u8 }
-        append_hit(mut s.tracks[i], mut s.next_note_id, tick, 42, vel)
+        append_hit(mut notes, mut next, tick, 42, vel)
     }
-    s.drums_on = false
+    notes
 }
 
 /// Source IDs are optional. An omitted list uses all audible-time notes on

@@ -1,16 +1,12 @@
 # Importing Standard MIDI into Studio
 
-`tympanic.daw.import_studio_midi(file: tympanic.midi.MidiFile) -> DawSession fails { StudioError }` builds a fresh, stopped session with native synthesized instruments. It performs no file I/O and uses no samples. Call it outside the audio pump.
+Open **Project**, enter a MIDI path, then choose **Import MIDI**. You can also launch `tympanic studio --open sketch.mid` or call the MCP tool `import_midi` with `in_path`. Read the status line for any skipped events. A successful import opens an unsaved project with synthesized instruments. Choose a new Studio file on first save.
 
-For an editor or MCP command, read a bounded regular file, decode it and build the replacement before changing the open project. For example, with a 4 MiB input budget,
+Studio reads a regular file up to 4 MiB and builds the replacement before changing the open project. Live MCP refuses to replace unsaved work or a pending review. The arrangement CLI keeps its separate, permissive MIDI reader.
 
-```blood
-let bytes = std.sys.Fs.read_regular_bounded(path, 4_194_304)?
-let file = tympanic.midi.decode_smf(bytes.view_of())?
-let imported = tympanic.daw.import_studio_midi(file)?
-```
+**Export MIDI** writes a Type 1 file with all tracks, even muted ones. Enabled starter drums become an extra GM percussion track. Printing them into the score first keeps the same rhythm and makes it editable. Channel 10 is reserved for drums. Extra kits and the sixteenth melodic part use a separate MIDI Port meta event. Players that ignore MIDI ports can combine those channels. A 16-track project with additional automatic drums exports 17 parts, so print the drums into an available strip before a Studio round trip.
 
-Surface `MidiError.detail` for bad SMF data and `StudioError.detail` for material outside Studio's limits. Keep `imported.status_msg` visible after replacement. It reports track and note counts, skipped events and any minimum-length notes. The arrangement CLI continues to use the more permissive `tympanic.midi.read_midi` path.
+Modes export with their parent key signature. For example, F♯ Dorian uses the four sharps of E major. Save a Studio project to preserve the exact mode, note IDs, native synthesis, insert effects, high-resolution curves and mastering chain.
 
 ## Timing and project bounds
 
@@ -46,7 +42,7 @@ The [program table](../daw/midi_import_gm.blood) covers all 128 programs. GM sou
 | Channel pressure | Pressure |
 | 14-bit pitch wheel | Pitch bend |
 
-Every point has an outgoing Hold segment. Before a delayed first message, a tick-zero point preserves the track's base setting, including its existing FX mix. When messages land on the same Studio tick, the latest source tick wins. At equal source times, the last message wins.
+A lone volume or pan message at tick zero sets the static mixer control. Other messages become automation with outgoing Hold segments. Before a delayed first message, a tick-zero point preserves the track's base setting, including its existing FX mix. When messages land on the same Studio tick, the latest source tick wins. At equal source times, the last message wins.
 
 Seven-bit values use `value / 127` and signed bend uses `0.5 + bend / 16384`. Studio exports sustain as 0 or 127 and releases a held pedal at song end. Interpolated Studio curves return as held MIDI values at the exported event times. Unsupported CCs, polyphonic pressure and SysEx appear in the skipped counts. A lane remains editable even on instruments that do not respond to that control.
 

@@ -13,6 +13,7 @@ priv struct MidiPart {
 
 priv struct MidiImport {
     ppqn: u64
+    ports: Vec<u8> = []
     bars: u32 = 1
     parts: Vec<MidiPart> = []
     next_id: u64 = 1
@@ -65,7 +66,8 @@ priv fn MidiImport.destination(m: MidiImport, source: u64, channel: u8, route: b
     for i in 0..m.parts.len() {
         if m.parts[i].channel != channel { continue }
         if m.parts[i].source == source { return .Some(i) }
-        if route && !m.parts[i].notes.is_empty() {
+        let port = if source < m.ports.len() { m.ports[source] } else { 0u8 }
+        if route && m.ports[m.parts[i].source] == port && !m.parts[i].notes.is_empty() {
             if candidate.is_some() { ambiguous = true }
             candidate = .Some(i)
         }
@@ -199,6 +201,13 @@ priv fn MidiImport.select_program(mut m: MidiImport, source: u64, pc: tympanic.m
 
 priv fn import_lane(mut tr: DawTrack, mut lane: AutomationLane, ppqn: u64) fails { StudioError } {
     for p in mut lane.points { p.tick = studio_tick(p.tick.to_u64(), ppqn) }
+    // A single setup CC belongs on the fader. A one-point automation
+    // override here would silently disable subsequent mixer adjustments.
+    if lane.points.len() == 1 && lane.points[0].tick == 0 {
+        let value = lane.points[0].value
+        if lane.target.control == .Volume { tr.volume = value * 1.25; return }
+        if lane.target.control == .Pan { tr.pan = if value == 64.0f32 / 127.0f32 { 0.0 } else { value * 2.0 - 1.0 }; return }
+    }
     // Studio chases the nearest endpoint even before the first point.
     if lane.points[0].tick > 0 && !lane.put(ControlPoint { tick: 0, value: tr.lane_base(lane.target), curve: .Hold }) {
         fail StudioError { detail: "Reduce ${tr.lane_label(lane.target)} automation on ${tr.name}. Studio allows $MAX_LANE_POINTS points per lane including tick zero." }
@@ -224,7 +233,7 @@ priv fn MidiImport.build(move m: MidiImport, file: tympanic.midi.MidiFile) -> Da
     let s = DawSession.from_tracks([])
     s.title = midi_name(file.title, "")
     if s.title.is_empty() { s.title = "Untitled" }
-    s.bpm = file.bpm.to_f32()
+    s.bpm = std.num.min(file.bpm.to_f32(), 220.0f32)
     s.drums_on = false
     s.root_pc = 0
     s.mode = .Ionian
@@ -278,13 +287,17 @@ pub fn import_studio_midi(file: tympanic.midi.MidiFile) -> DawSession fails { St
     if file.time_num != 4 || file.time_den_pow2 != 2 {
         fail StudioError { detail: "Studio requires 4/4 meter. Export a 4/4 MIDI file." }
     }
-    if !std.f64.is_finite(file.bpm) || file.bpm < 50.0 || file.bpm > 220.0 {
+    // 220 BPM rounds to 272727 microseconds per beat on the SMF wire.
+    // Accept just that encoded endpoint, still rejecting out-of-range BPM.
+    let top = 60_000_000.0f64 / 272727.0f64
+    if !std.f64.is_finite(file.bpm) || file.bpm < 50.0 || (file.bpm > 220.0 && file.bpm != top) {
         fail StudioError { detail: "MIDI tempo must be between 50 and 220 BPM. Set the tempo before exporting." }
     }
     if file.has_key_signature && (file.key_sharps < -7 || file.key_sharps > 7) {
         fail StudioError { detail: "Invalid MIDI key signature. Use at most seven sharps or flats." }
     }
     let m = MidiImport { ppqn: file.ppqn.to_u64() }
+    for track in file.tracks { m.ports.push(track.port) }
     m.include_tick(file.end_tick.to_u64())?
     for i in 0..file.tracks.len() {
         if file.tracks[i].channel > 15 {

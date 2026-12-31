@@ -4,12 +4,13 @@ namespace tympanic.daw
 
 pub struct StudioLaunch {
     pub socket: str = ""
+    pub open: str = ""
     pub model: str = ""
     pub port: u16 = 11434
 }
 
 priv fn studio_usage() -> std.sys.IoError {
-    std.sys.IoError { kind: .Invalid, path: "studio [--mcp SOCKET] [--model LOCAL_NAME [--port PORT]]" }
+    std.sys.IoError { kind: .Invalid, path: "studio [--open FILE] [--mcp SOCKET] [--model LOCAL_NAME [--port PORT]]" }
 }
 
 pub fn studio_launch(args: [str]) -> StudioLaunch fails { std.sys.IoError } {
@@ -20,6 +21,10 @@ pub fn studio_launch(args: [str]) -> StudioLaunch fails { std.sys.IoError } {
         if i + 1 >= args.len || args[i + 1].trim().is_empty() || args[i + 1].starts_with("--") { fail studio_usage() }
         let value = args[i + 1]
         match args[i] {
+            "--open" => {
+                if !opts.open.is_empty() { fail studio_usage() }
+                opts.open = value.clone()
+            }
             "--mcp" => {
                 if !opts.socket.is_empty() { fail studio_usage() }
                 opts.socket = value.clone()
@@ -43,6 +48,19 @@ pub fn studio_launch(args: [str]) -> StudioLaunch fails { std.sys.IoError } {
     }
     if port_given && opts.model.is_empty() { fail studio_usage() }
     opts
+}
+
+priv fn launch_project(mut s: StudioState, path: str) needs { LiveAudio, std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
+    let midi = is_midi_path(path)
+    let project = try {
+        if midi { read_studio_midi(path)? } else { load_project(path)? }
+    } catch {
+        StudioError { detail } => fail std.sys.IoError { kind: .Invalid, path: "$path  •  $detail" }
+        std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: "$path  •  Invalid Studio file" }
+        _ => ?
+    }
+    adopt_project(mut s, move project, if midi { "" } else { path }, midi)
 }
 
 test "Studio launch enables model access only by explicit name and numeric loopback port" {

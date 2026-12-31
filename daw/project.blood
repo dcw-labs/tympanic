@@ -294,11 +294,19 @@ priv fn check_path(path: str) fails { StudioError } {
 
 pub fn save_project(s: DawSession, path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
     check_path(path)?
+    if is_midi_path(path) { fail StudioError { detail: "Choose a Studio project path. Use Export MIDI for .mid files" } }
     let doc = StudioSessionDoc.from_session(s)
     let _ = doc.validate()?
     let text = std.json.encode(doc)
     if text.len() > STUDIO_JSON_BYTES { fail StudioError { detail: "Session exceeds 16 MiB" } }
     std.sys.Fs.write_atomic(path, text)?
+}
+
+priv fn replace_studio_session(mut s: DawSession, move loaded: DawSession) {
+    loaded.history.revision = s.revision() + 1
+    loaded.proposal_seq = s.proposal_seq
+    loaded.brief_seq = s.brief_seq
+    s = move loaded
 }
 
 pub fn load_project(path: str) -> DawSession needs { std.sys.Fs } fails { StudioError, std.sys.IoError, std.json.Bad } {

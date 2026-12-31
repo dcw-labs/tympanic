@@ -51,6 +51,8 @@ pub struct MidiProgram {
 pub struct MidiTrack {
     pub name: str
     pub channel: u8 = 0u8
+    /// Optional initial MIDI Port meta event for multi-port Type 1 sessions.
+    pub port: u8 = 0u8
     pub program: Option<u8> = .None
     pub notes: Vec<MidiNote>
     pub ccs: Vec<MidiCc> = []
@@ -202,6 +204,9 @@ priv fn encode_note_track_with_cc(track: MidiTrack, ccs: [MidiCc]) -> Vec<u8> {
         push_meta_str(mut trk, 0u32, 0x03u8, track.name)
     }
 
+    if track.port != 0 {
+        trk.push_bytes([0, 0xFF, 0x21, 1, track.port])
+    }
     if track.program is .Some(prog) {
         let ch = track.channel & 0x0Fu8
         push_vlq(mut trk, 0u32)
@@ -461,6 +466,7 @@ priv fn parse_smf(data: [u8], strict: bool) -> MidiFile fails { MidiError } {
         let trk_name: str = ""
         let trk_program: Option<u8> = .None
         let trk_channel: u8 = 0u8
+        let trk_port = 0u8
         let has_channel = false
         let programs: Vec<MidiProgram> = []
         let ended = false
@@ -506,7 +512,9 @@ priv fn parse_smf(data: [u8], strict: bool) -> MidiFile fails { MidiError } {
                    (meta_type == 0x59 && mlen != 2)) {
                     fail MidiError { detail: "invalid MIDI meta event $meta_type at tick $abs_tick" }
                 }
-                if meta_type == 0x03u8 {
+                if meta_type == 0x21 && mlen == 1 && abs_tick == 0 {
+                    trk_port = data[cur]
+                } else if meta_type == 0x03u8 {
                     let sbytes = std.bytes.Bytes.with_capacity(mlen)
                     for bi in 0..mlen {
                         sbytes.push_byte(data[cur + bi])
@@ -650,6 +658,7 @@ priv fn parse_smf(data: [u8], strict: bool) -> MidiFile fails { MidiError } {
             file.tracks.push(MidiTrack {
                 name: trk_name
                 channel: trk_channel
+                port: trk_port
                 program: trk_program
                 program_changes: programs
                 notes

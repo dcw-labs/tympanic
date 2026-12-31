@@ -1,0 +1,97 @@
+/// Standard MIDI interchange. All file work and event expansion happen off
+/// the audio pump. A failed import leaves the current project untouched.
+namespace tympanic.daw
+
+priv const MIDI_IMPORT_BYTES: u64 = 4_194_304
+
+pub fn read_studio_midi(path: str) -> DawSession needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    check_path(path)?
+    let bytes = std.sys.Fs.read_regular_bounded(path, MIDI_IMPORT_BYTES)?
+    let smf = tympanic.midi.decode_smf(bytes.view_of()) catch {
+        tympanic.midi.MidiError { detail } => fail StudioError { detail }
+    }
+    let result = import_studio_midi(smf)?
+    // Save must always ask for a new Studio path, even before the first edit.
+    result.history.saved = std.u64.MAX
+    result
+}
+
+priv fn is_midi_path(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    lower.ends_with(".mid") || lower.ends_with(".midi")
+}
+
+// MIDI's key signature supports major and minor only. Encode the same
+// diatonic accidentals, using the parent minor for harmonic modes.
+priv fn studio_signature(root: u8, mode: tympanic.theory.Mode) -> (i8, bool) {
+    let degree: i32 = match mode {
+        .Ionian => 0
+        .Dorian => 2
+        .Phrygian | .PhrygianDominant => 4
+        .Lydian => 5
+        .Mixolydian => 7
+        .Aeolian | .HarmonicMinor => 9
+        .Locrian => 11
+    }
+    let major = (root.to_i32() + 12 - degree) % 12
+    let sharps = ((major * 7 + 5) % 12 - 5).to_i8()
+    (sharps, mode == .Aeolian || mode == .HarmonicMinor || mode == .PhrygianDominant)
+}
+
+priv fn wire_notes(source: [DawNote], channel: u8, end: u32) -> Vec<tympanic.midi.MidiNote> {
+    let result: Vec<tympanic.midi.MidiNote> = []
+    for n in source {
+        if n.start_tick >= end { continue }
+        result.push(tympanic.midi.MidiNote { start_tick: n.start_tick, dur_tick: std.num.min(n.dur_tick, end - n.start_tick),
+            channel, note: n.pitch, velocity: n.velocity })
+    }
+    result
+}
+
+priv fn initial_mix(mut track: tympanic.midi.MidiTrack, tr: DawTrack) {
+    for control in [Control.Volume, .Pan] {
+        let target = LaneId { control }
+        if tr.lane_index(target) is .Some(i) && tr.automation[i].enabled { continue }
+        let cc = if control == .Volume { 7u8 } else { 10u8 }
+        let value = to_wire_value(target, tr.lane_base(target)).to_u8()
+        track.ccs.push(tympanic.midi.MidiCc { tick: 0, channel: track.channel, cc, value })
+    }
+}
+
+/// Reserve channel ten for percussion, including the editable groove.
+/// Extra kits and the sixteenth melodic track use a separate MIDI port.
+pub fn DawSession.to_midi_file(s: DawSession) -> tympanic.midi.MidiFile {
+    let end = s.song_ticks()
+    let tracks: Vec<tympanic.midi.MidiTrack> = []
+    let melodic = 0u8
+    let kits = 0u8
+    for tr in s.tracks {
+        let percussion = tr.inst.kind == .Drums
+        let slot = melodic % 15
+        let channel = if percussion { 9u8 } else if slot < 9 { slot } else { slot + 1 }
+        let port = if percussion { kits } else { melodic / 15 }
+        if percussion { kits += 1 } else { melodic += 1 }
+        let notes = wire_notes(tr.notes, channel, end)
+        let track = tympanic.midi.MidiTrack { name: tr.name.clone(), channel, port,
+            program: studio_gm_program(tr.preset), notes }
+        initial_mix(mut track, tr)
+        for lane in tr.automation { lane.emit_controls(mut track, end) }
+        tracks.push(move track)
+    }
+    if s.drums_on {
+        let id = 1u64
+        let notes = wire_notes(starter_beats(s.song_bars, mut id), 9, end)
+        let value = to_wire_value(LaneId { control: .Volume }, s.drum_vol / 1.25f32).to_u8()
+        tracks.push(tympanic.midi.MidiTrack { name: "Starter drums", channel: 9, port: kits, notes,
+            ccs: [tympanic.midi.MidiCc { tick: 0, channel: 9, cc: 7, value }] })
+    }
+    let (key_sharps, is_minor) = studio_signature(s.root_pc, s.mode)
+    tympanic.midi.MidiFile { title: s.title.clone(), ppqn: DAW_PPQN.to_u16(), bpm: s.bpm.to_f64(),
+        time_num: 4, time_den_pow2: 2, key_sharps, is_minor, end_tick: end, tracks }
+}
+
+priv fn write_studio_midi(s: DawSession, path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    check_path(path)?
+    let bytes = tympanic.midi.encode_smf(s.to_midi_file())
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}

@@ -191,13 +191,33 @@ def exercise(binary, work):
             subprocess.run(["xdotool", "key", "ctrl+s"], check=True)
             until(lambda: json.loads(project.read_text())["title"] == "Saved from keyboard", 3)
             assert not observer.call("session_info")["modified"]
+            midi = work / "export.mid"
+            observer.call("export_midi", out_path=str(midi))
+            assert midi.read_bytes().startswith(b"MThd")
+            imported = observer.call("import_midi", in_path=str(midi))
+            assert imported["modified"] and imported["status"].startswith("Imported MIDI")
+            assert not imported["drums_on"] and any(t["note_count"] for t in imported["tracks"])
+            producer.call("import_midi", in_path=str(midi), expect_error=True)
+            producer.call("save_session_json", out_path=str(work / "recalled.json"))
             request_close(wid)
             assert gui.wait(timeout=12) == 0
             assert not endpoint.exists()
             producer.call("session_info", expect_error=True)
             print(f"Verified {len(tools)} tools, two clients, partial frames, A/B, undo, "
                   f"worker, master ({mix['lufs_i']:.2f} LUFS, {mix['true_peak_dbtp']:.2f} dBTP), "
-                  "save, cleanup and disconnect.")
+                  "save, MIDI import/export, cleanup and disconnect.")
+    with process(binary, "studio", "--open", midi, "--mcp", endpoint) as gui:
+        wid = until(lambda: endpoint.exists() and studio_id())
+        with process(binary, "mcp", "--connect", endpoint) as link:
+            client = Client(link)
+            info = client.call("session_info")
+            assert info["modified"] and info["title"] == imported["title"]
+            assert info["tracks"] == imported["tracks"]
+            client.call("save_session_json", out_path=str(work / "launch.json"))
+            request_close(wid)
+            assert gui.wait(timeout=12) == 0
+            assert not endpoint.exists()
+            print("Verified opening a MIDI file at startup.")
 
 
 def run_isolated(script, description, check):
