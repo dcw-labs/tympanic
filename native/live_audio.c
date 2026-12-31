@@ -12,6 +12,27 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef __linux__
+#include <unistd.h>
+
+/* Pick Vulkan before the first UI instance probes the available adapters.
+ * Leave an explicitly configured backend alone. */
+__attribute__((constructor))
+static void tymp_default_backend(void) {
+    (void)setenv("WGPU_BACKEND", "vulkan", 0);
+    /* wgpu-native can still enumerate EGL adapters. With the proprietary
+     * driver loaded, let GLVND use NVIDIA's EGL provider for this Vulkan
+     * process so Mesa won't try to open the NVIDIA devices as DRI screens. */
+    const char *backend = getenv("WGPU_BACKEND");
+    const char *nvidia = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
+    if (backend && strcmp(backend, "vulkan") == 0 &&
+        !getenv("__EGL_VENDOR_LIBRARY_DIRS") &&
+        access("/proc/driver/nvidia/version", R_OK) == 0 && access(nvidia, R_OK) == 0) {
+        (void)setenv("__EGL_VENDOR_LIBRARY_FILENAMES", nvidia, 0);
+    }
+}
+#endif
+
 #define TYMP_RING_FRAMES 16384u
 #define TYMP_RING_MASK   (TYMP_RING_FRAMES - 1u)
 #define TYMP_CHUNK       256u

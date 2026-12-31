@@ -1,0 +1,1104 @@
+/// Stateful, local MCP co-producer. One stdio connection owns one editable session.
+namespace tympanic.daw
+
+pub struct McpStudio {
+    pub session: DawSession
+}
+
+pub fn McpStudio.new() -> McpStudio {
+    McpStudio { session: starter_session() }
+}
+
+// Bound work before allocating the offline mix or rebuilding instrument banks.
+priv const STUDIO_MAX_BARS: u32 = 64
+priv const STUDIO_MAX_NOTES: u64 = 4096
+priv const STUDIO_MAX_TRACKS: u64 = 16
+priv const STUDIO_JSON_BYTES: u64 = 16_777_216
+
+/// Editable state only. Playhead, undo stacks, voices, delay lines and meters
+/// start fresh on load. The factory key identifies the base of a custom patch.
+@derive(std.Json)
+pub struct StudioTrackDoc {
+    pub name: str
+    pub color_rgb: u32
+    pub preset: tympanic.synth.WtFactoryPatch
+    pub max_voices: u64
+    pub volume: f32
+    pub pan: f32
+    pub muted: bool
+    pub soloed: bool
+    pub notes: Vec<DawNote>
+    pub patch: tympanic.synth.WtPresetDoc
+    @std.Json(omit_empty)
+    pub daw_preset: Option<DawPresetId> = .None
+    @std.Json(omit_empty)
+    pub custom_patch_json: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct StudioSessionDoc {
+    pub schema: str
+    pub title: str
+    pub bpm: f32
+    pub loop_bars: u32
+    pub drums_on: bool
+    pub drum_vol: f32
+    pub selected_track: u64
+    pub root_pc: u8
+    pub mode: str
+    pub scale_fold: bool
+    pub grid_ticks: u32
+    pub default_dur_ticks: u32
+    pub next_note_id: u64
+    pub tracks: Vec<StudioTrackDoc>
+}
+
+priv fn track_patch(tr: DawTrack) -> tympanic.synth.WtPresetDoc {
+    if !tr.inst.wt.is_empty() {
+        let patch = tympanic.synth.WtPatch {
+            core: tr.inst.wt[0].synth.patch.clone(), fx: tr.inst.wt[0].fx.cfg.clone(),
+        }
+        return patch.to_doc()
+    }
+    tympanic.synth.factory_patch(tr.preset_kind).to_doc()
+}
+
+pub fn StudioSessionDoc.from_session(s: DawSession) -> StudioSessionDoc {
+    let tracks: Vec<StudioTrackDoc> = []
+    for tr in s.tracks {
+        let is_wt = tr.inst.engine_kind() == .Wavetable
+        tracks.push(StudioTrackDoc {
+            name: tr.name.clone(), color_rgb: tr.color_rgb, preset: tr.preset_kind,
+            max_voices: tr.inst.max_voices(), volume: tr.volume, pan: tr.pan,
+            muted: tr.muted, soloed: tr.soloed, notes: tr.notes.clone(), patch: track_patch(tr),
+            daw_preset: if is_wt { .None } else { .Some(tr.preset) },
+            custom_patch_json: if is_wt { .None } else { .Some(tr.inst.to_compact_preset_json()) },
+        })
+    }
+    StudioSessionDoc {
+        schema: "tympanic.studio.v1", title: s.title.clone(), bpm: s.bpm, loop_bars: s.song_bars,
+        drums_on: s.drums_on, drum_vol: s.drum_vol, selected_track: s.selected_track,
+        root_pc: s.root_pc, mode: studio_mode(s.mode), scale_fold: s.scale_fold,
+        grid_ticks: s.grid_ticks, default_dur_ticks: s.default_dur_ticks,
+        next_note_id: s.next_note_id, tracks,
+    }
+}
+
+@derive(Show)
+pub struct StudioError { pub detail: str }
+
+priv fn check_mix(volume: f32, pan: f32) fails { StudioError } {
+    if volume < 0.0 || volume > 1.25 { fail StudioError { detail: "volume must be between 0 and 1.25" } }
+    if pan < -1.0 || pan > 1.0 { fail StudioError { detail: "pan must be between -1 and 1" } }
+}
+
+priv fn studio_mode(mode: tympanic.theory.Mode) -> str {
+    // The UI labels for these two modes also contain parenthetical aliases.
+    match mode {
+        .Ionian => "Ionian"
+        .Aeolian => "Aeolian"
+        _ => mode.label()
+    }
+}
+
+priv fn check_transport(bpm: f32, bars: u32) fails { StudioError } {
+    if bpm < 50.0 || bpm > 220.0 { fail StudioError { detail: "bpm must be 50 to 220" } }
+    if bars == 0 || bars > STUDIO_MAX_BARS {
+        fail StudioError { detail: "bars must be 1 to $STUDIO_MAX_BARS" }
+    }
+}
+
+priv fn check_patch(p: tympanic.synth.WtPresetDoc) fails { StudioError } {
+    if p.schema != "tympanic.wt.v1" { fail StudioError { detail: "Expected tympanic.wt.v1" } }
+    if p.mod_slots.len() > tympanic.synth.MOD_MAX_SLOTS || p.macros.len() > 8 ||
+       p.eq_bands.len() > tympanic.synth.VISUAL_EQ_BANDS {
+        fail StudioError { detail: "TympWT supports up to 32 mod slots, 8 macros and 8 EQ bands" }
+    }
+    for count in [p.lfo1.points.len(), p.lfo2.points.len(), p.lfo3.points.len(), p.lfo4.points.len()] {
+        if count == 1 || count > tympanic.synth.MSEG_MAX_POINTS {
+            fail StudioError { detail: "Use 2 to 8 points per MSEG or [] for the default shape" }
+        }
+    }
+    if p.ott.depth < 0.0 || p.ott.depth > 1.0 {
+        fail StudioError { detail: "OTT depth must be between 0 and 1" }
+    }
+    for band in p.eq_bands {
+        if band.freq_hz <= 0.0 || band.q <= 0.0 || std.f32.abs(band.gain_db) > 48.0 {
+            fail StudioError { detail: "EQ requires positive frequency and Q, gain within +/-48 dB" }
+        }
+    }
+}
+
+priv fn studio_instrument(p: tympanic.synth.WtPresetDoc, preset: DawPresetId, voices: u64, bpm: f32) -> DawInstrument {
+    DawInstrument.from_wt_doc(p, preset, voices, bpm)
+}
+
+priv fn restore_track(tr: StudioTrackDoc, bpm: f32) -> DawTrack fails { StudioError } {
+    let preset = tr.daw_preset ?? DawPresetId.Wt { kind: tr.preset }
+    let inst = if tr.custom_patch_json is .Some(raw) {
+        let built = DawInstrument.from_preset(preset, bpm, tr.max_voices)
+        built.apply_preset_json(raw, bpm, tr.max_voices) catch {
+            std.json.Bad { .. } => fail StudioError { detail: "Invalid custom synth patch JSON on track ${tr.name}" }
+        }
+        built.preset = preset
+        built
+    } else if tr.daw_preset is .Some(dp) {
+        DawInstrument.from_preset(dp, bpm, tr.max_voices)
+    } else {
+        studio_instrument(tr.patch, preset, tr.max_voices, bpm)
+    }
+    DawTrack {
+        name: tr.name.clone(), color_rgb: tr.color_rgb, preset_kind: tr.preset, preset,
+        volume: tr.volume, pan: tr.pan, muted: tr.muted, soloed: tr.soloed,
+        notes: tr.notes.clone(), inst,
+    }
+}
+
+/// Validate the complete handoff before replacing any part of a live session.
+pub fn StudioSessionDoc.to_session(doc: StudioSessionDoc) -> DawSession fails { StudioError } {
+    if doc.schema != "tympanic.studio.v1" { fail StudioError { detail: "Expected tympanic.studio.v1" } }
+    check_transport(doc.bpm, doc.loop_bars)?
+    let .Some(mode) = tympanic.theory.parse_mode(doc.mode) else {
+        fail StudioError { detail: "Unknown scale mode" }
+    }
+    if doc.tracks.len() > STUDIO_MAX_TRACKS || doc.selected_track >= doc.tracks.len() ||
+       doc.root_pc > 11 || doc.drum_vol < 0.0 || doc.drum_vol > 1.25 ||
+       doc.grid_ticks < 30 || doc.grid_ticks > 4 * DAW_PPQN ||
+       doc.default_dur_ticks == 0 || doc.default_dur_ticks > STUDIO_MAX_BARS * 4 * DAW_PPQN ||
+       doc.next_note_id == 0 || doc.next_note_id == std.u64.MAX {
+        fail StudioError { detail: "Invalid track selection, scale, drum level, grid, duration or next note ID" }
+    }
+    let seen: Set<u64> = Set.new()
+    for tr in doc.tracks {
+        check_mix(tr.volume, tr.pan)?
+        check_patch(tr.patch)?
+        if tr.max_voices == 0 || tr.max_voices > tympanic.synth.WT_MAX_VOICES || tr.notes.len() > STUDIO_MAX_NOTES {
+            fail StudioError { detail: "Invalid voice count or too many notes on track" }
+        }
+        for n in tr.notes {
+            if n.id == 0 || n.id >= doc.next_note_id || !seen.insert(n.id) {
+                fail StudioError { detail: "Note IDs must be unique, positive and below next_note_id" }
+            }
+            // Reducing the loop in the GUI leaves later notes in the clip.
+            if n.pitch < 24 || n.pitch > 108 || n.velocity == 0 || n.velocity > 127 ||
+               n.dur_tick == 0 || n.start_tick.to_u64() + n.dur_tick.to_u64() > (STUDIO_MAX_BARS * 4 * DAW_PPQN).to_u64() {
+                fail StudioError { detail: "Invalid pitch, velocity or timing for note ${n.id}" }
+            }
+        }
+    }
+    let restored: Vec<DawTrack> = []
+    for tr in doc.tracks { restored.push(restore_track(tr, doc.bpm)?) }
+    let s = starter_session()
+    s.tracks = restored
+    s.title = doc.title.clone()
+    s.bpm = doc.bpm
+    s.set_song_bars(doc.loop_bars)
+    s.drums_on = doc.drums_on
+    s.drum_vol = doc.drum_vol
+    s.selected_track = doc.selected_track
+    s.root_pc = doc.root_pc
+    s.mode = mode
+    s.scale_fold = doc.scale_fold
+    s.grid_ticks = doc.grid_ticks
+    s.default_dur_ticks = doc.default_dur_ticks
+    s.next_note_id = doc.next_note_id
+    s
+}
+
+@derive(std.Json)
+priv struct TrackInfo {
+    priv index: u64
+    priv name: str
+    priv engine: str = "TYMPWT"
+    priv preset: tympanic.synth.WtFactoryPatch
+    priv patch_name: str
+    priv note_count: u64
+    priv volume: f32
+    priv pan: f32
+    priv muted: bool
+    priv soloed: bool
+}
+
+@derive(std.Json)
+priv struct SessionInfo {
+    priv title: str
+    priv bpm: f32
+    priv root_pc: u8
+    priv root: str
+    priv mode: str
+    priv scale_fold: bool
+    priv loop_bars: u32
+    priv grid_ticks: u32
+    priv ppqn: u32
+    priv drums_on: bool
+    priv tracks: Vec<TrackInfo>
+}
+
+priv fn track_info(tr: DawTrack, index: u64) -> TrackInfo {
+    TrackInfo {
+        index, name: tr.name.clone(), engine: tr.inst.bank_label(), preset: tr.preset_kind,
+        patch_name: tr.inst.patch_name(), note_count: tr.notes.len(), volume: tr.volume,
+        pan: tr.pan, muted: tr.muted, soloed: tr.soloed,
+    }
+}
+
+priv fn session_info(s: DawSession) -> str {
+    let tracks: Vec<TrackInfo> = []
+    for i in 0..s.tracks.len() { tracks.push(track_info(s.tracks[i], i)) }
+    std.json.encode(SessionInfo {
+        title: s.title.clone(), bpm: s.bpm, root_pc: s.root_pc, root: tympanic.theory.pitch_name(s.root_pc),
+        mode: studio_mode(s.mode), scale_fold: s.scale_fold, loop_bars: s.song_bars,
+        grid_ticks: s.grid_ticks, ppqn: DAW_PPQN, drums_on: s.drums_on, tracks,
+    })
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct SessionArgs {
+    /// Quarter notes per minute, 50 to 220.
+    priv bpm: Option<f32> = .None
+    /// Pitch class such as F# or Eb.
+    priv root: Option<str> = .None
+    /// Ionian, Dorian, Phrygian, Lydian, Mixolydian, Aeolian, Locrian, Harmonic Minor or Phrygian Dominant.
+    priv mode: Option<str> = .None
+    /// 1 to 64 bars in 4/4. Shortening the song preserves later notes.
+    priv loop_bars: Option<u32> = .None
+    priv drums_on: Option<bool> = .None
+    priv scale_fold: Option<bool> = .None
+}
+
+priv fn set_session(mut s: DawSession, args: SessionArgs) -> str fails { StudioError } {
+    let bpm = args.bpm ?? s.bpm
+    let bars = args.loop_bars ?? s.song_bars
+    check_transport(bpm, bars)?
+    let root = s.root_pc
+    let mode = s.mode
+    if args.root is .Some(text) {
+        let .Some(pc) = tympanic.theory.parse_pitch_class(text) else {
+            fail StudioError { detail: "Unknown root pitch class" }
+        }
+        root = pc
+    }
+    if args.mode is .Some(text) {
+        let .Some(parsed) = tympanic.theory.parse_mode(text) else {
+            fail StudioError { detail: "Unknown scale mode" }
+        }
+        mode = parsed
+    }
+    s.set_bpm(bpm)
+    s.set_song_bars(bars)
+    s.root_pc = root
+    s.mode = mode
+    s.drums_on = args.drums_on ?? s.drums_on
+    s.scale_fold = args.scale_fold ?? s.scale_fold
+    session_info(s)
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MixArgs {
+    priv track_idx: u64
+    priv volume: Option<f32> = .None
+    priv pan: Option<f32> = .None
+    priv muted: Option<bool> = .None
+    priv soloed: Option<bool> = .None
+    priv preset: Option<tympanic.synth.WtFactoryPatch> = .None
+    priv daw_preset: Option<DawPresetId> = .None
+}
+
+priv fn checked_track(s: DawSession, idx: u64) -> u64 fails { StudioError } {
+    if idx >= s.tracks.len() { fail StudioError { detail: "track_idx $idx out of range" } }
+    idx
+}
+
+priv fn set_mix(mut s: DawSession, args: MixArgs) -> str fails { StudioError } {
+    let i = checked_track(s, args.track_idx)?
+    let volume = args.volume ?? s.tracks[i].volume
+    let pan = args.pan ?? s.tracks[i].pan
+    check_mix(volume, pan)?
+    if args.daw_preset is .Some(dp) {
+        s.tracks[i].swap_daw_preset(dp, s.bpm)
+    } else if args.preset is .Some(kind) {
+        s.tracks[i].swap_preset(kind, s.bpm)
+    }
+    s.tracks[i].volume = volume
+    s.tracks[i].pan = pan
+    s.tracks[i].muted = args.muted ?? s.tracks[i].muted
+    s.tracks[i].soloed = args.soloed ?? s.tracks[i].soloed
+    std.json.encode(track_info(s.tracks[i], i))
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct NoArgs {}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct TrackArgs {
+    /// Zero-based index from session_info.
+    priv track_idx: u64
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct NoteInput {
+    /// Offset in the current loop, 480 ticks per quarter note.
+    priv start_tick: u32
+    /// Positive duration in ticks, ending within the loop.
+    priv dur_tick: u32
+    /// Piano roll pitch, MIDI 24 to 108.
+    priv pitch: u8
+    /// MIDI velocity, 1 to 127.
+    priv velocity: u8
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct AddArgs {
+    priv track_idx: u64
+    priv notes: Vec<NoteInput>
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct NoteIds {
+    priv track_idx: u64
+    priv ids: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct NoteList {
+    priv track_idx: u64
+    priv notes: Vec<DawNote>
+}
+
+priv fn check_capacity(s: DawSession, i: u64, extra: u64) fails { StudioError } {
+    if extra + s.tracks[i].notes.len() > STUDIO_MAX_NOTES {
+        fail StudioError { detail: "A track can hold up to $STUDIO_MAX_NOTES notes" }
+    }
+    if s.next_note_id >= std.u64.MAX - extra { fail StudioError { detail: "Note IDs exhausted" } }
+}
+
+// DawSession.add_note pushes a snapshot per note. Validate first, then append
+// the entire batch with one snapshot so a single undo restores the old selection.
+priv fn add_notes(mut s: DawSession, args: AddArgs) -> str fails { StudioError } {
+    let i = checked_track(s, args.track_idx)?
+    if args.notes.is_empty() { fail StudioError { detail: "notes must not be empty" } }
+    check_capacity(s, i, args.notes.len())?
+    for n in args.notes {
+        if n.dur_tick == 0 || n.start_tick.to_u64() + n.dur_tick.to_u64() > s.song_ticks().to_u64() {
+            fail StudioError { detail: "Each note needs a positive duration and must fit inside the song" }
+        }
+        if n.pitch < 24 || n.pitch > 108 || n.velocity == 0 || n.velocity > 127 {
+            fail StudioError { detail: "Use pitch 24 to 108 and velocity 1 to 127" }
+        }
+    }
+    s.tracks[i].push_undo()
+    s.select_only(i, 0)
+    let ids: Vec<u64> = []
+    for n in args.notes {
+        let id = s.next_note_id
+        s.next_note_id += 1
+        ids.push(id)
+        s.tracks[i].notes.push(DawNote {
+            id, start_tick: n.start_tick, dur_tick: n.dur_tick,
+            pitch: n.pitch, velocity: n.velocity, selected: true,
+        })
+    }
+    std.json.encode(NoteIds { track_idx: i, ids })
+}
+
+priv fn delete_notes(mut s: DawSession, args: NoteIds) -> str fails { StudioError } {
+    let i = checked_track(s, args.track_idx)?
+    if args.ids.is_empty() || args.ids.len() > s.tracks[i].notes.len() {
+        fail StudioError { detail: "Supply one or more distinct note IDs from this track" }
+    }
+    let ids: Set<u64> = Set.new()
+    for id in args.ids {
+        if !ids.insert(id) { fail StudioError { detail: "Duplicate note ID $id" } }
+    }
+    let kept: Vec<DawNote> = []
+    for n in s.tracks[i].notes {
+        if !ids.remove(n.id) { kept.push(n) }
+    }
+    if !ids.is_empty() { fail StudioError { detail: "Unknown note ID on track $i" } }
+    s.tracks[i].push_undo()
+    s.tracks[i].notes = kept
+    std.json.encode(track_info(s.tracks[i], i))
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ClipArgs {
+    priv track_idx: u64
+    priv action: ClipAction
+    /// Signed shift for transpose, -84 to 84. Defaults to one semitone.
+    priv semitones: Option<i32> = .None
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum ClipAction {
+    Transpose, Quantize, Legato, Duplicate, Undo
+}
+
+// Predict the native grid-rounded span before it consumes an undo slot.
+priv fn check_duplicate(s: DawSession, i: u64) fails { StudioError } {
+    let first = std.u32.MAX
+    let end = 0u32
+    for note in s.tracks[i].notes {
+        first = std.num.min(first, note.start_tick)
+        end = std.num.max(end, note.start_tick + note.dur_tick)
+    }
+    let g = s.grid_ticks
+    let span = ((end - first + g - 1) / g) * g
+    let count = 0u64
+    for note in s.tracks[i].notes {
+        if note.start_tick + span < s.song_ticks() { count += 1 }
+    }
+    if count == 0 { fail StudioError { detail: "Extend loop_bars to make room for duplicates" } }
+    check_capacity(s, i, count)?
+}
+
+priv fn edit_clip(mut s: DawSession, args: ClipArgs) -> str fails { StudioError } {
+    let i = checked_track(s, args.track_idx)?
+    if args.action is .Undo {
+        if !s.tracks[i].undo_last() { fail StudioError { detail: "No note edit to undo" } }
+        return std.json.encode(track_info(s.tracks[i], i))
+    }
+    if s.tracks[i].notes.is_empty() { fail StudioError { detail: "Track is empty" } }
+    let semis = args.semitones ?? 1
+    if semis < -84 || semis > 84 { fail StudioError { detail: "semitones must be -84 to 84" } }
+    if args.action is .Duplicate { check_duplicate(s, i)? }
+
+    // The native edit methods target selected notes and snapshot that selection.
+    // Apply them to the full clip, preserving the pre-call selection for undo.
+    let before = s.tracks[i].notes.clone()
+    s.select_all(i)
+    match args.action {
+        .Transpose => s.transpose_selected(i, semis)
+        .Quantize => {
+            s.quantize_selected(i)
+            let limit = s.song_ticks()
+            for j in 0..before.len() {
+                // Keep hidden notes out of the last grid cell after a loop
+                // reduction. A rounded onset must not push a note past the end.
+                if before[j].start_tick >= limit {
+                    s.tracks[i].notes[j] = before[j]
+                } else if before[j].start_tick + before[j].dur_tick <= limit {
+                    let room = limit - s.tracks[i].notes[j].start_tick
+                    s.tracks[i].notes[j].dur_tick = std.num.min(before[j].dur_tick, room)
+                }
+            }
+        }
+        .Legato => s.legato_selected(i)
+        .Duplicate => s.duplicate_selected(i)
+        .Undo => ()
+    }
+    let edited = s.tracks[i].notes.len() != before.len() || for j in 0..before.len() {
+        let a = s.tracks[i].notes[j]
+        let b = before[j]
+        if a.id != b.id || a.start_tick != b.start_tick || a.dur_tick != b.dur_tick || a.pitch != b.pitch || a.velocity != b.velocity {
+            break true
+        }
+    } else { false }
+    if edited && !s.tracks[i].undo.is_empty() {
+        let last = s.tracks[i].undo.len() - 1
+        s.tracks[i].undo[last] = before
+    } else if !edited {
+        s.tracks[i].notes = before
+    }
+    std.json.encode(track_info(s.tracks[i], i))
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PatchArgs {
+    priv track_idx: u64
+    priv patch_json: std.json.Value
+}
+
+// WtPresetDoc supplies defaults for every field. A partial replacement would
+// silently reset omitted sections. Take the field list from the synth codec.
+priv fn require_patch_fields(input: std.json.Cursor) fails { std.json.Bad } {
+    let example = std.json.encode(tympanic.synth.WtPresetDoc {})
+    let fields = std.json.Cursor.new(example)
+    while fields.next_field()? is .Some(field) {
+        let _ = input.field(field.key_str()?)?
+    }
+}
+
+/// Decode a GUI handoff with the same complete-preset checks as the MCP tools.
+pub fn StudioSessionDoc.decode_json(bytes: [u8]) -> StudioSessionDoc fails { std.json.Bad } {
+    let doc: StudioSessionDoc = std.json.decode_bytes(bytes)?
+    let tracks = std.json.Cursor.new(bytes).field("tracks")?
+    while tracks.next_elem()? is .Some(track) { require_patch_fields(track.field("patch")?)? }
+    doc
+}
+
+priv fn update_patch(mut s: DawSession, args: PatchArgs) -> str fails { StudioError, std.json.Bad } {
+    let i = checked_track(s, args.track_idx)?
+    let raw = args.patch_json.as_str() ?? args.patch_json.encode()
+    let voices = s.tracks[i].inst.max_voices()
+    if raw.contains("\"tympanic.fm.v1\"") || raw.contains("\"tympanic.va.v1\"") {
+        s.tracks[i].inst.apply_preset_json(raw, s.bpm, voices)?
+        return std.json.encode(track_info(s.tracks[i], i))
+    }
+    require_patch_fields(std.json.Cursor.new(raw))?
+    let doc: tympanic.synth.WtPresetDoc = std.json.decode(raw)?
+    check_patch(doc)?
+    s.tracks[i].inst = studio_instrument(doc, .Wt { kind: s.tracks[i].preset_kind }, voices, s.bpm)
+    s.tracks[i].preset = .Wt { kind: s.tracks[i].preset_kind }
+    std.json.encode(track_info(s.tracks[i], i))
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct OutputArgs {
+    priv out_path: str
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct LoadArgs {
+    priv in_path: str
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct RenderArgs {
+    priv out_path: str
+    /// Preview length in 4/4 bars, 1 to 32. Defaults to one complete loop.
+    priv bars: Option<u32> = .None
+}
+
+@derive(std.Json)
+priv struct PreviewInfo {
+    priv out_path: str
+    priv sample_rate: u32
+    priv frames: u64
+    priv lufs_i: f32
+    priv true_peak_dbtp: f32
+    priv rms_db: f32
+    priv crest_db: f32
+    priv correlation: f32
+    priv band_names: Vec<str>
+    priv bands_db: Vec<f32>
+    priv spectrum_64: Vec<f32>
+}
+
+priv fn check_path(path: str) fails { StudioError } {
+    if path.trim().is_empty() || path.contains("\0") {
+        fail StudioError { detail: "Expected a nonempty file path without NUL bytes" }
+    }
+}
+
+// Pump an isolated copy through exactly the GUI sequencer, drums and FX.
+// No preview can leave active voices, reverb tails or transport changes behind.
+priv fn preview_mix(s: DawSession, frames: u64) -> audio.Buffer fails { StudioError } {
+    let playback = s.clone()
+    playback.rewind()
+    playback.playing = true
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2)
+    while samples.len() < frames * 2 {
+        let block = playback.render_block_interleaved()
+        let count = std.num.min(block.len(), frames * 2 - samples.len())
+        for i in 0..count {
+            if !std.f32.is_finite(block[i]) { fail StudioError { detail: "Non-finite sample in mix" } }
+            samples.push(block[i])
+        }
+    }
+    audio.Buffer { sample_rate: audio.SR, samples }
+}
+
+priv fn render_preview(s: DawSession, args: RenderArgs) -> str
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError, audio.Error }
+{
+    check_path(args.out_path)?
+    let bars = args.bars ?? s.song_bars
+    check_transport(s.bpm, bars)?
+    let frames = std.f64.round(bars.to_f64() * 240.0 * audio.SR_F64 / s.bpm.to_f64()).to_u64()
+    let mastered = audio.master_buffer_lufs(preview_mix(s, frames)?, -14.0, -1.2)
+    let l: Vec<f32> = Vec.with_capacity(frames)
+    let r: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        l.push(mastered.samples[2 * i])
+        r.push(mastered.samples[2 * i + 1])
+    }
+    let snap = tympanic.synth.analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+    let wav = audio.encode_wav_f32(mastered)?
+    std.sys.Fs.write_atomic(args.out_path, wav.view_of())?
+    std.json.encode(PreviewInfo {
+        out_path: args.out_path.clone(), sample_rate: audio.SR, frames,
+        lufs_i: snap.lufs_i, true_peak_dbtp: snap.true_peak_dbtp, rms_db: snap.rms_db,
+        crest_db: snap.crest_db, correlation: snap.correlation,
+        band_names: tympanic.synth.METER_BAND_NAMES[0..6].to_vec(),
+        bands_db: snap.bands_db[0..6].to_vec(), spectrum_64: snap.spectrum_64,
+    })
+}
+
+priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
+    needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
+{
+    match name {
+        "session_info" => {
+            let _ = std.json.decode<NoArgs>(json)?
+            session_info(s)
+        }
+        "list_notes" | "clear_track" | "get_patch_json" => {
+            let args: TrackArgs = std.json.decode(json)?
+            let i = checked_track(s, args.track_idx)?
+            if name == "list_notes" {
+                return std.json.encode(NoteList { track_idx: i, notes: s.tracks[i].notes.clone() })
+            }
+            if name == "get_patch_json" { return s.tracks[i].inst.to_compact_preset_json() }
+            if !s.tracks[i].notes.is_empty() {
+                s.tracks[i].push_undo()
+                s.tracks[i].notes.clear()
+            }
+            std.json.encode(track_info(s.tracks[i], i))
+        }
+        "add_notes" => add_notes(mut s, std.json.decode<AddArgs>(json)?)?
+        "delete_notes" => delete_notes(mut s, std.json.decode<NoteIds>(json)?)?
+        "edit_clip" => edit_clip(mut s, std.json.decode<ClipArgs>(json)?)?
+        "set_session" => set_session(mut s, std.json.decode<SessionArgs>(json)?)?
+        "set_track_mix" => set_mix(mut s, std.json.decode<MixArgs>(json)?)?
+        "update_patch_json" => update_patch(mut s, std.json.decode<PatchArgs>(json)?)?
+        "render_preview_wav" => render_preview(s, std.json.decode<RenderArgs>(json)?)?
+        "export_midi" | "save_session_json" => {
+            let args: OutputArgs = std.json.decode(json)?
+            check_path(args.out_path)?
+            if name == "export_midi" {
+                let midi = s.to_midi_file()
+                midi.end_tick = s.song_ticks()
+                tympanic.midi.write_midi(args.out_path, midi)?
+            } else {
+                let text = std.json.encode(StudioSessionDoc.from_session(s))
+                if text.len() > STUDIO_JSON_BYTES { fail StudioError { detail: "Session exceeds 16 MiB" } }
+                std.sys.Fs.write_atomic(args.out_path, text)?
+            }
+            std.json.encode(args)
+        }
+        "load_session_json" => {
+            let args: LoadArgs = std.json.decode(json)?
+            check_path(args.in_path)?
+            let bytes = std.sys.Fs.read_regular_bounded(args.in_path, STUDIO_JSON_BYTES)?
+            let doc = StudioSessionDoc.decode_json(bytes.view_of())?
+            s = doc.to_session()?
+            session_info(s)
+        }
+        _ => fail StudioError { detail: "Unknown Tympanic tool $name" }
+    }
+}
+
+/// Dispatch a single MCP arguments object. Success is always a JSON object,
+/// usable both as structuredContent and by clients reading only text blocks.
+pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Result<str, str>
+    needs { std.sys.Fs }
+{
+    let reply = dispatch_studio_tool(mut studio.session, name, args_json) catch {
+        StudioError { detail } => return .Err(detail)
+        std.json.Bad { at, field, expected, found } => {
+            let bad = std.json.Bad { at, field, expected, found }
+            return .Err(bad.format())
+        }
+        audio.Error { detail } => return .Err(detail)
+        err => return .Err("$err")
+    }
+    .Ok(reply)
+}
+
+priv fn studio_tool<T: std.JsonSchema>(move name: str, move description: str) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(move name, move description, mcp.Schema.from_value(T.json_schema())?)
+}
+
+priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
+    // These two schemas describe an external enum and a JSON object or its
+    // serialized text. All other schemas derive directly from the input types.
+    let mix = mcp.Schema.parse(r#"{
+        "type":"object","additionalProperties":false,"required":["track_idx"],
+        "properties":{
+            "track_idx":{"type":"integer","minimum":0},
+            "volume":{"type":"number","minimum":0,"maximum":1.25},
+            "pan":{"type":"number","minimum":-1,"maximum":1},
+            "muted":{"type":"boolean"},"soloed":{"type":"boolean"},
+            "preset":{"type":"string","enum":["NeuroGrowlBass","HyperSupersawLead",
+                "CyberCombPluck","CelestialChoirPad","AcidReeseDrive","CrystalJrpgLead",
+                "SubPunch808","QuantumArpBell"]},
+            "daw_preset":{"type":"object","description":"Optional unified 3-synth preset (Wt, Fm, Va, or 64-voice JRPG Dx7)."}
+        }
+    }"#)?
+    let patch = mcp.Schema.parse(r#"{
+        "type":"object","additionalProperties":false,"required":["track_idx","patch_json"],
+        "properties":{
+            "track_idx":{"type":"integer","minimum":0},
+            "patch_json":{"description":"Full tympanic.wt.v1, tympanic.fm.v1, or tympanic.va.v1 document from get_patch_json.",
+                "oneOf":[{"type":"object"},{"type":"string"}]}
+        }
+    }"#)?
+    let catalog = mcp.Catalog.new(tools: [
+        studio_tool<NoArgs>("session_info", "Inspect tempo, key, loop, grid and zero-based instrument tracks.")?
+        studio_tool<TrackArgs>("list_notes", "Read every note including ID, tick timing, pitch, velocity and selection.")?
+        studio_tool<AddArgs>("add_notes", "Add notes in one undo step and return their IDs in order. Up to 4096 notes per track.")?
+        studio_tool<NoteIds>("delete_notes", "Remove specific note IDs from one track in a single undo step.")?
+        studio_tool<TrackArgs>("clear_track", "Remove all notes from one track, preserving undo and its instrument.")?
+        studio_tool<ClipArgs>("edit_clip", "Edit the entire track or undo its last note edit. Duplicates must fit in the loop.")?
+        studio_tool<SessionArgs>("set_session", "Change tempo, key, loop length, drums or piano roll scale folding.")?
+        mcp.Tool.new("set_track_mix", "Set gain, pan, mute, solo or load any TympWT, TympFM, TympVA, or 64-voice DX7 preset.", move mix)
+        studio_tool<TrackArgs>("get_patch_json", "Read the complete editable TympWT, TympFM, or TympVA preset including modulation, OTT and EQ.")?
+        mcp.Tool.new("update_patch_json", "Replace a track's complete TympWT, TympFM, or TympVA preset, including its FX rack.", move patch)
+        studio_tool<RenderArgs>("render_preview_wav", "Write a stereo float WAV targeting -14 LUFS-I and -1.2 dBTP. Return loudness, crest, correlation, six bands and 64 FFT bins.")?
+        studio_tool<OutputArgs>("export_midi", "Write all instrument tracks as a Standard MIDI file.")?
+        studio_tool<OutputArgs>("save_session_json", "Save the editable session, including custom patches, as tympanic.studio.v1 JSON.")?
+        studio_tool<LoadArgs>("load_session_json", "Replace this session from a tympanic.studio.v1 JSON file and return its summary.")?
+    ])?
+    mcp.Session.new(mcp.Session.Config.new("tympanic", "0.1.0"), move catalog)?
+}
+
+/// The first-party runner owns framing, handshake, discovery, ping and EOF.
+/// Only application calls reach the mutable studio. Never log to stdout.
+pub fn run_mcp_server() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let protocol = studio_protocol() catch {
+        err => fail std.sys.IoError { kind: .Invalid, path: "MCP catalog: ${err.message}" }
+    }
+    let studio = McpStudio.new()
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let event = runner.next(mut protocol) catch {
+            err => fail std.sys.IoError { kind: .Other(-1), path: "MCP stdio: ${err.message}" }
+        }
+        let .Some(ev) = move event else { break }
+        if move ev is .CallTool(call) {
+            let result = match handle_mcp_tool(mut studio, call.name, call.arguments_raw) {
+                .Ok(text) => {
+                    let value = mcp.JsonValue.parse(text) catch {
+                        err => fail std.sys.IoError { kind: .Invalid, path: "MCP result: ${err.message}" }
+                    }
+                    mcp.Tool.Result { content: [.Text(text)], structured: .Some(value) }
+                }
+                .Err(message) => mcp.Tool.Result.error(move message)
+            }
+            let _ = protocol.reply_tool(call.id, move result)
+        }
+    }
+}
+
+test "MCP stdio frames initialization, complete tool schemas, ping, stateful calls, errors and EOF" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","method":"tools/list","id":2}
+{"jsonrpc":"2.0","method":"ping","id":3}
+{"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"set_session","arguments":{"bpm":145}}}
+{"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"list_notes","arguments":{"track_idx":99}}}
+{"jsonrpc":"2.0","method":"tools/call","id":6,"params":{"name":"session_info"}}"#)
+        run_mcp_server()?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 6
+        for i in 0..lines.len() {
+            let msg = std.json.Value.parse(lines[i])?
+            assert msg.get("id")?.as_u64() == .Some(i + 1)
+            assert msg.get("jsonrpc")?.as_str() == .Some("2.0")
+        }
+        let init = std.json.Value.parse(lines[0])?.get("result")?
+        assert init.get("protocolVersion")?.as_str() == .Some("2025-11-25")
+        assert init.get("capabilities")?.get("tools")?.is_object()
+        let tools = std.json.Value.parse(lines[1])?.get("result")?.get("tools")?
+        let expected: Vec<(str, Vec<str>, Vec<str>)> = [
+            ("session_info", [], [])
+            ("list_notes", ["track_idx"], [])
+            ("add_notes", ["track_idx", "notes"], [])
+            ("delete_notes", ["track_idx", "ids"], [])
+            ("clear_track", ["track_idx"], [])
+            ("edit_clip", ["track_idx", "action"], ["semitones"])
+            ("set_session", [], ["bpm", "root", "mode", "loop_bars", "drums_on", "scale_fold"])
+            ("set_track_mix", ["track_idx"], ["volume", "pan", "muted", "soloed", "preset", "daw_preset"])
+            ("get_patch_json", ["track_idx"], [])
+            ("update_patch_json", ["track_idx", "patch_json"], [])
+            ("render_preview_wav", ["out_path"], ["bars"])
+            ("export_midi", ["out_path"], [])
+            ("save_session_json", ["out_path"], [])
+            ("load_session_json", ["in_path"], [])
+        ]
+        assert tools.len() == expected.len()
+        for (name, required, optional) in expected {
+            let tool = for i in 0..tools.len() {
+                let row = tools.at(i)?
+                if row.get("name")?.as_str() == .Some(name.clone()) { break row }
+            } else { assert false; return }
+            assert tool.get("description")?.as_str() is .Some(desc) && !desc.is_empty()
+            let schema = tool.get("inputSchema")?
+            assert schema.get("type")?.as_str() == .Some("object")
+            assert schema.get("additionalProperties")?.as_bool() == .Some(false)
+            let props = schema.get("properties")?
+            assert props.len() == required.len() + optional.len()
+            for key in required { assert props.get(key)?.is_object() }
+            for key in optional { assert props.get(key)?.is_object() }
+            if schema.get_view("required") is .Some(keys) {
+                assert keys.encode() == std.json.encode(required)
+            } else { assert required.is_empty() }
+            if name == "add_notes" {
+                let items = props.get("notes")?.get("items")?
+                assert items.get("required")?.encode() == r#"["start_tick","dur_tick","pitch","velocity"]"#
+                assert items.get("properties")?.get("pitch")?.get("type")?.as_str() == .Some("integer")
+            }
+            if name == "edit_clip" {
+                assert props.get("action")?.get("enum")?.encode() == r#"["transpose","quantize","legato","duplicate","undo"]"#
+            }
+            if name == "set_track_mix" {
+                let presets = props.get("preset")?.get("enum")?
+                assert presets.len() == 8
+                let kinds: Vec<tympanic.synth.WtFactoryPatch> = std.json.decode(presets.encode())?
+                for i in 0..kinds.len() {
+                    for j in 0..i { assert kinds[i] != kinds[j] }
+                }
+            }
+        }
+        assert std.json.Value.parse(lines[2])?.get("result")?.is_object()
+        let failed = std.json.Value.parse(lines[4])?.get("result")?
+        assert failed.get("isError")?.as_bool() == .Some(true)
+        let result = std.json.Value.parse(lines[5])?.get("result")?
+        let .Some(text) = result.get("content")?.at(0)?.get("text")?.as_str() else { assert false; return }
+        let info: SessionInfo = std.json.decode(text)?
+        assert info.bpm == 145.0
+        assert result.get("structuredContent")? == std.json.Value.parse(text)?
+    }
+}
+
+priv fn call_studio(mut studio: McpStudio, name: str, args: str) -> str
+    needs { std.sys.Fs } fails { StudioError }
+{
+    match handle_mcp_tool(mut studio, name, args) {
+        .Ok(text) => text
+        .Err(detail) => fail StudioError { detail: "$name failed: $detail" }
+    }
+}
+
+priv const STUDIO_TEST_NOTES: str = r#"{"track_idx":4,"notes":[
+    {"start_tick":95,"dur_tick":120,"pitch":64,"velocity":93},
+    {"start_tick":365,"dur_tick":240,"pitch":71,"velocity":87}
+]}"#
+
+test "MCP co-producer edits TympWT, masters a WAV, exports MIDI and reopens an editable session" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let info: SessionInfo = std.json.decode(call_studio(mut studio, "session_info", "{}")?)?
+        assert info.tracks.len() == 5 && info.tracks[4].index == 4 && info.tracks[4].note_count == 0
+        assert info.bpm == 126.0 && info.root_pc == 6 && info.mode == "Dorian"
+        assert info.tracks[4].preset == .HyperSupersawLead && info.ppqn == 480 && info.grid_ticks == 120
+        let settings = r#"{"bpm":150,"root":"Eb","mode":"minor","loop_bars":2,"drums_on":true,"scale_fold":true}"#
+        let changed: SessionInfo = std.json.decode(call_studio(mut studio, "set_session", settings)?)?
+        assert changed.root_pc == 3 && changed.mode == "Aeolian" && changed.scale_fold && changed.loop_bars == 2
+        assert studio.session.tracks[1].inst.bpm() == 150.0 && studio.session.tracks[2].inst.fx_bpm() == 150.0
+        let mix = r#"{"track_idx":4,"volume":0.57,"pan":-0.31,"muted":false,"soloed":false,"preset":"NeuroGrowlBass"}"#
+        let tr: TrackInfo = std.json.decode(call_studio(mut studio, "set_track_mix", mix)?)?
+        assert tr.preset == .NeuroGrowlBass && tr.volume == 0.57 && tr.pan == -0.31
+        let created: NoteIds = std.json.decode(call_studio(mut studio, "add_notes", STUDIO_TEST_NOTES)?)?
+        let idx = r#"{"track_idx":4}"#
+        let listed: NoteList = std.json.decode(call_studio(mut studio, "list_notes", idx)?)?
+        assert created.ids.len() == 2 && created.ids[1] == created.ids[0] + 1
+        assert listed.notes.len() == 2 && listed.notes[0].id == created.ids[0] && listed.notes[1].id == created.ids[1]
+        assert listed.notes[0].start_tick == 95 && listed.notes[0].dur_tick == 120
+        assert listed.notes[0].pitch == 64 && listed.notes[0].velocity == 93 && listed.notes[0].selected
+
+        let raw = call_studio(mut studio, "get_patch_json", idx)?
+        let patch: tympanic.synth.WtPresetDoc = std.json.decode(raw)?
+        assert patch.osc_a.warp_mode == .FmFromB && patch.ott.enabled
+        let old_response = studio.session.tracks[4].inst.eq_response_db(290.0)
+        patch.ott.depth = 0.38
+        patch.eq_bands[1].gain_db = 2.0
+        patch.name = "Copper \"growl\""
+        let patch_args = PatchArgs { track_idx: 4, patch_json: .Str(std.json.encode(patch)) }
+        let _ = call_studio(mut studio, "update_patch_json", std.json.encode(patch_args))?
+        assert studio.session.tracks[4].inst.wt[0].fx.cfg.ott.depth == 0.38
+        assert studio.session.tracks[4].inst.eq_response_db(290.0) > old_response + 4.0
+        assert call_studio(mut studio, "get_patch_json", idx)? == std.json.encode(patch)
+
+        let before = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        let bounce = r#"{"out_path":"mix.wav","bars":1}"#
+        let preview: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav", bounce)?)?
+        let bytes = std.sys.Fs.read("mix.wav")?
+        let wav = audio.decode_wav(bytes.view_of())?
+        assert wav.frames() == 76800 && wav.frames() == preview.frames && wav.sample_rate == audio.SR
+        let measured = audio.measure_lufs(wav.samples.view_of(), wav.sample_rate)
+        assert std.f32.is_finite(preview.lufs_i) && std.f32.abs(preview.lufs_i + 14.0) < 0.5
+        assert preview.lufs_i == measured.integrated_lufs && preview.true_peak_dbtp == measured.true_peak_dbtp
+        assert preview.true_peak_dbtp <= -1.19 && preview.crest_db > 0.0 && std.f32.abs(preview.correlation) <= 1.0
+        assert preview.band_names.len() == 6 && preview.bands_db.len() == 6 && preview.spectrum_64.len() == 64
+        for band in preview.bands_db { assert std.f32.is_finite(band) && band <= 0.0 }
+        assert studio.session.playhead_frames == 0 && !studio.session.playing
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == before
+
+        let _ = call_studio(mut studio, "export_midi", r#"{"out_path":"take.mid"}"#)?
+        let midi = tympanic.midi.read_midi("take.mid")?
+        assert midi.bpm == 150.0 && midi.tracks.len() == 5 && midi.ppqn == 480
+        assert midi.tracks[4].notes.len() == 2 && midi.tracks[4].notes[1].note == 71
+        assert midi.tracks[4].notes[0].start_tick == 95 && midi.tracks[4].notes[1].velocity == 87
+        let _ = call_studio(mut studio, "save_session_json", r#"{"out_path":"take.json"}"#)?
+        assert std.sys.Fs.read_text("take.json")? == before
+        let _ = call_studio(mut studio, "clear_track", idx)?
+        let _ = call_studio(mut studio, "set_session", r#"{"bpm":100,"mode":"Ionian","drums_on":false}"#)?
+        let _ = call_studio(mut studio, "set_track_mix", r#"{"track_idx":4,"muted":true,"preset":"QuantumArpBell"}"#)?
+        let _ = call_studio(mut studio, "load_session_json", r#"{"in_path":"take.json"}"#)?
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == before
+        assert studio.session.tracks[4].inst.eq_response_db(290.0) > old_response + 4.0
+        let more: NoteIds = std.json.decode(call_studio(mut studio, "add_notes", STUDIO_TEST_NOTES)?)?
+        assert more.ids[0] == created.ids[1] + 1
+    }
+}
+
+test "MCP edits entire clips and restores each batch including selection with a single undo" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let idx = r#"{"track_idx":4}"#
+        let undo = r#"{"track_idx":4,"action":"undo"}"#
+        let added = call_studio(mut studio, "add_notes", STUDIO_TEST_NOTES)?
+        let ids: NoteIds = std.json.decode(added)?
+        studio.session.select_only(4, ids.ids[1])
+        let original = studio.session.tracks[4].notes.clone()
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"transpose","semitones":-2}"#)?
+        assert studio.session.tracks[4].notes[0].pitch == 62 && studio.session.tracks[4].notes[1].pitch == 69
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes == original
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"quantize"}"#)?
+        assert studio.session.tracks[4].notes[0].start_tick == 120 && studio.session.tracks[4].notes[1].start_tick == 360
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"legato"}"#)?
+        assert studio.session.tracks[4].notes[0].dur_tick == 230
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"duplicate"}"#)?
+        assert studio.session.tracks[4].notes.len() == 4
+        assert studio.session.tracks[4].notes[2].id > ids.ids[1] && studio.session.tracks[4].notes[2].start_tick == 600
+        let four = studio.session.tracks[4].notes.clone()
+        let _ = call_studio(mut studio, "delete_notes", added)?
+        assert studio.session.tracks[4].notes.len() == 2 && studio.session.tracks[4].notes[0].id == four[2].id
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes == four
+        let _ = call_studio(mut studio, "clear_track", idx)?
+        assert studio.session.tracks[4].notes.is_empty()
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes == four
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes == original
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes.is_empty()
+        assert handle_mcp_tool(mut studio, "edit_clip", undo).is_err()
+    }
+}
+
+test "MCP rejects malformed calls and corrupt handoffs without partial changes" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let doc = StudioSessionDoc.from_session(studio.session)
+        let before = std.json.encode(doc)
+        let invalid: Vec<(str, str)> = [
+            ("unknown", "{}")
+            ("session_info", "{")
+            ("list_notes", "{}")
+            ("clear_track", r#"{"track_idx":999}"#)
+            ("add_notes", r#"{"track_idx":0,"notes":[{"start_tick":0,"dur_tick":120,"pitch":54,"velocity":93},{"start_tick":4294967295,"dur_tick":2,"pitch":69,"velocity":98}]}"#)
+            ("add_notes", r#"{"track_idx":1,"notes":[{"start_tick":0,"dur_tick":120,"pitch":255,"velocity":12}]}"#)
+            ("delete_notes", r#"{"track_idx":0,"ids":[1,999]}"#)
+            ("delete_notes", r#"{"track_idx":0,"ids":[1,1]}"#)
+            ("edit_clip", r#"{"track_idx":1,"action":"transpose","semitones":2147483647}"#)
+            ("edit_clip", r#"{"track_idx":1,"action":"erase"}"#)
+            ("set_session", r#"{"bpm":170,"mode":"bogus","root":"A"}"#)
+            ("set_session", r#"{"loop_bars":0}"#)
+            ("set_session", r#"{"bpm":123,"scale_fod":true}"#)
+            ("set_track_mix", r#"{"track_idx":0,"preset":"QuantumArpBell","pan":-9}"#)
+            ("set_track_mix", r#"{"track_idx":0,"preset":"bogus","muted":true}"#)
+            ("update_patch_json", r#"{"track_idx":0,"patch_json":{}}"#)
+            ("render_preview_wav", r#"{"out_path":"mix.wav","bars":4294967295}"#)
+            ("save_session_json", r#"{"out_path":""}"#)
+            ("load_session_json", r#"{"in_path":"absent.json"}"#)
+        ]
+        for (name, args) in invalid {
+            let result = handle_mcp_tool(mut studio, name, args)
+            assert result.is_err()
+        }
+        doc.tracks[4].patch.eq_bands = Vec.filled(9, tympanic.synth.VisualEqBand {})
+        let args = PatchArgs { track_idx: 4, patch_json: std.json.Value.parse(std.json.encode(doc.tracks[4].patch))? }
+        assert handle_mcp_tool(mut studio, "update_patch_json", std.json.encode(args)).is_err()
+        let load = r#"{"in_path":"bad.json"}"#
+        std.sys.write_text("bad.json", std.json.encode(doc))?
+        assert handle_mcp_tool(mut studio, "load_session_json", load).is_err()
+        doc.tracks[4].patch.eq_bands.clear()
+        doc.tracks[3].notes[0].id = doc.tracks[0].notes[0].id
+        std.sys.write_text("bad.json", std.json.encode(doc))?
+        assert handle_mcp_tool(mut studio, "load_session_json", load).is_err()
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == before
+        assert !studio.session.tracks[0].undo_last()
+        assert !std.sys.Fs.exists("mix.wav")?
+    }
+}
+
+test "MCP quantize keeps hidden bars and clips a rounded onset at the loop boundary" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":1}"#)?
+        let hidden = studio.session.tracks[3].notes[5]
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":3,"action":"quantize"}"#)?
+        assert studio.session.tracks[3].notes[5] == hidden
+        let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":32}"#)?
+        let end = r#"{"track_idx":4,"notes":[{"start_tick":61295,"dur_tick":145,"pitch":66,"velocity":88}]}"#
+        let _ = call_studio(mut studio, "add_notes", end)?
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"quantize"}"#)?
+        let last = studio.session.tracks[4].notes[0]
+        assert last.start_tick == 61320 && last.dur_tick == 120
+        assert handle_mcp_tool(mut studio, "edit_clip", r#"{"track_idx":4,"action":"duplicate"}"#).is_err()
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"undo"}"#)?
+        assert studio.session.tracks[4].notes[0].start_tick == 61295
+        let _ = call_studio(mut studio, "clear_track", r#"{"track_idx":4}"#)?
+        let _ = call_studio(mut studio, "export_midi", r#"{"out_path":"loop.mid"}"#)?
+        assert tympanic.midi.read_midi("loop.mid")?.end_tick == 61440
+    }
+}
+
+test "MCP accepts object patches and default preview length honors solo, mute and drums" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":1,"bpm":200,"drums_on":true}"#)?
+        let patch = track_patch(studio.session.tracks[0])
+        patch.osc_a.wt = .VocalChoir
+        patch.lfo1.points[1].y = 0.42
+        patch.mod_slots[0].amount = 0.45
+        let args = PatchArgs { track_idx: 0, patch_json: std.json.Value.parse(std.json.encode(patch))? }
+        let _ = call_studio(mut studio, "update_patch_json", std.json.encode(args))?
+        assert studio.session.tracks[0].inst.wt[0].synth.patch.osc_a.wt == .VocalChoir
+        assert call_studio(mut studio, "get_patch_json", r#"{"track_idx":0}"#)? == std.json.encode(patch)
+        let _ = call_studio(mut studio, "set_track_mix", r#"{"track_idx":0,"soloed":true,"muted":true}"#)?
+        let args_wav = r#"{"out_path":"solo.wav"}"#
+        let quiet: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav", args_wav)?)?
+        assert quiet.frames == 57600 && quiet.lufs_i <= -100.0 && quiet.true_peak_dbtp <= -100.0
+        let _ = call_studio(mut studio, "set_track_mix", r#"{"track_idx":0,"muted":false}"#)?
+        let solo: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav", args_wav)?)?
+        assert solo.lufs_i > -20.0 && solo.true_peak_dbtp <= -1.19
+        assert call_studio(mut studio, "render_preview_wav", args_wav)? == std.json.encode(solo)
+    }
+}
+
+test "MCP switches tracks across TympFM, 64-voice DX7 JRPG, and TympVA with JSON round-trip and WAV render" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":1,"bpm":160}"#)?
+        let fm_mix = r#"{"track_idx":3,"daw_preset":{"Dx7":{"cart":"SnesJrpg","voice_idx":0}}}"#
+        let fm_info: TrackInfo = std.json.decode(call_studio(mut studio, "set_track_mix", fm_mix)?)?
+        assert fm_info.engine == "DX7 SNES"
+        let fm_raw = call_studio(mut studio, "get_patch_json", r#"{"track_idx":3}"#)?
+        assert fm_raw.contains("tympanic.fm.v1")
+        let va_mix = r#"{"track_idx":2,"daw_preset":{"Va":{"kind":"JunoWarmPad"}}}"#
+        let va_info: TrackInfo = std.json.decode(call_studio(mut studio, "set_track_mix", va_mix)?)?
+        assert va_info.engine == "TYMPVA"
+        let va_raw = call_studio(mut studio, "get_patch_json", r#"{"track_idx":2}"#)?
+        assert va_raw.contains("tympanic.va.v1")
+        let va_up = PatchArgs { track_idx: 2, patch_json: .Str(va_raw.clone()) }
+        let _ = call_studio(mut studio, "update_patch_json", std.json.encode(va_up))?
+        let _ = call_studio(mut studio, "save_session_json", r#"{"out_path":"trio.json"}"#)?
+        let _ = call_studio(mut studio, "set_track_mix", r#"{"track_idx":3,"preset":"SubPunch808"}"#)?
+        let _ = call_studio(mut studio, "load_session_json", r#"{"in_path":"trio.json"}"#)?
+        assert studio.session.tracks[3].inst.bank_label() == "DX7 SNES"
+        assert studio.session.tracks[2].inst.bank_label() == "TYMPVA"
+        let prev: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav", r#"{"out_path":"trio.wav","bars":1}"#)?)?
+        assert std.f32.abs(prev.lufs_i + 14.0) < 0.8 && prev.true_peak_dbtp <= -1.19
+    }
+}

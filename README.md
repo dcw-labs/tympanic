@@ -1,12 +1,20 @@
 # Tympanic
 
-**Pure-Blood MIDI composition, synthesizer preset forging, and REAPER 7 session engine.**
+**Pure-Blood native GPU DAW (`Tympanic Studio`), 3-synth suite (`TympWT` / `TympFM` + DX7 / `TympVA`), AI co-producer MCP server, MIDI composition engine, and REAPER 7 session forge.**
 
-Tympanic is a human-directed, code-as-DAW music creation toolkit built in [Blood](https://github.com/anomalyco/blood). Instead of black-box AI audio generation, music lives as deterministic, version-controlled code that outputs authentic, editable **Standard MIDI (`.mid`)** and **REAPER 7 (`.RPP`)** projects—complete with pre-loaded **Surge XT**, **Dexed**, **Dragonfly Room/Hall/Plate Reverb**, **LSP Parametric EQ & Stereo Echo**, and **`master_me` (`-14 LUFS`)** CLAP plugin states ready to play or edit the moment you open your DAW.
+Tympanic is a 100% FOSS, human-directed music workstation built in [Blood](https://github.com/anomalyco/blood) (`0.0.28`). Jam live in a Vulkan/Metal/D3D12 Ableton-12-style Piano Roll with zero external plugins, co-produce with AI over stdio MCP (`tympanic mcp`), or export deterministic **Standard MIDI (`.mid`)** and pre-wired **REAPER 7 (`.RPP`)** sessions with Surge XT, Dexed, Dragonfly, LSP, and `master_me` CLAP states.
 
 ---
 
 ## Features
+
+- **Tympanic Studio (`daw/ui.blood`, `daw/session.blood`, `daw/instrument.blood`, `native/live_audio.c`):** Native GPU DAW (`pkg/ui` + `wgpu-native`) with low-latency PipeWire/PulseAudio playback, 1–64 bar timeline, independent draggable loop brace, horizontal/vertical zoom & overview panning, Ableton-12 Scale Fold + ghost notes + left/right note resize + velocity lane, full Linux/macOS shortcuts (`Ctrl+Z`/`Ctrl+Shift+Z`/`Ctrl+Y`/`Ctrl+D`/`Ctrl+U`/`Ctrl+A`/`F`/arrows), live waveform scopes, and interactive draggable 8-band Visual Parametric EQ + 3-band OTT metering.
+- **Unified Pure-Blood 3-Synth + 64-Voice JRPG DX7 Suite (`synth/`):**
+  - **`TympWT` (`synth/wavetable.blood`, `synth/wt_synth.blood`, `synth/preset.blood`):** FFT-mipmapped 2048-sample wavetables, 14 real-time warp modes (Sync, Bend, PWM, Quantize, FM/AM/RM from Osc B), 1–16 voice `simd<f32, 4>` unison, stereo ZDF Ladder/SVF/Comb/Formant/Acid filters, 4 drawable MSEG LFOs, 32-slot mod matrix, and `@budget(max_heap_allocs: 0)` DSP (`8.5×` real-time).
+  - **`TympFM` (`synth/fm_synth.blood`):** 6-operator `6×6` matrix PM/FM + wavetable operator + native **Yamaha DX7 `.syx` 32-algorithm importer** (`16.6×` real-time) with all 64 forged SNES & PS1 JRPG voices playable directly in `Tympanic Studio` with zero external plugins.
+  - **`TympVA` (`synth/va_synth.blood`):** Lush polyphonic subtractive analog synth on `audio.AnalogPolySynth` (`7.5×` real-time).
+  - **Studio FX & Metering (`synth/fx.blood`, `synth/meter.blood`):** 4× oversampled Crunch/SineFold/Diode/Tube/Bitcrush, Hyper/Dimension stereo chorus, 3-band `Lr8Split` OTT, 6-stage Phaser, 8-band Visual Parametric EQ, tempo ping-pong echo, FDN reverb, Glue, and pure-Blood BS.1770 LUFS / dBTP / 6-band spectral / 64-bin FFT metering.
+- **Pure-Blood MCP AI Co-Producer (`daw/mcp_server.blood`):** Local stdio JSON-RPC server (`blood run -- mcp`) exposing 14 typed tools (`session_info`, `set_session`, `set_track_mix`, `list_notes`, `add_notes`, `delete_notes`, `clear_track`, `edit_clip`, `get_patch_json`, `update_patch_json`, `render_preview_wav`, `export_midi`, `save_session_json`, `load_session_json`) across all 3 synth engines + 64 DX7 voices with single-step undo and `-14 LUFS` WAV preview QA.
 
 - **Standard MIDI** reads Type 0 and 1 files and writes Type 1 with notes, controller events, pitch bends, aftertouch, key signatures and time signatures.
 - **Math-of-Music & FX corpus analyzers (`scripts/corpus_analyze.py`, `scripts/spc_fx_analyze.py`, `corpus.blood`):** Extracts aggregate modal, harmonic-transition, register-spacing, contour, loop-turnaround, and MIDI FX controller (`CC91/93/94/74/71/10/7/11`) math from VGM MIDI corpora—plus SNES `.spc` S-DSP echo & 8-tap FIR filter frequency responses ([docs/FX_AND_MIXING_MATH.md](docs/FX_AND_MIXING_MATH.md))—and compiles smoothed harmonic priors into Blood.
@@ -33,8 +41,9 @@ Tympanic is a human-directed, code-as-DAW music creation toolkit built in [Blood
 
 ## Requirements
 
-- **Blood toolchain `0.0.26+`** (`blood` + Clang 16+ / LLD)
-- **For opening `.RPP` sessions:** REAPER 7 + open-source CLAP plugins:
+- **Blood toolchain `0.0.28+`** (`blood` + Clang 16+ / LLD)
+- **For `Tympanic Studio` GPU UI on Linux:** `wgpu-native` installed in `/usr/local/{include/webgpu,lib}` (`libwgpu_native.so`) + PipeWire/PulseAudio (`libpulse-simple.so.0`, optional — falls back gracefully when headless).
+- **For opening `.RPP` sessions (optional):** REAPER 7 + open-source CLAP plugins:
   - [Surge XT](https://surge-synthesizer.github.io/) (`org.surge-synth-team.surge-xt`)
   - [Dexed](https://asb2m10.github.io/dexed/) (`com.digital-suburban.dexed`)
   - [Dragonfly Reverb](https://michaelwillis.github.io/dragonfly-reverb/) (`michaelwillis.dragonfly.room` / `.hall` / `.plate`)
@@ -51,6 +60,17 @@ Tympanic is a human-directed, code-as-DAW music creation toolkit built in [Blood
 ```bash
 # Verify build, lint, and unit tests
 blood check && blood lint && blood test
+
+# Build & launch the native Vulkan GPU DAW (zero external plugins)
+blood build --release -o out/tympanic-studio
+./out/tympanic-studio studio
+
+# Start the Pure-Blood MCP AI Co-Producer server over stdio
+./out/tympanic-studio mcp
+
+# Render pure-Blood TympWT/FM/VA showcase WAVs & run the zero-alloc DSP benchmark
+blood run -- wt-demo
+blood run -- wt-bench
 
 # See all CLI commands
 blood run -- help
@@ -138,6 +158,12 @@ let end = tympanic.arrange.call_and_response(mut whistle, mut cello, 0,
 
 | File | Role |
 |---|---|
+| `daw/ui.blood` | Native GPU `Tympanic Studio` DAW UI (Piano Roll, 64-bar timeline, loop brace, H/V zoom, 3-synth + 64-DX7 rack, interactive 8-band EQ) |
+| `daw/session.blood` | Multi-track DAW session model, real-time audio pump, live drums, scale folding, undo/redo, and MIDI export |
+| `daw/instrument.blood` | Unified zero-alloc 3-engine `DawInstrument` (`TympWT`, `TympFM`, `TympVA`, and 64 forged SNES/PS1 JRPG DX7 `.syx` voices) |
+| `daw/mcp_server.blood` | Pure-Blood `pkg/mcp` + `pkg/mcp/stdio` AI Co-Producer server (14 typed tools + session JSON handoff) |
+| `daw/audio_out.blood`, `native/live_audio.c` | Lock-free SPSC ring-buffered PipeWire/PulseAudio live output (`dlopen`) + Mesa EGL Vulkan constructor guard |
+| `synth/` | Pure-Blood synth suite (`wavetable.blood`, `mod.blood`, `wt_synth.blood`, `fm_synth.blood`, `va_synth.blood`, `fx.blood`, `meter.blood`, `preset.blood`) |
 | `midi.blood` | SMF Type 0/1 import, Type 1 export, note/CC/pitch-bend/aftertouch timing, key and meter |
 | `theory.blood` | Explicit/extended chords, chord symbol parser, pad voicings, voice leading, and 9 modal scales |
 | `corpus.blood` | Empirical VGMIDI harmonic transition & modal priors (bar + half-bar, 4 mood quadrants + overall) |
