@@ -547,10 +547,29 @@ pub fn DawInstrument.set_fx_knob(mut d: DawInstrument, slot: u64, val: f32) {
     else if !d.drums.is_empty() { apply_fx_knob(mut d.drums[0].fx.cfg, slot, val) }
 }
 
+pub fn DawInstrument.has_macros(d: DawInstrument) -> bool {
+    d.kind == .Wavetable || d.kind == .Fm || d.kind == .Analog
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DawInstrument.macros(d: DawInstrument) -> [f32; 8] {
+    if !d.wt.is_empty() { return d.wt[0].synth.patch.macros }
+    if !d.fm.is_empty() { return d.fm[0].synth.patch.controls.macros }
+    if !d.va.is_empty() { return d.va[0].synth.patch.controls.macros }
+    [0.0f32; 8]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DawInstrument.set_macro(mut d: DawInstrument, index: u64, x: f32) {
+    if !d.wt.is_empty() { d.wt[0].synth.set_macro(index, x) }
+    else if !d.fm.is_empty() { d.fm[0].synth.set_macro(index, x) }
+    else if !d.va.is_empty() { d.va[0].synth.set_macro(index, x) }
+}
+
 /// Exact pre-automation patch values. Normalizing via the display getters
 /// would clip custom patches and lose the disabled state of OTT and Crunch.
-@derive(Copy)
 pub struct KnobSnapshot {
+    priv macros: [f32; 8] = [0.0; 8]
     priv kind: SynthEngineKind
     priv synth: [f32; 5]
     priv ott_enabled: bool
@@ -561,9 +580,10 @@ pub struct KnobSnapshot {
     priv reverb_mix: f32
 }
 
-priv fn capture_knobs(kind: SynthEngineKind, synth: [f32; 5], fx: tympanic.synth.FxRackConfig) -> KnobSnapshot {
+priv fn capture_knobs(kind: SynthEngineKind, synth: [f32; 5], fx: tympanic.synth.FxRackConfig,
+    macros: [f32; 8] = [0.0; 8]) -> KnobSnapshot {
     KnobSnapshot {
-        kind, synth, ott_enabled: fx.ott.enabled, ott_depth: fx.ott.depth,
+        kind, synth, macros, ott_enabled: fx.ott.enabled, ott_depth: fx.ott.depth,
         crunch_mode: fx.crunch.mode, crunch_mix: fx.crunch.mix,
         echo_mix: fx.echo.mix, reverb_mix: fx.reverb.mix,
     }
@@ -575,19 +595,19 @@ pub fn DawInstrument.snapshot_knobs(d: DawInstrument) -> KnobSnapshot {
         let p = d.wt[0].synth.patch
         return capture_knobs(.Wavetable, [
             p.osc_a.wt_pos, p.osc_a.warp_amt, p.filter.cutoff_hz, p.filter.resonance, p.filter.drive,
-        ], d.wt[0].fx.cfg)
+        ], d.wt[0].fx.cfg, p.macros)
     }
     if !d.fm.is_empty() {
         let p = d.fm[0].synth.patch
         return capture_knobs(.Fm, [
             p.ops[1].level, p.mod_matrix[5][5], p.ops[2].level, p.pan_spread, p.master_gain,
-        ], d.fm[0].fx.cfg)
+        ], d.fm[0].fx.cfg, p.controls.macros)
     }
     if !d.va.is_empty() {
         let a = d.va[0].synth.patch.analog
         return capture_knobs(.Analog, [
             a.osc2_level, a.unison_detune, a.lpf_cutoff_hz, a.lpf_res, a.lpf_drive,
-        ], d.va[0].fx.cfg)
+        ], d.va[0].fx.cfg, d.va[0].synth.patch.controls.macros)
     }
     if !d.modal.is_empty() {
         return capture_knobs(.Modal, d.modal[0].synth.patch.controls.values(), d.modal[0].fx.cfg)
@@ -614,6 +634,7 @@ pub fn DawInstrument.restore_knobs(mut d: DawInstrument, snapshot: KnobSnapshot)
     if snapshot.kind != d.kind { return }
     let v = snapshot.synth
     if !d.wt.is_empty() {
+        d.wt[0].synth.patch.macros = snapshot.macros
         d.wt[0].synth.patch.osc_a.wt_pos = v[0]
         d.wt[0].synth.patch.osc_a.warp_amt = v[1]
         d.wt[0].synth.patch.filter.cutoff_hz = v[2]
@@ -621,6 +642,7 @@ pub fn DawInstrument.restore_knobs(mut d: DawInstrument, snapshot: KnobSnapshot)
         d.wt[0].synth.patch.filter.drive = v[4]
         restore_fx_knobs(mut d.wt[0].fx.cfg, snapshot)
     } else if !d.fm.is_empty() {
+        d.fm[0].synth.patch.controls.macros = snapshot.macros
         d.fm[0].synth.patch.ops[1].level = v[0]
         d.fm[0].synth.patch.mod_matrix[5][5] = v[1]
         d.fm[0].synth.patch.ops[2].level = v[2]
@@ -628,6 +650,7 @@ pub fn DawInstrument.restore_knobs(mut d: DawInstrument, snapshot: KnobSnapshot)
         d.fm[0].synth.patch.master_gain = v[4]
         restore_fx_knobs(mut d.fm[0].fx.cfg, snapshot)
     } else if !d.va.is_empty() {
+        d.va[0].synth.patch.controls.macros = snapshot.macros
         d.va[0].synth.patch.analog.osc2_level = v[0]
         d.va[0].synth.patch.analog.unison_detune = v[1]
         d.va[0].synth.patch.analog.lpf_cutoff_hz = v[2]

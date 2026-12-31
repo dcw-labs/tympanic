@@ -119,3 +119,75 @@ test "Automation renders synth and effect targets on all engines without writing
         assert loaded.tracks[4].preset == preset && loaded.tracks[4].inst.to_compact_preset_json() == saved
     }
 }
+
+test "Automation offers all 42 targets, including eight right-clickable macros and the last insert" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: device_test_state(.Va { kind: .JunoWarmPad }) }
+            p.state.device.tab = .Motion
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let base = ui.Id.root().child("root")
+            let id = base.child("device").child("row1").child("card2").child("group1").child("param3")
+            let .Some(knob) = scene.rect_of(id) else { assert false; return }
+            studio_right(mut scene, mut p.state, knob.x + 6.0, knob.y + 6.0)
+            let macro = LaneId { control: .Macro, slot: 7 }
+            assert p.state.page == .Roll && p.state.lane.target == .Some(macro)
+            for i in 0..4 { p.state.session.tracks[0].inserts[i] = tympanic.synth.InsertKind.Compressor.defaults() }
+            let targets = p.state.session.tracks[0].lane_targets()
+            assert targets.len() == 42 && targets[25] == macro
+            for target in targets {
+                p.state.session.tracks[0].automation.push(AutomationLane { target, points: [ControlPoint { tick: 0, value: 0.1 }] })
+            }
+            p.state.lane.picker = true
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = base.child("center").child("piano_panel").child("lane_options")
+            for (row, k) in [(0u64, 8u64), (1, 17), (2, 25), (3, 33), (4, 41)] {
+                let .Some(rect) = scene.rect_of(root.index(row).child("pick-$k")) else { assert false; return }
+                assert rect.x + rect.w < size.w && rect.y + rect.h <= size.h - 198.0
+                if k == 41 {
+                    studio_input(mut scene, mut p, .Down { x: rect.x + 6.0, y: rect.y + 6.0 })
+                    studio_input(mut scene, mut p, .Up { x: rect.x + 6.0, y: rect.y + 6.0 })
+                }
+            }
+            assert p.state.lane.target == .Some(LaneId { control: .Insert, slot: 15 }) && !p.state.lane.picker
+        }
+    }
+}
+
+test "Automation macros modulate actual WT, VA, FM and cartridge audio and restore patch bytes" {
+    for preset in device_test_presets() {
+        let s = device_test_state(preset).session
+        let target = LaneId { control: .Macro, slot: 7 }
+        let set = SetKnobArgs { track_idx: 0, target, value: 0.25 }
+        if !s.tracks[0].inst.has_macros() {
+            assert (try apply_control(mut s, set)).is_err()
+            continue
+        }
+        let m = device_matrix(s.tracks[0].inst)
+        m.route(.Macro8, .MasterGain, 0.55)
+        write_matrix(mut s.tracks[0].inst, move m)
+        apply_control(mut s, set)?
+        assert s.tracks[0].lane_base(target) == 0.25
+        let _ = s.add_note(0, 0, 960, 60, 99)
+        let dry = device_reload(s)?
+        let _ = set_envelope(mut dry, LaneArgs { track_idx: 0, target, points: [ControlPoint { tick: 0, value: 0.25 }] })?
+        let _ = set_envelope(mut s, LaneArgs { track_idx: 0, target,
+            points: [ControlPoint { tick: 0, value: 0.1 }, ControlPoint { tick: 30, value: 1.0 }] })?
+        let wet = device_reload(s)?
+        let doc = std.json.encode(StudioSessionDoc.from_session(wet))
+        wet.playing = true
+        dry.playing = true
+        let a: Vec<f32> = []
+        let b: Vec<f32> = []
+        for _ in 0..32 {
+            for x in wet.render_block_interleaved() { a.push(x) }
+            for x in dry.render_block_interleaved() { b.push(x) }
+            assert wet.tracks[0].lane_base(target) == 0.25
+        }
+        assert device_difference(a.view_of(), b.view_of()) > 0.001
+        assert std.json.encode(StudioSessionDoc.from_session(wet)) == doc
+    }
+    assert !LaneId { control: .Macro, slot: 8 }.valid()
+}

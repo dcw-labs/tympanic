@@ -9,7 +9,7 @@ priv fn lane_btn(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, 
 }
 
 priv fn lane_height(s: StudioState, h: f32) -> f32 {
-    if s.lane.picker { return 116.0 }
+    if s.lane.picker { return 142.0 }
     if s.lane.target.is_none() { return 50.0 }
     audio.clamp_f32(h * 0.135f32, 78.0, 155.0)
 }
@@ -17,14 +17,16 @@ priv fn lane_height(s: StudioState, h: f32) -> f32 {
 priv fn lane_picker(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32, label: ui.StyleId) {
     let tr = s.session.tracks[s.session.selected_track]
     let targets = tr.lane_targets()
+    let inserts = for j in 18..targets.len() { if targets[j].control == .Insert { break j } } else { targets.len() }
+    let edges = [0u64, 9, 18, inserts, std.num.min(inserts + 8, targets.len()), targets.len()]
     v.col("lane_options", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), gap: 4.0f32, justify: .Center }) { mut v =>
-        for row in 0..4u64 {
-            let start = if row < 2 { row * 9 } else { 18 + (row - 2) * 8 }
-            let end = std.num.min(start + if row < 2 { 9u64 } else { 8u64 }, targets.len())
+        for row in 0..5u64 {
+            let start = edges[row]
+            let end = edges[row + 1]
             if start >= end { continue }
             v.row_ix(row, ui.Box { w: .Fill, gap: 3.0f32, align: .Center }) { mut v =>
                 if w > 850.0f32 {
-                    let name = if row == 0 { "MIX & MIDI" } else if row == 1 { "DEVICE" } else { "INSERTS" }
+                    let name = ["MIX & MIDI", "DEVICE", "MACROS", "INSERTS", "INSERTS"][row]
                     v.text("group", name, label)
                 }
                 for i in start..end {
@@ -32,12 +34,13 @@ priv fn lane_picker(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32, l
                     let active = s.lane.target == .Some(id)
                     let present = tr.lane_index(id).is_some()
                     let name = tr.lane_label(id)
-                    let display = if present { "• $name" } else { name.clone() }
+                    let limit = if row == 0 || w >= 845.0 { 16u64 } else { 11u64 }
+                    let display = if present { "• ${short_text(name, limit - 1)}" } else { short_text(name, limit) }
                     lane_btn(mut v, "pick-$i", display, active, ACCENT_CYAN, .Choose { target: .Some(id) })
                 }
             }
         }
-        if targets.len() <= 18 { v.text("tip", "Right-click a device knob to open its lane. Add an insert for more targets.", label) }
+        if targets.len() == inserts { v.text("tip", "Right-click a device knob to open its lane. Add an insert for more targets.", label) }
     }
 }
 
