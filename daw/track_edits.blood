@@ -8,18 +8,30 @@ pub struct FactoryEntry {
     pub preset: DawPresetId
 }
 
+priv fn append_synth_banks(
+    mut out: Vec<FactoryEntry>, wt: [tympanic.synth.WtFactoryPatch],
+    fm: [tympanic.synth.FmFactoryPatch], va: [tympanic.synth.VaFactoryPatch],
+) {
+    for kind in wt {
+        out.push(FactoryEntry { name: tympanic.synth.factory_patch(kind).core.name, bank: "WT", preset: .Wt { kind } })
+    }
+    for kind in fm {
+        out.push(FactoryEntry { name: tympanic.synth.factory_fm_patch(kind).core.name, bank: "FM", preset: .Fm { kind } })
+    }
+    for kind in va {
+        out.push(FactoryEntry { name: tympanic.synth.factory_va_patch(kind).core.name, bank: "VA", preset: .Va { kind } })
+    }
+}
+
 /// Stable indices for all banks. Listing sounds never constructs a DSP engine.
 pub fn factory_library() -> Vec<FactoryEntry> {
     let out: Vec<FactoryEntry> = []
-    for kind in wt_factory_list() {
-        out.push(FactoryEntry { name: tympanic.synth.factory_patch(kind).core.name, bank: "WT", preset: .Wt { kind } })
-    }
-    for kind in fm_factory_list() {
-        out.push(FactoryEntry { name: tympanic.synth.factory_fm_patch(kind).core.name, bank: "FM", preset: .Fm { kind } })
-    }
-    for kind in va_factory_list() {
-        out.push(FactoryEntry { name: tympanic.synth.factory_va_patch(kind).core.name, bank: "VA", preset: .Va { kind } })
-    }
+    let wt = wt_factory_list()
+    let fm = fm_factory_list()
+    let va = va_factory_list()
+    // Bank navigation is contiguous per engine. The public catalog keeps the
+    // original 8 + 6 + 6 voices at 0..19 and appends the rest after Arco Cello.
+    append_synth_banks(mut out, wt[0..8], fm[0..6], va[0..6])
     for kind in initial_model_bank() {
         out.push(FactoryEntry { name: kind.label(), bank: "Model", preset: .Modal { kind } })
     }
@@ -39,6 +51,7 @@ pub fn factory_library() -> Vec<FactoryEntry> {
     for kind in tympanic.synth.orchestral_factory_list() {
         out.push(FactoryEntry { name: kind.label(), bank: "Model", preset: .Modal { kind } })
     }
+    append_synth_banks(mut out, wt[8..wt.len()], fm[6..fm.len()], va[6..va.len()])
     out
 }
 
@@ -222,11 +235,15 @@ test "Studio track reorder, duplication, delete and history preserve compressor 
     assert s.history_step(false) && s.tracks[0].sidechain == .Some(1) && s.tracks[1].sidechain == .Some(0)
     assert (try StudioSessionDoc.from_session(s).validate()).is_ok()
     let bank = factory_library()
-    assert bank.len() == 104
+    assert bank.len() == 128
     assert bank[30].preset == .Drums { kind: .DeepCircuit }
     assert bank[97].preset == .Dx7 { cart: .Ps1Jrpg, voice_idx: 31 }
     assert bank[98].preset == .Modal { kind: .ConcertFlute }
     assert bank[103].preset == .Modal { kind: .ArcoCello }
+    assert bank[104].preset == .Wt { kind: .KestrelLead }
+    assert bank[112].preset == .Fm { kind: .CopperReed }
+    assert bank[120].preset == .Va { kind: .BeaconLead }
+    assert bank[127].preset == .Va { kind: .VectorBrass }
 }
 
 test "Studio MIDI effects process only a chosen voice and assign stable fresh IDs atomically" {

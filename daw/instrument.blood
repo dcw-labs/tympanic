@@ -41,7 +41,7 @@ pub fn Dx7CartKind.label(c: Dx7CartKind) -> str {
     }
 }
 
-/// Unified preset selector covering all 40 curated factory patches and 64 forged DX7 voices.
+/// Unified preset selector covering the native factory banks and both DX7 cartridges.
 @derive(Copy, Eq, Show, std.Json)
 pub enum DawPresetId {
     Wt { kind: tympanic.synth.WtFactoryPatch }
@@ -656,19 +656,29 @@ pub fn DawInstrument.bank_label(d: DawInstrument) -> str {
     }
 }
 
-pub fn wt_factory_list() -> [tympanic.synth.WtFactoryPatch; 8] {
+pub fn wt_factory_list() -> [tympanic.synth.WtFactoryPatch; 16] {
     [
         .NeuroGrowlBass, .HyperSupersawLead, .CyberCombPluck, .CelestialChoirPad,
         .AcidReeseDrive, .CrystalJrpgLead, .SubPunch808, .QuantumArpBell,
+        .KestrelLead, .CirrusPad, .RainGlassKeys, .WireKoto,
+        .RicochetBass, .LatchGate, .ArcadeFifth, .TidalBowPad,
     ]
 }
 
-pub fn fm_factory_list() -> [tympanic.synth.FmFactoryPatch; 6] {
-    [.CrystalEp, .SlapFmBass, .CathedralOrgan, .CyberBellPluck, .ProgLeadFm, .DarkChoirFm]
+pub fn fm_factory_list() -> [tympanic.synth.FmFactoryPatch; 14] {
+    [
+        .CrystalEp, .SlapFmBass, .CathedralOrgan, .CyberBellPluck, .ProgLeadFm, .DarkChoirFm,
+        .CopperReed, .VesperPad, .DynamoGrand, .TinLantern,
+        .FretlessBass, .PaperShamisen, .OrbitRelay, .OverpassLead,
+    ]
 }
 
-pub fn va_factory_list() -> [tympanic.synth.VaFactoryPatch; 6] {
-    [.MoogSubBass, .JunoWarmPad, .Cs80BrassSwell, .ProphetPolyStab, .VelvetSoloLead, .DreamyTapeKeys]
+pub fn va_factory_list() -> [tympanic.synth.VaFactoryPatch; 14] {
+    [
+        .MoogSubBass, .JunoWarmPad, .Cs80BrassSwell, .ProphetPolyStab, .VelvetSoloLead, .DreamyTapeKeys,
+        .BeaconLead, .DuskStrings, .RotorKeys, .PalmPluck,
+        .EmberBass, .CanalAccordion, .SwitchyardPoly, .VectorBrass,
+    ]
 }
 
 priv fn initial_model_bank() -> [tympanic.synth.ModalFactoryPatch; 10] {
@@ -697,34 +707,19 @@ priv fn wrap_index(idx: i64, len: u64) -> u64 {
     (if r < 0i64 { r + n } else { r }).to_u64()
 }
 
+priv fn step_in_list<T: std.Eq + std.Clone>(list: [T], kind: T, delta: i64) -> T {
+    let pos = for i in 0..list.len() { if list[i] == kind { break i } } else { 0u64 }
+    list[wrap_index(pos.to_i64() + delta % list.len().to_i64(), list.len())].clone()
+}
+
 /// Step to the previous or next preset inside the currently active engine or DX7 cartridge bank.
 pub fn step_preset_in_bank(cur: DawPresetId, delta: i64) -> DawPresetId {
     match cur {
-        .Wt { kind } => {
-            let list = wt_factory_list()
-            let pos = for i in 0..8u64 { if list[i] == kind { break i } } else { 0u64 }
-            .Wt { kind: list[wrap_index(pos.to_i64() + delta, 8u64)] }
-        }
-        .Fm { kind } => {
-            let list = fm_factory_list()
-            let pos = for i in 0..6u64 { if list[i] == kind { break i } } else { 0u64 }
-            .Fm { kind: list[wrap_index(pos.to_i64() + delta, 6u64)] }
-        }
-        .Va { kind } => {
-            let list = va_factory_list()
-            let pos = for i in 0..6u64 { if list[i] == kind { break i } } else { 0u64 }
-            .Va { kind: list[wrap_index(pos.to_i64() + delta, 6u64)] }
-        }
-        .Modal { kind } => {
-            let list = modal_factory_list()
-            let pos = for i in 0..list.len() { if list[i] == kind { break i } } else { 0u64 }
-            .Modal { kind: list[wrap_index(pos.to_i64() + delta % list.len().to_i64(), list.len())] }
-        }
-        .Drums { kind } => {
-            let list = drum_factory_list()
-            let pos = for i in 0..4u64 { if list[i] == kind { break i } } else { 0u64 }
-            .Drums { kind: list[wrap_index(pos.to_i64() + delta % 4, 4)] }
-        }
+        .Wt { kind } => .Wt { kind: step_in_list(wt_factory_list(), kind, delta) }
+        .Fm { kind } => .Fm { kind: step_in_list(fm_factory_list(), kind, delta) }
+        .Va { kind } => .Va { kind: step_in_list(va_factory_list(), kind, delta) }
+        .Modal { kind } => .Modal { kind: step_in_list(modal_factory_list(), kind, delta) }
+        .Drums { kind } => .Drums { kind: step_in_list(drum_factory_list(), kind, delta) }
         .Dx7 { cart, voice_idx } => {
             let next_v = wrap_index(voice_idx.to_i64() + delta, 32u64).to_u8()
             .Dx7 { cart, voice_idx: next_v }

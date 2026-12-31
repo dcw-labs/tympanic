@@ -1,0 +1,276 @@
+/// The second TympWT bank. Macro 1 changes colour, Macro 2 changes a
+/// characteristic layer or gesture. All movement happens in the voice.
+namespace tympanic.synth
+
+// A short breath and a scoop into pitch, followed by delayed vibrato.
+// Both pipes share the pitch gestures so the upper one stays in tune.
+priv fn kestrel_lead() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Kestrel Lead", mono: true, legato: true, master_gain: 0.32
+        osc_a: WtOscConfig { wt: .SubHarmonic, wt_pos: 0.31, level: 0.78, warp_mode: .Asym, warp_amt: 0.065 }
+        osc_b: WtOscConfig { wt: .BasicShapes, wt_pos: 0.16, octave: 1, fine_cents: 1.5, level: 0.089 }
+        noise: NoiseConfig { kind: .Pink, level: 0.041 }
+        filter: WtFilterConfig { mode: .SvfLP12, cutoff_hz: 2300.0, resonance: 0.16, key_track: 0.65, drive: 1.0 }
+        env1: EnvConfig { attack_ms: 17.0, decay_ms: 190.0, sustain: 0.83, release_ms: 138.0 }
+        env2: EnvConfig.pluck(125.0)
+        env3: EnvConfig { delay_ms: 145.0, attack_ms: 360.0, sustain: 1.0, release_ms: 230.0 }
+        lfo4: MsegConfig.triangle(5.45, true)
+    }
+    for dst in [ModTarget.OscAPitch, .OscBPitch] {
+        c.matrix.route(.Env2, dst, -0.48)
+        c.matrix.add(ModSlot { src: .Lfo4, dst, amount: 0.058, aux: .Env3 })
+        c.matrix.add(ModSlot { src: .Lfo4, dst, amount: 0.21, aux: .ModWheel })
+    }
+    c.matrix.add(ModSlot { src: .Env2, dst: .NoiseLevel, amount: 0.29, aux: .Velocity })
+    c.matrix.route(.Velocity, .FilterCutoff, 0.87)
+    c.matrix.route(.Aftertouch, .OscBLevel, 0.14)
+    c.matrix.route(.Macro1, .OscAPos, 0.59)
+    c.matrix.route(.Macro2, .NoiseLevel, 0.1)
+    let fx = FxRackConfig {
+        echo: EchoConfig { mix: 0.095, left_beats: 0.75, right_beats: 0.5, feedback: 0.2 }
+        reverb: ReverbConfig { mix: 0.2, decay_s: 1.95, predelay_ms: 32.0 }
+    }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 118.0 }
+    WtPatch { core: c, fx }
+}
+
+// A seven-beat sweep scans the tables in opposite directions. A separate,
+// free-running LFO detunes the octave as it fades in above the body.
+priv fn cirrus_pad() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Cirrus Pad", master_gain: 0.273, vel_amp: 0.49
+        osc_a: WtOscConfig {
+            wt: .OrganDrawbar, level: 0.72, wt_pos: 0.065, unison: 3, unison_width: 0.72,
+            unison_detune_cents: 6.5, rand_phase: 0.88, warp_mode: .BendBoth, warp_amt: 0.11
+        }
+        osc_b: WtOscConfig {
+            wt: .PwmSuper, octave: 1, level: 0.056, wt_pos: 0.54, unison: 5, unison_detune_cents: 11.5,
+            unison_width: 0.93, rand_phase: 1.0, fine_cents: -2.0
+        }
+        noise: NoiseConfig { kind: .White, level: 0.027 }
+        filter: WtFilterConfig { mode: .SvfLP12, cutoff_hz: 1230.0, resonance: 0.14, key_track: 0.44, drive: 1.0 }
+        env1: EnvConfig { attack_ms: 245.0, decay_ms: 1050.0, sustain: 0.83, release_ms: 1060.0, attack_curve: 0.16 }
+        env2: EnvConfig { delay_ms: 170.0, attack_ms: 1360.0, decay_ms: 950.0, sustain: 0.58, release_ms: 760.0 }
+        lfo1: MsegConfig.swell(7.0)
+        lfo2: MsegConfig.triangle(0.187, true)
+    }
+    c.matrix.route(.Lfo1, .OscAPos, 0.32)
+    c.matrix.route(.Lfo1, .OscBPos, -0.4)
+    c.matrix.route(.Lfo2, .OscBDetune, 0.075)
+    c.matrix.route(.Lfo2, .FilterCutoff, 0.32)
+    c.matrix.route(.Env2, .OscBLevel, 0.17)
+    c.matrix.route(.Env2, .FilterCutoff, 1.34)
+    c.matrix.route(.ModWheel, .FilterCutoff, 1.2)
+    c.matrix.route(.Aftertouch, .NoiseLevel, 0.058)
+    c.matrix.route(.Macro1, .OscAWarp, 0.33)
+    c.matrix.route(.Macro2, .OscBLevel, 0.145)
+    let fx = FxRackConfig {
+        hyper: HyperConfig { chorus_mix: 0.23, chorus_rate_hz: 0.27, chorus_depth: 0.49, dim_mix: 0.18 }
+        reverb: ReverbConfig { mix: 0.29, decay_s: 3.15, predelay_ms: 39.0, low_cut_hz: 345.0, damp: 0.32 }
+    }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 156.0 }
+    fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 2250.0, gain_db: -1.8, q: 0.95 }
+    WtPatch { core: c, fx }
+}
+
+// The octave exciter rings against a triangle only at the strike.
+// A softer press leaves almost the entire voice in the fundamental.
+priv fn rain_glass_keys() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Rain Glass Keys", master_gain: 0.21, vel_amp: 0.84
+        osc_a: WtOscConfig { wt: .BasicShapes, wt_pos: 0.21, warp_mode: .RmFromB, warp_amt: 0.048, level: 0.76 }
+        osc_b: WtOscConfig { wt: .MetallicBell, wt_pos: 0.055, octave: 1, fine_cents: 4.7, level: 0.065 }
+        filter: WtFilterConfig { mode: .SvfLP12, cutoff_hz: 2100.0, resonance: 0.08, key_track: 0.53, drive: 1.0 }
+        env1: EnvConfig { attack_ms: 6.0, decay_ms: 2480.0, sustain: 0.13, release_ms: 395.0, decay_curve: -0.42 }
+        env2: EnvConfig.pluck(590.0)
+        env3: EnvConfig.pluck(78.0)
+        lfo2: MsegConfig.triangle(0.86, true)
+    }
+    c.matrix.add(ModSlot { src: .Env2, dst: .OscAWarp, amount: 0.47, aux: .Velocity })
+    c.matrix.add(ModSlot { src: .Env3, dst: .OscBPos, amount: 0.29, aux: .Velocity })
+    c.matrix.route(.Env2, .OscBLevel, 0.24)
+    c.matrix.route(.Env2, .FilterCutoff, 1.6)
+    c.matrix.route(.Lfo2, .OscBPitch, 0.032)
+    c.matrix.route(.ModWheel, .OscBLevel, 0.11)
+    c.matrix.route(.Aftertouch, .OscAPos, -0.18)
+    c.matrix.route(.Macro1, .OscBPos, 0.19)
+    c.matrix.add(ModSlot { src: .Lfo2, dst: .MasterGain, amount: 0.105, aux: .Macro2 })
+    let fx = FxRackConfig {
+        echo: EchoConfig { mix: 0.14, feedback: 0.21, left_beats: 0.375, right_beats: 0.75, high_cut_hz: 5200.0 }
+        reverb: ReverbConfig { mix: 0.18, decay_s: 1.65, predelay_ms: 18.0 }
+    }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 78.0 }
+    WtPatch { core: c, fx }
+}
+
+// A stretched upper string settles faster than the lower one. Pressure
+// bends only the overtone, leaving the played pitch anchored.
+priv fn wire_koto() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Wire Koto", master_gain: 0.216, vel_amp: 0.86
+        osc_a: WtOscConfig { wt: .AcidReso, wt_pos: 0.064, level: 0.78, warp_mode: .BendMinus, warp_amt: 0.11, rand_phase: 0.11 }
+        osc_b: WtOscConfig { wt: .OrganDrawbar, wt_pos: 0.12, level: 0.08, octave: 1, semi: 7, fine_cents: 4.4 }
+        noise: NoiseConfig { kind: .AttackClick, level: 0.12 }
+        filter: WtFilterConfig { mode: .CombMinus, cutoff_hz: 524.0, key_track: 1.0, resonance: 0.41, mix: 0.42, drive: 1.0 }
+        env1: EnvConfig { attack_ms: 2.1, decay_ms: 1780.0, sustain: 0.049, release_ms: 220.0, decay_curve: -0.54 }
+        env2: EnvConfig.pluck(310.0)
+        env3: EnvConfig.pluck(49.0)
+        lfo4: MsegConfig.triangle(4.9, true)
+    }
+    c.matrix.add(ModSlot { src: .Env2, dst: .OscAPos, amount: 0.49, aux: .Velocity })
+    c.matrix.route(.Env2, .OscBLevel, 0.16)
+    c.matrix.route(.Env2, .OscAPitch, 0.14)
+    c.matrix.route(.Env3, .OscBPitch, 0.63)
+    c.matrix.add(ModSlot { src: .Lfo4, dst: .OscAPitch, amount: 0.26, aux: .ModWheel })
+    c.matrix.route(.Aftertouch, .OscBPitch, 0.47)
+    c.matrix.route(.Macro1, .OscAWarp, 0.39)
+    c.matrix.route(.Macro2, .FilterRes, 0.38)
+    let fx = FxRackConfig {
+        reverb: ReverbConfig { mix: 0.15, decay_s: 1.38, predelay_ms: 16.0, damp: 0.44 }
+    }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 99.0 }
+    fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 3150.0, gain_db: -1.6, q: 1.3 }
+    WtPatch { core: c, fx }
+}
+
+// The direct sine holds the played note. A separate octave layer snaps
+// into the ladder and briefly reopens as the velocity-scaled PM recedes.
+priv fn ricochet_bass() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Ricochet Bass", mono: true, master_gain: 0.481, vel_amp: 0.63
+        osc_a: WtOscConfig {
+            wt: .SubHarmonic, level: 0.53, octave: 1, wt_pos: 0.6, warp_mode: .FmFromB, warp_amt: 0.056, rand_phase: 0.0
+        }
+        osc_b: WtOscConfig { wt: .BasicShapes, level: 0.016, wt_pos: 0.08, octave: 1, semi: 7, rand_phase: 0.0 }
+        sub: SubConfig { enabled: true, shape: .Sine, octave: 0, level: 0.57 }
+        noise: NoiseConfig { kind: .AttackClick, level: 0.072 }
+        filter: WtFilterConfig { mode: .LadderLP24, cutoff_hz: 525.0, key_track: 0.5, resonance: 0.27, drive: 1.82 }
+        env1: EnvConfig { attack_ms: 2.4, hold_ms: 14.0, decay_ms: 620.0, sustain: 0.65, release_ms: 91.0 }
+        env2: EnvConfig.pluck(172.0)
+        env3: EnvConfig { delay_ms: 58.0, attack_ms: 39.0, decay_ms: 158.0, sustain: 0.0, release_ms: 55.0 }
+    }
+    c.matrix.add(ModSlot { src: .Env2, dst: .OscAWarp, amount: 0.64, aux: .Velocity })
+    c.matrix.route(.Env2, .FilterCutoff, 3.15)
+    c.matrix.route(.Env2, .OscBPitch, 0.51)
+    c.matrix.route(.Env3, .FilterCutoff, 1.42)
+    c.matrix.route(.Env3, .OscBLevel, 0.2)
+    c.matrix.route(.ModWheel, .OscAWarp, 0.23)
+    c.matrix.route(.Aftertouch, .FilterDrive, 0.28)
+    c.matrix.route(.Macro1, .FilterCutoff, 1.55)
+    c.matrix.route(.Macro2, .SubLevel, 0.17)
+    let fx = FxRackConfig {
+        crunch: CrunchConfig { mode: .SoftClip, drive: 2.2, mix: 0.18, tone_hz: 4900.0 }
+    }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 26.0 }
+    WtPatch { core: c, fx }
+}
+
+// Three unequal pulses across two beats. Close the gain and cutoff
+// together, then let a quieter octave answer through the gaps.
+priv fn latch_gate() -> WtPatch {
+    let gate = MsegConfig {
+        sync_beats: 2.0, smooth_ms: 4.0, count: 8
+        points: [
+            MsegPoint { x: 0.0, y: 1.0, curve: 0.5 }
+            MsegPoint { x: 0.22, y: 0.0 }
+            MsegPoint { x: 0.36, y: 0.0 }
+            MsegPoint { x: 0.375, y: 0.77, curve: -0.36 }
+            MsegPoint { x: 0.59, y: 0.03 }
+            MsegPoint { x: 0.625, y: 0.92, curve: 0.2 }
+            MsegPoint { x: 0.82, y: 0.0, curve: 0.89 }
+            MsegPoint { x: 1.0, y: 1.0 }
+        ]
+    }
+    let c = WtCorePatch {
+        name: "Latch Gate", master_gain: 0.058
+        osc_a: WtOscConfig {
+            wt: .PwmSuper, wt_pos: 0.14, level: 0.68, unison: 3, unison_width: 0.64,
+            unison_detune_cents: 9.0, warp_mode: .Asym, warp_amt: 0.11
+        }
+        osc_b: WtOscConfig { wt: .AnalogSaw, level: 0.29, octave: 1, fine_cents: -2.6, wt_pos: 0.53 }
+        filter: WtFilterConfig { mode: .SvfLP12, cutoff_hz: 465.0, resonance: 0.22, key_track: 0.38, drive: 1.11 }
+        env1: EnvConfig { attack_ms: 8.0, decay_ms: 370.0, sustain: 0.94, release_ms: 155.0 }
+        lfo1: gate, lfo2: MsegConfig.swell(5.0)
+    }
+    c.matrix.route(.Lfo1, .MasterGain, 0.204)
+    c.matrix.route(.Lfo1, .FilterCutoff, 2.54)
+    c.matrix.route(.Lfo1, .OscBLevel, -0.22)
+    c.matrix.route(.Lfo2, .OscAPos, 0.42)
+    c.matrix.route(.ModWheel, .FilterCutoff, 1.38)
+    c.matrix.route(.Aftertouch, .OscADetune, 0.18)
+    c.matrix.route(.Macro1, .OscAWarp, 0.33)
+    // Fill in the gaps without boosting the peaks of the gate.
+    c.matrix.route(.Macro2, .MasterGain, 0.075)
+    c.matrix.add(ModSlot { src: .Lfo1, dst: .MasterGain, amount: -0.09, aux: .Macro2 })
+    let fx = FxRackConfig {
+        echo: EchoConfig { mix: 0.114, left_beats: 0.25, right_beats: 0.5, feedback: 0.15, high_cut_hz: 2900.0 }
+        hyper: HyperConfig { dim_mix: 0.2, dim_size: 0.36 }
+    }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 109.0 }
+    WtPatch { core: c, fx }
+}
+
+// A square and a narrower pulse a fifth above. The stepped edge is
+// generated before the filter so high notes stay playable.
+priv fn arcade_fifth() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Arcade Fifth", mono: true, master_gain: 0.39, vel_amp: 0.55
+        osc_a: WtOscConfig { wt: .BasicShapes, wt_pos: 0.758, level: 0.65, rand_phase: 0.0, warp_mode: .Quantize, warp_amt: 0.22 }
+        osc_b: WtOscConfig { wt: .BasicShapes, wt_pos: 0.892, semi: 7, level: 0.24, rand_phase: 0.0 }
+        filter: WtFilterConfig { mode: .SvfLP12, cutoff_hz: 4580.0, resonance: 0.054, key_track: 0.27, drive: 1.0 }
+        env1: EnvConfig { attack_ms: 2.2, decay_ms: 120.0, sustain: 0.71, release_ms: 68.0 }
+        env2: EnvConfig.pluck(128.0)
+        lfo1: MsegConfig { sync_beats: 0.5, bipolar: true }
+        lfo4: MsegConfig.triangle(6.15, true)
+    }
+    c.matrix.route(.Env2, .OscBLevel, 0.132)
+    c.matrix.route(.Lfo1, .OscBPos, 0.051)
+    c.matrix.add(ModSlot { src: .Lfo4, dst: .OscAPitch, amount: 0.24, aux: .ModWheel })
+    c.matrix.add(ModSlot { src: .Lfo4, dst: .OscBPitch, amount: 0.24, aux: .ModWheel })
+    c.matrix.route(.Aftertouch, .OscAWarp, 0.44)
+    c.matrix.route(.Macro1, .OscAPos, 0.122)
+    c.matrix.route(.Macro2, .OscBLevel, -0.24)
+    let fx = FxRackConfig {
+        echo: EchoConfig { mix: 0.16, feedback: 0.14, left_beats: 0.5, right_beats: 0.5, high_cut_hz: 3350.0 }
+    }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 125.0 }
+    fx.eq.bands[1] = VisualEqBand { kind: .HiShelf, freq_hz: 4800.0, gain_db: -2.3 }
+    WtPatch { core: c, fx }
+}
+
+// Draw a narrow notch through the bowed layer while the quieter metallic
+// partials rise out of phase with it. No pitch-locked chord intervals.
+priv fn tidal_bow_pad() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Tidal Bow Pad", master_gain: 0.265, vel_amp: 0.59
+        osc_a: WtOscConfig {
+            wt: .AnalogSaw, wt_pos: 0.48, level: 0.5, warp_mode: .PhaseDistort, warp_amt: 0.21,
+            unison: 3, unison_width: 0.52, unison_detune_cents: 8.0, rand_phase: 0.94
+        }
+        osc_b: WtOscConfig {
+            wt: .MetallicBell, wt_pos: 0.078, level: 0.29, fine_cents: 2.85,
+            unison: 3, unison_width: 0.92, unison_detune_cents: 3.9, rand_phase: 0.87
+        }
+        noise: NoiseConfig { kind: .Pink, level: 0.012 }
+        filter: WtFilterConfig { mode: .SvfNotch, cutoff_hz: 458.0, resonance: 0.21, key_track: 0.83, drive: 1.0, mix: 0.88 }
+        env1: EnvConfig { attack_ms: 395.0, decay_ms: 1700.0, sustain: 0.82, release_ms: 1290.0, attack_curve: -0.09 }
+        env2: EnvConfig { attack_ms: 83.0, decay_ms: 540.0, sustain: 0.0, release_ms: 110.0 }
+        lfo1: MsegConfig.swell(6.0), lfo2: MsegConfig.triangle(0.119, true)
+    }
+    c.matrix.route(.Env2, .NoiseLevel, 0.14)
+    c.matrix.route(.Lfo1, .FilterCutoff, 2.31)
+    c.matrix.route(.Lfo1, .OscBPos, 0.22)
+    c.matrix.route(.Lfo2, .OscAWarp, 0.13)
+    c.matrix.route(.Lfo2, .OscBLevel, -0.13)
+    c.matrix.route(.ModWheel, .OscBPos, 0.28)
+    c.matrix.route(.Aftertouch, .OscADetune, 0.14)
+    c.matrix.route(.Macro1, .OscAPos, 0.47)
+    c.matrix.route(.Macro2, .FilterMix, -0.74)
+    let fx = FxRackConfig {
+        phaser: PhaserConfig { mix: 0.12, rate_hz: 0.089, center_hz: 1760.0, depth: 0.39, feedback: 0.22 }
+        reverb: ReverbConfig { mix: 0.255, decay_s: 2.74, predelay_ms: 28.0, damp: 0.46 }
+    }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 124.0 }
+    fx.eq.bands[1] = VisualEqBand { kind: .HiShelf, freq_hz: 4100.0, gain_db: -3.5 }
+    WtPatch { core: c, fx }
+}

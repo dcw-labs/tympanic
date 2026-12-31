@@ -1,0 +1,214 @@
+/// The second TympVA bank. The factory supplies Macro 1 and pressure
+/// for cutoff, and Macro 2 for the room. The per-voice LFOs run at their
+/// own rates alongside the shared, tempo-aware modulation panel.
+namespace tympanic.synth
+
+// Thin pulse with a puff of air above a steady triangle. A short
+// downward sweep at the start gives way to delayed vibrato.
+priv fn beacon_lead(mut core: VaCorePatch, mut fx: FxRackConfig) {
+    core.name = "Beacon Lead"
+    core.mono = true
+    core.analog = audio.AnalogPatch {
+        osc1_shape: .Pulse, osc1_level: 0.61, osc1_pw: 0.22,
+        osc2_shape: .Tri, osc2_level: 0.57, osc2_detune: 2.2,
+        sub_oct: 0, noise_level: 0.012, noise_pink: 0.12, drift: 0.12, pan_spread: 0.0,
+        hpf_cutoff_hz: 132.0, lpf_cutoff_hz: 1650.0, lpf_drive: 1.39, lpf_res: 0.17,
+        lpf_keytrack: 0.72, lpf_vel_oct: 0.7, lpf_env_oct: 1.45,
+        amp_attack_ms: 6.0, amp_decay_ms: 200.0, amp_sustain: 0.76, amp_release_ms: 105.0,
+        mod_attack_ms: 1.5, mod_decay_ms: 93.0, mod_sustain: 0.0, mod_release_ms: 60.0, mod_pitch_st: 0.32,
+        lfo1_rate_hz: 5.8, lfo1_delay_ms: 220.0, lfo1_pitch_cents: 4.7,
+        lfo2_shape: .Tri, lfo2_rate_hz: 1.6, lfo2_pwm: 0.055,
+        mod_wheel_pitch_cents: 26.0, mod_wheel_cutoff_oct: 0.33, gain: 0.59
+    }
+    core.controls.matrix.add(ModSlot { src: .Env3, dst: .NoiseLevel, amount: 0.36, aux: .Velocity })
+    core.controls.matrix.route(.Aftertouch, .OscAWarp, 0.115)
+    core.controls.matrix.route(.ModWheel, .FxEchoMix, 0.115)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 70.0 }
+    fx.echo = EchoConfig { mix: 0.13, left_beats: 0.375, right_beats: 0.5, feedback: 0.21, high_cut_hz: 4360.0 }
+    fx.reverb = ReverbConfig { mix: 0.15, decay_s: 1.34, predelay_ms: 20.0, size: 0.82 }
+}
+
+// The low edge drops as the high edge opens. Slow independent PWM,
+// component drift and a six-beat high sweep keep held voicings moving.
+priv fn dusk_strings(mut core: VaCorePatch, mut fx: FxRackConfig) {
+    core.name = "Dusk Strings"
+    core.analog = audio.AnalogPatch {
+        osc1_shape: .Saw, osc1_level: 0.79, osc1_detune: -3.4,
+        osc2_shape: .Pulse, osc2_level: 0.37, osc2_detune: 4.7, osc2_pw: 0.34,
+        sub_oct: 0, unison: 3, unison_detune: 7.6, unison_spread: 0.66, noise_level: 0.018,
+        drift: 0.52, drift_cents: 4.6, pan_spread: 0.13,
+        hpf_cutoff_hz: 192.0, hpf_env_oct: -0.71, hpf_res: 0.12,
+        lpf_cutoff_hz: 670.0, lpf_keytrack: 0.62, lpf_vel_oct: 0.79, lpf_env_oct: 1.26,
+        lpf_res: 0.11, lpf_drive: 1.28, vel_amp: 0.52,
+        amp_attack_ms: 335.0, amp_decay_ms: 1210.0, amp_sustain: 0.88, amp_release_ms: 890.0,
+        mod_attack_ms: 842.0, mod_decay_ms: 1600.0, mod_sustain: 0.58, mod_release_ms: 650.0,
+        lfo1_rate_hz: 4.88, lfo1_delay_ms: 585.0, lfo1_pitch_cents: 3.1,
+        lfo2_shape: .Sine, lfo2_rate_hz: 0.249, lfo2_pwm: 0.13,
+        mod_wheel_pitch_cents: 9.0, mod_wheel_cutoff_oct: 1.21, gain: 0.289
+    }
+    core.controls.lfos[1] = MsegConfig.swell(6.0)
+    core.controls.matrix.route(.Lfo2, .FilterCutoff, 0.89)
+    core.controls.matrix.route(.Lfo4, .OscBDetune, 0.051)
+    core.controls.matrix.route(.Aftertouch, .OscBLevel, 0.17)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 84.0 }
+    fx.hyper = HyperConfig { chorus_mix: 0.22, chorus_rate_hz: 0.32, chorus_depth: 0.41, dim_mix: 0.16 }
+    fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 472.0, gain_db: -1.82, q: 0.98 }
+    fx.reverb = ReverbConfig { mix: 0.245, decay_s: 2.7, predelay_ms: 33.0, damp: 0.52 }
+}
+
+// The third harmonic gives a bright key click, then drops back into
+// the chord. Wheel adds fast tremolo and pan to the slow rotation.
+priv fn rotor_keys(mut core: VaCorePatch, mut fx: FxRackConfig) {
+    core.name = "Rotor Keys"
+    core.analog = audio.AnalogPatch {
+        osc1_shape: .Tri, osc1_level: 0.99,
+        osc2_shape: .Sine, osc2_level: 0.22, osc2_semi: 19.0, osc2_detune: 1.95,
+        sub_oct: 0, hpf_cutoff_hz: 94.0, lpf_cutoff_hz: 2760.0,
+        lpf_keytrack: 0.77, lpf_res: 0.085, lpf_vel_oct: 0.29, lpf_env_oct: 0.67, lpf_drive: 1.83,
+        amp_attack_ms: 3.0, amp_decay_ms: 154.0, amp_sustain: 0.78, amp_release_ms: 82.0,
+        mod_attack_ms: 0.9, mod_decay_ms: 86.0, mod_sustain: 0.0, mod_release_ms: 62.0,
+        drift: 0.09, pan_spread: 0.075, vel_amp: 0.46, lfo1_rate_hz: 5.91, lfo2_rate_hz: 0.69,
+        lfo2_shape: .Sine, lfo2_pitch_cents: 2.55, mod_wheel_pitch_cents: 5.2, mod_wheel_cutoff_oct: 0.29, gain: 0.268
+    }
+    core.controls.lfos[0] = MsegConfig.triangle(5.91, true)
+    core.controls.lfos[3] = MsegConfig.triangle(0.69, true)
+    core.controls.matrix.route(.Env3, .OscBLevel, 0.36)
+    core.controls.matrix.route(.Lfo4, .OscAPan, 0.135)
+    core.controls.matrix.add(ModSlot { src: .Lfo1, dst: .OscAPan, amount: 0.23, aux: .ModWheel })
+    core.controls.matrix.add(ModSlot { src: .Lfo1, dst: .MasterGain, amount: 0.12, aux: .ModWheel })
+    fx.crunch = CrunchConfig { mode: .Tube, drive: 1.66, mix: 0.132, tone_hz: 6200.0 }
+    fx.reverb = ReverbConfig { mix: 0.135, decay_s: 1.05, predelay_ms: 13.0 }
+}
+
+// A dark octave pluck with a quick filter snap. Accents bring out
+// the pick noise, while pressure opens up the muted second oscillator.
+priv fn palm_pluck(mut core: VaCorePatch, mut fx: FxRackConfig) {
+    core.name = "Palm Pluck"
+    core.analog = audio.AnalogPatch {
+        osc1_shape: .Tri, osc1_level: 1.05, osc2_shape: .Pulse, osc2_pw: 0.27,
+        osc2_level: 0.24, osc2_semi: 12.0, osc2_detune: -1.1, sub_oct: 0,
+        drift: 0.13, pan_spread: 0.115, hpf_cutoff_hz: 72.0, noise_pink: 0.32,
+        lpf_cutoff_hz: 465.0, lpf_res: 0.22, lpf_keytrack: 0.79, lpf_vel_oct: 0.98, lpf_env_oct: 2.85, lpf_drive: 1.94,
+        amp_attack_ms: 3.5, amp_decay_ms: 1460.0, amp_sustain: 0.078, amp_release_ms: 93.0,
+        mod_attack_ms: 1.3, mod_decay_ms: 159.0, mod_sustain: 0.015, mod_release_ms: 71.0, mod_pitch_st: 0.17,
+        mod_wheel_pitch_cents: 17.0, mod_wheel_cutoff_oct: 1.22, vel_amp: 0.83, gain: 0.304
+    }
+    core.controls.matrix.add(ModSlot { src: .Env3, dst: .NoiseLevel, amount: 0.162, aux: .Velocity })
+    core.controls.matrix.route(.Aftertouch, .OscBLevel, 0.21)
+    core.controls.matrix.route(.ModWheel, .OscBWarp, 0.15)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 55.0 }
+    fx.echo = EchoConfig { mix: 0.094, left_beats: 0.5, right_beats: 0.75, feedback: 0.119, high_cut_hz: 2550.0 }
+    fx.reverb = ReverbConfig { mix: 0.081, decay_s: 0.74, size: 0.71, predelay_ms: 7.0 }
+}
+
+// A fingered bass with a short resonant bark. Play harder to accent
+// the filter envelope or use the wheel to push it towards acid.
+priv fn ember_bass(mut core: VaCorePatch, mut fx: FxRackConfig) {
+    core.name = "Ember Bass"
+    core.mono = true
+    core.analog = audio.AnalogPatch {
+        osc1_shape: .Pulse, osc1_pw: 0.405, osc1_level: 0.73,
+        osc2_shape: .Saw, osc2_level: 0.34, osc2_semi: 12.0, osc2_detune: -2.0,
+        sub_oct: 0, drift: 0.0, pan_spread: 0.0, glide_ms: 15.0,
+        lpf_cutoff_hz: 253.0, lpf_drive: 2.24, lpf_res: 0.37, lpf_keytrack: 0.62,
+        lpf_env_oct: 2.98, lpf_vel_oct: 1.15,
+        amp_attack_ms: 3.2, amp_decay_ms: 1140.0, amp_sustain: 0.61, amp_release_ms: 94.0,
+        mod_attack_ms: 2.4, mod_decay_ms: 243.0, mod_sustain: 0.071, mod_release_ms: 71.0,
+        mod_wheel_pitch_cents: 0.0, mod_wheel_cutoff_oct: 1.65, gain: 0.635
+    }
+    core.controls.matrix.route(.Env3, .OscAWarp, -0.18)
+    core.controls.matrix.route(.Velocity, .FilterDrive, 0.26)
+    core.controls.matrix.route(.ModWheel, .FilterRes, 0.196)
+    core.controls.matrix.route(.Aftertouch, .OscBLevel, 0.21)
+    fx.crunch = CrunchConfig { mode: .SoftClip, drive: 1.76, mix: 0.21, tone_hz: 3400.0 }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 25.0 }
+}
+
+// Beat two reeds against each other. The wheel lifts their bellows,
+// widening the beating without moving the centre of pitch.
+priv fn canal_accordion(mut core: VaCorePatch, mut fx: FxRackConfig) {
+    core.name = "Canal Accordion"
+    core.analog = audio.AnalogPatch {
+        osc1_shape: .Pulse, osc1_level: 0.48, osc1_pw: 0.29, osc1_detune: -4.7,
+        osc2_shape: .Saw, osc2_level: 0.67, osc2_detune: 4.7, sub_oct: 0,
+        drift: 0.225, pan_spread: 0.11, noise_level: 0.017, noise_pink: 0.68,
+        hpf_cutoff_hz: 181.0, hpf_res: 0.19, hpf_env_oct: -0.34,
+        lpf_cutoff_hz: 1140.0, lpf_keytrack: 0.35, lpf_env_oct: 0.95,
+        lpf_vel_oct: 0.66, lpf_res: 0.23, lpf_drive: 1.55,
+        amp_attack_ms: 31.0, amp_decay_ms: 450.0, amp_sustain: 0.81, amp_release_ms: 121.0,
+        mod_attack_ms: 66.0, mod_decay_ms: 290.0, mod_sustain: 0.48, mod_release_ms: 88.0,
+        lfo1_rate_hz: 4.89, lfo1_delay_ms: 255.0, lfo1_pitch_cents: 1.6,
+        lfo2_rate_hz: 0.41, lfo2_pwm: 0.042, lfo2_cutoff_oct: 0.135,
+        mod_wheel_pitch_cents: 0.0, mod_wheel_cutoff_oct: 0.7, gain: 0.241
+    }
+    core.controls.matrix.route(.ModWheel, .OscADetune, -0.092)
+    core.controls.matrix.route(.ModWheel, .OscBDetune, 0.092)
+    core.controls.matrix.route(.ModWheel, .MasterGain, 0.11)
+    core.controls.matrix.route(.Aftertouch, .NoiseLevel, 0.049)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 90.0 }
+    fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 1050.0, gain_db: 2.0, q: 1.2 }
+    fx.reverb = ReverbConfig { mix: 0.139, decay_s: 1.38, predelay_ms: 21.0, damp: 0.41 }
+}
+
+// The ladder hops between three plateaus over one beat. A slow,
+// independent pulse-width sweep stops held chords repeating exactly.
+priv fn switchyard_poly(mut core: VaCorePatch, mut fx: FxRackConfig) {
+    core.name = "Switchyard Poly"
+    core.analog = audio.AnalogPatch {
+        osc1_shape: .Saw, osc1_level: 0.72, osc2_shape: .Pulse, osc2_level: 0.48,
+        osc2_pw: 0.326, osc2_detune: 3.2, sub_oct: 0, unison: 2,
+        unison_detune: 5.3, unison_spread: 0.47, drift: 0.19, pan_spread: 0.12,
+        hpf_cutoff_hz: 102.0, lpf_cutoff_hz: 392.0, lpf_keytrack: 0.69, lpf_res: 0.33,
+        lpf_drive: 1.74, lpf_vel_oct: 0.74, lpf_env_oct: 1.05,
+        amp_attack_ms: 9.0, amp_decay_ms: 375.0, amp_sustain: 0.91, amp_release_ms: 178.0,
+        mod_attack_ms: 2.0, mod_decay_ms: 116.0, mod_sustain: 0.04, mod_release_ms: 95.0,
+        lfo2_rate_hz: 0.36, lfo2_shape: .Sine, lfo2_pwm: 0.149,
+        mod_wheel_pitch_cents: 0.0, mod_wheel_cutoff_oct: 0.55, gain: 0.38
+    }
+    core.controls.lfos[1] = MsegConfig {
+        sync_beats: 1.0, count: 8, smooth_ms: 5.0
+        points: [
+            MsegPoint { x: 0.0, y: 0.35 }
+            MsegPoint { x: 0.21, y: 0.35 }
+            MsegPoint { x: 0.25, y: 0.03 }
+            MsegPoint { x: 0.46, y: 0.03 }
+            MsegPoint { x: 0.5, y: 1.0 }
+            MsegPoint { x: 0.71, y: 1.0 }
+            MsegPoint { x: 0.75, y: 0.35 }
+            MsegPoint { x: 1.0, y: 0.35 }
+        ]
+    }
+    core.controls.matrix.route(.Lfo2, .FilterCutoff, 2.82)
+    core.controls.matrix.route(.Lfo2, .OscBLevel, -0.26)
+    core.controls.matrix.route(.ModWheel, .FilterRes, 0.205)
+    core.controls.matrix.route(.Aftertouch, .FxEchoMix, 0.14)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 72.0 }
+    fx.echo = EchoConfig { mix: 0.125, left_beats: 0.375, right_beats: 0.625, feedback: 0.18, high_cut_hz: 2950.0 }
+    fx.phaser = PhaserConfig { mix: 0.11, rate_hz: 0.17, center_hz: 1190.0, depth: 0.48, feedback: 0.19 }
+}
+
+// A fast, rising brass attack for short accents. The octave pulse
+// pulls back into a round saw sustain with a hint of delayed vibrato.
+priv fn vector_brass(mut core: VaCorePatch, mut fx: FxRackConfig) {
+    core.name = "Vector Brass"
+    core.analog = audio.AnalogPatch {
+        osc1_shape: .Saw, osc1_level: 0.91, osc2_shape: .Pulse, osc2_level: 0.23,
+        osc2_pw: 0.435, osc2_detune: -3.1, osc2_semi: 12.0, sub_oct: 0,
+        unison: 3, unison_detune: 6.9, unison_spread: 0.41, drift: 0.16, pan_spread: 0.09,
+        hpf_cutoff_hz: 88.0, lpf_cutoff_hz: 742.0, lpf_keytrack: 0.52, lpf_res: 0.15,
+        lpf_drive: 1.83, lpf_vel_oct: 1.14, lpf_env_oct: 2.35,
+        amp_attack_ms: 19.0, amp_decay_ms: 710.0, amp_sustain: 0.66, amp_release_ms: 155.0,
+        mod_attack_ms: 49.0, mod_decay_ms: 419.0, mod_sustain: 0.21, mod_release_ms: 112.0,
+        lfo1_rate_hz: 5.26, lfo1_delay_ms: 329.0, lfo1_pitch_cents: 3.28,
+        lfo2_shape: .Tri, lfo2_rate_hz: 0.57, lfo2_pwm: 0.069,
+        mod_wheel_pitch_cents: 12.1, mod_wheel_cutoff_oct: 0.85, gain: 0.303
+    }
+    core.controls.matrix.route(.Env3, .OscAPitch, -0.37)
+    core.controls.matrix.route(.Env3, .OscBPitch, -0.51)
+    core.controls.matrix.add(ModSlot { src: .Env2, dst: .OscBLevel, amount: 0.28, aux: .Velocity })
+    core.controls.matrix.route(.Aftertouch, .FilterDrive, 0.24)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 62.0 }
+    fx.hyper = HyperConfig { dim_mix: 0.15, dim_size: 0.34 }
+    fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 2700.0, gain_db: 1.24, q: 0.94 }
+    fx.reverb = ReverbConfig { mix: 0.175, decay_s: 1.64, predelay_ms: 28.0 }
+}

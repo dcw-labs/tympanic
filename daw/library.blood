@@ -368,3 +368,43 @@ test "Library filters and audition are independent of project state and the live
         assert s.browser.page == 1
     }
 }
+
+test "Library bank filters agree with both rack arrows and expose every appended voice by name" {
+    let browser = instrument_browser()
+    for bank in 1..=3u64 {
+        browser.bank = bank
+        filter_library(mut browser)
+        let count = browser.matches.len()
+        assert count == (if bank == 1 { 16u64 } else { 14u64 })
+        for i in 0..count {
+            let current = browser.entries[browser.matches[i]].preset
+            let next = browser.entries[browser.matches[(i + 1) % count]].preset
+            assert step_preset_in_bank(current, 1) == next
+            assert step_preset_in_bank(next, -1) == current
+            assert step_preset_in_bank(current, count.to_i64()) == current
+        }
+    }
+    browser.bank = 0
+    for i in 104..128u64 {
+        browser.query = browser.entries[i].name.clone()
+        filter_library(mut browser)
+        assert browser.matches.len() == 1 && browser.selected == i
+        let item = browser.entries[i]
+        assert default_audition(item) == (if item.name.contains("Bass") { 40u8 } else { 60u8 })
+    }
+}
+
+test "Library wraps to the final page and loads its last auditioned instrument" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut s, .Page { page: .Library }, mut cmds)
+        update_studio(mut s, .Browse { action: .Page { back: true } }, mut cmds)
+        assert s.browser.page == 7 && s.browser.selected == 112
+        update_studio(mut s, .Browse { action: .Select { index: 127 } }, mut cmds)
+        assert s.session.preview.is_some() && !s.session.modified()
+        update_studio(mut s, .Browse { action: .Load }, mut cmds)
+        assert s.session.tracks[s.session.selected_track].preset == .Va { kind: .VectorBrass }
+        assert s.session.preview is .None && s.session.modified()
+    }
+}

@@ -1,0 +1,191 @@
+namespace tympanic.synth
+
+// Zero-based library indices 104–127, in groups of eight. Keep basses
+// down in their playing range and test the upper leads above middle C.
+priv const BANK_NOTES: [u8; 24] = [
+    72, 67, 64, 62, 38, 60, 69, 64,
+    64, 65, 57, 72, 40, 62, 67, 64,
+    73, 65, 60, 55, 36, 64, 60, 62,
+]
+
+@budget(max_heap_allocs: 0)
+priv fn bank_play(
+    mut inst: tympanic.daw.DawInstrument, notes: [u8], velocity: f32,
+    gate: u64, mut l: Vec<f32>, mut r: Vec<f32>,
+) {
+    for note in notes { inst.note_on(note, velocity) }
+    let pos = 0u64
+    for stop in [gate, l.len()] {
+        if pos == gate { for note in notes { inst.note_off(note) } }
+        while pos < stop {
+            let end = std.num.min(stop, pos + 256)
+            inst.render_block(mut l.slice_mut(pos, end), mut r.slice_mut(pos, end), end - pos)
+            pos = end
+        }
+    }
+}
+
+test "Sound bank measures each new voice in register, including its release and stereo effects" {
+    let bank = tympanic.daw.factory_library()
+    let gate = audio.SR.to_u64()
+    let end = 4 * gate
+    let l = Vec.filled(end, 0.0f32)
+    let r = Vec.filled(end, 0.0f32)
+    for i in 0..BANK_NOTES.len() {
+        let entry = bank[104 + i]
+        let inst = tympanic.daw.DawInstrument.from_preset(entry.preset, 120.0, 8)
+        let note = BANK_NOTES[i]
+        bank_play(mut inst, [note], 0.82, gate, mut l, mut r)
+        check_synth_stereo(l.view_of(), r.view_of())
+        let snap = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+        let active = std.num.max(audio.level_db(l[0..gate]), audio.level_db(r[0..gate]))
+        let release = std.num.max(audio.level_db(l[gate..gate + 4800]), audio.level_db(r[gate..gate + 4800]))
+        let rest = std.num.max(audio.level_db(l[end - 4800..end]), audio.level_db(r[end - 4800..end]))
+        provide { std.sys.Host } {
+            std.sys.Stdio.write_out("${entry.name} MIDI $note, held $active, release $release, end $rest, ${snap.summary()}\n")?
+        }
+        assert inst.active_voices() == 0
+        assert active > -34.0 && active < -10.0
+        assert release > -65.0 && rest < -65.0 && rest < release - 18.0
+        assert snap.true_peak_dbtp < -2.0 && snap.correlation > -0.1
+        for j in 0..end { assert l[j].abs() < 1.0 && r[j].abs() < 1.0 }
+    }
+}
+
+// Compare the same note at the same velocity and phase of the envelope.
+// Normalizing the summed channels makes this insensitive to a gain change.
+priv fn bank_shape(l: [f32], r: [f32]) -> Vec<f32> {
+    let shape = Vec.filled(3000, 0.0f32)
+    let power = 0.0f32
+    for i in 0..shape.len() {
+        let x = l[8 * i] + r[8 * i]
+        shape[i] = x
+        power += x * x
+    }
+    assert power > 0.001
+    let norm = power.sqrt()
+    for x in mut shape { x /= norm }
+    shape
+}
+
+test "Sound bank voices differ at C4 from the original synth banks and one another, and recall exactly" {
+    let bank = tympanic.daw.factory_library()
+    let shapes: Vec<Vec<f32>> = []
+    let l = Vec.filled(24576, 0.0f32)
+    let r = Vec.filled(24576, 0.0f32)
+    let back_l = Vec.filled(24576, 0.0f32)
+    let back_r = Vec.filled(24576, 0.0f32)
+    for index in 0..128u64 {
+        if index >= 20 && index < 104 { continue }
+        let entry = bank[index]
+        let inst = tympanic.daw.DawInstrument.from_preset(entry.preset, 126.0, 4)
+        bank_play(mut inst, [60], 0.82, 24000, mut l, mut r)
+        let shape = bank_shape(l.view_of(), r.view_of())
+        if index >= 104 {
+            let raw = inst.to_preset_json()
+            for prior in shapes {
+                let similarity = 0.0f32
+                for j in 0..shape.len() { similarity += shape[j] * prior[j] }
+                assert similarity.abs() < 0.985
+            }
+            // v1 patches have no factory key. Import across engines so
+            // retaining an existing default cannot hide a failed name lookup.
+            let restored = tympanic.daw.DawInstrument.from_preset(.Modal { kind: .FeltPiano }, 126.0, 4)
+            restored.apply_preset_json(raw, 126.0, 4)?
+            assert restored.preset == entry.preset && restored.patch_name() == entry.name
+            assert restored.to_preset_json() == raw
+            bank_play(mut restored, [60], 0.82, 24000, mut back_l, mut back_r)
+            assert l == back_l && r == back_r
+        }
+        shapes.push(move shape)
+    }
+    assert shapes.len() == 44
+}
+
+priv fn bank_expression(mut inst: tympanic.daw.DawInstrument, wheel: f32, pressure: f32) {
+    if !inst.wt.is_empty() {
+        inst.wt[0].synth.mod_wheel = wheel
+        inst.wt[0].synth.aftertouch = pressure
+    } else if !inst.fm.is_empty() {
+        inst.fm[0].synth.set_mod_wheel(wheel)
+        inst.fm[0].synth.aftertouch = pressure
+    } else {
+        inst.va[0].synth.set_mod_wheel(wheel)
+        inst.va[0].synth.aftertouch = pressure
+    }
+}
+
+// Start each gesture from the same oscillator phases. A 640 ms gate
+// matches the Library audition and leaves time for the delayed controls.
+test "Sound bank responds independently to velocity, wheel and pressure" {
+    let bank = tympanic.daw.factory_library()
+    let l = Vec.filled(32768, 0.0f32)
+    let r = Vec.filled(32768, 0.0f32)
+    let hard_l = Vec.filled(32768, 0.0f32)
+    let hard_r = Vec.filled(32768, 0.0f32)
+    for i in 0..BANK_NOTES.len() {
+        let pristine = tympanic.daw.DawInstrument.from_preset(bank[104 + i].preset, 120.0, 8)
+        let note = BANK_NOTES[i]
+        let soft = pristine.clone()
+        let hard = pristine.clone()
+        bank_play(mut soft, [note], 0.33, 30720, mut l, mut r)
+        bank_play(mut hard, [note], 1.0, 30720, mut hard_l, mut hard_r)
+        let quiet = audio.level_db(l.view_of())
+        assert quiet > -45.0 && audio.level_db(hard_l.view_of()) > quiet + 2.0
+        for (wheel, pressure) in [(1.0f32, 0.0f32), (0.0, 1.0)] {
+            let solo = pristine.clone()
+            bank_expression(mut solo, wheel, pressure)
+            bank_play(mut solo, [note], 1.0, 30720, mut l, mut r)
+            let diff = 0.0f32
+            for j in 0..l.len() {
+                assert l[j].abs() < 1.0 && r[j].abs() < 1.0
+                diff += (l[j] - hard_l[j]).abs() + (r[j] - hard_r[j]).abs()
+            }
+            assert diff > 1.0
+        }
+    }
+}
+
+// Aligned octaves can produce a stronger peak than close voicings,
+// particularly on the struck and plucked patches. Check the raw rack
+// before the monitor limiter, with both expression controls at maximum.
+test "Sound bank keeps headroom on strong solos and four-note chords" {
+    let bank = tympanic.daw.factory_library()
+    let l = Vec.filled(32768, 0.0f32)
+    let r = Vec.filled(32768, 0.0f32)
+    let stereo = Vec.filled(2 * l.len(), 0.0f32)
+    let voicings = [[60u8, 64, 67, 71], [48, 55, 60, 64], [64, 71, 76, 80]]
+    for i in 0..BANK_NOTES.len() {
+        let pristine = tympanic.daw.DawInstrument.from_preset(bank[104 + i].preset, 121.0, 8)
+        let mono = if !pristine.wt.is_empty() { pristine.wt[0].synth.patch.mono }
+            else if !pristine.fm.is_empty() { pristine.fm[0].synth.patch.mono }
+            else { pristine.va[0].synth.patch.mono }
+        bank_expression(mut pristine, 1.0, 1.0)
+        for j in 0..voicings.len() {
+            let inst = pristine.clone()
+            if mono { bank_play(mut inst, [BANK_NOTES[i]], 1.0, 30720, mut l, mut r) }
+            else { bank_play(mut inst, voicings[j], 1.0, 30720, mut l, mut r) }
+            check_synth_stereo(l.view_of(), r.view_of())
+            for k in 0..l.len() { stereo[2 * k] = l[k]; stereo[2 * k + 1] = r[k] }
+            assert audio.measure_lufs(stereo.view_of(), audio.SR).true_peak_dbtp < -1.0
+            if mono { break }
+        }
+    }
+}
+
+test "Sound bank Latch Gate depth lifts the gaps without overloading the pulses" {
+    let inst = tympanic.daw.DawInstrument.from_preset(.Wt { kind: .LatchGate }, 121.0, 8)
+    bank_expression(mut inst, 1.0, 1.0)
+    inst.wt[0].synth.set_macro(0, 1.0)
+    let open = inst.clone()
+    open.wt[0].synth.set_macro(1, 1.0)
+    let l = Vec.filled(96000, 0.0f32)
+    let r = Vec.filled(96000, 0.0f32)
+    let notes = [47u8, 54, 59, 63]
+    bank_play(mut inst, notes, 1.0, 72000, mut l, mut r)
+    // The gate rests between 22% and 36% of the two-beat cycle.
+    let gap = audio.level_db(l[12000..16000])
+    bank_play(mut open, notes, 1.0, 72000, mut l, mut r)
+    assert audio.level_db(l[12000..16000]) > gap + 2.0
+    assert analyze_stereo(l.view_of(), r.view_of(), audio.SR).true_peak_dbtp < -1.0
+}
