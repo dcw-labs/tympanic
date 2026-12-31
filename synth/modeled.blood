@@ -1,0 +1,66 @@
+/// Shared real-time helpers for the modal and electronic drum instruments.
+/// All voice storage is allocated during construction. Only the five target
+/// values live in the patch, so restoring automation never resets a ramp.
+namespace tympanic.synth
+
+@derive(Copy)
+priv struct PanelSmoother {
+    current: [f32; 5]
+    coeff: f32
+}
+
+priv fn new_panel_smoother(values: [f32; 5], sr: f32) -> PanelSmoother {
+    PanelSmoother { current: values, coeff: audio.tau_ms_coeff(4.5, sr) }
+}
+
+@inline
+priv fn smooth_panel(mut p: PanelSmoother, target: [f32; 5]) {
+    for i in 0..5u64 {
+        let delta = target[i] - p.current[i]
+        p.current[i] = if delta.abs() < target[i].abs() * 0.00001 + 1.0e-9 {
+            target[i]
+        } else { p.current[i] + delta * p.coeff }
+    }
+}
+
+/// On a steal the new envelope starts at zero. Keep the actual last stereo
+/// output, including any earlier steal, and bleed it out over a few ms.
+@derive(Copy)
+priv struct VoiceTail {
+    last_l: f32 = 0.0
+    last_r: f32 = 0.0
+    l: f32 = 0.0
+    r: f32 = 0.0
+    decay: f32 = 0.0
+}
+
+priv fn steal_voice_tail(mut t: VoiceTail, sr: f32) {
+    t.l = t.last_l
+    t.r = t.last_r
+    t.decay = 1.0 - audio.tau_ms_coeff(0.85, sr)
+}
+
+@inline
+priv fn mix_voice_tail(mut t: VoiceTail, left: f32, right: f32) {
+    t.last_l = left + t.l
+    t.last_r = right + t.r
+    if t.l.abs() + t.r.abs() > 1.0e-7 {
+        t.l *= t.decay
+        t.r *= t.decay
+    } else {
+        t.l = 0.0
+        t.r = 0.0
+    }
+}
+
+priv fn check_panel(values: [f32; 5], fx: SynthRackDoc) fails { std.json.Bad } {
+    for value in values {
+        if !(value >= 0.0 && value <= 1.0) { fail preset_error("controls", "normalized values from 0 to 1") }
+    }
+    for band in fx.eq_bands {
+        if !(band.freq_hz > 0.0 && band.q > 0.0 && band.gain_db.abs() <= 48.0) {
+            fail preset_error("eq_bands", "positive frequency and Q, gain within +/-48 dB")
+        }
+    }
+    if !(fx.ott.depth >= 0.0 && fx.ott.depth <= 1.0) { fail preset_error("ott", "depth from 0 to 1") }
+}

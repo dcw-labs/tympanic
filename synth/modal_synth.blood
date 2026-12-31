@@ -1,0 +1,597 @@
+/// TympModal. A bank of damped normal modes evaluated in closed form.
+/// A strike sets the initial displacement/velocity of each mode. A bow or
+/// tonewheel continuously supplies the energy lost by sustained partials.
+namespace tympanic.synth
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModalFactoryPatch {
+    FeltPiano, TineKeys, SilkStrings, ConcertHarp, NylonGuitar,
+    RoseMarimba, GlassVibes, Tonewheel, UprightBass, HammerDulcimer
+}
+
+pub fn ModalFactoryPatch.label(k: ModalFactoryPatch) -> str {
+    match k {
+        .FeltPiano => "Felt Piano"
+        .TineKeys => "Tine Keys"
+        .SilkStrings => "Silk Strings"
+        .ConcertHarp => "Concert Harp"
+        .NylonGuitar => "Nylon Guitar"
+        .RoseMarimba => "Rose Marimba"
+        .GlassVibes => "Glass Vibes"
+        .Tonewheel => "Tonewheel Organ"
+        .UprightBass => "Upright Bass"
+        .HammerDulcimer => "Hammer Dulcimer"
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct ModalControls {
+    pub tone: f32
+    pub attack: f32
+    pub ring: f32
+    pub width: f32
+    pub gain: f32
+}
+
+pub fn ModalControls.values(c: ModalControls) -> [f32; 5] {
+    [c.tone, c.attack, c.ring, c.width, c.gain]
+}
+
+pub fn ModalControls.from_values(v: [f32; 5]) -> ModalControls {
+    ModalControls { tone: v[0], attack: v[1], ring: v[2], width: v[3], gain: v[4] }
+}
+
+pub struct ModalCorePatch {
+    pub name: str
+    pub kind: ModalFactoryPatch
+    pub controls: ModalControls
+}
+
+pub struct ModalPatch {
+    pub core: ModalCorePatch
+    pub fx: FxRackConfig
+}
+
+@derive(std.Json)
+pub struct ModalPresetDoc {
+    pub schema: str
+    pub name: str
+    pub kind: ModalFactoryPatch
+    pub controls: ModalControls
+    pub fx: SynthRackDoc
+}
+
+pub fn ModalPatch.to_doc(p: ModalPatch) -> ModalPresetDoc {
+    ModalPresetDoc {
+        schema: "tympanic.modal.v1", name: p.core.name.clone(), kind: p.core.kind,
+        controls: p.core.controls, fx: rack_doc(p.fx),
+    }
+}
+
+pub fn encode_modal_preset_json(p: ModalPatch) -> str {
+    let raw = std.json.encode(p.to_doc())
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+pub fn decode_modal_preset_json(text: str) -> ModalPatch fails { std.json.Bad } {
+    let doc: ModalPresetDoc = std.json.decode(text)?
+    if doc.schema != "tympanic.modal.v1" { fail preset_error("schema", "tympanic.modal.v1") }
+    check_panel(doc.controls.values(), doc.fx)?
+    ModalPatch {
+        core: ModalCorePatch { name: doc.name.clone(), kind: doc.kind, controls: doc.controls }
+        fx: rack_from_doc(doc.fx)?
+    }
+}
+
+pub fn factory_modal_patch(kind: ModalFactoryPatch) -> ModalPatch {
+    // Tone, attack, ring, width and gain. Attack is cubic for fine control of
+    // mallet contacts at one end and long bowed swells at the other.
+    let knobs: [f32; 5] = match kind {
+        .FeltPiano => [0.36, 0.15, 0.50, 0.57, 0.61]
+        .TineKeys => [0.51, 0.13, 0.54, 0.56, 0.64]
+        .SilkStrings => [0.60, 0.60, 0.71, 0.88, 0.55]
+        .ConcertHarp => [0.57, 0.09, 0.73, 0.69, 0.58]
+        .NylonGuitar => [0.47, 0.11, 0.47, 0.37, 0.64]
+        .RoseMarimba => [0.45, 0.08, 0.43, 0.60, 0.78]
+        .GlassVibes => [0.55, 0.12, 0.65, 0.78, 0.64]
+        .Tonewheel => [0.61, 0.16, 0.25, 0.65, 0.49]
+        .UprightBass => [0.44, 0.18, 0.38, 0.12, 0.70]
+        .HammerDulcimer => [0.72, 0.06, 0.63, 0.73, 0.53]
+    }
+    let core = ModalCorePatch { name: kind.label(), kind, controls: ModalControls.from_values(knobs) }
+    let fx = FxRackConfig {}
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: if kind == .UprightBass { 24.0 } else { 36.0 } }
+    fx.reverb = ReverbConfig { mix: 0.12, decay_s: 1.5, predelay_ms: 14.0 }
+    match kind {
+        .FeltPiano => {
+            fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 310.0, gain_db: -1.8, q: 1.1 }
+            fx.reverb.mix = 0.17
+        }
+        .TineKeys => {
+            fx.hyper = HyperConfig { chorus_mix: 0.18, chorus_rate_hz: 0.65, chorus_depth: 0.30 }
+            fx.crunch = CrunchConfig { mode: .Tube, drive: 1.7, mix: 0.09, tone_hz: 4800.0 }
+        }
+        .SilkStrings => {
+            fx.hyper = HyperConfig { chorus_mix: 0.32, chorus_rate_hz: 0.41, chorus_depth: 0.53, dim_mix: 0.14 }
+            fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 2700.0, gain_db: 1.8, q: 0.78 }
+            fx.reverb = ReverbConfig { mix: 0.26, decay_s: 2.75, predelay_ms: 26.0 }
+        }
+        .ConcertHarp => { fx.reverb = ReverbConfig { mix: 0.22, decay_s: 2.45, predelay_ms: 16.0 } }
+        .NylonGuitar => { fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 184.0, gain_db: 1.8, q: 1.2 } }
+        .RoseMarimba => { fx.reverb = ReverbConfig { mix: 0.14, decay_s: 1.15, predelay_ms: 9.0 } }
+        .GlassVibes => {
+            fx.reverb = ReverbConfig { mix: 0.21, decay_s: 2.7, predelay_ms: 24.0 }
+            fx.echo = EchoConfig { mix: 0.085, feedback: 0.23 }
+        }
+        .Tonewheel => {
+            fx.hyper = HyperConfig { chorus_mix: 0.24, chorus_rate_hz: 1.25, chorus_depth: 0.35 }
+            fx.crunch = CrunchConfig { mode: .Tube, drive: 2.1, mix: 0.14, tone_hz: 5200.0 }
+        }
+        .UprightBass => {
+            fx.reverb.mix = 0.035
+            fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 680.0, gain_db: 1.7, q: 0.95 }
+            fx.glue_mix = 0.15
+        }
+        .HammerDulcimer => {
+            fx.eq.bands[1] = VisualEqBand { kind: .HiShelf, freq_hz: 6800.0, gain_db: -1.8 }
+            fx.reverb.mix = 0.19
+        }
+    }
+    ModalPatch { core, fx }
+}
+
+// Eight primary modes and a separately tuned secondary course. A stiffness
+// coefficient stretches the harmonic series of strings. Bars and tines have
+// their own non-harmonic bending modes. Loss is relative to the fundamental.
+priv struct ModalBody {
+    ratios: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    levels: [f32; 8]
+    t60: f32
+    loss: f32
+    stiffness: f32 = 0.0
+    detune: f32 = 0.001
+    course: f32 = 0.15
+    contact: f32 = 0.06
+    pick: f32 = 0.0
+}
+
+priv fn modal_body(k: ModalFactoryPatch) -> ModalBody {
+    match k {
+        .FeltPiano => ModalBody {
+            levels: [1.0, 0.72, 0.39, 0.27, 0.16, 0.13, 0.07, 0.04], t60: 5.4, loss: 0.49,
+            stiffness: 0.00021, course: 0.31, detune: 0.0016, contact: 0.094,
+        }
+        .TineKeys => ModalBody {
+            ratios: [1.0, 2.0, 3.0, 5.96, 7.03, 10.48, 16.3, 20.7]
+            levels: [1.0, 0.32, 0.14, 0.32, 0.065, 0.13, 0.04, 0.02], t60: 6.8, loss: 1.45,
+            course: 0.14, detune: 0.0024, contact: 0.055,
+        }
+        .SilkStrings => ModalBody {
+            levels: [0.85, 0.59, 0.46, 0.28, 0.24, 0.29, 0.21, 0.16], t60: 0.0, loss: 0.0,
+            detune: -0.004, course: 0.68, contact: 0.04,
+        }
+        .ConcertHarp => ModalBody {
+            levels: [1.0, 0.55, 0.46, 0.36, 0.29, 0.21, 0.17, 0.14], t60: 6.9, loss: 0.34,
+            stiffness: 0.000055, course: 0.23, pick: 0.18, contact: 0.05,
+        }
+        .NylonGuitar => ModalBody {
+            levels: [1.0, 0.90, 0.52, 0.43, 0.31, 0.22, 0.17, 0.12], t60: 3.9, loss: 0.70,
+            stiffness: 0.000034, course: 0.13, pick: 0.29, contact: 0.145,
+        }
+        .RoseMarimba => ModalBody {
+            ratios: [1.0, 4.0, 9.88, 14.2, 18.1, 23.5, 26.0, 33.3]
+            levels: [1.0, 0.47, 0.37, 0.14, 0.105, 0.06, 0.04, 0.025], t60: 1.35, loss: 2.20,
+            course: 0.065, detune: 0.012, contact: 0.125,
+        }
+        .GlassVibes => ModalBody {
+            ratios: [1.0, 3.99, 9.15, 14.05, 20.6, 25.8, 31.9, 39.5]
+            levels: [1.0, 0.32, 0.24, 0.12, 0.076, 0.055, 0.028, 0.02], t60: 8.4, loss: 0.66,
+            detune: 0.0029, course: 0.32, contact: 0.068,
+        }
+        .Tonewheel => ModalBody {
+            ratios: [1.0, 0.5, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0]
+            levels: [0.91, 0.56, 0.28, 0.65, 0.44, 0.09, 0.055, 0.12], t60: 0.0, loss: 0.0,
+            detune: 0.0011, course: 0.14, contact: 0.20,
+        }
+        .UprightBass => ModalBody {
+            levels: [1.0, 0.84, 0.59, 0.40, 0.24, 0.18, 0.12, 0.09], t60: 3.65, loss: 0.85,
+            stiffness: 0.00015, course: 0.055, pick: 0.22, contact: 0.155,
+        }
+        .HammerDulcimer => ModalBody {
+            levels: [0.82, 0.69, 0.51, 0.44, 0.29, 0.25, 0.18, 0.16], t60: 4.35, loss: 0.29,
+            stiffness: 0.00032, course: 0.55, detune: 0.0036, contact: 0.135,
+        }
+    }
+}
+
+priv struct ModeBank {
+    phase: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    step: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    amplitude: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    loss: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    tilt: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    pan: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+}
+
+priv struct ResonantVoice {
+    active: bool = false
+    held: bool = false
+    damped: bool = false
+    key: u8 = 0
+    serial: u64 = 0
+    press: u64 = 0
+    banks: [ModeBank; 4] = [ModeBank {}, ModeBank {}, ModeBank {}, ModeBank {}]
+    amplitude: f32 = 0.0
+    attack: f32 = 0.0
+    loss: f32 = 0.0
+    contact: f32 = 0.0
+    contact_loss: f32 = 0.0
+    exciter: audio.CytomicSvf = audio.CytomicSvf {}
+    rng: u64 = 0
+    motion: f32 = 0.0
+    motion_step: f32 = 0.0
+    tail: VoiceTail = VoiceTail {}
+}
+
+priv fn ResonantVoice.strike(
+    mut v: ResonantVoice, kind: ModalFactoryPatch, midi: u8, velocity: f32, serial: u64, sr: f32,
+) {
+    let body = modal_body(kind)
+    let hz = audio.midi_to_hz(midi.to_f32())
+    let course_pan = if kind == .SilkStrings { 0.54f32 } else { 0.26f32 }
+    let key_pan = audio.clamp_f32((midi.to_f32() - 60.0) / 105.0, -0.32, 0.32)
+    // Higher strings shed energy more quickly. T60 is time to -60 dB.
+    let length = body.t60 * audio.clamp_f32(audio.fast_exp2((60.0 - midi.to_f32()) / 48.0), 0.30, 1.65)
+    steal_voice_tail(mut v.tail, sr)
+    v.rng = 0xB0A9_0321 ^ serial ^ (midi.to_u64() << 24u64)
+    v.key = midi
+    v.serial = serial
+    v.active = true
+    v.held = true
+    v.damped = false
+    v.attack = 0.0
+    v.amplitude = velocity * (0.54 + 0.46 * velocity)
+    v.loss = if length > 0.0 { 6.907755 / (length * sr) } else { 0.0 }
+    v.contact = body.contact * (0.42 + 0.92 * velocity)
+    v.contact_loss = 1.0 - audio.tau_ms_coeff(if kind == .Tonewheel { 1.3 } else { 6.0 }, sr)
+    let tap_hz = if kind == .UprightBass { 910.0f32 } else { 1750.0f32 + 2300.0 * velocity }
+    v.exciter = audio.CytomicSvf.new_at_sr(tap_hz, 0.85, sr)
+    v.motion = audio.rng_u01(mut v.rng)
+    v.motion_step = (4.7 + 0.52 * audio.rng_bipolar(mut v.rng)) / sr
+    let pick = body.pick + 0.012 * audio.rng_bipolar(mut v.rng)
+    for b in 0..4u64 {
+        let second = b >= 2
+        let phase: [f32; 4] = [0.0; 4]
+        let step: [f32; 4] = [0.0; 4]
+        let level: [f32; 4] = [0.0; 4]
+        let loss: [f32; 4] = [0.0; 4]
+        let tilt: [f32; 4] = [0.0; 4]
+        let pan: [f32; 4] = [0.0; 4]
+        for i in 0..4u64 {
+            let m = (b % 2) * 4 + i
+            let ratio = body.ratios[m]
+            let course = if second { 1.0 + body.detune * (1.0 + 0.11 * audio.rng_bipolar(mut v.rng)) } else { 1.0 }
+            let freq = hz * ratio * std.f32.sqrt(1.0 + body.stiffness * (ratio * ratio - 1.0)) * course
+            if freq >= sr * 0.46 { continue }
+            let roll = audio.clamp_f32((0.46 - freq / sr) * 15.0, 0.0, 1.0)
+            let pos = if body.pick > 0.0 { audio.fast_sin01(0.5 * pick * ratio) } else { 1.0f32 }
+            // Harder strikes excite higher modes. Preserve the pitch anchor
+            // even on very soft notes and at the darkest tone setting.
+            let sensitivity = audio.clamp_f32((ratio - 1.0) * 0.38, 0.0, 1.0)
+            let dynamics = 1.0 + sensitivity * (velocity * velocity * 1.14 - 0.70)
+            phase[i] = if kind == .SilkStrings { audio.rng_u01(mut v.rng) }
+                else if body.pick > 0.0 { 0.25 } else { 0.032 * audio.rng_u01(mut v.rng) }
+            step[i] = freq / sr
+            level[i] = body.levels[m] * dynamics * roll * pos * (if second { body.course } else { 1.0 })
+            loss[i] = v.loss * (body.loss * m.to_f32() + (if second { 0.14 } else { 0.0 }))
+            if kind == .Tonewheel && m == 4 { loss[i] = 6.907755 / (sr * 0.65) }
+            tilt[i] = sensitivity * 1.65
+            pan[i] = key_pan + (if second { course_pan } else { -course_pan * body.course }) + 0.10 * audio.rng_bipolar(mut v.rng)
+        }
+        v.banks[b] = ModeBank {
+            phase: std.simd.f32x4.from_array(phase), step: std.simd.f32x4.from_array(step),
+            amplitude: std.simd.f32x4.from_array(level), loss: std.simd.f32x4.from_array(loss),
+            tilt: std.simd.f32x4.from_array(tilt), pan: std.simd.f32x4.from_array(pan),
+        }
+    }
+}
+
+// Convert normalized controls to physical rates before smoothing. The release
+// damper shares the ring control with the freely decaying modes.
+pub fn ModalControls.attack_ms(c: ModalControls) -> f32 {
+    let a = audio.clamp_f32(c.attack, 0.0, 1.0)
+    0.22 + 355.0 * a * a * a
+}
+
+priv fn modal_targets(c: ModalControls, sr: f32) -> [f32; 5] {
+    let ring = audio.clamp_f32(c.ring, 0.0, 1.0)
+    [
+        audio.clamp_f32(c.tone, 0.0, 1.0), audio.tau_ms_coeff(c.attack_ms(), sr),
+        audio.fast_exp2((0.50 - ring) * 3.4), audio.clamp_f32(c.width, 0.0, 1.0),
+        audio.clamp_f32(c.gain, 0.0, 1.0) * 0.31,
+    ]
+}
+
+priv fn ResonantVoice.step(
+    mut v: ResonantVoice, kind: ModalFactoryPatch, panel: [f32; 5], release: f32, choke: f32,
+) {
+    let bow = kind == .SilkStrings
+    let motion = if bow || kind == .GlassVibes || kind == .Tonewheel { audio.fast_sin01(v.motion) } else { 0.0f32 }
+    v.motion = audio.wrap01(v.motion + v.motion_step)
+    let vibrato = if bow { 0.0037f32 * motion * v.attack } else { 0.0f32 }
+    let speed = std.simd.f32x4.splat(1.0 + vibrato)
+    let rate = std.simd.f32x4.splat(panel[2])
+    let tone = std.simd.f32x4.splat(panel[0] - 0.5)
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let mid = zero
+    let side = zero
+    for bank in mut v.banks {
+        let wave = audio.fast_sin01_x4(bank.phase) * bank.amplitude
+        let mode = wave * std.simd.f32x4.fma(tone, bank.tilt, one)
+        mid += mode
+        side = std.simd.f32x4.fma(mode, bank.pan, side)
+        bank.phase = audio.wrap01_x4(std.simd.f32x4.fma(bank.step, speed, bank.phase))
+        let next = bank.amplitude * (one - bank.loss * rate)
+        bank.amplitude = std.simd.f32x4.select(next * next > std.simd.f32x4.splat(1.0e-18), next, zero)
+    }
+    let contact = 0.0f32
+    if v.contact > 1.0e-6 || bow {
+        let noise = v.exciter.step(.BandPass, audio.rng_bipolar(mut v.rng))
+        contact = noise * (v.contact + (if bow { 0.028 } else { 0.0 })) * (0.25 + panel[0])
+        if v.contact > 1.0e-6 { v.contact *= v.contact_loss }
+    }
+    let tremolo = if kind == .GlassVibes { 0.11f32 } else if kind == .Tonewheel { 0.042f32 } else { 0.0f32 }
+    let env = v.amplitude * v.attack * (1.0 + motion * tremolo)
+    let mono = (std.simd.f32x4.reduce_add(mid) + contact) * env
+    let stereo = std.simd.f32x4.reduce_add(side) * panel[3] * env
+    mix_voice_tail(mut v.tail, mono - stereo, mono + stereo)
+    if v.held { v.attack += (1.0 - v.attack) * panel[1] }
+    v.amplitude *= 1.0 - v.loss * panel[2]
+    if !v.held { v.amplitude *= 1.0 - (if v.damped { choke } else { release * panel[2] }) }
+    if v.amplitude < 0.00001 {
+        v.active = false
+        v.tail = VoiceTail {}
+    }
+}
+
+pub const MODAL_MAX_VOICES: u64 = 32
+
+pub struct TympModalSynth {
+    pub patch: ModalCorePatch
+    pub sr_hz: f32
+    pub bpm: f32 = 120.0
+    priv voices: Vec<ResonantVoice>
+    priv serial: u64 = 0
+    // Pair note-offs FIFO even if an earlier strike decayed or was stolen.
+    priv pressed: [u64; 128] = [0u64; 128]
+    priv released: [u64; 128] = [0u64; 128]
+    priv panel: PanelSmoother
+    priv release: f32
+    priv choke: f32
+}
+
+pub fn TympModalSynth.from_patch(move patch: ModalCorePatch, max_voices: u64, sr_hz: f32) -> TympModalSynth {
+    let sr = audio.clamp_f32(sr_hz, 8000.0, 384000.0)
+    let n = std.num.clamp(max_voices, 1u64, MODAL_MAX_VOICES)
+    let panel = new_panel_smoother(modal_targets(patch.controls, sr), sr)
+    let release = audio.tau_ms_coeff(if patch.kind == .Tonewheel { 15.0 } else { 62.0 }, sr)
+    TympModalSynth {
+        patch, sr_hz: sr, voices: Vec.filled(n, ResonantVoice {}), panel, release,
+        choke: audio.tau_ms_coeff(3.0, sr),
+    }
+}
+
+pub fn TympModalSynth.active_voices(s: TympModalSynth) -> u64 {
+    let n = 0u64
+    for v in s.voices { if v.active { n += 1 } }
+    n
+}
+
+pub fn TympModalSynth.note_on(mut s: TympModalSynth, midi: u8, vel: f32) {
+    if midi > 127 { return }
+    if !(vel > 0.0) { s.note_off(midi); return }
+    // Prefer free slots, then releases, then the quietest sounding string.
+    let idx = 0u64
+    let best = 4.0f32
+    for i in 0..s.voices.len() {
+        let v = s.voices[i]
+        if !v.active { idx = i; break }
+        let score = v.amplitude + (if v.held { 2.0 } else { 0.0 })
+        if score < best || (score == best && v.serial < s.voices[idx].serial) {
+            idx = i
+            best = score
+        }
+    }
+    s.serial += 1
+    s.pressed[midi.to_u64()] += 1
+    s.voices[idx].press = s.pressed[midi.to_u64()]
+    s.voices[idx].strike(s.patch.kind, midi, audio.clamp_f32(vel, 0.0, 1.0), s.serial, s.sr_hz)
+}
+
+pub fn TympModalSynth.note_off(mut s: TympModalSynth, midi: u8) {
+    let key = midi.to_u64()
+    if key >= 128 || s.released[key] == s.pressed[key] { return }
+    s.released[key] += 1
+    for v in mut s.voices {
+        if v.active && v.held && v.key == midi && v.press == s.released[key] {
+            v.held = false
+            return
+        }
+    }
+}
+
+pub fn TympModalSynth.all_notes_off(mut s: TympModalSynth) {
+    s.released = s.pressed
+    for v in mut s.voices { v.held = false; v.damped = true }
+}
+
+pub fn TympModalSynth.render_block_add(mut s: TympModalSynth, mut l: [f32], mut r: [f32], frames: u64) {
+    let targets = modal_targets(s.patch.controls, s.sr_hz)
+    let n = std.num.min(frames, std.num.min(l.len(), r.len()))
+    for i in 0..n {
+        smooth_panel(mut s.panel, targets)
+        let left = 0.0f32
+        let right = 0.0f32
+        for voice in mut s.voices {
+            if !voice.active { continue }
+            voice.step(s.patch.kind, s.panel.current, s.release, s.choke)
+            left += voice.tail.last_l
+            right += voice.tail.last_r
+        }
+        l[i] += audio.tanh7(left * s.panel.current[4])
+        r[i] += audio.tanh7(right * s.panel.current[4])
+    }
+}
+
+/// Render a static slice of a struck note without touching the live voices.
+pub fn TympModalSynth.scope_waveform(s: TympModalSynth, points: u64) -> Vec<f32> {
+    let n = std.num.clamp(points, 16u64, 256u64)
+    let voice = ResonantVoice {}
+    voice.strike(s.patch.kind, 60, 0.84, 1, s.sr_hz)
+    let panel = modal_targets(s.patch.controls, s.sr_hz)
+    voice.attack = 1.0
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        voice.step(s.patch.kind, panel, s.release, s.choke)
+        out.push(audio.tanh7(voice.tail.last_l * 0.72))
+    }
+    out
+}
+
+pub struct TympModalInstrument {
+    pub synth: TympModalSynth
+    pub fx: StudioFxRack
+}
+
+pub fn TympModalInstrument.new(move patch: ModalPatch, max_voices: u64, sr_hz: f32, bpm: f32) -> TympModalInstrument {
+    let synth = TympModalSynth.from_patch(move patch.core, max_voices, sr_hz)
+    synth.bpm = bpm
+    let fx = StudioFxRack.new(move patch.fx, synth.sr_hz, bpm)
+    TympModalInstrument { synth, fx }
+}
+
+pub fn TympModalInstrument.render_block(mut inst: TympModalInstrument, mut l: [f32], mut r: [f32], frames: u64) {
+    let n = std.num.min(frames, std.num.min(l.len(), r.len()))
+    for i in 0..n { l[i] = 0.0; r[i] = 0.0 }
+    inst.synth.render_block_add(mut l, mut r, n)
+    inst.fx.process_block(mut l, mut r, n)
+}
+
+pub fn render_modal_track(
+    move patch: ModalPatch, notes: [tympanic.midi.MidiNote], ppqn: u16, bpm: f64,
+    total_frames: u64, max_voices: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let inst = TympModalInstrument.new(move patch, max_voices, audio.SR_F32, bpm.to_f32())
+    render_instrument_notes(notes, ppqn, bpm, total_frames) { events, mut l, mut r, count =>
+        for ev in events {
+            if ev.is_on { inst.synth.note_on(ev.note, ev.vel) } else { inst.synth.note_off(ev.note) }
+        }
+        inst.render_block(mut l, mut r, count)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn modal_instrument_budget(mut inst: TympModalInstrument, mut l: Vec<f32>, mut r: Vec<f32>) {
+    for i in 0..8u64 { inst.synth.note_on((48 + i * 4).to_u8(), 0.78) }
+    let pos = 0u64
+    while pos < l.len() {
+        let end = std.num.min(pos + 256, l.len())
+        inst.render_block(mut l.slice_mut(pos, end), mut r.slice_mut(pos, end), end - pos)
+        pos = end
+    }
+    inst.synth.note_off(48)
+    inst.synth.all_notes_off()
+}
+
+test "TympModal eight-voice bowed ensemble and rack allocate nothing" {
+    let inst = TympModalInstrument.new(factory_modal_patch(.SilkStrings), 8, audio.SR_F32, 124.0)
+    let l: Vec<f32> = Vec.filled(48000, 0.0f32)
+    let r: Vec<f32> = Vec.filled(48000, 0.0f32)
+    let start = std.perf.now_ns()
+    modal_instrument_budget(mut inst, mut l, mut r)
+    let elapsed = std.perf.now_ns() - start
+    provide { std.sys.Host } { std.sys.Stdio.write_out("TympModal 48000 frames in $elapsed ns\n")? }
+    assert inst.synth.active_voices() == 8
+    check_synth_stereo(l.view_of(), r.view_of())
+    let snap = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+    assert snap.rms_db > -34.0 && snap.correlation < 0.999 && snap.correlation > 0.1
+    inst.render_block(mut l.slice_mut(0, 4096), mut r.slice_mut(0, 4096), 4096)
+    assert inst.synth.active_voices() == 0
+}
+
+test "TympModal all ten patches round-trip, play at scheduled onset and respond to velocity" {
+    let kinds: [ModalFactoryPatch; 10] = [
+        .FeltPiano, .TineKeys, .SilkStrings, .ConcertHarp, .NylonGuitar,
+        .RoseMarimba, .GlassVibes, .Tonewheel, .UprightBass, .HammerDulcimer,
+    ]
+    for kind in kinds {
+        let json = encode_modal_preset_json(factory_modal_patch(kind))
+        let patch = decode_modal_preset_json(json)?
+        assert patch.core.kind == kind && encode_modal_preset_json(patch) == json
+        let key: u8 = if kind == .UprightBass { 40 } else { 60 }
+        let notes = [tympanic.midi.MidiNote { start_tick: 10, dur_tick: 300, note: key, velocity: 111 }]
+        let (l, r) = render_modal_track(move patch, notes, 480, 120.0, 12000, 4)
+        check_synth_stereo(l.view_of(), r.view_of())
+        for i in 0..500u64 { assert l[i].abs() < 1.0e-12 && r[i].abs() < 1.0e-12 }
+        let snap = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+        provide { std.sys.Host } { std.sys.Stdio.write_out("${kind.label()} RMS ${snap.rms_db} dB, true peak ${snap.true_peak_dbtp} dBTP\n")? }
+        assert snap.rms_db > -34.0 && snap.true_peak_dbtp < -1.0
+        notes[0].velocity = 45
+        let (soft_l, soft_r) = render_modal_track(factory_modal_patch(kind), notes, 480, 120.0, 12000, 4)
+        let soft = analyze_stereo(soft_l.view_of(), soft_r.view_of(), audio.SR)
+        assert snap.rms_db > soft.rms_db + 6.0
+    }
+}
+
+test "TympModal held pitch tracks MIDI across sample rates and survives arbitrary block splits" {
+    for rate in [44100u32, 48000u32, 96000u32] {
+        let p = factory_modal_patch(.FeltPiano)
+        let whole = TympModalSynth.from_patch(p.core.clone(), 4, rate.to_f32())
+        let split = TympModalSynth.from_patch(move p.core, 4, rate.to_f32())
+        let l: Vec<f32> = Vec.filled(12000, 0.0f32)
+        let r: Vec<f32> = Vec.filled(12000, 0.0f32)
+        let sl = l.clone()
+        let sr = r.clone()
+        whole.note_on(69, 0.84)
+        split.note_on(69, 0.84)
+        whole.render_block_add(mut l.slice_mut(0, 12000), mut r.slice_mut(0, 12000), 12000)
+        split.render_block_add(mut sl.slice_mut(0, 119), mut sr.slice_mut(0, 119), 512)
+        split.render_block_add(mut sl.slice_mut(119, 12000), mut sr.slice_mut(119, 12000), 11881)
+        assert l == sl && r == sr
+        let detector = audio.YinDetector.new(rate, 300.0, 650.0, 2048)
+        let reading = detector.detect(l[6000..12000])
+        assert reading.is_some()
+        if reading is .Some(pitch) {
+            assert (pitch.hz - 440.0).abs() < 1.6 && pitch.clarity > 0.96
+        }
+    }
+}
+
+test "TympModal FIFO note release, voice stealing continuity, smoothing and bounded cleanup" {
+    let p = factory_modal_patch(.Tonewheel)
+    let s = TympModalSynth.from_patch(move p.core, 1, audio.SR_F32)
+    let l: Vec<f32> = Vec.filled(24000, 0.0f32)
+    let r: Vec<f32> = Vec.filled(24000, 0.0f32)
+    s.note_on(128, 1.0)
+    s.note_on(65, 0.0)
+    assert s.active_voices() == 0
+    s.note_on(65, 1.0)
+    s.render_block_add(mut l.slice_mut(0, 4441), mut r.slice_mut(0, 4441), 4441)
+    s.note_on(65, 0.90)
+    s.note_off(65)
+    assert s.voices[0].held && s.active_voices() == 1
+    s.render_block_add(mut l.slice_mut(4441, 8500), mut r.slice_mut(4441, 8500), 4059)
+    assert l[4440].abs() > 0.001 && (l[4440] - l[4441]).abs() < 1.0e-5
+    assert (r[4440] - r[4441]).abs() < 1.0e-5
+    s.patch.controls.gain = 0.0
+    let initial = s.panel.current[4]
+    s.render_block_add(mut l.slice_mut(8500, 8501), mut r.slice_mut(8500, 8501), 1)
+    assert s.panel.current[4] < initial && s.panel.current[4] > initial * 0.99
+    s.render_block_add(mut l.slice_mut(8501, 12000), mut r.slice_mut(8501, 12000), 3499)
+    assert s.panel.current[4] < 1.0e-6
+    s.note_on(65, 0.0)
+    assert !s.voices[0].held
+    s.render_block_add(mut l.slice_mut(0, 24000), mut r.slice_mut(0, 24000), 24000)
+    assert s.active_voices() == 0
+}

@@ -1,0 +1,676 @@
+/// TympDrums. Electronic one-shots built from swept oscillators, tuned
+/// membranes, filtered deterministic noise and multi-contact exciters.
+namespace tympanic.synth
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DrumFactoryPatch { DeepCircuit, NeonDrive, DustRoom, PrismKit }
+
+pub fn DrumFactoryPatch.label(k: DrumFactoryPatch) -> str {
+    match k {
+        .DeepCircuit => "Deep Circuit"
+        .NeonDrive => "Neon Drive"
+        .DustRoom => "Dust Room"
+        .PrismKit => "Prism Kit"
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct DrumControls {
+    pub tune: f32
+    pub decay: f32
+    pub snap: f32
+    pub tone: f32
+    pub gain: f32
+}
+
+pub fn DrumControls.values(c: DrumControls) -> [f32; 5] {
+    [c.tune, c.decay, c.snap, c.tone, c.gain]
+}
+
+pub fn DrumControls.from_values(v: [f32; 5]) -> DrumControls {
+    DrumControls { tune: v[0], decay: v[1], snap: v[2], tone: v[3], gain: v[4] }
+}
+
+pub struct DrumCorePatch {
+    pub name: str
+    pub kind: DrumFactoryPatch
+    pub controls: DrumControls
+}
+
+pub struct DrumPatch {
+    pub core: DrumCorePatch
+    pub fx: FxRackConfig
+}
+
+@derive(std.Json)
+pub struct DrumPresetDoc {
+    pub schema: str
+    pub name: str
+    pub kind: DrumFactoryPatch
+    pub controls: DrumControls
+    pub fx: SynthRackDoc
+}
+
+pub fn DrumPatch.to_doc(p: DrumPatch) -> DrumPresetDoc {
+    DrumPresetDoc {
+        schema: "tympanic.drums.v1", name: p.core.name.clone(), kind: p.core.kind,
+        controls: p.core.controls, fx: rack_doc(p.fx),
+    }
+}
+
+pub fn encode_drum_preset_json(p: DrumPatch) -> str {
+    let raw = std.json.encode(p.to_doc())
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+pub fn decode_drum_preset_json(text: str) -> DrumPatch fails { std.json.Bad } {
+    let doc: DrumPresetDoc = std.json.decode(text)?
+    if doc.schema != "tympanic.drums.v1" { fail preset_error("schema", "tympanic.drums.v1") }
+    check_panel(doc.controls.values(), doc.fx)?
+    DrumPatch {
+        core: DrumCorePatch { name: doc.name.clone(), kind: doc.kind, controls: doc.controls }
+        fx: rack_from_doc(doc.fx)?
+    }
+}
+
+pub fn factory_drum_patch(kind: DrumFactoryPatch) -> DrumPatch {
+    let fx = FxRackConfig {}
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 23.0 }
+    let knobs: [f32; 5] = match kind {
+        .DeepCircuit => {
+            fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 310.0, gain_db: -1.7, q: 1.05 }
+            [0.47, 0.58, 0.47, 0.51, 0.70]
+        }
+        .NeonDrive => {
+            fx.crunch = CrunchConfig { mode: .Tube, drive: 2.4, mix: 0.14, tone_hz: 8100.0 }
+            fx.glue_mix = 0.21
+            fx.reverb = ReverbConfig { mix: 0.07, decay_s: 0.69, predelay_ms: 9.0 }
+            [0.54, 0.46, 0.75, 0.62, 0.61]
+        }
+        .DustRoom => {
+            fx.eq.bands[1] = VisualEqBand { kind: .HiShelf, freq_hz: 7100.0, gain_db: -3.2 }
+            fx.reverb = ReverbConfig { mix: 0.15, decay_s: 0.85, predelay_ms: 7.5, damp: 0.61 }
+            fx.glue_mix = 0.27
+            [0.45, 0.43, 0.42, 0.40, 0.78]
+        }
+        .PrismKit => {
+            fx.reverb = ReverbConfig { mix: 0.095, decay_s: 1.06, predelay_ms: 14.0 }
+            fx.hyper = HyperConfig { dim_mix: 0.07, dim_size: 0.30 }
+            [0.59, 0.50, 0.65, 0.68, 0.65]
+        }
+    }
+    DrumPatch { core: DrumCorePatch { name: kind.label(), kind, controls: DrumControls.from_values(knobs) }, fx }
+}
+
+/// General MIDI percussion keys. Unmapped notes are silent.
+pub fn gm_drum_name(midi: u8) -> str {
+    if midi < 35 || midi > 81 { return "" }
+    let names: [str; 47] = [
+        "Acoustic Bass Drum", "Bass Drum 1", "Side Stick", "Acoustic Snare", "Hand Clap", "Electric Snare",
+        "Low Floor Tom", "Closed Hi-Hat", "High Floor Tom", "Pedal Hi-Hat", "Low Tom", "Open Hi-Hat",
+        "Low-Mid Tom", "Hi-Mid Tom", "Crash Cymbal 1", "High Tom", "Ride Cymbal 1", "Chinese Cymbal",
+        "Ride Bell", "Tambourine", "Splash Cymbal", "Cowbell", "Crash Cymbal 2", "Vibraslap", "Ride Cymbal 2",
+        "Hi Bongo", "Low Bongo", "Mute Hi Conga", "Open Hi Conga", "Low Conga", "High Timbale", "Low Timbale",
+        "High Agogo", "Low Agogo", "Cabasa", "Maracas", "Short Whistle", "Long Whistle", "Short Guiro",
+        "Long Guiro", "Claves", "Hi Wood Block", "Low Wood Block", "Mute Cuica", "Open Cuica",
+        "Mute Triangle", "Open Triangle",
+    ]
+    names[midi.to_u64() - 35].clone()
+}
+
+@derive(Copy, Eq)
+priv enum DrumShape {
+    Kick, Stick, Snare, Clap, Tom, Hat, Crash, Ride, Bell, Jingle, Rattle, Skin, Shaker, Whistle, Scrape, Cuica, Triangle
+}
+
+@derive(Copy)
+priv struct DrumPad {
+    shape: DrumShape
+    hz: f32
+    t60_ms: f32
+    pan: f32
+}
+
+priv fn drum_pad(shape: DrumShape, hz: f32, t60_ms: f32, pan: f32) -> DrumPad {
+    DrumPad { shape, hz, t60_ms, pan }
+}
+
+// T60 values describe the slowest resonant mode. Faster skin, shell and
+// wire components have their own time constants within that lifetime.
+priv fn gm_pad(key: u8) -> DrumPad {
+    match key {
+        35 => drum_pad(.Kick, 56.0, 705.0, 0.0)
+        36 => drum_pad(.Kick, 49.0, 945.0, 0.0)
+        37 => drum_pad(.Stick, 516.0, 147.0, -0.10)
+        38 => drum_pad(.Snare, 183.0, 405.0, -0.035)
+        39 => drum_pad(.Clap, 1140.0, 435.0, 0.065)
+        40 => drum_pad(.Snare, 221.0, 345.0, 0.025)
+        41 => drum_pad(.Tom, 78.0, 950.0, 0.36)
+        42 => drum_pad(.Hat, 4070.0, 131.0, -0.23)
+        43 => drum_pad(.Tom, 93.0, 870.0, 0.25)
+        44 => drum_pad(.Hat, 3650.0, 209.0, -0.21)
+        45 => drum_pad(.Tom, 110.0, 790.0, 0.13)
+        46 => drum_pad(.Hat, 3920.0, 825.0, -0.24)
+        47 => drum_pad(.Tom, 131.0, 710.0, -0.055)
+        48 => drum_pad(.Tom, 147.0, 645.0, -0.16)
+        49 => drum_pad(.Crash, 1870.0, 2850.0, -0.41)
+        50 => drum_pad(.Tom, 175.0, 565.0, -0.26)
+        51 => drum_pad(.Ride, 2530.0, 1950.0, 0.31)
+        52 => drum_pad(.Crash, 1410.0, 2150.0, 0.47)
+        53 => drum_pad(.Bell, 892.0, 1245.0, 0.32)
+        54 => drum_pad(.Jingle, 3520.0, 439.0, 0.23)
+        55 => drum_pad(.Crash, 2970.0, 1010.0, -0.29)
+        56 => drum_pad(.Bell, 538.0, 481.0, -0.095)
+        57 => drum_pad(.Crash, 2060.0, 2570.0, 0.38)
+        58 => drum_pad(.Rattle, 685.0, 1140.0, -0.25)
+        59 => drum_pad(.Ride, 2910.0, 1730.0, 0.24)
+        60 => drum_pad(.Skin, 306.0, 458.0, -0.18)
+        61 => drum_pad(.Skin, 234.0, 531.0, 0.16)
+        62 => drum_pad(.Skin, 281.0, 168.0, -0.15)
+        63 => drum_pad(.Skin, 222.0, 697.0, -0.14)
+        64 => drum_pad(.Skin, 177.0, 761.0, 0.12)
+        65 => drum_pad(.Tom, 271.0, 609.0, -0.21)
+        66 => drum_pad(.Tom, 203.0, 671.0, 0.21)
+        67 => drum_pad(.Bell, 786.0, 558.0, -0.19)
+        68 => drum_pad(.Bell, 592.0, 586.0, 0.19)
+        69 => drum_pad(.Shaker, 5280.0, 252.0, 0.22)
+        70 => drum_pad(.Shaker, 6810.0, 203.0, -0.27)
+        71 => drum_pad(.Whistle, 2430.0, 340.0, -0.10)
+        72 => drum_pad(.Whistle, 2120.0, 1170.0, 0.10)
+        73 => drum_pad(.Scrape, 2370.0, 322.0, -0.20)
+        74 => drum_pad(.Scrape, 1970.0, 1000.0, -0.22)
+        75 => drum_pad(.Stick, 1310.0, 178.0, 0.11)
+        76 => drum_pad(.Stick, 863.0, 203.0, -0.20)
+        77 => drum_pad(.Stick, 657.0, 242.0, 0.21)
+        78 => drum_pad(.Cuica, 382.0, 301.0, -0.11)
+        79 => drum_pad(.Cuica, 279.0, 762.0, 0.12)
+        80 => drum_pad(.Triangle, 1870.0, 245.0, 0.23)
+        _ => drum_pad(.Triangle, 1870.0, 2290.0, 0.23) // 81
+    }
+}
+
+// Four independently damped membrane / metal modes, a pitch drop, a
+// resonantly filtered noise bed and a separate stick or beater transient.
+@derive(Copy)
+priv struct DrumVoicing {
+    ratios: [f32; 4] = [1.0, 1.59, 2.14, 2.30]
+    levels: [f32; 4]
+    drop: f32 = 0.0
+    dive_ms: f32 = 14.0
+    noise: f32 = 0.0
+    noise_hz: f32 = 4300.0
+    noise_q: f32 = 0.80
+    noise_loss: f32 = 0.0
+    stick: f32 = 0.25
+    attack_ms: f32 = 0.24
+}
+
+priv fn drum_voicing(pad: DrumPad, key: u8, kit: DrumFactoryPatch) -> DrumVoicing {
+    let deep = kit == .DeepCircuit
+    let dust = kit == .DustRoom
+    let prism = kit == .PrismKit
+    match pad.shape {
+        .Kick => DrumVoicing {
+            ratios: if prism { [1.0, 1.51, 3.09, 5.04] } else { [1.0, 2.0, 3.0, 4.65] }
+            levels: [1.10, if deep { 0.10 } else { 0.28 }, 0.10, if key == 35 { 0.22 } else { 0.08 }]
+            drop: if dust { 1.15 } else if deep { 2.38 } else { 3.62 }
+            dive_ms: if deep { 13.5 } else { 8.7 }
+            noise: if key == 35 { 0.27 } else { 0.13 }, noise_hz: 1270.0, noise_loss: 10.0,
+            stick: if deep { 0.20 } else { 0.45 }, attack_ms: 0.36,
+        }
+        .Snare => DrumVoicing {
+            ratios: if prism { [1.0, 1.41, 2.91, 4.07] } else { [1.0, 1.65, 2.44, 2.97] }
+            levels: [if deep { 0.69 } else { 0.58 }, 0.32, 0.17, 0.13]
+            drop: if key == 40 { 0.83 } else { 0.27 }, dive_ms: 12.0,
+            noise: if dust { 1.32 } else { 1.02 }, noise_hz: if key == 40 { 5220.0 } else { 3620.0 }
+            noise_q: if prism { 1.65 } else { 0.94 }, stick: 0.77,
+        }
+        .Clap => DrumVoicing {
+            levels: [0.043, 0.025, 0.015, 0.021], noise: 1.15, noise_hz: if dust { 1210.0 } else { 1630.0 }
+            noise_q: 1.17, stick: 0.32, attack_ms: 0.16,
+        }
+        .Tom | .Skin => {
+            let hand = pad.shape == .Skin
+            DrumVoicing {
+                ratios: if hand { [1.0, 1.49, 1.97, 2.60] } else if prism { [1.0, 1.74, 2.81, 3.16] } else { [1.0, 1.58, 2.14, 2.66] }
+                levels: [if hand { 0.61 } else { 0.87 }, if deep { 0.10 } else { 0.24 }, 0.16, 0.08]
+                drop: if hand { 0.15 } else if deep { 0.42 } else { 0.85 }, dive_ms: if hand { 18.0 } else { 31.0 },
+                noise: if key == 65 || key == 66 { 0.57 } else { 0.29 }, noise_hz: if hand { 1560.0 } else { 2730.0 },
+                noise_loss: 3.0, stick: if hand { 0.56 } else { 0.34 },
+            }
+        }
+        .Hat | .Crash | .Ride | .Jingle => {
+            let ride = pad.shape == .Ride
+            let hat = pad.shape == .Hat
+            let metal: f32 = if prism { 0.16 } else if dust { 0.033 } else { 0.074 }
+            DrumVoicing {
+                ratios: if deep { [1.0, 1.37, 1.72, 2.54] } else { [1.0, 1.61, 2.19, 3.34] }
+                levels: [if ride { 0.16 } else { metal * 0.54 }, metal * 0.87, metal, metal * 0.47]
+                noise: if hat { 0.68 } else if ride { 0.46 } else { 0.77 }
+                noise_hz: if hat { 9380.0 } else if ride { 7480.0 } else { 6220.0 }
+                noise_q: if prism { 1.30 } else { 0.82 }, stick: if ride { 0.41 } else { 0.24 }
+                attack_ms: if pad.shape == .Crash { 3.9 } else { 0.24 },
+            }
+        }
+        .Bell | .Triangle => {
+            let triangle = pad.shape == .Triangle
+            DrumVoicing {
+                ratios: if triangle { [1.0, 1.51, 2.68, 3.29] } else { [1.0, 1.48, 3.04, 4.47] }
+                levels: if triangle { [0.13, 0.19, 0.16, 0.10] } else { [0.45, 0.35, 0.12, 0.09] }
+                noise: 0.17, noise_hz: 5820.0, noise_loss: 7.0, stick: 0.42,
+            }
+        }
+        .Stick => DrumVoicing {
+            ratios: [1.0, 1.67, 2.82, 4.51], levels: [0.52, 0.29, 0.16, 0.10], drop: 0.046,
+            noise: 0.28, noise_hz: 2530.0, noise_loss: 2.0, stick: 0.58, attack_ms: 0.11,
+        }
+        .Shaker | .Scrape | .Rattle => DrumVoicing {
+            levels: if pad.shape == .Rattle { [0.12, 0.10, 0.13, 0.11] } else { [0.0; 4] }
+            noise: 0.95, noise_hz: pad.hz, noise_q: if pad.shape == .Scrape { 1.59 } else { 0.98 },
+            stick: 0.13, attack_ms: 2.6,
+        }
+        .Whistle => DrumVoicing {
+            ratios: [1.0, 1.009, 2.0, 3.0], levels: [0.23, 0.054, 0.046, 0.02],
+            drop: -0.135, dive_ms: 27.0, noise: 0.18, noise_hz: pad.hz, stick: 0.0, attack_ms: 8.5,
+        }
+        .Cuica => DrumVoicing {
+            ratios: [1.0, 2.0, 3.01, 4.0], levels: [0.39, 0.21, 0.13, 0.063],
+            drop: if key == 78 { 0.61 } else { -0.46 }, dive_ms: 68.0,
+            noise: 0.29, noise_hz: 1270.0, stick: 0.023, attack_ms: 3.63,
+        }
+    }
+}
+
+pub fn DrumControls.semitones(c: DrumControls) -> f32 {
+    12.0 * (audio.clamp_f32(c.tune, 0.0, 1.0) - 0.5)
+}
+
+priv fn drum_targets(c: DrumControls) -> [f32; 5] {
+    [
+        audio.fast_exp2(c.semitones() / 12.0),
+        audio.fast_exp2((0.5 - audio.clamp_f32(c.decay, 0.0, 1.0)) * 3.0),
+        audio.clamp_f32(c.snap, 0.0, 1.0), audio.clamp_f32(c.tone, 0.0, 1.0),
+        audio.clamp_f32(c.gain, 0.0, 1.0) * 0.76,
+    ]
+}
+
+priv struct DrumHit {
+    active: bool = false
+    choked: bool = false
+    key: u8 = 0
+    shape: DrumShape = .Kick
+    serial: u64 = 0
+    rng: u64 = 0
+    phase: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    freq: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    levels: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    losses: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    sweep: f32 = 0.0
+    sweep_decay: f32 = 0.0
+    stick: f32 = 0.0
+    stick_decay: f32 = 0.0
+    hiss: f32 = 0.0
+    hiss_loss: f32 = 0.0
+    high: audio.CytomicSvf = audio.CytomicSvf {}
+    band: audio.CytomicSvf = audio.CytomicSvf {}
+    left: f32 = 0.0
+    right: f32 = 0.0
+    attack: f32 = 0.0
+    rise: f32 = 0.0
+    volume: f32 = 0.0
+    loss: f32 = 0.0
+    pulse: f32 = 0.0
+    pulse_step: f32 = 0.0
+    tail: VoiceTail = VoiceTail {}
+}
+
+priv fn DrumHit.trigger(mut v: DrumHit, kit: DrumFactoryPatch, key: u8, vel: f32, serial: u64, sr: f32) {
+    let pad = gm_pad(key)
+    let voice = drum_voicing(pad, key, kit)
+    let kick = pad.shape == .Kick
+    let metal = pad.shape == .Hat || pad.shape == .Crash || pad.shape == .Ride || pad.shape == .Jingle
+    let dust = kit == .DustRoom
+    let (pitch, length, colour): (f32, f32, f32) = match kit {
+        .DeepCircuit => (if kick { 0.935 } else { 1.0 }, if kick { 1.42 } else { 0.97 }, 0.92)
+        .NeonDrive => (1.06, if kick { 0.78 } else { 1.09 }, 1.07)
+        .DustRoom => (if kick { 1.16 } else { 0.975 }, if kick { 0.68 } else { 0.91 }, 0.77)
+        .PrismKit => (if kick { 1.0 } else { 1.11 }, if metal { 1.21 } else { 0.88 }, 1.16)
+    }
+    steal_voice_tail(mut v.tail, sr)
+    v.serial = serial
+    v.key = key
+    v.shape = pad.shape
+    v.active = true
+    v.choked = false
+    v.rng = 0x6472_756D ^ serial ^ (key.to_u64() << 32u64)
+    let random = audio.rng_bipolar(mut v.rng)
+    let drift = if kick { 0.0f32 } else if dust { 0.013f32 } else { 0.003f32 }
+    let root = pad.hz * pitch * (1.0 + drift * random)
+    v.attack = 0.0
+    v.rise = audio.tau_ms_coeff(voice.attack_ms, sr)
+    v.volume = vel * (0.66 + 0.34 * vel)
+    v.loss = 6907.755 / (sr * length * pad.t60_ms)
+    let (left, right) = audio.equal_power_pan(pad.pan)
+    v.left = left
+    v.right = right
+    v.sweep = voice.drop * (0.53 + 0.47 * vel)
+    v.sweep_decay = 1.0 - audio.tau_ms_coeff(voice.dive_ms, sr)
+    v.stick = voice.stick * vel
+    v.stick_decay = 1.0 - audio.tau_ms_coeff(if kick { 1.76 } else { 3.1 }, sr)
+    v.hiss = voice.noise * (0.68 + 0.32 * vel)
+    v.hiss_loss = voice.noise_loss * v.loss
+    let filter_hz = voice.noise_hz * colour * (0.74 + 0.26 * vel)
+    v.high = audio.CytomicSvf.new_at_sr(filter_hz * (if metal { 0.59 } else { 0.32 }), 0.707, sr)
+    v.band = audio.CytomicSvf.new_at_sr(filter_hz, voice.noise_q, sr)
+    v.pulse = 0.0
+    v.pulse_step = (if pad.shape == .Clap { if dust { 76.0 } else { 94.0 } }
+        else if pad.shape == .Rattle { 43.0 } else if key == 73 { 117.0 } else { 82.0 }) / sr
+    v.phase = std.simd.f32x4.splat(0.0)
+    v.freq = std.simd.f32x4.from_array(voice.ratios) * std.simd.f32x4.splat(root / sr)
+    v.levels = std.simd.f32x4.from_array(voice.levels)
+    let extra: [f32; 4] = if kick { [0.0, 1.80, 3.55, 8.3] }
+        else if pad.shape == .Snare { [0.64, 0.97, 1.29, 1.74] }
+        else if metal { [0.14, 0.03, 0.28, 0.51] } else { [0.0, 0.29, 0.61, 1.21] }
+    v.losses = std.simd.f32x4.from_array(extra) * std.simd.f32x4.splat(v.loss)
+}
+
+// Contact train with short gaps between claps and a single diffused tail.
+// Scrapers and rattles get periodic, softer teeth for their entire decay.
+priv fn DrumHit.contact(mut v: DrumHit) -> f32 {
+    if v.shape == .Clap {
+        if v.pulse >= 3.0 { return 0.76 }
+        let frac = v.pulse - std.f32.floor(v.pulse)
+        v.pulse += v.pulse_step
+        let x = 1.0 - frac
+        return 0.10 + 1.43 * x * x
+    }
+    if v.shape == .Scrape || v.shape == .Rattle {
+        v.pulse = audio.wrap01(v.pulse + v.pulse_step)
+        let x = 1.0 - v.pulse
+        return 0.18 + 1.40 * x * x
+    }
+    1.0
+}
+
+priv fn DrumHit.step(mut v: DrumHit, panel: [f32; 5], choke: f32) {
+    let pitch = panel[0] * (1.0 + v.sweep * (0.45 + panel[2]))
+    let freq = v.freq * std.simd.f32x4.splat(pitch)
+    // As a pitch sweep crosses Nyquist, fade each mode out independently.
+    let one = std.simd.f32x4.splat(1.0)
+    let zero = std.simd.f32x4.splat(0.0)
+    let roll = std.simd.f32x4.min(one, std.simd.f32x4.max(zero,
+        (std.simd.f32x4.splat(0.47) - freq) * std.simd.f32x4.splat(16.0)))
+    let modes = audio.fast_sin01_x4(v.phase) * v.levels * roll
+    v.phase = audio.wrap01_x4(v.phase + std.simd.f32x4.min(freq, one))
+    let levels = v.levels * (one - v.losses * std.simd.f32x4.splat(panel[1]))
+    v.levels = std.simd.f32x4.select(levels > std.simd.f32x4.splat(1.0e-8), levels, zero)
+    if v.sweep.abs() > 1.0e-7 { v.sweep *= v.sweep_decay }
+
+    let white = audio.rng_bipolar(mut v.rng)
+    let high = v.high.step(.HighPass, white)
+    let body = v.band.step(.BandPass, high)
+    let bright = panel[3]
+    let hiss = (body * (0.79 + 0.35 * bright) + high * (bright * bright * 0.46)) * v.hiss
+    let stick = high * v.stick * panel[2]
+    if v.stick > 1.0e-7 { v.stick *= v.stick_decay }
+    if v.hiss > 1.0e-7 { v.hiss *= 1.0 - v.hiss_loss * panel[1] }
+    let contact = v.contact()
+    let raw = (std.simd.f32x4.reduce_add(modes) + hiss + stick) * contact * v.volume * v.attack
+    mix_voice_tail(mut v.tail, raw * v.left, raw * v.right)
+    v.attack += (1.0 - v.attack) * v.rise
+    v.volume *= 1.0 - (if v.choked { choke } else { v.loss * panel[1] })
+    if v.volume < 0.00002 {
+        v.active = false
+        v.tail = VoiceTail {}
+    }
+}
+
+pub const DRUM_MAX_VOICES: u64 = 32
+
+pub struct TympDrumSynth {
+    pub patch: DrumCorePatch
+    pub sr_hz: f32
+    pub bpm: f32 = 120.0
+    priv voices: Vec<DrumHit>
+    priv panel: PanelSmoother
+    priv serial: u64 = 0
+    priv choke: f32
+}
+
+pub fn TympDrumSynth.from_patch(move patch: DrumCorePatch, max_voices: u64, sr_hz: f32) -> TympDrumSynth {
+    let sr = audio.clamp_f32(sr_hz, 8000.0, 384000.0)
+    let n = std.num.clamp(max_voices, 1u64, DRUM_MAX_VOICES)
+    let panel = new_panel_smoother(drum_targets(patch.controls), sr)
+    TympDrumSynth { patch, sr_hz: sr, voices: Vec.filled(n, DrumHit {}), panel, choke: audio.tau_ms_coeff(1.6, sr) }
+}
+
+pub fn TympDrumSynth.active_voices(s: TympDrumSynth) -> u64 {
+    let n = 0u64
+    for v in s.voices { if v.active { n += 1 } }
+    n
+}
+
+priv fn chokes_hit(key: u8, sounding: u8) -> bool {
+    match key {
+        42 | 44 | 46 => sounding == 46 || sounding == 44 || sounding == 42
+        62 => sounding == 63
+        73 => sounding == 74
+        78 => sounding == 79
+        80 => sounding == 81
+        _ => false
+    }
+}
+
+pub fn TympDrumSynth.note_on(mut s: TympDrumSynth, midi: u8, vel: f32) {
+    if midi < 35 || midi > 81 || !(vel > 0.0) { return }
+    // Scan the entire pool even if a free slot is found before an open hat.
+    let idx = 0u64
+    let lowest = 3.0f32
+    for i in 0..s.voices.len() {
+        if s.voices[i].active && chokes_hit(midi, s.voices[i].key) { s.voices[i].choked = true }
+        let v = s.voices[i]
+        let priority = if !v.active { -1.0f32 } else if v.choked { 0.0f32 } else { v.volume }
+        if priority < lowest || (priority == lowest && v.serial < s.voices[idx].serial) {
+            lowest = priority
+            idx = i
+        }
+    }
+    s.serial += 1
+    s.voices[idx].trigger(s.patch.kind, midi, audio.clamp_f32(vel, 0.0, 1.0), s.serial, s.sr_hz)
+}
+
+/// Drums are one-shots. Only the matching mute pad or an explicit
+/// all-notes-off shortens the decay, regardless of MIDI note length.
+pub fn TympDrumSynth.all_notes_off(mut s: TympDrumSynth) {
+    for v in mut s.voices { v.choked = true }
+}
+
+pub fn TympDrumSynth.render_block_add(mut s: TympDrumSynth, mut l: [f32], mut r: [f32], frames: u64) {
+    let targets = drum_targets(s.patch.controls)
+    let n = std.num.min(frames, std.num.min(l.len(), r.len()))
+    for i in 0..n {
+        smooth_panel(mut s.panel, targets)
+        let left = 0.0f32
+        let right = 0.0f32
+        for v in mut s.voices {
+            if !v.active { continue }
+            v.step(s.panel.current, s.choke)
+            left += v.tail.last_l
+            right += v.tail.last_r
+        }
+        l[i] += audio.tanh7(left * s.panel.current[4])
+        r[i] += audio.tanh7(right * s.panel.current[4])
+    }
+}
+
+pub fn TympDrumSynth.scope_waveform(s: TympDrumSynth, points: u64) -> Vec<f32> {
+    let n = std.num.clamp(points, 16u64, 256u64)
+    let hit = DrumHit {}
+    hit.trigger(s.patch.kind, 36, 0.94, 1, s.sr_hz)
+    let target = drum_targets(s.patch.controls)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        hit.step(target, s.choke)
+        out.push(audio.tanh7(hit.tail.last_l))
+    }
+    out
+}
+
+pub struct TympDrumInstrument {
+    pub synth: TympDrumSynth
+    pub fx: StudioFxRack
+}
+
+pub fn TympDrumInstrument.new(move patch: DrumPatch, max_voices: u64, sr_hz: f32, bpm: f32) -> TympDrumInstrument {
+    let synth = TympDrumSynth.from_patch(move patch.core, max_voices, sr_hz)
+    synth.bpm = bpm
+    let fx = StudioFxRack.new(move patch.fx, synth.sr_hz, bpm)
+    TympDrumInstrument { synth, fx }
+}
+
+pub fn TympDrumInstrument.render_block(mut inst: TympDrumInstrument, mut l: [f32], mut r: [f32], frames: u64) {
+    let n = std.num.min(frames, std.num.min(l.len(), r.len()))
+    for i in 0..n { l[i] = 0.0; r[i] = 0.0 }
+    inst.synth.render_block_add(mut l, mut r, n)
+    inst.fx.process_block(mut l, mut r, n)
+}
+
+pub fn render_drum_track(
+    move patch: DrumPatch, notes: [tympanic.midi.MidiNote], ppqn: u16, bpm: f64,
+    total_frames: u64, max_voices: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let inst = TympDrumInstrument.new(move patch, max_voices, audio.SR_F32, bpm.to_f32())
+    render_instrument_notes(notes, ppqn, bpm, total_frames) { events, mut l, mut r, count =>
+        for ev in events { if ev.is_on { inst.synth.note_on(ev.note, ev.vel) } }
+        inst.render_block(mut l, mut r, count)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drum_instrument_budget(mut inst: TympDrumInstrument, mut l: Vec<f32>, mut r: Vec<f32>) {
+    let pos = 0u64
+    while pos < l.len() {
+        if pos % 6000 == 0 {
+            inst.synth.note_on(if pos % 12000 == 0 { 36 } else { 38 }, 0.93)
+            inst.synth.note_on(if pos % 12000 == 0 { 46 } else { 42 }, 0.62)
+            inst.synth.note_on(if pos % 12000 == 0 { 51 } else { 39 }, 0.56)
+        }
+        let end = std.num.min(pos + 240, l.len())
+        inst.render_block(mut l.slice_mut(pos, end), mut r.slice_mut(pos, end), end - pos)
+        pos = end
+    }
+    inst.synth.all_notes_off()
+}
+
+test "TympDrums all kits, rack, stealing, hat choke and transport stop allocate nothing" {
+    let kinds: [DrumFactoryPatch; 4] = [.DeepCircuit, .NeonDrive, .DustRoom, .PrismKit]
+    let l: Vec<f32> = Vec.filled(48000, 0.0f32)
+    let r: Vec<f32> = Vec.filled(48000, 0.0f32)
+    for kind in kinds {
+        let json = encode_drum_preset_json(factory_drum_patch(kind))
+        let patch = decode_drum_preset_json(json)?
+        assert patch.core.kind == kind && encode_drum_preset_json(patch) == json
+        let inst = TympDrumInstrument.new(move patch, 8, audio.SR_F32, 120.0)
+        let start = std.perf.now_ns()
+        drum_instrument_budget(mut inst, mut l, mut r)
+        let elapsed = std.perf.now_ns() - start
+        check_synth_stereo(l.view_of(), r.view_of())
+        let snap = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+        provide { std.sys.Host } {
+            std.sys.Stdio.write_out("${kind.label()} 48000 frames in $elapsed ns, RMS ${snap.rms_db} dB, peak ${snap.true_peak_dbtp} dBTP\n")?
+        }
+        assert snap.rms_db > -34.0 && snap.true_peak_dbtp < 0.0
+        assert inst.synth.active_voices() > 0 && inst.synth.active_voices() <= 8
+        inst.render_block(mut l.slice_mut(0, 2048), mut r.slice_mut(0, 2048), 2048)
+        assert inst.synth.active_voices() == 0
+    }
+}
+
+test "TympDrums 47 GM keys in each kit sound, stay bounded and respond to velocity" {
+    assert gm_drum_name(34).is_empty() && gm_drum_name(82).is_empty()
+    assert gm_drum_name(42) == "Closed Hi-Hat" && gm_drum_name(81) == "Open Triangle"
+    let kinds: [DrumFactoryPatch; 4] = [.DeepCircuit, .NeonDrive, .DustRoom, .PrismKit]
+    let l: Vec<f32> = Vec.filled(4096, 0.0f32)
+    let r: Vec<f32> = Vec.filled(4096, 0.0f32)
+    for kind in kinds {
+        let patch = factory_drum_patch(kind)
+        let inst = TympDrumSynth.from_patch(move patch.core, 4, audio.SR_F32)
+        inst.note_on(34, 1.0)
+        inst.note_on(82, 1.0)
+        inst.note_on(255, 1.0)
+        inst.note_on(36, 0.0)
+        assert inst.active_voices() == 0
+        for key in 35u8..=81u8 {
+            assert !gm_drum_name(key).is_empty()
+            let soft = 0.0f32
+            for velocity in [0.30f32, 0.94f32] {
+                for i in 0..4096u64 { l[i] = 0.0; r[i] = 0.0 }
+                inst.note_on(key, velocity)
+                inst.render_block_add(mut l.slice_mut(0, 4096), mut r.slice_mut(0, 4096), 4096)
+                let energy = 0.0f32
+                for i in 0..4096u64 {
+                    assert l[i].abs() < 1.0 && r[i].abs() < 1.0
+                    energy += l[i] * l[i] + r[i] * r[i]
+                }
+                assert energy > 0.025
+                if velocity < 0.5 { soft = energy } else { assert energy > 4.0 * soft }
+                inst.all_notes_off()
+                inst.render_block_add(mut l.slice_mut(0, 2048), mut r.slice_mut(0, 2048), 2048)
+                assert inst.active_voices() == 0
+            }
+        }
+    }
+}
+
+test "TympDrums one-shots ignore gate length, preserve kick, and choke hat, triangle and hand percussion" {
+    let notes = [
+        tympanic.midi.MidiNote { start_tick: 10, dur_tick: 1, note: 36, velocity: 112 }
+        tympanic.midi.MidiNote { start_tick: 10, dur_tick: 1, note: 46, velocity: 73 }
+    ]
+    let (l, r) = render_drum_track(factory_drum_patch(.DeepCircuit), notes, 480, 120.0, 12000, 6)
+    for note in mut notes { note.dur_tick = 600 }
+    let (long_l, long_r) = render_drum_track(factory_drum_patch(.DeepCircuit), notes, 480, 120.0, 12000, 6)
+    for i in 0..500u64 { assert l[i] == 0.0 && r[i] == 0.0 }
+    assert l == long_l && r == long_r
+    let p = factory_drum_patch(.DeepCircuit)
+    let s = TympDrumSynth.from_patch(move p.core, 6, audio.SR_F32)
+    let open: [u8; 6] = [46, 46, 63, 74, 79, 81]
+    let mute: [u8; 6] = [42, 44, 62, 73, 78, 80]
+    for i in 0..6u64 {
+        s.note_on(36, 0.9)
+        s.note_on(open[i], 0.7)
+        s.render_block_add(mut l.slice_mut(0, 1200), mut r.slice_mut(0, 1200), 1200)
+        s.note_on(mute[i], 0.72)
+        assert s.active_voices() == 3
+        s.render_block_add(mut l.slice_mut(0, 1200), mut r.slice_mut(0, 1200), 1200)
+        assert s.active_voices() == 2
+        for voice in s.voices {
+            if voice.active { assert voice.key == 36 || voice.key == mute[i] }
+        }
+        s.all_notes_off()
+        s.render_block_add(mut l.slice_mut(0, 1200), mut r.slice_mut(0, 1200), 1200)
+        assert s.active_voices() == 0
+    }
+}
+
+test "TympDrums spectra distinguish sub kick, snare body and metal, with a longer open hat" {
+    let kinds: [DrumFactoryPatch; 4] = [.DeepCircuit, .NeonDrive, .DustRoom, .PrismKit]
+    for kind in kinds {
+        let closed = 0.0f32
+        for key in [36u8, 38u8, 42u8, 46u8] {
+            let note = [tympanic.midi.MidiNote { start_tick: 0, dur_tick: 120, note: key, velocity: 113 }]
+            let patch = factory_drum_patch(kind)
+            patch.fx = FxRackConfig {}
+            let (l, r) = render_drum_track(move patch, note, 480, 120.0, 12000, 4)
+            let snap = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+            assert snap.rms_db > -40.0
+            if key == 36 { assert snap.bands_db[0] > -3.0 && snap.bands_db[0] > snap.bands_db[5] + 20.0 }
+            if key == 38 { assert snap.bands_db[1] > -10.0 && snap.bands_db[4] > -18.0 }
+            if key == 42 || key == 46 {
+                assert snap.bands_db[5] > -8.0 && snap.bands_db[5] > snap.bands_db[1] + 25.0
+                let tail = analyze_stereo(l[7200..12000], r[7200..12000], audio.SR)
+                if key == 42 { closed = tail.rms_db } else { assert tail.rms_db > closed + 18.0 }
+            }
+        }
+    }
+}
