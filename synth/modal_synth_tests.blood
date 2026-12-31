@@ -1,0 +1,372 @@
+namespace tympanic.synth
+
+priv fn modal_test_synth(kind: ModalFactoryPatch, voices: u64, sr: f32) -> TympModalSynth {
+    let patch = factory_modal_patch(kind)
+    TympModalSynth.from_patch(move patch.core, voices, sr)
+}
+
+priv fn modal_capture(mut s: TympModalSynth, n: u64) -> (Vec<f32>, Vec<f32>) {
+    let l = Vec.filled(n, 0.0f32)
+    let r = Vec.filled(n, 0.0f32)
+    s.render_block_add(mut l.slice_mut(0, n), mut r.slice_mut(0, n), n)
+    (l, r)
+}
+
+// Sum neighbouring FFT bins to include off-bin pitches and gentle vibrato.
+priv fn modal_spectrum(samples: [f32]) -> Vec<f32> {
+    let n = 4096u64
+    let re = audio.hann_window(n)
+    let im = Vec.filled(n, 0.0f32)
+    for i in 0..n { re[i] *= samples[i] }
+    audio.fft_radix2_inplace(mut re, mut im, n)
+    for i in 0..n { re[i] = re[i] * re[i] + im[i] * im[i] }
+    re
+}
+
+priv fn modal_partial(power: Vec<f32>, hz: f32, sr: f32) -> f32 {
+    let bin = (hz * power.len().to_f32() / sr + 0.5).to_u64()
+    let sum = 0.0f32
+    for i in (bin - 3)..=(bin + 3) { sum += power[i] }
+    std.f32.sqrt(sum)
+}
+
+test "TympModal orchestral order, labels, normalized controls and v1 patch JSON" {
+    let kinds = orchestral_factory_list()
+    let expected: [ModalFactoryPatch; 6] = [
+        .ConcertFlute, .SoloClarinet, .FrenchHorn, .SoloTrumpet, .SoloViolin, .ArcoCello,
+    ]
+    assert kinds == expected
+    for kind in kinds {
+        let patch = factory_modal_patch(kind)
+        assert patch.core.name == kind.label() && !kind.label().is_empty()
+        let raw = encode_modal_preset_json(patch)
+        let back = decode_modal_preset_json(raw)?
+        assert back.core.kind == kind && encode_modal_preset_json(back) == raw
+        for i in 0..5u64 {
+            let values = patch.core.controls.values()
+            values[i] = if i % 2 == 0 { 1.01 } else { -0.01 }
+            back.core.controls = ModalControls.from_values(values)
+            assert (try decode_modal_preset_json(encode_modal_preset_json(back))).is_err()
+        }
+    }
+}
+
+test "TympModal orchestral colour, pitch and velocity survive the attack" {
+    for kind in orchestral_factory_list() {
+        let s = modal_test_synth(kind, 1, audio.SR_F32)
+        s.note_on(69, 0.84)
+        let (l, r) = modal_capture(mut s, 24000)
+        check_synth_stereo(l.view_of(), r.view_of())
+        let snap = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+        assert snap.rms_db > -30.0 && snap.rms_db < -15.0 && snap.true_peak_dbtp < -5.0
+        let held = l[18000..24000]
+        assert audio.level_db(l[0..480]) < audio.level_db(held) - 4.0
+        let detector = audio.YinDetector.new(audio.SR, 330.0, 550.0, 1024)
+        let reading = detector.detect(held)
+        assert reading.is_some()
+        if reading is .Some(p) { assert (p.hz - 440.0).abs() < 3.0 && p.clarity > 0.95 }
+        let fft = modal_spectrum(held)
+        let first = modal_partial(fft, 440.0, audio.SR_F32)
+        let h2 = modal_partial(fft, 880.0, audio.SR_F32) / first
+        let h3 = modal_partial(fft, 1320.0, audio.SR_F32) / first
+        let h4 = modal_partial(fft, 1760.0, audio.SR_F32) / first
+        let h6 = modal_partial(fft, 2640.0, audio.SR_F32) / first
+        // Relative amplitudes, so a gain change cannot fake a new timbre.
+        match kind {
+            .ConcertFlute => assert h2 > 0.1 && h2 < 0.3 && h3 < 0.12
+            .SoloClarinet => assert h3 > 0.30 && h3 > 5.0 * h2 && h3 > 5.0 * h4
+            .FrenchHorn => assert h2 > 0.4 && h2 > 1.7 * h3 && h6 < 0.09
+            .SoloTrumpet => assert h2 > 0.85 && h3 > 0.65 && h4 > 0.70
+            .SoloViolin => assert h2 > 0.35 && h2 < 0.8 && h6 > 0.30
+            .ArcoCello => assert h2 < 0.40 && h4 > 1.2 * h3 && h6 < 0.14
+            _ => assert false
+        }
+        provide { std.sys.Host } {
+            std.sys.Stdio.write_out("${kind.label()} RMS ${snap.rms_db} dB, peak ${snap.true_peak_dbtp} dBTP, H2/H1 $h2, H3/H1 $h3\n")?
+        }
+        let soft = modal_test_synth(kind, 1, audio.SR_F32)
+        soft.note_on(69, 0.36)
+        let (sl, _) = modal_capture(mut soft, 24000)
+        assert audio.level_db(held) > audio.level_db(sl[18000..24000]) + 7.0
+        s.note_off(69)
+        let (tail, _) = modal_capture(mut s, 48000)
+        assert audio.level_db(tail[0..480]) > audio.level_db(held) - 4.0
+        assert audio.level_db(tail[12000..14000]) < audio.level_db(held) - 22.0
+        assert s.active_voices() == 0
+        if kind == .FrenchHorn {
+            let release = modal_spectrum(tail[1800..6000])
+            let fading = modal_partial(release, 1320.0, audio.SR_F32) / modal_partial(release, 440.0, audio.SR_F32)
+            assert fading < h3 * 0.84
+        }
+    }
+}
+
+test "TympModal bent trumpet rejects a folded third harmonic and brings it back in band" {
+    // MIDI 104 at +2 semitones would put H3 at 11.18 kHz, folding into
+    // 10.86 kHz. At -2 semitones it should return at 8.88 kHz.
+    let sr = 22050.0f32
+    let s = modal_test_synth(.SoloTrumpet, 1, sr)
+    s.note_on(104, 1.0)
+    let _ = modal_capture(mut s, 4410)
+    s.set_pitch_bend(1.0)
+    let (up, _) = modal_capture(mut s, 6000)
+    let high = modal_spectrum(up[1500..6000])
+    let hz = audio.midi_to_hz(106.0)
+    let alias = modal_partial(high, sr - hz * 3.0, sr) / modal_partial(high, hz, sr)
+    s.set_pitch_bend(-1.0)
+    let (down, _) = modal_capture(mut s, 6000)
+    let low = modal_spectrum(down[1500..6000])
+    let lower = audio.midi_to_hz(102.0)
+    let recovered = modal_partial(low, lower * 3.0, sr) / modal_partial(low, lower, sr)
+    provide { std.sys.Host } { std.sys.Stdio.write_out("Trumpet folded H3/H1 $alias, recovered $recovered\n")? }
+    assert alias < 0.01 && recovered > 0.12
+}
+
+priv fn modal_control_take(kind: ModalFactoryPatch, slot: u64, value: f32) -> (Vec<f32>, Vec<f32>) {
+    let patch = factory_modal_patch(kind)
+    let values = patch.core.controls.values()
+    values[slot] = value
+    patch.core.controls = ModalControls.from_values(values)
+    let s = TympModalSynth.from_patch(move patch.core, 1, audio.SR_F32)
+    s.note_on(69, 0.82)
+    if slot == 2 {
+        let _ = modal_capture(mut s, 12000)
+        s.note_off(69)
+    }
+    modal_capture(mut s, 12000)
+}
+
+test "TympModal every orchestral control changes the intended part of the sound" {
+    for kind in orchestral_factory_list() {
+        let (dark, _) = modal_control_take(kind, 0, 0.0)
+        let (bright, _) = modal_control_take(kind, 0, 1.0)
+        let d = modal_spectrum(dark[7800..12000])
+        let b = modal_spectrum(bright[7800..12000])
+        let dull = modal_partial(d, 1320.0, audio.SR_F32) / modal_partial(d, 440.0, audio.SR_F32)
+        let open = modal_partial(b, 1320.0, audio.SR_F32) / modal_partial(b, 440.0, audio.SR_F32)
+        assert open > 2.5 * dull
+        let (fast, _) = modal_control_take(kind, 1, 0.0)
+        let (slow, _) = modal_control_take(kind, 1, 1.0)
+        assert audio.level_db(fast[0..2400]) > audio.level_db(slow[0..2400]) + 15.0
+        let (short, _) = modal_control_take(kind, 2, 0.0)
+        let (long, _) = modal_control_take(kind, 2, 1.0)
+        assert audio.level_db(long[8000..12000]) > audio.level_db(short[8000..12000]) + 25.0
+        let (mono_l, mono_r) = modal_control_take(kind, 3, 0.0)
+        let (wide_l, wide_r) = modal_control_take(kind, 3, 1.0)
+        assert mono_l == mono_r
+        for i in 0..12000u64 { wide_l[i] -= wide_r[i] }
+        assert audio.level_db(wide_l.view_of()) > -55.0
+        let (muted, _) = modal_control_take(kind, 4, 0.0)
+        let (full, _) = modal_control_take(kind, 4, 1.0)
+        assert audio.level_db(muted.view_of()) < -120.0 && audio.level_db(full.view_of()) > -24.0
+    }
+}
+
+test "TympModal sustain pairs repeated keys, protects held keys and honours panic" {
+    let s = modal_test_synth(.SoloClarinet, 2, audio.SR_F32)
+    s.note_on(69, 0.9)
+    s.note_on(69, 0.4)
+    s.set_sustain(true)
+    s.note_off(69)
+    assert s.voices[0].sustained && s.voices[1].held
+    let (held, _) = modal_capture(mut s, 48000)
+    assert s.active_voices() == 2 && audio.level_db(held[42000..48000]) > -26.0
+    // The louder, pedal-held strike should be stolen before the quieter key.
+    s.note_on(60, 0.7)
+    assert s.voices[0].key == 60 && !s.voices[0].sustained
+    s.note_on(69, 0.0)
+    assert s.voices[1].sustained
+    s.set_sustain(false)
+    s.set_sustain(true)
+    let _ = modal_capture(mut s, 48000)
+    assert s.active_voices() == 1 && s.voices[0].held
+    s.note_off(60)
+    s.all_notes_off()
+    assert !s.sustain_pedal
+    let _ = modal_capture(mut s, 4096)
+    assert s.active_voices() == 0
+    // Struck instruments keep losing energy under the pedal.
+    let bar = modal_test_synth(.RoseMarimba, 1, audio.SR_F32)
+    bar.set_sustain(true)
+    bar.note_on(84, 0.9)
+    bar.note_off(84)
+    let (ring, _) = modal_capture(mut bar, 72000)
+    assert audio.level_db(ring[4800..9600]) > -42.0 && bar.active_voices() == 0
+}
+
+priv fn modal_read_pitch(mut detector: audio.YinDetector, samples: [f32]) -> f32 {
+    if detector.detect(samples) is .Some(p) {
+        assert p.clarity > 0.94
+        return p.hz
+    }
+    assert false
+    0.0
+}
+
+test "TympModal pressure, full bends and wheel act on the same pedal-held note" {
+    let s = modal_test_synth(.SoloClarinet, 1, audio.SR_F32)
+    s.note_on(69, 0.76)
+    s.set_sustain(true)
+    s.note_off(69)
+    let (base, _) = modal_capture(mut s, 18000)
+    s.set_pressure(1.5)
+    let (push, _) = modal_capture(mut s, 9600)
+    let lift = audio.level_db(push[4000..9600]) - audio.level_db(base[12400..18000])
+    assert lift > 1.8 && lift < 4.5
+    let a = modal_spectrum(base[12400..18000])
+    let b = modal_spectrum(push[4000..9600])
+    let before = modal_partial(a, 1320.0, audio.SR_F32) / modal_partial(a, 440.0, audio.SR_F32)
+    let after = modal_partial(b, 1320.0, audio.SR_F32) / modal_partial(b, 440.0, audio.SR_F32)
+    assert after > 1.15 * before
+    let detector = audio.YinDetector.new(audio.SR, 330.0, 550.0, 512)
+    s.set_pitch_bend(2.0)
+    let (up, _) = modal_capture(mut s, 2400)
+    let high = modal_read_pitch(mut detector, up[1200..2400])
+    s.set_pitch_bend(-2.0)
+    let (down, _) = modal_capture(mut s, 2400)
+    let low = modal_read_pitch(mut detector, down[1200..2400])
+    assert (high - 493.88).abs() < 0.5 && (low - 392.0).abs() < 0.5
+    s.set_pitch_bend(0.0)
+    s.set_mod_wheel(1.5)
+    let (vibrato, _) = modal_capture(mut s, 16000)
+    let lo = 500.0f32
+    let hi = 300.0f32
+    for i in 1..19u64 {
+        let hz = modal_read_pitch(mut detector, vibrato[i * 800..16000])
+        lo = std.num.min(lo, hz)
+        hi = std.num.max(hi, hz)
+    }
+    assert lo > 433.0 && lo < 436.0 && hi > 444.0 && hi < 447.0
+    s.set_mod_wheel(0.0)
+    s.set_pressure(0.0)
+    let (center, _) = modal_capture(mut s, 4800)
+    assert (modal_read_pitch(mut detector, center[1200..4800]) - 440.0).abs() < 0.5
+    assert s.active_voices() == 1
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("Clarinet pressure +$lift dB, bend $low to $high Hz, wheel $lo to $hi Hz\n")?
+    }
+}
+
+test "TympModal held expression is phase-continuous and independent of host block size" {
+    for rate in [44100.0f32, 48000.0f32, 96000.0f32] {
+        let whole = modal_test_synth(.SoloViolin, 1, rate)
+        whole.note_on(62, 0.95)
+        let _ = modal_capture(mut whole, 12000)
+        let split = whole.clone()
+        let reference = whole.clone()
+        let (dry, _) = modal_capture(mut reference, 4096)
+        whole.set_pitch_bend(1.0)
+        whole.set_mod_wheel(1.0)
+        whole.set_pressure(1.0)
+        let (l, r) = modal_capture(mut whole, 4096)
+        assert (dry[0] - l[0]).abs() < 0.001 && dry != l
+        let sl = Vec.filled(4096, 0.0f32)
+        let sr = Vec.filled(4096, 0.0f32)
+        let pos = 0u64
+        while pos < 4096 {
+            split.set_pitch_bend(1.0)
+            split.set_mod_wheel(1.0)
+            split.set_pressure(1.0)
+            let end = std.num.min(pos + 37, 4096u64)
+            split.render_block_add(mut sl.slice_mut(pos, end), mut sr.slice_mut(pos, end), 256)
+            pos = end
+        }
+        assert l == sl && r == sr
+        assert split.bend.remaining == 0 && split.pressure.value == 1.0
+    }
+}
+
+test "TympModal pre-positioned and live wheel values leave legacy patch data untouched" {
+    let s = modal_test_synth(.FeltPiano, 1, audio.SR_F32)
+    let stored = s.patch.controls.values()
+    s.set_pitch_bend(1.0)
+    s.set_mod_wheel(-0.5)
+    s.set_pressure(-0.5)
+    assert s.bend.remaining == 0 && s.bend.value > 1.12
+    s.note_on(69, 0.88)
+    let (up, _) = modal_capture(mut s, 7200)
+    let detector = audio.YinDetector.new(audio.SR, 330.0, 550.0, 1024)
+    assert (modal_read_pitch(mut detector, up[4800..7200]) - 493.88).abs() < 2.0
+    s.set_pitch_bend(std.f32.NAN)
+    s.set_pressure(std.f32.NAN)
+    s.set_mod_wheel(std.f32.NAN)
+    let (center, _) = modal_capture(mut s, 7200)
+    assert (modal_read_pitch(mut detector, center[4800..7200]) - 440.0).abs() < 2.0
+    s.set_pressure(0.9)
+    s.set_mod_wheel(0.7)
+    let (l, r) = modal_capture(mut s, 4800)
+    check_synth_stereo(l.view_of(), r.view_of())
+    assert s.patch.controls.values() == stored
+}
+
+test "TympModal MIDI 24 through 108 stay audible and finite through the full bend range" {
+    let peak = 0.0f32
+    let quiet = 0.0f32
+    for rate in [44100u64, 48000u64, 96000u64] {
+        let n = rate / 20
+        let l = Vec.filled(n, 0.0f32)
+        let r = Vec.filled(n, 0.0f32)
+        for kind in orchestral_factory_list() {
+            for key in 24..=108u64 {
+                let s = modal_test_synth(kind, 1, rate.to_f32())
+                s.set_pitch_bend(-1.0)
+                s.set_mod_wheel(1.0)
+                s.set_pressure(1.0)
+                s.note_on(key.to_u8(), 1.0)
+                for i in 0..n { l[i] = 0.0; r[i] = 0.0 }
+                s.render_block_add(mut l.slice_mut(0, n / 2), mut r.slice_mut(0, n / 2), n / 2)
+                s.set_pitch_bend(1.0)
+                s.render_block_add(mut l.slice_mut(n / 2, n), mut r.slice_mut(n / 2, n), n - n / 2)
+                check_synth_stereo(l.view_of(), r.view_of())
+                for i in 0..n { peak = std.num.max(peak, std.num.max(l[i].abs(), r[i].abs())) }
+                quiet = std.num.min(quiet, audio.level_db(l[n / 2..n]))
+            }
+        }
+    }
+    provide { std.sys.Host } { std.sys.Stdio.write_out("Full sweep peak $peak, lowest late level $quiet dB\n")? }
+    assert peak < 0.9 && quiet > -46.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn modal_orchestra_budget(mut inst: TympModalInstrument, mut l: Vec<f32>, mut r: Vec<f32>) {
+    for i in 0..8u64 { inst.synth.note_on((45 + 4 * i).to_u8(), 0.72) }
+    inst.synth.set_sustain(true)
+    let pos = 0u64
+    while pos < l.len() {
+        if pos == 12000 {
+            for i in 0..8u64 { inst.synth.note_off((45 + 4 * i).to_u8()) }
+            inst.synth.set_pitch_bend(-0.5)
+            inst.synth.set_mod_wheel(0.8)
+            inst.synth.set_pressure(0.65)
+        }
+        if pos == 24000 {
+            inst.synth.set_pitch_bend(0.0)
+            inst.synth.set_mod_wheel(0.0)
+            inst.synth.set_pressure(0.0)
+        }
+        if pos == 36000 { inst.synth.set_sustain(false) }
+        let end = std.num.min(pos + 240, l.len())
+        inst.render_block(mut l.slice_mut(pos, end), mut r.slice_mut(pos, end), end - pos)
+        pos = end
+    }
+    inst.synth.all_notes_off()
+}
+
+test "TympModal eight orchestral voices, pedal, live controls and rack allocate nothing" {
+    let l = Vec.filled(48000, 0.0f32)
+    let r = Vec.filled(48000, 0.0f32)
+    for kind in orchestral_factory_list() {
+        let inst = TympModalInstrument.new(factory_modal_patch(kind), 8, audio.SR_F32, 120.0)
+        let start = std.perf.now_ns()
+        modal_orchestra_budget(mut inst, mut l, mut r)
+        let elapsed = std.perf.now_ns() - start
+        check_synth_stereo(l.view_of(), r.view_of())
+        let snap = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+        provide { std.sys.Host } {
+            std.sys.Stdio.write_out("${kind.label()} x8 + FX in $elapsed ns, RMS ${snap.rms_db} dB, peak ${snap.true_peak_dbtp} dBTP\n")?
+        }
+        assert snap.rms_db > -26.0 && snap.true_peak_dbtp < -1.0
+        inst.render_block(mut l.slice_mut(0, 4096), mut r.slice_mut(0, 4096), 4096)
+        assert inst.synth.active_voices() == 0
+    }
+}

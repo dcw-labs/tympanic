@@ -1,12 +1,18 @@
 /// TympModal. A bank of damped normal modes evaluated in closed form.
-/// A strike sets the initial displacement/velocity of each mode. A bow or
-/// tonewheel continuously supplies the energy lost by sustained partials.
+/// A strike sets the initial displacement/velocity of each mode. Bow, air
+/// column or tonewheel continuously replaces the energy of sustained partials.
 namespace tympanic.synth
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum ModalFactoryPatch {
     FeltPiano, TineKeys, SilkStrings, ConcertHarp, NylonGuitar,
-    RoseMarimba, GlassVibes, Tonewheel, UprightBass, HammerDulcimer
+    RoseMarimba, GlassVibes, Tonewheel, UprightBass, HammerDulcimer,
+    ConcertFlute, SoloClarinet, FrenchHorn, SoloTrumpet, SoloViolin, ArcoCello
+}
+
+/// Append-only order, separate from the original ten Modal presets.
+pub fn orchestral_factory_list() -> [ModalFactoryPatch; 6] {
+    [.ConcertFlute, .SoloClarinet, .FrenchHorn, .SoloTrumpet, .SoloViolin, .ArcoCello]
 }
 
 pub fn ModalFactoryPatch.label(k: ModalFactoryPatch) -> str {
@@ -21,6 +27,12 @@ pub fn ModalFactoryPatch.label(k: ModalFactoryPatch) -> str {
         .Tonewheel => "Tonewheel Organ"
         .UprightBass => "Upright Bass"
         .HammerDulcimer => "Hammer Dulcimer"
+        .ConcertFlute => "Concert Flute"
+        .SoloClarinet => "Solo Clarinet"
+        .FrenchHorn => "French Horn"
+        .SoloTrumpet => "Solo Trumpet"
+        .SoloViolin => "Solo Violin"
+        .ArcoCello => "Arco Cello"
     }
 }
 
@@ -97,6 +109,12 @@ pub fn factory_modal_patch(kind: ModalFactoryPatch) -> ModalPatch {
         .Tonewheel => [0.61, 0.16, 0.25, 0.65, 0.49]
         .UprightBass => [0.44, 0.18, 0.38, 0.12, 0.70]
         .HammerDulcimer => [0.72, 0.06, 0.63, 0.73, 0.53]
+        .ConcertFlute => [0.53, 0.38, 0.40, 0.49, 0.50]
+        .SoloClarinet => [0.50, 0.33, 0.38, 0.38, 0.43]
+        .FrenchHorn => [0.46, 0.46, 0.52, 0.57, 0.31]
+        .SoloTrumpet => [0.58, 0.28, 0.36, 0.46, 0.25]
+        .SoloViolin => [0.58, 0.43, 0.56, 0.62, 0.32]
+        .ArcoCello => [0.51, 0.49, 0.54, 0.54, 0.32]
     }
     let core = ModalCorePatch { name: kind.label(), kind, controls: ModalControls.from_values(knobs) }
     let fx = FxRackConfig {}
@@ -136,22 +154,62 @@ pub fn factory_modal_patch(kind: ModalFactoryPatch) -> ModalPatch {
             fx.eq.bands[1] = VisualEqBand { kind: .HiShelf, freq_hz: 6800.0, gain_db: -1.8 }
             fx.reverb.mix = 0.19
         }
+        .ConcertFlute | .SoloClarinet => {
+            fx.reverb = ReverbConfig { mix: 0.15, decay_s: 1.65, predelay_ms: 17.0 }
+        }
+        .FrenchHorn | .SoloTrumpet => {
+            fx.reverb = ReverbConfig { mix: if kind == .FrenchHorn { 0.20 } else { 0.13 }, decay_s: 2.05, predelay_ms: 23.0 }
+        }
+        .SoloViolin | .ArcoCello => {
+            fx.reverb = ReverbConfig { mix: 0.18, decay_s: 1.85, predelay_ms: 19.0 }
+        }
     }
     ModalPatch { core, fx }
 }
 
-// Eight primary modes and a separately tuned secondary course. A stiffness
-// coefficient stretches the harmonic series of strings. Bars and tines have
+// Solo instruments use the second course for harmonics 9–16. The broad
+// resonance stays at a body/bore frequency as the player changes register.
+@derive(Copy)
+priv struct SoloResonance {
+    upper: [f32; 8]
+    center_hz: f32
+    width_hz: f32
+    boost: f32
+    cutoff_hz: f32
+}
+
+priv fn SoloResonance.response(body: SoloResonance, hz: f32) -> f32 {
+    let offset = (hz - body.center_hz) / body.width_hz
+    let roll = hz / body.cutoff_hz
+    (1.0 + body.boost / (1.0 + offset * offset)) / (1.0 + roll * roll)
+}
+
+@derive(Copy)
+priv struct ModalMotion {
+    vibrato: f32 = 0.0
+    tremolo: f32 = 0.0
+    air: f32 = 0.0
+    // Pitch settles from below. Upper partials speak after the fundamental.
+    scoop: f32 = 0.0
+    bloom: f32 = 0.0
+}
+
+// Stiffness stretches the harmonic series of strings. Bars and tines have
 // their own non-harmonic bending modes. Loss is relative to the fundamental.
 priv struct ModalBody {
     ratios: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
     levels: [f32; 8]
-    t60: f32
-    loss: f32
+    solo: Option<SoloResonance> = .None
+    motion: ModalMotion = ModalMotion {}
+    motion_hz: f32 = 4.7
+    t60: f32 = 0.0
+    loss: f32 = 0.0
     stiffness: f32 = 0.0
     detune: f32 = 0.001
     course: f32 = 0.15
     contact: f32 = 0.06
+    contact_ms: f32 = 6.0
+    exciter_hz: f32 = 0.0
     pick: f32 = 0.0
 }
 
@@ -169,6 +227,7 @@ priv fn modal_body(k: ModalFactoryPatch) -> ModalBody {
         .SilkStrings => ModalBody {
             levels: [0.85, 0.59, 0.46, 0.28, 0.24, 0.29, 0.21, 0.16], t60: 0.0, loss: 0.0,
             detune: -0.004, course: 0.68, contact: 0.04,
+            motion: ModalMotion { vibrato: 0.0037, air: 0.028 }
         }
         .ConcertHarp => ModalBody {
             levels: [1.0, 0.55, 0.46, 0.36, 0.29, 0.21, 0.17, 0.14], t60: 6.9, loss: 0.34,
@@ -187,19 +246,83 @@ priv fn modal_body(k: ModalFactoryPatch) -> ModalBody {
             ratios: [1.0, 3.99, 9.15, 14.05, 20.6, 25.8, 31.9, 39.5]
             levels: [1.0, 0.32, 0.24, 0.12, 0.076, 0.055, 0.028, 0.02], t60: 8.4, loss: 0.66,
             detune: 0.0029, course: 0.32, contact: 0.068,
+            motion: ModalMotion { tremolo: 0.11 }
         }
         .Tonewheel => ModalBody {
             ratios: [1.0, 0.5, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0]
             levels: [0.91, 0.56, 0.28, 0.65, 0.44, 0.09, 0.055, 0.12], t60: 0.0, loss: 0.0,
-            detune: 0.0011, course: 0.14, contact: 0.20,
+            detune: 0.0011, course: 0.14, contact: 0.20, contact_ms: 1.3,
+            motion: ModalMotion { tremolo: 0.042 }
         }
         .UprightBass => ModalBody {
             levels: [1.0, 0.84, 0.59, 0.40, 0.24, 0.18, 0.12, 0.09], t60: 3.65, loss: 0.85,
-            stiffness: 0.00015, course: 0.055, pick: 0.22, contact: 0.155,
+            stiffness: 0.00015, course: 0.055, pick: 0.22, contact: 0.155, exciter_hz: 910.0,
         }
         .HammerDulcimer => ModalBody {
             levels: [0.82, 0.69, 0.51, 0.44, 0.29, 0.25, 0.18, 0.16], t60: 4.35, loss: 0.29,
             stiffness: 0.00032, course: 0.55, detune: 0.0036, contact: 0.135,
+        }
+        // A light second harmonic leaves the air jet over the lip plate
+        // audible through the sustain.
+        .ConcertFlute => ModalBody {
+            levels: [1.0, 0.19, 0.076, 0.036, 0.014, 0.009, 0.004, 0.003],
+            solo: .Some(SoloResonance {
+                upper: [0.002, 0.001, 0.001, 0.001, 0.0, 0.0, 0.0, 0.0],
+                center_hz: 1550.0, width_hz: 570.0, boost: 0.26, cutoff_hz: 5200.0,
+            }),
+            motion: ModalMotion { vibrato: 0.0023, tremolo: 0.035, air: 0.067, scoop: 0.006, bloom: 0.52 },
+            motion_hz: 5.3, exciter_hz: 4100.0, contact: 0.26, contact_ms: 19.0,
+        }
+        // A near-closed cylindrical bore favours odd modes, with a small
+        // even component from the bell and reed.
+        .SoloClarinet => ModalBody {
+            levels: [1.0, 0.045, 0.41, 0.038, 0.24, 0.033, 0.12, 0.023],
+            solo: .Some(SoloResonance {
+                upper: [0.078, 0.020, 0.055, 0.016, 0.029, 0.011, 0.019, 0.007],
+                center_hz: 1260.0, width_hz: 520.0, boost: 0.45, cutoff_hz: 4600.0,
+            }),
+            motion: ModalMotion { vibrato: 0.0005, air: 0.016, scoop: 0.002, bloom: 0.34 },
+            motion_hz: 4.9, exciter_hz: 1950.0, contact: 0.13, contact_ms: 9.0,
+        }
+        // Horn opens slowly behind a rounded, low bell resonance. Trumpet
+        // tongues much faster, with a pronounced upper-mid brass edge.
+        .FrenchHorn => ModalBody {
+            levels: [0.92, 0.66, 0.36, 0.19, 0.11, 0.078, 0.046, 0.033],
+            solo: .Some(SoloResonance {
+                upper: [0.024, 0.018, 0.015, 0.011, 0.009, 0.008, 0.006, 0.004],
+                center_hz: 520.0, width_hz: 285.0, boost: 0.55, cutoff_hz: 2900.0,
+            }),
+            motion: ModalMotion { vibrato: 0.0008, tremolo: 0.013, air: 0.011, scoop: 0.011, bloom: 0.87 },
+            motion_hz: 4.3, exciter_hz: 1050.0, contact: 0.15, contact_ms: 20.0,
+        }
+        .SoloTrumpet => ModalBody {
+            levels: [0.79, 0.81, 0.60, 0.48, 0.32, 0.27, 0.21, 0.15],
+            solo: .Some(SoloResonance {
+                upper: [0.13, 0.108, 0.092, 0.076, 0.058, 0.046, 0.035, 0.026],
+                center_hz: 1680.0, width_hz: 680.0, boost: 0.67, cutoff_hz: 5900.0,
+            }),
+            motion: ModalMotion { vibrato: 0.0012, tremolo: 0.018, air: 0.014, scoop: 0.013, bloom: 0.69 },
+            motion_hz: 5.5, exciter_hz: 2700.0, contact: 0.20, contact_ms: 8.0,
+        }
+        // Rosin noise under a high bridge resonance for violin. The cello
+        // has more low body and slower bow engagement.
+        .SoloViolin => ModalBody {
+            levels: [0.89, 0.53, 0.39, 0.23, 0.27, 0.17, 0.19, 0.12],
+            solo: .Some(SoloResonance {
+                upper: [0.14, 0.09, 0.092, 0.058, 0.056, 0.046, 0.045, 0.033],
+                center_hz: 2820.0, width_hz: 780.0, boost: 1.14, cutoff_hz: 6800.0,
+            }),
+            motion: ModalMotion { vibrato: 0.0049, tremolo: 0.024, air: 0.040, scoop: 0.004, bloom: 0.31 },
+            motion_hz: 5.8, exciter_hz: 3200.0, contact: 0.23, contact_ms: 23.0,
+        }
+        .ArcoCello => ModalBody {
+            levels: [0.95, 0.48, 0.28, 0.34, 0.23, 0.13, 0.09, 0.13],
+            solo: .Some(SoloResonance {
+                upper: [0.085, 0.071, 0.044, 0.064, 0.048, 0.036, 0.025, 0.018],
+                center_hz: 385.0, width_hz: 185.0, boost: 0.66, cutoff_hz: 3950.0,
+            }),
+            motion: ModalMotion { vibrato: 0.0036, tremolo: 0.021, air: 0.035, scoop: 0.006, bloom: 0.46 },
+            motion_hz: 4.8, exciter_hz: 1720.0, contact: 0.27, contact_ms: 29.0,
         }
     }
 }
@@ -216,6 +339,7 @@ priv struct ModeBank {
 priv struct ResonantVoice {
     active: bool = false
     held: bool = false
+    sustained: bool = false
     damped: bool = false
     key: u8 = 0
     serial: u64 = 0
@@ -228,8 +352,11 @@ priv struct ResonantVoice {
     contact_loss: f32 = 0.0
     exciter: audio.CytomicSvf = audio.CytomicSvf {}
     rng: u64 = 0
+    response: ModalMotion = ModalMotion {}
     motion: f32 = 0.0
     motion_step: f32 = 0.0
+    sway: f32 = 0.0
+    drive: f32 = 1.0
     tail: VoiceTail = VoiceTail {}
 }
 
@@ -248,16 +375,20 @@ priv fn ResonantVoice.strike(
     v.serial = serial
     v.active = true
     v.held = true
+    v.sustained = false
     v.damped = false
     v.attack = 0.0
     v.amplitude = velocity * (0.54 + 0.46 * velocity)
     v.loss = if length > 0.0 { 6.907755 / (length * sr) } else { 0.0 }
     v.contact = body.contact * (0.42 + 0.92 * velocity)
-    v.contact_loss = 1.0 - audio.tau_ms_coeff(if kind == .Tonewheel { 1.3 } else { 6.0 }, sr)
-    let tap_hz = if kind == .UprightBass { 910.0f32 } else { 1750.0f32 + 2300.0 * velocity }
+    v.contact_loss = 1.0 - audio.tau_ms_coeff(body.contact_ms, sr)
+    let tap_hz = if body.exciter_hz > 0.0 { body.exciter_hz } else { 1750.0f32 + 2300.0 * velocity }
     v.exciter = audio.CytomicSvf.new_at_sr(tap_hz, 0.85, sr)
+    v.response = body.motion
+    v.drive = 1.0
     v.motion = audio.rng_u01(mut v.rng)
-    v.motion_step = (4.7 + 0.52 * audio.rng_bipolar(mut v.rng)) / sr
+    v.sway = v.motion
+    v.motion_step = (body.motion_hz + 0.52 * audio.rng_bipolar(mut v.rng)) / sr
     let pick = body.pick + 0.012 * audio.rng_bipolar(mut v.rng)
     for b in 0..4u64 {
         let second = b >= 2
@@ -270,23 +401,38 @@ priv fn ResonantVoice.strike(
         for i in 0..4u64 {
             let m = (b % 2) * 4 + i
             let ratio = body.ratios[m]
-            let course = if second { 1.0 + body.detune * (1.0 + 0.11 * audio.rng_bipolar(mut v.rng)) } else { 1.0 }
+            let course = 1.0f32
+            let weight = body.levels[m]
+            if body.solo is .Some(solo) {
+                if second { ratio += 8.0; weight = solo.upper[m] }
+                weight *= solo.response(hz * ratio)
+            } else if second {
+                course += body.detune * (1.0 + 0.11 * audio.rng_bipolar(mut v.rng))
+                weight *= body.course
+            }
             let freq = hz * ratio * std.f32.sqrt(1.0 + body.stiffness * (ratio * ratio - 1.0)) * course
-            if freq >= sr * 0.46 { continue }
-            let roll = audio.clamp_f32((0.46 - freq / sr) * 15.0, 0.0, 1.0)
+            // Retain modes a downward bend can bring back into band.
+            if freq * 0.85 >= sr * 0.46 { continue }
             let pos = if body.pick > 0.0 { audio.fast_sin01(0.5 * pick * ratio) } else { 1.0f32 }
             // Harder strikes excite higher modes. Preserve the pitch anchor
             // even on very soft notes and at the darkest tone setting.
             let sensitivity = audio.clamp_f32((ratio - 1.0) * 0.38, 0.0, 1.0)
             let dynamics = 1.0 + sensitivity * (velocity * velocity * 1.14 - 0.70)
             phase[i] = if kind == .SilkStrings { audio.rng_u01(mut v.rng) }
+                else if body.solo.is_some() { 0.35 * audio.rng_bipolar(mut v.rng) }
                 else if body.pick > 0.0 { 0.25 } else { 0.032 * audio.rng_u01(mut v.rng) }
             step[i] = freq / sr
-            level[i] = body.levels[m] * dynamics * roll * pos * (if second { body.course } else { 1.0 })
+            level[i] = weight * dynamics * pos
             loss[i] = v.loss * (body.loss * m.to_f32() + (if second { 0.14 } else { 0.0 }))
             if kind == .Tonewheel && m == 4 { loss[i] = 6.907755 / (sr * 0.65) }
             tilt[i] = sensitivity * 1.65
-            pan[i] = key_pan + (if second { course_pan } else { -course_pan * body.course }) + 0.10 * audio.rng_bipolar(mut v.rng)
+            pan[i] = if body.solo.is_some() {
+                // Keep the pitch anchor near centre. Spread the radiating
+                // upper modes without detuning a solo player's fundamental.
+                0.35 * key_pan + (0.09 + 0.34 * sensitivity) * audio.rng_bipolar(mut v.rng)
+            } else {
+                key_pan + (if second { course_pan } else { -course_pan * body.course }) + 0.10 * audio.rng_bipolar(mut v.rng)
+            }
         }
         v.banks[b] = ModeBank {
             phase: std.simd.f32x4.from_array(phase), step: std.simd.f32x4.from_array(step),
@@ -313,46 +459,89 @@ priv fn modal_targets(c: ModalControls, sr: f32) -> [f32; 5] {
 }
 
 priv fn ResonantVoice.step(
-    mut v: ResonantVoice, kind: ModalFactoryPatch, panel: [f32; 5], release: f32, choke: f32,
+    mut v: ResonantVoice, panel: [f32; 5], bend: f32, wheel: f32, release: f32, choke: f32,
 ) {
-    let bow = kind == .SilkStrings
-    let motion = if bow || kind == .GlassVibes || kind == .Tonewheel { audio.fast_sin01(v.motion) } else { 0.0f32 }
-    v.motion = audio.wrap01(v.motion + v.motion_step)
-    let vibrato = if bow { 0.0037f32 * motion * v.attack } else { 0.0f32 }
-    let speed = std.simd.f32x4.splat(1.0 + vibrato)
+    let response = v.response
+    // A slow change of rate and depth keeps long solo sustains from
+    // repeating the same vibrato cycle. CC1 still controls added depth.
+    let sway = 0.0f32
+    if response.bloom > 0.0 {
+        sway = audio.fast_sin01(v.sway)
+        v.sway = audio.wrap01(v.sway + 0.137 * v.motion_step)
+    }
+    let depth = wheel + response.vibrato * v.attack * (1.0 + 0.13 * sway)
+    let motion = if depth > 0.0 || response.tremolo > 0.0 { audio.fast_sin01(v.motion) } else { 0.0f32 }
+    v.motion = audio.wrap01(v.motion + v.motion_step * (1.0 + 0.065 * sway))
+    let onset = 1.0 - v.attack
+    let speed = std.simd.f32x4.splat(bend * (1.0 + depth * motion - response.scoop * onset))
     let rate = std.simd.f32x4.splat(panel[2])
-    let tone = std.simd.f32x4.splat(panel[0] - 0.5)
+    let tone = std.simd.f32x4.splat(panel[0] * (1.0 - response.bloom * (1.0 - v.attack * v.drive)) - 0.5)
     let zero = std.simd.f32x4.splat(0.0)
     let one = std.simd.f32x4.splat(1.0)
     let mid = zero
     let side = zero
     for bank in mut v.banks {
-        let wave = audio.fast_sin01_x4(bank.phase) * bank.amplitude
+        // Taper at the instantaneous frequency, including bend and vibrato.
+        // Silent modes still advance so a downward bend is phase-continuous.
+        let step = bank.step * speed
+        let roll = std.simd.f32x4.clamp((std.simd.f32x4.splat(0.46) - step) * std.simd.f32x4.splat(15.0), 0.0, 1.0)
+        let wave = audio.fast_sin01_x4(bank.phase) * bank.amplitude * roll
         let mode = wave * std.simd.f32x4.fma(tone, bank.tilt, one)
         mid += mode
         side = std.simd.f32x4.fma(mode, bank.pan, side)
-        bank.phase = audio.wrap01_x4(std.simd.f32x4.fma(bank.step, speed, bank.phase))
+        bank.phase = audio.wrap01_x4(bank.phase + step)
         let next = bank.amplitude * (one - bank.loss * rate)
         bank.amplitude = std.simd.f32x4.select(next * next > std.simd.f32x4.splat(1.0e-18), next, zero)
     }
     let contact = 0.0f32
-    if v.contact > 1.0e-6 || bow {
+    if v.contact > 1.0e-6 || response.air > 0.0 {
         let noise = v.exciter.step(.BandPass, audio.rng_bipolar(mut v.rng))
-        contact = noise * (v.contact + (if bow { 0.028 } else { 0.0 })) * (0.25 + panel[0])
+        contact = noise * (v.contact + response.air) * (0.25 + panel[0])
         if v.contact > 1.0e-6 { v.contact *= v.contact_loss }
     }
-    let tremolo = if kind == .GlassVibes { 0.11f32 } else if kind == .Tonewheel { 0.042f32 } else { 0.0f32 }
-    let env = v.amplitude * v.attack * (1.0 + motion * tremolo)
+    let env = v.amplitude * v.attack * (1.0 + motion * response.tremolo)
     let mono = (std.simd.f32x4.reduce_add(mid) + contact) * env
     let stereo = std.simd.f32x4.reduce_add(side) * panel[3] * env
     mix_voice_tail(mut v.tail, mono - stereo, mono + stereo)
-    if v.held { v.attack += (1.0 - v.attack) * panel[1] }
+    let gate = v.held || v.sustained
+    if gate { v.attack += (1.0 - v.attack) * panel[1] }
     v.amplitude *= 1.0 - v.loss * panel[2]
-    if !v.held { v.amplitude *= 1.0 - (if v.damped { choke } else { release * panel[2] }) }
+    if !gate {
+        let damper = if v.damped { choke } else { release * panel[2] }
+        v.amplitude *= 1.0 - damper
+        // Losing breath or bow pressure darkens the tail before it dies.
+        v.drive *= 1.0 - 0.55 * damper
+    }
     if v.amplitude < 0.00001 {
         v.active = false
         v.tail = VoiceTail {}
     }
+}
+
+// Sample-counted controller ramps reach their exact target even when the host
+// repeats a snapshot at every block. Each controller has its own clock.
+@derive(Copy)
+priv struct ModalRamp {
+    value: f32 = 0.0
+    target: f32 = 0.0
+    step: f32 = 0.0
+    remaining: u64 = 0
+}
+
+priv fn ModalRamp.set(mut r: ModalRamp, target: f32, frames: u64) {
+    r.target = target
+    r.remaining = frames
+    if frames == 0 { r.value = target }
+    else { r.step = (target - r.value) / frames.to_f32() }
+}
+
+@inline
+priv fn ModalRamp.advance(mut r: ModalRamp) -> f32 {
+    if r.remaining > 0 {
+        r.remaining -= 1
+        r.value = r.target - r.step * r.remaining.to_f32()
+    }
+    r.value
 }
 
 pub const MODAL_MAX_VOICES: u64 = 32
@@ -361,12 +550,16 @@ pub struct TympModalSynth {
     pub patch: ModalCorePatch
     pub sr_hz: f32
     pub bpm: f32 = 120.0
+    pub sustain_pedal: bool = false
     priv voices: Vec<ResonantVoice>
     priv serial: u64 = 0
     // Pair note-offs FIFO even if an earlier strike decayed or was stolen.
     priv pressed: [u64; 128] = [0u64; 128]
     priv released: [u64; 128] = [0u64; 128]
     priv panel: PanelSmoother
+    priv bend: ModalRamp = ModalRamp { value: 1.0, target: 1.0 }
+    priv wheel: ModalRamp = ModalRamp {}
+    priv pressure: ModalRamp = ModalRamp {}
     priv release: f32
     priv choke: f32
 }
@@ -388,16 +581,58 @@ pub fn TympModalSynth.active_voices(s: TympModalSynth) -> u64 {
     n
 }
 
+// Pre-position a silent instrument. Only live changes need a 6 ms slew.
+priv fn TympModalSynth.expression_frames(s: TympModalSynth) -> u64 {
+    if s.active_voices() == 0 { 0 } else { (s.sr_hz * 0.006).to_u64() }
+}
+
+/// Signed normalized pitch wheel (-1..1), with a two-semitone range each way.
+pub fn TympModalSynth.set_pitch_bend(mut s: TympModalSynth, normalized: f32) {
+    let bend = if std.f32.is_finite(normalized) { audio.clamp_f32(normalized, -1.0, 1.0) } else { 0.0f32 }
+    let rate = audio.fast_exp2(bend / 6.0)
+    if s.bend.target != rate {
+        let frames = s.expression_frames()
+        s.bend.set(rate, frames)
+    }
+}
+
+/// Normalized CC1 (0..1), adding about 21 cents of vibrato at full travel.
+pub fn TympModalSynth.set_mod_wheel(mut s: TympModalSynth, amount: f32) {
+    let depth = 0.012 * audio.clamp_f32(amount, 0.0, 1.0)
+    if s.wheel.target != depth {
+        let frames = s.expression_frames()
+        s.wheel.set(depth, frames)
+    }
+}
+
+/// Normalized channel pressure (0..1) opens the spectrum and lifts the level.
+pub fn TympModalSynth.set_pressure(mut s: TympModalSynth, amount: f32) {
+    let p = audio.clamp_f32(amount, 0.0, 1.0)
+    if s.pressure.target != p {
+        let frames = s.expression_frames()
+        s.pressure.set(p, frames)
+    }
+}
+
+/// CC64. Only note-offs received while the pedal is down latch a voice.
+pub fn TympModalSynth.set_sustain(mut s: TympModalSynth, down: bool) {
+    if s.sustain_pedal == down { return }
+    s.sustain_pedal = down
+    if !down {
+        for v in mut s.voices { v.sustained = false }
+    }
+}
+
 pub fn TympModalSynth.note_on(mut s: TympModalSynth, midi: u8, vel: f32) {
     if midi > 127 { return }
     if !(vel > 0.0) { s.note_off(midi); return }
-    // Prefer free slots, then releases, then the quietest sounding string.
+    // Prefer free slots, then releases, then pedal-held notes, then keys.
     let idx = 0u64
-    let best = 4.0f32
+    let best = 6.0f32
     for i in 0..s.voices.len() {
         let v = s.voices[i]
         if !v.active { idx = i; break }
-        let score = v.amplitude + (if v.held { 2.0 } else { 0.0 })
+        let score = v.amplitude + (if v.held { 4.0 } else if v.sustained { 2.0 } else { 0.0 })
         if score < best || (score == best && v.serial < s.voices[idx].serial) {
             idx = i
             best = score
@@ -416,14 +651,16 @@ pub fn TympModalSynth.note_off(mut s: TympModalSynth, midi: u8) {
     for v in mut s.voices {
         if v.active && v.held && v.key == midi && v.press == s.released[key] {
             v.held = false
+            v.sustained = s.sustain_pedal
             return
         }
     }
 }
 
 pub fn TympModalSynth.all_notes_off(mut s: TympModalSynth) {
+    s.sustain_pedal = false
     s.released = s.pressed
-    for v in mut s.voices { v.held = false; v.damped = true }
+    for v in mut s.voices { v.held = false; v.sustained = false; v.damped = true }
 }
 
 pub fn TympModalSynth.render_block_add(mut s: TympModalSynth, mut l: [f32], mut r: [f32], frames: u64) {
@@ -431,16 +668,22 @@ pub fn TympModalSynth.render_block_add(mut s: TympModalSynth, mut l: [f32], mut 
     let n = std.num.min(frames, std.num.min(l.len(), r.len()))
     for i in 0..n {
         smooth_panel(mut s.panel, targets)
+        let bend = s.bend.advance()
+        let wheel = s.wheel.advance()
+        let pressure = s.pressure.advance()
+        let panel = s.panel.current
+        panel[0] += (1.0 - panel[0]) * (0.42 * pressure)
+        panel[4] *= 1.0 + 0.30 * pressure
         let left = 0.0f32
         let right = 0.0f32
         for voice in mut s.voices {
             if !voice.active { continue }
-            voice.step(s.patch.kind, s.panel.current, s.release, s.choke)
+            voice.step(panel, bend, wheel, s.release, s.choke)
             left += voice.tail.last_l
             right += voice.tail.last_r
         }
-        l[i] += audio.tanh7(left * s.panel.current[4])
-        r[i] += audio.tanh7(right * s.panel.current[4])
+        l[i] += audio.tanh7(left * panel[4])
+        r[i] += audio.tanh7(right * panel[4])
     }
 }
 
@@ -453,7 +696,7 @@ pub fn TympModalSynth.scope_waveform(s: TympModalSynth, points: u64) -> Vec<f32>
     voice.attack = 1.0
     let out: Vec<f32> = Vec.with_capacity(n)
     for _ in 0..n {
-        voice.step(s.patch.kind, panel, s.release, s.choke)
+        voice.step(panel, 1.0, 0.0, s.release, s.choke)
         out.push(audio.tanh7(voice.tail.last_l * 0.72))
     }
     out
