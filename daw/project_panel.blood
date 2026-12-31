@@ -1,0 +1,354 @@
+/// Native file and track controls. Confirmation is scoped to one revision
+/// and is cancelled when the user changes the path or leaves the page.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum FileAction {
+    New, Example, Open, Save, QuickSave, ExportMidi, Render, Quit, Rename,
+    Confirm, Cancel, CycleMode, CycleTail
+}
+
+@derive(Copy, Eq)
+pub enum StudioField { Title, Track, Path, MidiPath, WavPath }
+
+priv struct ProjectForm {
+    saved_path: str = ""
+    path: str = "out/song.tympanic.json"
+    midi: str = "out/song.mid"
+    wav: str = "out/song.wav"
+    title: str = ""
+    track: str = ""
+    render_mode: RenderMode = .Project
+    tail_seconds: f32 = 0.0
+    confirm: Option<FileAction> = .None
+    revision: u64 = 0
+    error: str = ""
+}
+
+priv fn edit_field(mut s: StudioState, field: StudioField, move value: str) {
+    s.files.confirm = .None
+    s.files.error = ""
+    match field {
+        .Path => s.files.path = move value
+        .Title => s.files.title = move value
+        .Track => s.files.track = move value
+        .MidiPath => s.files.midi = move value
+        .WavPath => s.files.wav = move value
+    }
+}
+
+priv fn project_field(mut v: ui.View<StudioMsg>, key: str, label: str, value: str, field: StudioField) {
+    let spec = text_field_style(mut v)
+    v.field(key, label, value, spec) { move text => .Input { field, value: move text } }
+}
+
+priv fn output_parent(path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    check_path(path)?
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+}
+
+priv fn adopt_project(mut s: StudioState, move session: DawSession, path: str) needs { LiveAudio } {
+    session.history.revision = s.session.revision() + 1
+    session.proposal_seq = s.session.proposal_seq
+    s.session = move session
+    project_opened(mut s, path)
+}
+
+priv fn project_opened(mut s: StudioState, path: str) needs { LiveAudio } {
+    s.files = ProjectForm {}
+    if !path.is_empty() {
+        s.files.saved_path = path.clone()
+        s.files.path = path.clone()
+    }
+    s.lane = LaneEditor {}
+    s.offline.bounce = .None
+    s.page = .Roll
+    let selected = s.session.selected_track
+    select_track(mut s, selected)
+    let span = std.num.min(8 * BAR_TICKS, s.session.song_ticks()).to_f32()
+    let start = s.session.playhead_tick
+    set_view(mut s, start, span)
+    if s.audio_live { LiveAudio.clear() }
+    s.session.status_msg = s.session.title.clone()
+}
+
+priv fn confirm_text(action: FileAction) -> str {
+    match action {
+        .New => "Discard changes and start a new project?"
+        .Example => "Discard changes and load the example?"
+        .Open => "Discard changes and open this project?"
+        .Quit => "Discard changes and quit Studio?"
+        .Save => "Replace the existing project file?"
+        .ExportMidi => "Replace the existing MIDI file?"
+        .Render => "Replace the existing WAV file?"
+        _ => "Continue?"
+    }
+}
+
+priv fn needs_confirm(s: StudioState, action: FileAction) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match action {
+        .New | .Example | .Open | .Quit => s.session.modified() || s.session.proposal.is_some()
+        .Save => s.files.path != s.files.saved_path && std.sys.Fs.exists(s.files.path)?
+        .ExportMidi => std.sys.Fs.exists(s.files.midi)?
+        .Render => std.sys.Fs.exists(s.files.wav)?
+        _ => false
+    }
+}
+
+priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds<StudioMsg>)
+    needs { std.sys.Fs, LiveAudio } fails { StudioError, std.sys.IoError, std.json.Bad }
+{
+    s.files.error = ""
+    let pending = std.mem.replace(mut s.files.confirm, .None)
+    let action = requested
+    if action == .Cancel { return }
+    if action == .QuickSave {
+        if s.files.saved_path.is_empty() {
+            open_page(mut s, .Project)
+            s.session.status_msg = "Choose a project path and click Save"
+            return
+        }
+        s.files.path = s.files.saved_path.clone()
+        action = .Save
+    }
+    if action == .Confirm {
+        let .Some(original) = pending else { return }
+        if s.files.revision != s.session.revision() { fail StudioError { detail: "Project changed. Check the action again" } }
+        action = original
+    } else if needs_confirm(s, action)? {
+        open_page(mut s, .Project)
+        s.files.confirm = .Some(action)
+        s.files.revision = s.session.revision()
+        return
+    }
+    if s.offline.busy && (action == .Quit || action == .New || action == .Example || action == .Open) {
+        fail StudioError { detail: "A background render is still running" }
+    }
+    match action {
+        .Quit => cmds.quit()
+        .New => adopt_project(mut s, DawSession.new_project(), "")
+        .Example => adopt_project(mut s, starter_session(), "")
+        .Open => {
+            let path = s.files.path.clone()
+            let session = load_project(path)?
+            adopt_project(mut s, move session, path)
+        }
+        .Save => {
+            if s.session.auditioning() || s.session.in_gesture() { fail StudioError { detail: "Finish editing or auditioning before saving" } }
+            output_parent(s.files.path)?
+            save_project(s.session, s.files.path)?
+            s.session.mark_saved()
+            s.files.saved_path = s.files.path.clone()
+            s.session.status_msg = "Saved ${s.files.path}"
+        }
+        .ExportMidi => {
+            output_parent(s.files.midi)?
+            tympanic.midi.write_midi(s.files.midi, s.session.to_midi_file())?
+            s.session.status_msg = "Exported ${s.files.midi}"
+        }
+        .Render => {
+            output_parent(s.files.wav)?
+            let args = RenderArgs { out_path: s.files.wav.clone(), mode: s.files.render_mode, tail_seconds: s.files.tail_seconds }
+            queue_offline(mut s, .Render { args }, false)?
+        }
+        .Rename => {
+            check_name(s.files.title)?
+            s.session.title = s.files.title.trim().clone()
+            s.session.status_msg = "Renamed project"
+        }
+        .CycleMode => s.files.render_mode = match s.files.render_mode {
+            .Project => .Mix
+            .Mix => .Preview
+            .Preview => .Project
+        }
+        .CycleTail => s.files.tail_seconds = if s.files.tail_seconds < 1.0 { 1.0 }
+            else if s.files.tail_seconds < 3.0 { 3.0 } else if s.files.tail_seconds < 6.0 { 6.0 } else { 0.0 }
+        _ => ()
+    }
+}
+
+priv fn project_error(mut s: StudioState, move text: str) {
+    s.session.status_msg = text.clone()
+    s.files.error = move text
+}
+
+priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let title = studio_text(mut v, 16.0, INK_TEXT)
+    let caption = studio_text(mut v, 11.0, INK_MUTED)
+    let note = studio_text(mut v, 12.0, 0xB3BDD3)
+    let good = studio_text(mut v, 12.0, ACCENT_PLAY)
+    let warn = studio_text(mut v, 12.0, ACCENT_MUTE)
+    let panel = studio_card(mut v, BG_PANEL, 18.0)
+    let group = studio_card(mut v, BG_CARD, 12.0)
+    let confirm = studio_card(mut v, 0x291D29, 12.0)
+    let index = s.session.selected_track
+    let tr = s.session.tracks[index]
+    v.col("project", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), gap: 12.0 }) { mut v =>
+        if s.files.confirm is .Some(action) {
+            v.row("confirm", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: confirm }) { mut v =>
+                v.text("message", confirm_text(action), warn)
+                v.row("answers", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    pill_btn(mut v, "cancel", "Cancel", false, BORDER_DIM, .File { action: .Cancel })
+                    pill_btn(mut v, "confirm", "Confirm", true, ACCENT_MUTE, .File { action: .Confirm })
+                }
+            }
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            v.col("session", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: panel }) { mut v =>
+                v.row("heading", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("name", "Project", title)
+                    v.row("buttons", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                        pill_btn(mut v, "new", "New", false, ACCENT_GOLD, .File { action: .New })
+                        pill_btn(mut v, "example", "Open example", false, BORDER_HI, .File { action: .Example })
+                    }
+                }
+                v.text("title_hdr", "PROJECT TITLE", caption)
+                v.row("title", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    project_field(mut v, "name", "Project title", s.files.title, .Title)
+                    pill_btn(mut v, "rename", "Rename", false, BORDER_HI, .File { action: .Rename })
+                }
+                v.text("file_hdr", "STUDIO PROJECT    /    .tympanic.json", caption)
+                project_field(mut v, "path", "Project path", s.files.path, .Path)
+                v.row("file_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    pill_btn(mut v, "open", "Open", false, BORDER_HI, .File { action: .Open })
+                    pill_btn(mut v, "save", "Save project", true, ACCENT_GOLD, .File { action: .Save })
+                    v.text("saved", if s.session.modified() { "Unsaved changes" } else if s.files.saved_path.is_empty() { "New project" } else { "Saved" }, caption)
+                }
+                v.col("track", ui.Box { w: .Fill, style: group, gap: 12.0 }) { mut v =>
+                    track_buttons(mut v, s)
+                    v.row("title", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        project_field(mut v, "track", "Track name", s.files.track, .Track)
+                        pill_btn(mut v, "rename", "Rename", false, BORDER_HI, .Track { action: .Rename })
+                    }
+                    v.text("sound", short_text(tr.inst.header_label(), 48), note)
+                    v.row("track_actions", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                        pill_btn(mut v, "copy", "Duplicate", false, ACCENT_CYAN, .Track { action: .Duplicate })
+                        pill_btn(mut v, "up", "Move up", false, BORDER_HI, .Track { action: .Up })
+                        pill_btn(mut v, "down", "Move down", false, BORDER_HI, .Track { action: .Down })
+                        pill_btn(mut v, "delete", "Remove", false, ACCENT_MUTE, .Track { action: .Delete })
+                    }
+                }
+                if s.session.drums_on {
+                    v.row("groove", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        pill_btn(mut v, "print", "Print drums to MIDI", true, ACCENT_CYAN, .Track { action: .PrintGroove })
+                        v.text("hint", "Make the starter beat editable.", note)
+                    }
+                }
+            }
+            v.col("export", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: panel }) { mut v =>
+                v.text("title", "Export", title)
+                v.text("midi_hdr", "STANDARD MIDI    /    480 PPQN", caption)
+                project_field(mut v, "midi_path", "MIDI file path", s.files.midi, .MidiPath)
+                v.row("midi_actions", ui.Box { w: .Fill, gap: 9.0, align: .Center }) { mut v =>
+                    pill_btn(mut v, "export", "Export MIDI", true, ACCENT_CYAN, .File { action: .ExportMidi })
+                    v.text("length", "${s.session.tracks.len()} tracks   •   ${s.session.song_bars} bars", note)
+                }
+                v.text("audio_hdr", "STEREO WAV    /    48 kHz    /    32-BIT FLOAT", caption)
+                project_field(mut v, "wav_path", "WAV file path", s.files.wav, .WavPath)
+                let mode = match s.files.render_mode { .Project => "Project", .Mix => "Pre-master", .Preview => "Preview" }
+                v.row("wav_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    pill_btn(mut v, "mode", mode, false, BORDER_HI, .File { action: .CycleMode })
+                    pill_btn(mut v, "tail", "Tail  ${s.files.tail_seconds.to_u32()}s", false, BORDER_HI, .File { action: .CycleTail })
+                    pill_btn(mut v, "render", if s.offline.busy { "Working…" } else { "Render WAV" }, true, ACCENT_PLAY, .File { action: .Render })
+                }
+                v.text("print_rules", match s.files.render_mode {
+                    .Project => if s.session.master.enabled { "Print the saved master chain." } else { "Master off. Export the unprocessed mix." }
+                    .Mix => "Skip mastering and preserve mix headroom."
+                    .Preview => "Use the master chain or normalize to -14 LUFS."
+                }, note)
+                if s.offline.bounce is .Some(info) {
+                    v.col("result", ui.Box { w: .Fill, gap: 8.0, style: group }) { mut v =>
+                        v.text("header", "LAST RENDER", caption)
+                        v.text("path", short_text(info.out_path, 48), note)
+                        let lufs = audio.fmt_fixed(info.lufs_i, 2)
+                        let peak = audio.fmt_fixed(info.true_peak_dbtp, 2)
+                        v.text("metrics", "$lufs LUFS-I   •   $peak dBTP   •   ${info.frames} frames", good)
+                    }
+                }
+            }
+        }
+        let message = if s.files.error.is_empty() { s.session.status_msg } else { s.files.error }
+        v.text("status", short_text(message, (w / 8.0).to_u64()), if s.files.error.is_empty() { note } else { warn })
+    }
+}
+
+test "Studio file actions protect unsaved work, failed loads and existing outputs" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut s, .File { action: .New }, mut cmds)
+        assert s.session.tracks.len() == 1 && s.session.tracks[0].inst.kind == .Modal
+        update_studio(mut s, .File { action: .QuickSave }, mut cmds)
+        assert s.page == .Project && !std.sys.Fs.exists("out/song.tympanic.json")?
+        update_studio(mut s, .Input { field: .Title, value: "Orbit" }, mut cmds)
+        update_studio(mut s, .File { action: .Rename }, mut cmds)
+        assert s.session.modified() && s.session.title == "Orbit"
+        update_studio(mut s, .File { action: .Quit }, mut cmds)
+        assert s.files.confirm == .Some(.Quit) && cmds.is_empty()
+        update_studio(mut s, .File { action: .Cancel }, mut cmds)
+        update_studio(mut s, .File { action: .Save }, mut cmds)
+        assert !s.session.modified() && s.files.saved_path == "out/song.tympanic.json"
+        update_studio(mut s, .Track { action: .Duplicate }, mut cmds)
+        update_studio(mut s, .Input { field: .Track, value: "Tines" }, mut cmds)
+        update_studio(mut s, .Track { action: .Rename }, mut cmds)
+        update_studio(mut s, .Track { action: .Up }, mut cmds)
+        assert s.session.tracks[0].name == "Tines" && s.session.modified()
+        update_studio(mut s, .File { action: .Open }, mut cmds)
+        assert s.files.confirm == .Some(.Open) && s.session.tracks.len() == 2
+        update_studio(mut s, .Track { action: .Duplicate }, mut cmds)
+        update_studio(mut s, .File { action: .Confirm }, mut cmds)
+        assert s.session.tracks.len() == 3 && !s.files.error.is_empty()
+        update_studio(mut s, .File { action: .Open }, mut cmds)
+        update_studio(mut s, .File { action: .Confirm }, mut cmds)
+        assert s.session.tracks.len() == 1 && !s.session.modified() && s.session.title == "Orbit"
+        update_studio(mut s, .Input { field: .Path, value: "missing.json" }, mut cmds)
+        update_studio(mut s, .File { action: .Open }, mut cmds)
+        assert !s.files.error.is_empty() && s.session.title == "Orbit"
+        update_studio(mut s, .File { action: .ExportMidi }, mut cmds)
+        assert tympanic.midi.read_midi("out/song.mid")?.end_tick == s.session.song_ticks()
+        update_studio(mut s, .File { action: .ExportMidi }, mut cmds)
+        assert s.files.confirm == .Some(.ExportMidi)
+        update_studio(mut s, .File { action: .Cancel }, mut cmds)
+        update_studio(mut s, .File { action: .Quit }, mut cmds)
+        assert !cmds.is_empty()
+    }
+}
+
+test "Studio navigation and track controls route at compact and desktop sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root")
+            let nav = root.child("nav").child("pages")
+            studio_input(mut scene, mut p, .Activate { id: nav.child("project") })
+            assert p.state.page == .Project
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let group = root.child("project").child("body").child("session")
+            let field = group.child("title").child("name")
+            let .Some(bounds) = scene.rect_of(field) else { assert false; return }
+            let x = bounds.x + 10.0
+            let y = bounds.y + bounds.h * 0.5
+            studio_input(mut scene, mut p, .Down { x, y })
+            studio_input(mut scene, mut p, .Up { x, y })
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+            studio_input(mut scene, mut p, .Commit { text: "Grid A" })
+            assert p.state.files.title == "Grid A"
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: group.child("title").child("rename") })
+            assert p.state.session.title == "Grid A"
+            studio_input(mut scene, mut p, .Activate { id: nav.child("roll") })
+            for _ in 5..16 { let _ = p.state.session.add_track(.Modal { kind: .FeltPiano }, "")? }
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let sidebar = root.child("center").child("sidebar")
+            let .Some(fader) = scene.rect_of(sidebar.index(15).child("fader")) else { assert false; return }
+            assert fader.y > 95.0 && fader.y + fader.h < size.h - 198.0
+            studio_input(mut scene, mut p, .Activate { id: sidebar.child("tracks").child("controls").child("next") })
+            assert p.state.session.selected_track == 0
+        }
+    }
+}

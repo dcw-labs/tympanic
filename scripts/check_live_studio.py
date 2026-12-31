@@ -162,8 +162,16 @@ def exercise(binary, work):
             assert json.loads(project.read_text())["bpm"] == 137
             producer.call("set_track_mix", track_idx=2, pan=0.73)
             observer.call("load_session_json", expect_error=True, in_path=str(project))
+            request_close(wid)
+            time.sleep(0.12)
+            assert gui.poll() is None and producer.call("session_info")["modified"]
+            subprocess.run(["xdotool", "windowfocus", "--sync", str(wid), "key", "Escape"], check=True)
             observer.call("history", action="undo")
             assert not producer.call("session_info")["modified"]
+            producer.call("set_session", title="Saved from keyboard")
+            subprocess.run(["xdotool", "key", "ctrl+s"], check=True)
+            until(lambda: json.loads(project.read_text())["title"] == "Saved from keyboard", 3)
+            assert not observer.call("session_info")["modified"]
             request_close(wid)
             assert gui.wait(timeout=12) == 0
             assert not endpoint.exists()

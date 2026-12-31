@@ -55,8 +55,12 @@ priv struct NoteGrip {
     index: u64
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum StudioMsg {
+    Page { page: StudioPage }
+    Track { action: TrackAction }
+    File { action: FileAction }
+    Input { field: StudioField, value: str }
     AudioTick
     TogglePlay
     Rewind
@@ -101,11 +105,12 @@ pub enum StudioMsg {
     ClearTrack
     Undo
     Redo
-    ExportMidi
 }
 
 pub struct StudioState {
     pub session: DawSession
+    pub page: StudioPage = .Roll
+    priv files: ProjectForm = ProjectForm {}
     pub audio_live: bool = false
     pub mcp_live: bool = false
     priv offline: OfflineQueue = OfflineQueue {}
@@ -848,6 +853,18 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
 priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     let plain = ui.Mods {}
     let shift = ui.Mods { shift: true }
+    let primary: [ui.Mods; 2] = [ui.Mods { cmd: true }, ui.Mods { ctrl: true }]
+    for mods in primary {
+        v.key(.Char { ch: 's' }, mods, .File { action: .QuickSave })
+        v.key(.Char { ch: 'o' }, mods, .Page { page: .Project })
+        v.key(.Char { ch: 'n' }, mods, .File { action: .New })
+        v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
+    }
+    if s.page == .Project {
+        if s.files.confirm.is_some() { v.key(.Escape, plain, .File { action: .Cancel }) }
+        else { v.key(.Escape, plain, .Page { page: .Roll }) }
+        return
+    }
     v.key(.Space, plain, .TogglePlay)
     v.key(.Home, plain, .Rewind)
     v.key(.Char { ch: 'a' }, plain, .Lane { action: .Toggle })
@@ -877,7 +894,6 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     v.key(.Down, shift, .TransposeSel { semis: -12i32 })
     v.key(.Char { ch: 'f' }, plain, .ToggleScaleFold)
     // Linux Ctrl is MOD_PRIMARY, represented by cmd in ui.Mods.
-    let primary: [ui.Mods; 2] = [ui.Mods { cmd: true }, ui.Mods { ctrl: true }]
     for mods in primary {
         let shifted = ui.Mods { cmd: mods.cmd, ctrl: mods.ctrl, shift: true }
         v.key(.Char { ch: 'z' }, mods, .Undo)
@@ -888,9 +904,9 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'a' }, mods, .SelectAll)
         v.key(.Char { ch: 'f' }, mods, .ToggleScaleFold)
         let closer = StudioMsg.Zoom { closer: true, anchor: 0.5f32 }
-        v.key(.Char { ch: '=' }, mods, closer)
-        v.key(.Char { ch: '+' }, mods, closer)
-        v.key(.Char { ch: '=' }, shifted, closer)
+        v.key(.Char { ch: '=' }, mods, closer.clone())
+        v.key(.Char { ch: '+' }, mods, closer.clone())
+        v.key(.Char { ch: '=' }, shifted, closer.clone())
         v.key(.Char { ch: '+' }, shifted, closer)
         v.key(.Char { ch: '-' }, mods, .Zoom { closer: false, anchor: 0.5f32 })
         for idx in 0..5u64 {
@@ -969,18 +985,25 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 pill_btn(mut v, "grid", grid_label(s.session.grid_ticks), false, ACCENT_GOLD, .CycleGrid)
                 pill_btn(mut v, "undo", "UNDO", false, BORDER_HI, .Undo)
                 pill_btn(mut v, "redo", "REDO", false, BORDER_HI, .Redo)
-                pill_btn(mut v, "exp", "EXPORT MIDI", false, ACCENT_GOLD, .ExportMidi)
+                pill_btn(mut v, "exp", "EXPORT", false, ACCENT_GOLD, .Page { page: .Project })
             }
         }
 
         // ---------------------------------------------------------------------
-        // 2. CENTER WORKSPACE: TRACK MIXER + ABLETON-12 PIANO ROLL
+        draw_navigation(mut v, s, vw)
+        if s.page == .Project {
+            draw_project(mut v, s, vw)
+            return
+        }
+        // 2. TRACKS AND PIANO ROLL
         // ---------------------------------------------------------------------
         v.row("center", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, pad: ui.Insets.all(8.0f32) }) { mut v =>
             // LEFT SIDEBAR: TRACK MIXER & CLIP TOOLS
             v.col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
-                v.text("tr_hdr", "TRACKS (WT • FM • VA • DX7)", st_sec)
-                for ti in 0..s.session.tracks.len() {
+                let shown = std.num.clamp((std.num.max(vh - 426.0, 0.0f32) / 57.0).to_u64(), 1u64, STUDIO_MAX_TRACKS)
+                let first = sel_ti / shown * shown
+                track_header(mut v, s, first, shown, st_sec)
+                for ti in first..std.num.min(first + shown, s.session.tracks.len()) {
                     let tr = s.session.tracks[ti]
                     let is_sel = ti == sel_ti
                     let st_card = v.style(ui.Style {
@@ -998,7 +1021,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 
                     v.col_ix(ti, ui.Box { w: .Fill, gap: 4.0f32, style: st_card }) { mut v =>
                         v.row("top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0f32 }) { mut v =>
-                            v.text("nm", tr.name, st_tr_name)
+                            v.text("nm", short_text(tr.name, 23), st_tr_name)
                             v.row("ms", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
                                 pill_btn(mut v, "m", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: ti })
                                 pill_btn(mut v, "s", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: ti })
@@ -1035,14 +1058,14 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
             let roll_w = std.num.max(400.0f32, vw - SIDEBAR_W - 40.0f32)
             let vel_h = lane_height(s, vh)
             // Transport, rack, panel padding, header, ruler, velocity and overview.
-            let roll_h = std.num.max(120.0f32, vh - 48.0f32 - 198.0f32 - 32.0f32 - 26.0f32 - RULER_H - vel_h - OVERVIEW_H - LANE_TOOLS_H - 20.0f32)
+            let roll_h = std.num.max(120.0f32, vh - 48.0f32 - NAV_H - 198.0f32 - 32.0f32 - 26.0f32 - RULER_H - vel_h - OVERVIEW_H - LANE_TOOLS_H - 20.0f32)
             let pitches = pitch_window(s)
             let n_rows = pitches.len()
             v.col("piano_panel", ui.Box { w: .Fill, h: .Fill, gap: 4.0f32, style: st_panel }) { mut v =>
                 v.row("pr_hdr", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0f32), align: .Center, justify: .SpaceBetween }) { mut v =>
                     let hi_lbl = pitch_label(pitches[0])
                     let lo_lbl = pitch_label(pitches[n_rows - 1u64])
-                    v.text("pr_title", "${sel_tr.name}  •  ${sel_tr.notes.len()} notes  •  $lo_lbl–$hi_lbl", st_mono)
+                    v.text("pr_title", "${short_text(sel_tr.name, 23)}  •  ${sel_tr.notes.len()} notes  •  $lo_lbl–$hi_lbl", st_mono)
                     v.row("pr_scroll", ui.Box { w: .Hug, align: .Center, gap: 4.0f32 }) { mut v =>
                         if roll_w > 880.0f32 { v.text("hint", "Drag blue strip to loop", st_sec) }
                         pill_btn(mut v, "loop", "LOOP ${s.session.loop_start_bar + 1u32}–${s.session.loop_end_bar}", false, ACCENT_CYAN, .ResetLoop)
@@ -1175,7 +1198,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                         canvas_rect(mut c, mx, 87.0f32 - mh, 8.0f32, mh, ui.Color.from_rgb(mcol, 0.95f32))
                     }
                 }
-                v.text("status", s.session.status_msg, st_sec)
+                v.text("status", short_text(s.session.status_msg, 32), st_sec)
             }
         }
     }
@@ -1187,6 +1210,8 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 
 priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
     match msg {
+        .Track { .. } => ("track", .None)
+        .File { action: .Rename } => ("project name", .None)
         .Lane { action } => lane_identity(action)
         .RollDrag { ev } => ("note", .Some(ev.kind))
         .VelEdit { ev } => ("velocity", .Some(ev.kind))
@@ -1198,7 +1223,6 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .BpmDelta { .. } => ("tempo", .None)
         .CycleLoopBars | .LengthDelta { .. } | .ResetLoop => ("song range", .None)
         .CycleRoot | .CycleMode => ("key", .None)
-        .ToggleScaleFold | .CycleGrid => ("editor grid", .None)
         .ToggleMute { .. } | .ToggleSolo { .. } => ("mixer", .None)
         .SwapPreset { .. } | .SwapDawPreset { .. } | .StepPreset { .. } |
         .SwitchEngine { .. } | .ToggleDx7Bank => ("instrument", .None)
@@ -1209,11 +1233,12 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
     }
 }
 
-pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds<StudioMsg>)
+pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>)
     needs { LiveAudio, std.sys.Fs }
 {
     let (label, phase) = ui_edit(msg)
-    if s.session.auditioning() && (!label.is_empty() || msg == .Undo || msg == .Redo) {
+    if s.session.auditioning() && (!label.is_empty() || msg == .Undo || msg == .Redo ||
+            msg == .ToggleScaleFold || msg == .CycleGrid) {
         s.session.status_msg = "Apply or dismiss the preview before editing"
         return
     }
@@ -1228,13 +1253,13 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut _cmds: ui.Cmds
         return
     }
     if phase.is_some() && !s.session.in_gesture() { return }
-    apply_studio_message(mut s, move msg)
+    apply_studio_message(mut s, move msg, mut cmds)
     if !label.is_empty() && (phase is .None || phase == .Some(.End)) {
         let _ = s.session.finish_edit()
     }
 }
 
-priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg)
+priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>)
     needs { LiveAudio, std.sys.Fs }
 {
     let ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
@@ -1355,19 +1380,18 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg)
                 else { 480u32 }
             s.session.status_msg = "Grid snap: ${grid_label(s.session.grid_ticks)}"
         }
-        .SelectTrack { idx } => {
-            if idx < s.session.tracks.len() {
-                s.grip = .None
-                s.eq_band = .None
-                s.session.selected_track = idx
-                s.lane.selected = .None
-                // Auto-frame the selected track's note register cleanly in the piano roll!
-                if !s.session.tracks[idx].notes.is_empty() {
-                    let hi = 0u8
-                    for n in s.session.tracks[idx].notes { if n.pitch > hi { hi = n.pitch } }
-                    s.scroll_top_midi = std.num.clamp(hi + 4u8, 24u8, 108u8)
-                }
-                s.session.status_msg = "Track: ${s.session.tracks[idx].name}"
+        .SelectTrack { idx } => select_track(mut s, idx)
+        .Page { page } => open_page(mut s, page)
+        .Input { field, value } => edit_field(mut s, field, move value)
+        .Track { action } => {
+            s.files.error = ""
+            track_action(mut s, action) catch { StudioError { detail } => project_error(mut s, move detail) }
+        }
+        .File { action } => {
+            file_action(mut s, action, mut cmds) catch {
+                StudioError { detail } => project_error(mut s, move detail)
+                std.json.Bad { .. } => project_error(mut s, "Invalid Studio JSON")
+                err => project_error(mut s, "File operation failed: $err")
             }
         }
         .ToggleMute { idx } => {
@@ -1483,17 +1507,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg)
         }
         .Undo => step_history(mut s, false)
         .Redo => step_history(mut s, true)
-        .ExportMidi => {
-            let mid = s.session.to_midi_file()
-            let ok = try {
-                std.sys.Fs.make_dir_all("out")?
-                tympanic.midi.write_midi("out/studio_session.mid", mid)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-            s.session.status_msg = if ok { "Saved out/studio_session.mid!" } else { "Export failed" }
-        }
+
     }
 }
 
@@ -1505,6 +1519,9 @@ priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
     s.grip = .None
     s.eq_band = .None
     s.lane.selected = .None
+    s.files.track = s.session.tracks[s.session.selected_track].name.clone()
+    s.files.title = s.session.title.clone()
+    s.files.confirm = .None
     let span = s.view_span_ticks
     let start = s.view_start_tick
     set_view(mut s, start, span)
@@ -1531,12 +1548,16 @@ pub fn run_studio_app(socket_path: str = "") -> u8
     state.mcp_live = !socket_path.is_empty()
     let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
     defer r.close()
-    let spec = ui.app.WindowSpec.standard(1320.0f32, 820.0f32)
-    spec.capacity = 512u64
+    let spec = ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size.new(1320.0, 820.0), min: .Some(ui.Size.new(1024.0, 720.0)), close: .Ask },
+        capacity: 1024
+    }
     while r.next(
         mut state,
         |s, mut sh| {
-            sh.window_with(ui.app.MAIN, "Tympanic Studio — Pure-Blood Native DAW", spec)
+            sh.window_with(ui.app.MAIN, "Tympanic Studio — ${s.session.title}", spec)
+            sh.on_close(.File { action: .Quit })
+            sh.on_quit(.File { action: .Quit })
             sh.every("audio", std.time.Duration { ns: 8_000_000i64 }, StudioMsg.AudioTick)
             if s.session.playing { sh.frame() }
         },
@@ -1557,6 +1578,7 @@ impl ui.App<StudioMsg> for StudioState {
 /// Render a UI fixture to a real offscreen GPU surface.
 pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool needs { ui.WindowHost } {
     let state = StudioState.new(true)
+    if page == "project" { open_page(mut state, .Project) }
     if page == "automation" || page == "lanes" {
         let target = LaneId { control: .Expression }
         choose_lane(mut state, .Some(target))
@@ -1591,7 +1613,7 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     if !sh.is_open() { return false }
     defer sh.close()
 
-    let scene = ui.Scene.open<StudioMsg>(512u64, w_pt, h_pt)
+    let scene = ui.Scene.open<StudioMsg>(1024u64, w_pt, h_pt)
     for _ in 0..2u64 {
         let kind = scene.step_host(state, mut sh)
         let _ = sh.present_offscreen(mut scene, kind, true)
@@ -1645,9 +1667,11 @@ priv fn studio_input(mut scene: ui.Scene<StudioMsg>, mut probe: StudioProbe, mov
         p.pending = .Some(msg)
         cmds
     })
-    if probe.pending is .Some(msg) {
+    if std.mem.replace(mut probe.pending, .None) is .Some(msg) {
         let cmds = ui.Cmds.new<StudioMsg>()
         update_studio(mut probe.state, move msg, mut cmds)
+        // The test harness applies service-bound messages outside Scene.on.
+        scene.invalidate()
     }
 }
 
