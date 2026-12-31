@@ -694,16 +694,26 @@ priv fn drag_loop_brace(mut s: StudioState, ev: ui.DragEvent, view_start: f32, v
                 (a, b)
             }
         }
-        s.session.set_loop_ticks(na, nb)
-        s.session.status_msg = "Loop  ${loop_range_label(s.session)}"
-        if s.audio_live { LiveAudio.clear() }
+        if na != cur_a || nb != cur_b {
+            s.session.set_loop_ticks_live(na, nb)
+            s.session.status_msg = "Loop  ${loop_range_label(s.session)}"
+        }
         if ev.kind == .Move {
             s.brace_drag = .Some(BraceDrag { mode: drag.mode, anchor_tick: drag.anchor_tick, orig_start: drag.orig_start, orig_end: drag.orig_end, moved: true })
+        } else if ev.kind == .End && s.session.loop_enabled {
+            // Only jump playback once on release if the playhead ended up outside the new loop.
+            let a = s.session.loop_begin_tick()
+            let b = s.session.loop_finish_tick()
+            if s.session.playhead_tick < a.to_f32() || s.session.playhead_tick >= b.to_f32() {
+                s.session.seek(a)
+                if s.audio_live { LiveAudio.clear() }
+            }
         }
     } else if ev.kind == .End {
+        let before = s.session.playhead_tick
         s.session.toggle_loop()
         s.session.status_msg = if s.session.loop_enabled { "Loop ON  ${loop_range_label(s.session)}" } else { "Loop OFF" }
-        if s.audio_live { LiveAudio.clear() }
+        if s.audio_live && s.session.playhead_tick != before { LiveAudio.clear() }
     }
     if ev.kind == .End { s.brace_drag = .None }
 }
@@ -1523,6 +1533,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     if phase == .Some(.Cancel) {
         s.session.cancel_edit()
         end_roll_gesture(mut s)
+        s.brace_drag = .None
         s.eq_band = .None
         s.lane.grip = .None
         s.lane.selected = .None
@@ -1625,11 +1636,13 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             set_view(mut s, start, span)
         }
         .ToggleLoop => {
+            let before = s.session.playhead_tick
             s.session.toggle_loop()
             s.session.status_msg = if s.session.loop_enabled { "Loop ON  ${loop_range_label(s.session)}" } else { "Loop OFF" }
-            if s.audio_live { LiveAudio.clear() }
+            if s.audio_live && s.session.playhead_tick != before { LiveAudio.clear() }
         }
         .LoopSelection => {
+            let before = s.session.playhead_tick
             let lo = std.u32.MAX
             let hi = 0u32
             for n in s.session.tracks[ti].notes {
@@ -1646,13 +1659,14 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
                 s.session.toggle_loop()
                 s.session.status_msg = if s.session.loop_enabled { "Loop ON  ${loop_range_label(s.session)}" } else { "Loop OFF" }
             }
-            if s.audio_live { LiveAudio.clear() }
+            if s.audio_live && s.session.playhead_tick != before { LiveAudio.clear() }
         }
         .ResetLoop => {
+            let before = s.session.playhead_tick
             s.session.loop_enabled = true
             s.session.set_loop(0u32, s.session.song_bars)
             s.session.status_msg = "Loop entire song"
-            if s.audio_live { LiveAudio.clear() }
+            if s.audio_live && s.session.playhead_tick != before { LiveAudio.clear() }
         }
         .RulerDrag { ev } => {
             if ev.kind == .Cancel || ev.start_x < KEY_GUTTER_W { s.brace_drag = .None; return }

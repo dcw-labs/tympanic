@@ -265,6 +265,21 @@ test "Ableton-style Loop Brace drags handles, slides, loops sub-bar spans, toggl
         update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.End, r, 220.0f32, 5.0f32, 220.0f32, 5.0f32)) }, mut cmds)
         assert s.session.loop_enabled
 
+        // Dragging the loop brace live during playback must NOT seek or interrupt playback on .Move!
+        s.session.set_loop(0u32, 4u32)
+        s.session.seek(1920u32) // Bar 2
+        s.session.toggle_play()
+        for _ in 0..8u64 { let _ = s.session.render_block_interleaved() }
+        let mid_tick = s.session.playhead_tick
+        // Grab left handle (x = 56) and drag past the playhead to bar 3 (x = 56 + 3840/8 = 536) during .Move:
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Start, r, 56.0f32, 5.0f32, 56.0f32, 5.0f32)) }, mut cmds)
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Move, r, 56.0f32, 5.0f32, 536.0f32, 5.0f32)) }, mut cmds)
+        assert s.session.playhead_tick == mid_tick && s.session.playing
+        // Only on .End (release), since playhead is outside [3840, 7680), jump cleanly once to 3840!
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.End, r, 56.0f32, 5.0f32, 536.0f32, 5.0f32)) }, mut cmds)
+        assert s.session.loop_begin_tick() == 3840u32 && s.session.playhead_tick == 3840.0f32 && s.session.playing
+        s.session.toggle_play()
+
         // Layout lint passes cleanly with transport LOOP button and expanded brace ruler at both sizes.
         for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
             for page in [StudioPage.Roll, .Arrange, .Tempo] {

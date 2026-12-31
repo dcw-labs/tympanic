@@ -256,23 +256,33 @@ pub fn DawSession.set_loop(mut s: DawSession, start: u32, end: u32) {
     if s.loop_enabled && (bar < s.loop_start_bar || bar >= s.loop_end_bar) { s.rewind() }
 }
 
-/// Set an arbitrary tick-accurate loop brace (e.g. 3 notes, 3 beats, or multiple bars).
+/// Update the loop brace without interrupting active playback or resetting voices.
 /// Collapses cleanly to bar-aligned storage whenever both ends sit on bar lines.
-pub fn DawSession.set_loop_ticks(mut s: DawSession, start_tick: u32, end_tick: u32) {
+pub fn DawSession.set_loop_ticks_live(mut s: DawSession, start_tick: u32, end_tick: u32) {
     let max_t = std.num.max(1u32, s.song_ticks())
     let a = std.num.min(start_tick, max_t - 1u32)
     let b = std.num.clamp(end_tick, a + 1u32, max_t)
+    if a == s.loop_begin_tick() && b == s.loop_finish_tick() { return }
     let b0 = s.bar_index(a)
     let b1 = std.num.clamp(s.bar_index(b - 1u32) + 1u32, b0 + 1u32, s.song_bars)
-    if s.bar_start(b0) == a && s.bar_start(b1) == b {
-        s.set_loop(b0, b1)
-        return
-    }
-    if s.loop_start_tick != .Some(a) || s.loop_end_tick != .Some(b) { reset_clips(mut s) }
-    s.loop_start_tick = .Some(a)
-    s.loop_end_tick = .Some(b)
+    reset_clips(mut s)
     s.loop_start_bar = b0
     s.loop_end_bar = b1
+    if s.bar_start(b0) == a && s.bar_start(b1) == b {
+        s.loop_start_tick = .None
+        s.loop_end_tick = .None
+    } else {
+        s.loop_start_tick = .Some(a)
+        s.loop_end_tick = .Some(b)
+    }
+}
+
+/// Set an arbitrary tick-accurate loop brace (e.g. 3 notes, 3 beats, or multiple bars).
+/// Collapses cleanly to bar-aligned storage whenever both ends sit on bar lines.
+pub fn DawSession.set_loop_ticks(mut s: DawSession, start_tick: u32, end_tick: u32) {
+    s.set_loop_ticks_live(start_tick, end_tick)
+    let a = s.loop_begin_tick()
+    let b = s.loop_finish_tick()
     if s.loop_enabled && (s.playhead_tick < a.to_f32() || s.playhead_tick >= b.to_f32()) {
         s.seek(a)
     }
