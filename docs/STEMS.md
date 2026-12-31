@@ -73,7 +73,7 @@ Run on an offline worker that owns a snapshot. Declare `needs { std.sys.Fs }` on
 
 `begin_mix_pass(doc, start, bars, tail_seconds)` validates the range and creates a fresh session with the full arrangement as the loop. `next_mix_block` prerolls from zero, yields the printed slice of each block, and stops scheduling notes at the requested end before rendering releases. Song-time blocks remain aligned even when a requested start cuts through a block. Earlier sustain, sidechain state and feedback therefore reach the first printed sample.
 
-For a conductor map, change `mix_bar_frame(s, bar)` to resolve an absolute bar boundary through the session timeline. Resolve start and exclusive end separately, since multiplying one bar's duration by the count fails across tempo or meter changes. Use the same boundary rounding as the stereo renderer. Preserve the block-relative offset in every split `mix_span` so taps land in the correct part of the block.
+`mix_bar_frame(s, bar)` resolves each absolute bar boundary through the conductor. The first sample at or after each boundary belongs to the following interval. Start and exclusive end are resolved independently, including across tempo or meter changes. Split blocks preserve their original tap offsets.
 
 The stereo renderer can use the same iterator with the tap vector left empty.
 
@@ -96,4 +96,6 @@ audio.Buffer { sample_rate: audio.SR, samples }
 
 Run `blood test daw/stems_tests.blood --release --guard` for the export suite. Tests decode the delivered files, compare each channel against the pre-master reference, check the compressor key under solo, and inject partial writes, header, sync and close errors. Two host workers also contend for one destination.
 
-For an independent check, export matching WAV and FLAC sets plus a stereo `mix` reference over the same range and tail. Inspect 48 kHz stereo and exact frame counts with `ffprobe`. Decode WAV as `f32le` and FLAC as `s24le` with FFmpeg. Compare the ordered float32 sum with the unmastered reference, sign-extend each 24-bit sample and divide by 8,388,608. The per-sample FLAC error is at most half a step away from the positive endpoint, where the bound is one step. The MD5 of the decoded interleaved PCM must match STREAMINFO.
+Run `python3 -B scripts/check_delivery.py out/tympanic-studio` with FFmpeg and ffprobe. This compares a 7/8 to 5/4 excerpt against uninterrupted playback, checks the release tail, sums six instrument files and both stereo returns, and verifies the mastered FLAC and every FLAC checksum. It uses a temporary folder.
+
+For a manual check, export matching WAV and FLAC sets plus a stereo `mix` reference over the same range and tail. Inspect 48 kHz stereo and exact frame counts with `ffprobe`. Decode WAV as `f32le` and FLAC as `s24le` with FFmpeg. Compare the ordered float32 sum with the unmastered reference, sign-extend each 24-bit sample and divide by 8,388,608. The per-sample FLAC error is at most half a step away from the positive endpoint, where the bound is one step. The MD5 of the decoded interleaved PCM must match STREAMINFO.
