@@ -31,7 +31,7 @@ The report gives `out_dir`, `format`, `sample_rate`, `frames`, `start_bar`, reso
 | `track` | `01-felt-piano.wav` | The instrument with its own effects, inserts, automated level, expression and pan. |
 | `room` | `return-room.wav` | Combined wet room return after its return level. |
 | `echo` | `return-echo.wav` | Combined wet echo return after its return level. |
-| `beat` | `starter-beat.wav` | The optional starter rhythm at its drum level. Present when the starter beat is enabled. |
+| `beat` | `starter-beat.wav` | The hidden starter rhythm in legacy projects at its drum level. Present only when `drums_on` is enabled. |
 
 Track numbers follow project order, starting at 01. Names use short, lower-case ASCII labels separated by hyphens. Empty or non-ASCII-only labels use `track`. The ordinal keeps duplicate and sanitized labels distinct. No track label is used as a directory.
 

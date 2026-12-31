@@ -41,8 +41,6 @@ test "Local model uses a bounded, atomic proposal with exact undo and no externa
     let before = std.json.encode(StudioSessionDoc.from_session(s))
     post_brief(mut s, "Wide but gentle", MusicRange { bars: .Some(1) })?
     let invalid: Vec<str> = [
-        r#"{"reply":"File","tool":"save_session_json","out_path":"unexpected"}"#,
-        r#"{"reply":"Approval","action":"apply"}"#,
         r#"{"reply":"Bad mix","mix":[{"track_idx":1,"volume":0.2},{"track_idx":99,"pan":1}]}"#,
         r#"{"reply":"Outside","mix":[{"track_idx":1,"volume":0.2}],"notes":[{"start_tick":1900,"dur_tick":200,"pitch":60,"velocity":90}]}"#,
         r#"{"reply":"Outside","automation":[{"track_idx":2,"target":{"control":"pan"},"points":[{"tick":1920,"value":0.5}]}]}"#,
@@ -116,8 +114,7 @@ test "Local model receives only revision-matched mastering measurements" {
 
 test "Local model places kit rows, inserts, automation and tempo in a mixed-meter loop as one reversible proposal" {
     let s = starter_session()
-    let kit = s.add_track(.Drums { kind: .DustRoom }, "Kit")?
-    assert kit == 5
+    s.tracks[5].notes.clear()
     s.edit_conductor(ConductorEdit {
         tempos: .Some([TempoPoint { tick: 960, bpm: 118.0 }, TempoPoint { tick: 4700, bpm: 137.0 }]),
         meters: .Some([MeterPoint { bar: 1, num: 7, den: 8 }]) })?
@@ -201,7 +198,7 @@ test "Local model can stage only the current measured whole-song chain and canno
     assert ctx.master_analysis is .Some(m) && m.can_propose
     assert ui.model.measured == .Some(chain.clone())
     let ok = mock_model(r#"{"reply":"Compare the measured pass.","use_measured_master":true}"#)
-    let untrusted = mock_model(r#"{"reply":"Push","master":{"enabled":true,"trim_db":20}}"#)
+    let untrusted = mock_model(r#"{"reply":"Push","mix":[{"track_idx":0,"master":{"enabled":true,"trim_db":20}}]}"#)
     let mixed = mock_model(r#"{"reply":"Also mix","mix":[{"track_idx":0,"volume":0.4}],"use_measured_master":true}"#)
     assert (try accept_model_reply(mut ui.session, 1, 0, ok.view_of())).is_err()
     assert (try accept_model_reply(mut ui.session, 1, 0, untrusted.view_of(), ui.model.measured)).is_err()
@@ -218,4 +215,31 @@ test "Local model can stage only the current measured whole-song chain and canno
     assert !ui.session.master.enabled
     ui.session.review(1, .Apply)?
     assert ui.session.master == chain && ui.session.history_step(false) && !ui.session.master.enabled
+}
+test "Local model extracts JSON through think blocks, fences and chatter while ignoring harmless top-level keys" {
+    let s = starter_session()
+    let fenced = "```json\n{\"reply\":\"Fenced and safe.\",\"title\":\"Fence\"}\n```"
+    let chatter = "Sure, here is the plan: {\"reply\":\"Balanced \\\"quotes\\\" and } braces.\",\"extra\":true} Hope that helps!"
+    let samples: [str; 4] = [
+        "<think>First reason about {broken JSON}.\nSecond line.</think>{\"reply\":\"After thinking.\"}",
+        "<THINK>uppercase reasoning</THINK>{\"reply\":\"Upper tag.\"}",
+        fenced,
+        chatter
+    ]
+    for i in 0..samples.len() {
+        post_brief(mut s, "Advice", MusicRange {})?
+        let bytes = mock_model(samples[i])
+        accept_model_reply(mut s, i + 1u64, 0, bytes.view_of())?
+        assert s.brief is .Some(b) && b.reply.is_some()
+    }
+    // Nested edit values still reject unknown keys and out-of-range fields.
+    post_brief(mut s, "Still strict", MusicRange {})?
+    let bad_inner = mock_model(r#"{"reply":"Bad","mix":[{"track_idx":0,"volume":0.4,"unexpected":1}]}"#)
+    assert (try accept_model_reply(mut s, 5, 0, bad_inner.view_of())).is_err()
+    post_brief(mut s, "No JSON", MusicRange {})?
+    let no_json = mock_model("No JSON object here, just prose.")
+    assert (try accept_model_reply(mut s, 6, 0, no_json.view_of())).is_err()
+    post_brief(mut s, "Malformed", MusicRange {})?
+    let malformed = mock_model(r#"{"reply":"Unclosed,"#)
+    assert (try accept_model_reply(mut s, 7, 0, malformed.view_of())).is_err()
 }

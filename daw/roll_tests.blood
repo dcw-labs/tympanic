@@ -170,3 +170,50 @@ test "Roll straight, dotted, triplet and custom grid labels stay exact and bound
     assert grid_label(80) == "1/16T" && grid_label(180) == "1/16." && grid_label(123) == "123t"
     assert other_grid_family(120) == 80 && other_grid_family(80) == 180 && other_grid_family(180) == 120
 }
+test "Studio grouped workspaces remember sub-views and compact roll controls stay reachable" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            let root = ui.Id.root().child("root")
+            let top = root.child("nav").child("pages")
+            let sub = root.child("subnav").child("pages")
+            let roll = root.child("center").child("piano_panel")
+            let sidebar = root.child("center").child("sidebar")
+            for id in [
+                top.child("compose"), top.child("sound"), top.child("mix")
+                top.child("assistant"), top.child("project"),
+                root.child("topbar").child("scale_grp").child("exp")
+                roll.child("pr_hdr").child("tools").child("ghosts")
+                sidebar.child("clipboard").child("cut"), sidebar.child("clipboard").child("copy")
+                sidebar.child("clipboard").child("paste"), sidebar.child("clipboard").child("join")
+                sidebar.child("clipboard").child("fit"), sidebar.child("velocity").child("down")
+                sidebar.child("velocity").child("up"), sidebar.child("velocity").child("split")
+            ] {
+                let .Some(r) = scene.rect_of(id) else { assert false; return }
+                assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= size.w && r.y + r.h <= size.h
+            }
+            // Workspace tabs return to the last sub-view used in each group.
+            studio_input(mut scene, mut p, .Activate { id: top.child("sound") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Library
+            studio_input(mut scene, mut p, .Activate { id: sub.child("device") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Device
+            studio_input(mut scene, mut p, .Activate { id: top.child("compose") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Roll
+            studio_input(mut scene, mut p, .Activate { id: sub.child("tempo") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: top.child("sound") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Device
+            studio_input(mut scene, mut p, .Activate { id: top.child("compose") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Tempo
+        }
+    }
+}

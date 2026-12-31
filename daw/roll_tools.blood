@@ -73,7 +73,6 @@ priv fn place_notes(mut s: DawSession, clip: NoteClipboard, at: u32) fails { Stu
     if end > s.bar_start(STUDIO_MAX_BARS) { fail StudioError { detail: "Paste would exceed 64 bars" } }
     if end > s.song_ticks() { s.set_song_bars(s.bar_index(end - 1) + 1) }
     let i = s.selected_track
-    s.tracks[i].push_undo()
     s.select_only(i, 0)
     for n in clip.notes {
         s.tracks[i].notes.push(DawNote { id: s.next_note_id, start_tick: at + n.start_tick, dur_tick: n.dur_tick,
@@ -107,7 +106,6 @@ priv fn split_notes(mut s: DawSession, tick: u32, id: Option<u64>) fails { Studi
     }
     if parts.is_empty() { fail StudioError { detail: "Split inside a note" } }
     room_for_notes(s, parts.len())?
-    s.tracks[ti].push_undo()
     if id.is_some() { s.select_only(ti, 0) }
     for (i, n) in parts {
         s.tracks[ti].notes[i].dur_tick = tick - n.start_tick
@@ -144,7 +142,6 @@ priv fn join_notes(mut s: DawSession) fails { StudioError } {
     let count = s.tracks[ti].notes.len() - kept.len()
     if count == 0 { fail StudioError { detail: "Select repeated pitches to join" } }
     sort_fx_notes(mut kept)
-    s.tracks[ti].push_undo()
     s.tracks[ti].notes = move kept
     s.status_msg = "Joined $count attacks"
 }
@@ -158,7 +155,7 @@ priv fn roll_velocity(mut s: DawSession, delta: i32) {
         if !n.selected || n.start_tick >= end { continue }
         let next = std.num.clamp(n.velocity.to_i32() + delta, 1i32, 127i32).to_u8()
         if next == n.velocity { continue }
-        if !changed { s.tracks[ti].push_undo(); changed = true }
+        if !changed { changed = true }
         s.tracks[ti].notes[i].velocity = next
     }
     if changed { s.status_msg = "Velocity    $delta" }

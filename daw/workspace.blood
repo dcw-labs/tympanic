@@ -1,11 +1,37 @@
 /// Shared navigation, project operations and track focus for all Studio views.
 namespace tympanic.daw
 
-priv const NAV_H: f32 = 38.0
+priv const NAV_TOP_H: f32 = 32.0
+priv const SUBNAV_H: f32 = 24.0
+priv const NAV_H: f32 = NAV_TOP_H + SUBNAV_H
 priv const ACCENT_VIOLET: u32 = 0xBBA1FF
 
 @derive(Copy, Eq)
 pub enum StudioPage { Project, Arrange, Clips, Tempo, Roll, Beats, Perform, Library, Device, Mixer, Focus, Master, Scope, Assistant }
+
+@derive(Copy, Eq)
+priv enum NavWorkspace { Compose, Sound, Mix, Assistant, Project }
+
+priv fn workspace_of(page: StudioPage) -> NavWorkspace {
+    match page {
+        .Roll | .Beats | .Arrange | .Clips | .Tempo => .Compose
+        .Library | .Device | .Perform => .Sound
+        .Mixer | .Focus | .Master | .Scope => .Mix
+        .Assistant => .Assistant
+        .Project => .Project
+    }
+}
+
+priv fn workspace_page(s: StudioState, ws: NavWorkspace) -> StudioPage {
+    if workspace_of(s.page) == ws { return s.page }
+    match ws {
+        .Compose => s.nav_compose
+        .Sound => s.nav_sound
+        .Mix => s.nav_mix
+        .Assistant => .Assistant
+        .Project => .Project
+    }
+}
 
 @derive(Copy, Eq)
 pub enum TrackAction { Add, Duplicate, Up, Down, Delete, Rename, PrintGroove }
@@ -35,15 +61,28 @@ priv fn text_field_style(mut v: ui.View<StudioMsg>) -> ui.FieldSpec {
     ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(33.0), style: st }
 }
 
-priv fn nav_tab(mut v: ui.View<StudioMsg>, s: StudioState, key: str, name: str, page: StudioPage, accent: u32 = ACCENT_CYAN) {
-    let active = s.page == page || (page == .Arrange && s.page == .Clips) || (page == .Mixer && s.page == .Focus)
+priv fn nav_tab(mut v: ui.View<StudioMsg>, s: StudioState, key: str, name: str, ws: NavWorkspace, accent: u32 = ACCENT_CYAN) {
+    let active = workspace_of(s.page) == ws
     let st = v.style(ui.Style {
         font: ui.Font { size_pt: 11.5, face: ui.FACE_SEMIBOLD, explicit_face: true },
         color: .Some(ui.Color.from_rgb(if active { accent } else { 0xBDCADEu32 }, 1.0)),
         bg: .Some(if active { ui.Color.from_rgb(accent, 0.12) } else { ui.Color.from_rgb(BG_ROOT, 1.0) }),
         hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
         border: .Some(ui.Color.from_rgb(if active { accent } else { BG_ROOT }, if active { 0.5 } else { 0.0 })),
-        border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(9.0, 5.0)
+        border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(10.0, 4.0)
+    })
+    v.button_styled(key, name, st, .Page { page: workspace_page(s, ws) })
+}
+
+priv fn subnav_tab(mut v: ui.View<StudioMsg>, s: StudioState, key: str, name: str, page: StudioPage, accent: u32 = ACCENT_CYAN) {
+    let active = s.page == page
+    let st = v.style(ui.Style {
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD, explicit_face: true },
+        color: .Some(ui.Color.from_rgb(if active { accent } else { INK_MUTED }, 1.0)),
+        bg: .Some(if active { ui.Color.from_rgb(accent, 0.14) } else { ui.Color.from_rgb(BG_PANEL, 1.0) }),
+        hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
+        border: .Some(ui.Color.from_rgb(if active { accent } else { BG_PANEL }, if active { 0.55 } else { 0.0 })),
+        border_w: 1.0, radius: 3.0, pad: ui.Insets.xy(8.0, 2.0)
     })
     v.button_styled(key, name, st, .Page { page })
 }
@@ -52,21 +91,14 @@ priv fn draw_navigation(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     let muted = studio_text(mut v, 11.0, INK_MUTED)
     let bright = studio_text(mut v, 11.0, ACCENT_GOLD)
     let live = studio_text(mut v, 11.0, ACCENT_PLAY)
-    v.row("nav", ui.Box { w: .Fill, h: ui.Sizing.fixed(NAV_H), align: .Center, justify: .SpaceBetween,
-        pad: ui.Insets.xy(10.0, 4.0), gap: 6.0 }) { mut v =>
+    v.row("nav", ui.Box { w: .Fill, h: ui.Sizing.fixed(NAV_TOP_H), align: .Center, justify: .SpaceBetween,
+        pad: ui.Insets.xy(10.0, 3.0), gap: 6.0 }) { mut v =>
         v.row("pages", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
-            nav_tab(mut v, s, "project", "Project", .Project, ACCENT_GOLD)
-            nav_tab(mut v, s, "arrange", "Arrange", .Arrange)
-            nav_tab(mut v, s, "tempo", "Tempo", .Tempo, ACCENT_GOLD)
-            nav_tab(mut v, s, "roll", if w < 1140.0 { "Roll" } else { "Piano Roll" }, .Roll)
-            nav_tab(mut v, s, "beats", "Beats", .Beats, ACCENT_PLAY)
-            nav_tab(mut v, s, "perform", "Perform", .Perform, ACCENT_MUTE)
-            nav_tab(mut v, s, "library", if w < 1140.0 { "Sounds" } else { "Instruments" }, .Library, ACCENT_VIOLET)
-            nav_tab(mut v, s, "device", "Device", .Device, ACCENT_VIOLET)
-            nav_tab(mut v, s, "mixer", "Mixer", .Mixer, ACCENT_PLAY)
-            nav_tab(mut v, s, "master", "Master", .Master, ACCENT_GOLD)
-            nav_tab(mut v, s, "scope", "Scope", .Scope)
+            nav_tab(mut v, s, "compose", "Compose", .Compose, ACCENT_CYAN)
+            nav_tab(mut v, s, "sound", "Sound", .Sound, ACCENT_VIOLET)
+            nav_tab(mut v, s, "mix", "Mix", .Mix, ACCENT_PLAY)
             nav_tab(mut v, s, "assistant", if s.session.proposal.is_some() { "Review •" } else { "Co-producer" }, .Assistant, ACCENT_VIOLET)
+            nav_tab(mut v, s, "project", "Project", .Project, ACCENT_GOLD)
         }
         v.row("identity", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
             if s.mcp_live { v.text("link", if s.review_only { "MCP review" } else { "MCP •" }, live) }
@@ -81,9 +113,47 @@ priv fn draw_navigation(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
             pill_btn(mut v, "save", "Save", false, ACCENT_GOLD, .File { action: .QuickSave })
         }
     }
+    let ws = workspace_of(s.page)
+    if ws == .Compose {
+        v.row("subnav", ui.Box { w: .Fill, h: ui.Sizing.fixed(SUBNAV_H), align: .Center,
+            pad: ui.Insets.xy(11.0, 1.0), gap: 4.0 }) { mut v =>
+            v.row("pages", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                subnav_tab(mut v, s, "roll", "Piano Roll", .Roll, ACCENT_CYAN)
+                subnav_tab(mut v, s, "beats", "Beats", .Beats, ACCENT_PLAY)
+                subnav_tab(mut v, s, "arrange", "Arrange", .Arrange, ACCENT_CYAN)
+                subnav_tab(mut v, s, "clips", "Clips", .Clips, ACCENT_PLAY)
+                subnav_tab(mut v, s, "tempo", "Tempo", .Tempo, ACCENT_GOLD)
+            }
+        }
+    } else if ws == .Sound {
+        v.row("subnav", ui.Box { w: .Fill, h: ui.Sizing.fixed(SUBNAV_H), align: .Center,
+            pad: ui.Insets.xy(11.0, 1.0), gap: 4.0 }) { mut v =>
+            v.row("pages", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                subnav_tab(mut v, s, "library", "Instruments", .Library, ACCENT_VIOLET)
+                subnav_tab(mut v, s, "device", "Device", .Device, ACCENT_VIOLET)
+                subnav_tab(mut v, s, "perform", "Perform", .Perform, ACCENT_MUTE)
+            }
+        }
+    } else if ws == .Mix {
+        v.row("subnav", ui.Box { w: .Fill, h: ui.Sizing.fixed(SUBNAV_H), align: .Center,
+            pad: ui.Insets.xy(11.0, 1.0), gap: 4.0 }) { mut v =>
+            v.row("pages", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                subnav_tab(mut v, s, "mixer", "Mixer", .Mixer, ACCENT_PLAY)
+                subnav_tab(mut v, s, "focus", "Make space", .Focus, ACCENT_VIOLET)
+                subnav_tab(mut v, s, "master", "Master", .Master, ACCENT_GOLD)
+                subnav_tab(mut v, s, "scope", "Scope", .Scope)
+            }
+        }
+    }
 }
 
 priv fn open_page(mut state: StudioState, page: StudioPage) {
+    match page {
+        .Roll | .Beats | .Arrange | .Clips | .Tempo => state.nav_compose = page
+        .Library | .Device | .Perform => state.nav_sound = page
+        .Mixer | .Focus | .Master | .Scope => state.nav_mix = page
+        _ => ()
+    }
     if state.page != page { state.keys.learn = .None; state.ride.mode = .Read }
     if state.page == .Clips && page != .Clips { reset_clips(mut state.session) }
     if page == .Tempo && state.page != .Tempo {

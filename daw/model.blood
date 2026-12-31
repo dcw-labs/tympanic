@@ -124,7 +124,6 @@ priv struct ModelGroove {
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct ModelPlan {
     reply: str
     title: str = "Local model suggestion"
@@ -452,6 +451,123 @@ priv fn accept_model_reply(mut s: DawSession, id: u64, revision: u64, bytes: [u8
     complete_plan(mut s, brief, move plan, measured, mix)?
 }
 
+
+priv fn model_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn model_find_ci(s: str, needle: str, from: u64) -> Option<u64> {
+    let n = needle.len()
+    if n == 0u64 || from >= s.len() || n > s.len() - from { return .None }
+    let i = from
+    while i + n <= s.len() {
+        let ok = for j in 0..n {
+            if model_ascii_lower(s.byte(i + j)) != model_ascii_lower(needle.byte(j)) { break false }
+        } else { true }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn model_matches_ci(s: str, at: u64, needle: str) -> bool {
+    if at > s.len() || needle.len() > s.len() - at { return false }
+    for j in 0..needle.len() {
+        if model_ascii_lower(s.byte(at + j)) != model_ascii_lower(needle.byte(j)) { return false }
+    }
+    true
+}
+
+priv fn model_find_byte(s: str, byte: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == byte { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+// Local runners often expose their scratchpad inline. Drop every thinking
+// block (including one left unclosed at the end) before reading the answer.
+priv fn model_strip_think(content: str) -> str {
+    if model_find_ci(content, "<think", 0u64).is_none() { return content.clone() }
+    let out = std.text.Builder.new()
+    let at = 0u64
+    while at < content.len() {
+        let .Some(open) = model_find_ci(content, "<think", at) else {
+            out.push_str(content[at..content.len()].clone())
+            break
+        }
+        if open > at { out.push_str(content[at..open].clone()) }
+        let after = open + 6u64
+        let .Some(close) = model_find_ci(content, "</think>", after) else {
+            at = content.len()
+            break
+        }
+        at = close + 8u64
+    }
+    out.finish()
+}
+
+priv fn model_fenced_json(s: str) -> Option<str> {
+    let at = 0u64
+    while at < s.len() {
+        let .Some(open) = model_find_ci(s, "```", at) else { return .None }
+        let body = open + 3u64
+        while body < s.len() && (s.byte(body) == 32u8 || s.byte(body) == 9u8) { body += 1u64 }
+        if model_matches_ci(s, body, "json") { body += 4u64 }
+        while body < s.len() && s.byte(body) != 10u8 && s.byte(body) != 13u8 { body += 1u64 }
+        if body < s.len() {
+            if s.byte(body) == 13u8 { body += 1u64 }
+            if body < s.len() && s.byte(body) == 10u8 { body += 1u64 }
+        }
+        let .Some(close) = model_find_ci(s, "```", body) else { return .None }
+        let candidate = s[body..close].trim()
+        if candidate.starts_with("{") { return .Some(candidate) }
+        at = close + 3u64
+    }
+    .None
+}
+
+// Find the first outermost balanced JSON object, skipping braces inside strings.
+priv fn model_balanced_object(s: str) -> Option<str> {
+    let seek = 0u64
+    while seek < s.len() {
+        let .Some(open) = model_find_byte(s, 123u8, seek) else { return .None }
+        let depth = 0u64
+        let in_string = false
+        let escaped = false
+        let i = open
+        while i < s.len() {
+            let b = s.byte(i)
+            if in_string {
+                if escaped { escaped = false }
+                else if b == 92u8 { escaped = true }
+                else if b == 34u8 { in_string = false }
+            } else if b == 34u8 {
+                in_string = true
+            } else if b == 123u8 {
+                depth += 1u64
+            } else if b == 125u8 {
+                depth -= 1u64
+                if depth == 0u64 { return .Some(s[open..i + 1u64].clone()) }
+            }
+            i += 1u64
+        }
+        seek = open + 1u64
+    }
+    .None
+}
+
+priv fn extract_model_json(content: str) -> Option<str> {
+    let clean = model_strip_think(content)
+    if model_fenced_json(clean) is .Some(fenced) {
+        if model_balanced_object(fenced) is .Some(object) { return .Some(object) }
+        return .Some(fenced)
+    }
+    model_balanced_object(clean)
+}
+
 priv fn decode_plan(s: DawSession, id: u64, revision: u64, bytes: [u8])
     -> (ArtistBrief, ModelPlan) fails { StudioError }
 {
@@ -463,7 +579,10 @@ priv fn decode_plan(s: DawSession, id: u64, revision: u64, bytes: [u8])
         std.json.Bad { .. } => fail StudioError { detail: "Invalid response from the local model service" }
     }
     if completion.choices.len() != 1 { fail StudioError { detail: "Expected one model response" } }
-    let plan: ModelPlan = std.json.decode(completion.choices[0].message.content) catch {
+    let .Some(json) = extract_model_json(completion.choices[0].message.content) else {
+        fail StudioError { detail: "Model returned an invalid plan. Try a simpler request" }
+    }
+    let plan: ModelPlan = std.json.decode(json) catch {
         std.json.Bad { .. } => fail StudioError { detail: "Model returned an invalid plan. Try a simpler request" }
     }
     if plan.reply.trim().is_empty() || plan.reply.len() > 2048 || plan.reply.contains("\0") {

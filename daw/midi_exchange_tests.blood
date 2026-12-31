@@ -22,12 +22,17 @@ test "Studio MIDI exchange preserves channel ten, GM programs, ports, static fad
 
 test "Studio MIDI exchange uses parent signatures and exports starter drums exactly once" {
     let s = starter_session()
+    assert !s.drums_on && s.tracks[5].preset == .Drums { kind: .DeepCircuit } && !s.tracks[5].notes.is_empty()
     let direct = s.to_midi_file()
     assert direct.key_sharps == 4 && !direct.is_minor
-    assert direct.tracks[5].channel == 9 && direct.tracks[5].program.is_none()
+    assert direct.tracks.len() == 6 && direct.tracks[5].channel == 9 && direct.tracks[5].program.is_none()
+    // A legacy hidden starter beat still prints beside existing MIDI tracks.
+    s.drums_on = true
+    let legacy = s.to_midi_file()
+    assert legacy.tracks.len() == 7 && legacy.tracks[6].channel == 9 && legacy.tracks[6].notes == direct.tracks[5].notes
     s.print_groove()?
     let printed = s.to_midi_file()
-    assert printed.tracks.len() == 6 && printed.tracks[5].notes == direct.tracks[5].notes
+    assert printed.tracks.len() == 7 && printed.tracks[6].notes == direct.tracks[5].notes
     for pc in 0..12 {
         let root = pc.to_u8()
         let major = studio_signature(root, .Ionian)

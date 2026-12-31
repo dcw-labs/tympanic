@@ -19,7 +19,7 @@ Press **Space** to hear the example. **Ctrl+N** starts with a blank eight-bar pi
 | **Perform** · Ctrl+M | Play the on-screen keys or [connect MIDI](MIDI_PORT.md). **R** records, Space keeps the take and Esc discards it. **Ctrl+.** releases held notes. |
 | **Roll** | Press **1–4** for Draw, Box, Slice or Erase. Drag note ends to resize. Use **S** for snap, **G** for division and **T** for straight, triplet or dotted timing. **Ctrl+U** quantizes. |
 | **Roll** | **Ctrl+plus/minus** zooms, **0** fits the song, **X** expands the editor and **H** shows other tracks. Cut, copy and paste use Ctrl+X/C/V. Ctrl+Shift+V pastes in place. Ctrl+D duplicates. Ctrl+E splits and Ctrl+J joins. |
-| **Beats** · Ctrl+B | Pick a synthesized kit. Draw steps, velocity, repeats and swing. To edit the example’s backing rhythm, use **Project → Print drums to MIDI**. |
+| **Beats** · Ctrl+B | Pick a synthesized kit. Draw steps, velocity, repeats and swing. The example’s Circuit drums track is editable MIDI from the start; legacy projects with a hidden starter beat still offer **Project → Print drums to MIDI**. |
 | **Arrange** · Ctrl+G | Select bars and right-click a destination. Ctrl+L sets the loop. Try [Clips](CLIPS.md) with Ctrl+Shift+G. Print a scene to keep it. |
 | **Tempo** · Ctrl+T | Draw a [tempo map](CONDUCTOR.md), ramp or change meter at a bar line. Home returns to loop start. |
 

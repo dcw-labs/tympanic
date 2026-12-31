@@ -9,7 +9,7 @@ Choose **Mixer → Make space** or **Ctrl+Shift+M**. Pick the track that should 
 
 ## What Studio measures
 
-A worker renders from song start to preserve sounding notes and effect tails. It measures only the requested bars. Every instrument tap follows its inserts, fader, expression and pan, before the shared returns and master. The separate starter beat is outside the comparison. Make it editable in Arrange to include it.
+A worker renders from song start to preserve sounding notes and effect tails. It measures only the requested bars. Every instrument tap follows its inserts, fader, expression and pan, before the shared returns and master. The starter drum kit is an ordinary track and is included; a legacy hidden starter beat stays outside the comparison until printed to MIDI.
 
 The analyzer uses 2,048-frame stereo Hann windows with 50% overlap at 48 kHz. For each of 16 frequency bands and each channel it sums the lesser of the focus power and the other strip's power. The fraction relative to the focus is a similarity measure. It cannot identify the part you intend to hear. The selected track supplies that choice.
 

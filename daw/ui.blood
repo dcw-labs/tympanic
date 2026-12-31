@@ -128,6 +128,9 @@ pub enum StudioMsg {
 pub struct StudioState {
     pub session: DawSession
     pub page: StudioPage = .Roll
+    priv nav_compose: StudioPage = .Roll
+    priv nav_sound: StudioPage = .Library
+    priv nav_mix: StudioPage = .Mixer
     priv files: ProjectForm = ProjectForm {}
     priv finder: StudioFinder = StudioFinder {}
     priv browser: InstrumentBrowser = instrument_browser()
@@ -154,7 +157,6 @@ pub struct StudioState {
     pub visible_rows: u64 = 20u64
     priv grip: Option<NoteGrip> = .None
     priv roll: RollPanel = RollPanel {}
-    priv saved_drag: bool = false
     priv velocity_id: u64 = 0u64
     priv lane: LaneEditor = LaneEditor {}
     priv brush: ShapeEditor = ShapeEditor {}
@@ -321,7 +323,6 @@ priv fn velocity_y(vel: u8, h: f32) -> f32 {
 priv fn edit_velocity(mut s: StudioState, ev: ui.DragEvent) {
     let ti = s.session.selected_track
     if ev.kind == .Start {
-        s.saved_drag = false
         s.velocity_id = 0u64
     }
     if ev.kind == .Cancel || ev.x < KEY_GUTTER_W { return }
@@ -343,7 +344,6 @@ priv fn edit_velocity(mut s: StudioState, ev: ui.DragEvent) {
         }
     }
     if id == 0u64 || current == vel { return }
-    if !s.saved_drag { s.session.tracks[ti].push_undo(); s.saved_drag = true }
     s.velocity_id = id
     s.session.set_note_velocity(ti, id, vel)
     s.session.status_msg = "Velocity  $vel"
@@ -1021,7 +1021,6 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 pill_btn(mut v, "shorter", "-4", false, BORDER_HI, .LengthDelta { bars: -4i32 })
                 pill_btn(mut v, "bars", "${s.session.song_bars} BARS", false, ACCENT_CYAN, .CycleLoopBars)
                 pill_btn(mut v, "longer", "+4", false, BORDER_HI, .LengthDelta { bars: 4i32 })
-                pill_btn(mut v, "drums", if vw < 1190.0 { "BEAT" } else if s.session.drums_on { "DRUMS ON" } else { "DRUMS OFF" }, s.session.drums_on, ACCENT_GOLD, .ToggleDrums)
             }
 
             v.row("scale_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
@@ -1031,7 +1030,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 pill_btn(mut v, "grid", grid_label(s.session.grid_ticks), false, ACCENT_GOLD, .CycleGrid)
                 pill_btn(mut v, "undo", "UNDO", false, BORDER_HI, .Undo)
                 pill_btn(mut v, "redo", "REDO", false, BORDER_HI, .Redo)
-                if vw >= 1190.0 { pill_btn(mut v, "exp", "EXPORT", false, ACCENT_GOLD, .Page { page: .Project }) }
+                pill_btn(mut v, "exp", "EXPORT", false, ACCENT_GOLD, .Page { page: .Project })
             }
         }
 
@@ -1093,9 +1092,11 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         // ---------------------------------------------------------------------
         v.row("center", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, pad: ui.Insets.all(8.0f32) }) { mut v =>
             // LEFT SIDEBAR: TRACK MIXER & CLIP TOOLS
-            v.col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
-                let reserve = if s.roll.expanded { 320.0f32 } else { 426.0f32 }
-                let shown = std.num.clamp((std.num.max(vh - reserve, 0.0f32) / 57.0).to_u64(), 1u64, STUDIO_MAX_TRACKS)
+            v.col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: 5.0f32, style: st_panel }) { mut v =>
+                let rack_h = if s.roll.expanded { 0.0f32 } else { 198.0f32 }
+                let inner_h = std.num.max(vh - 48.0f32 - NAV_H - rack_h - 32.0f32, 180.0f32)
+                let fixed_h = if s.roll.expanded { 146.0f32 } else { 150.0f32 }
+                let shown = std.num.clamp((std.num.max(inner_h - fixed_h, 0.0f32) / 52.0f32).to_u64(), 1u64, STUDIO_MAX_TRACKS)
                 let first = sel_ti / shown * shown
                 track_header(mut v, s, first, shown, st_sec)
                 for ti in first..std.num.min(first + shown, s.session.tracks.len()) {
@@ -1106,7 +1107,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                         hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0f32))
                         border: .Some(ui.Color.from_rgb(if is_sel { tr.color_rgb } else { BORDER_DIM }, 1.0f32))
                         border_w: if is_sel { 1.5f32 } else { 1.0f32 }
-                        radius: 6.0f32, pad: ui.Insets.xy(8.0f32, 6.0f32),
+                        radius: 6.0f32, pad: ui.Insets.xy(8.0f32, 4.0f32),
                     })
                     let f_tr = ui.Font { size_pt: 11.5f32, face: ui.FACE_SEMIBOLD, explicit_face: true }
                     let st_tr_name = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if is_sel { INK_TEXT } else { 0xC8D0E2u32 }, 1.0f32)), font: f_tr })
@@ -1114,7 +1115,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                     let tr_vol = tr.volume
                     let tr_pk = std.num.max(tr.peak_l, tr.peak_r)
 
-                    v.col_ix(ti, ui.Box { w: .Fill, gap: 4.0f32, style: st_card }) { mut v =>
+                    v.col_ix(ti, ui.Box { w: .Fill, gap: 2.0f32, style: st_card }) { mut v =>
                         v.row("top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0f32 }) { mut v =>
                             v.text("nm", short_text(tr.name, 23), st_tr_name)
                             v.row("ms", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
@@ -1149,8 +1150,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                     pill_btn(mut v, "clr", "CLEAR", false, ACCENT_MUTE, .ClearTrack)
                     pill_btn(mut v, "family", grid_family(s.session.grid_ticks), false, ACCENT_VIOLET, .Roll { action: .Family })
                 }
-                let spare = vh - 426.0f32 - std.num.min(shown, s.session.tracks.len() - first).to_f32() * 57.0f32
-                if s.roll.expanded || spare >= 92.0 { roll_clip_panel(mut v, s, st_sec) }
+                roll_clip_panel(mut v, s, st_sec)
             }
 
             let roll_w = std.num.max(400.0f32, vw - SIDEBAR_W - 40.0f32)
@@ -1693,7 +1693,6 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         }
         .ClearTrack => {
             if s.session.tracks[ti].notes.is_empty() { return }
-            s.session.tracks[ti].push_undo()
             s.session.tracks[ti].notes.clear()
             s.session.status_msg = "Cleared track notes"
         }
@@ -2112,11 +2111,12 @@ test "Studio nonzero window origin maps gutter, placement, both resize edges, ve
         edit_roll(mut s, local_drag(drag_at(.End, r, 257.0f32, 110.0f32, 287.0f32, 110.0f32)))
         assert s.session.tracks[4].notes[0].start_tick == 1080u32 && s.session.tracks[4].notes[0].dur_tick == 840u32
         let lane = ui.Rect.new(276.0f32, 502.0f32, r.w, 50.0f32)
+        s.session.begin_edit("velocity")
         edit_velocity(mut s, local_drag(drag_at(.Start, lane, 194.0f32, 26.0f32, 194.0f32, 26.0f32)))
         assert s.session.tracks[4].notes[0].velocity == 64u8
         edit_velocity(mut s, local_drag(drag_at(.Move, lane, 194.0f32, 26.0f32, 194.0f32, 6.0f32)))
         assert s.session.tracks[4].notes[0].velocity == 127u8
-        assert s.session.tracks[4].undo_last() && s.session.tracks[4].notes[0].velocity == 106u8
+        assert s.session.finish_edit() && s.session.history_step(false) && s.session.tracks[4].notes[0].velocity == 106u8
         let fader = ui.Rect.new(276.0f32, 92.0f32, 216.0f32, 12.0f32)
         let .Some(msg) = fader_message(4u64, drag_at(.Start, fader, 54.0f32, 5.0f32, 54.0f32, 5.0f32)) else { assert false; return }
         update_studio(mut s, move msg, mut cmds)
@@ -2125,7 +2125,7 @@ test "Studio nonzero window origin maps gutter, placement, both resize edges, ve
         let ev = ui.InputEvent { kind: .Down { button: .Right, clicks: 1u32 }, x: 231.0f32, y: 110.0f32, rect: r, mods: ui.Mods {}, time_ns: 0u64 }
         let .Send(del) = roll_input(move ev) else { assert false; return }
         update_studio(mut s, move del, mut cmds)
-        assert s.session.tracks[4].notes.is_empty() && !s.session.tracks[4].redo_last()
+        assert s.session.tracks[4].notes.is_empty() && !s.session.can_redo()
     }
 }
 

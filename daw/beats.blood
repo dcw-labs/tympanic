@@ -55,7 +55,6 @@ priv struct BeatPanel {
     erasing: bool = false
     previous: Option<u32> = .None
     last_level: u8 = 0
-    saved: bool = false
 }
 
 priv fn beat_identity(action: BeatAction) -> (str, Option<ui.DragKind>) {
@@ -112,7 +111,6 @@ priv fn brush_beats(mut s: StudioState, bar: u32, pitch: u8, ev: ui.DragEvent) f
         s.beats.follow = false
         s.beats.bar = bar
         s.beats.pitch = pitch
-        s.beats.saved = false
         s.beats.previous = .None
         let hit = for n in s.session.tracks[i].notes {
             if n.pitch == pitch && grid.cell(n.start_tick) == .Some(col.to_u64()) { break true }
@@ -134,7 +132,6 @@ priv fn brush_beats(mut s: StudioState, bar: u32, pitch: u8, ev: ui.DragEvent) f
             if step < lo.to_u64() || step > hi.to_u64() { continue }
             let next = step_velocity(from, col, step.to_u32(), previous, vel)
             if n.velocity == next { continue }
-            if !s.beats.saved { s.session.tracks[i].push_undo(); s.beats.saved = true }
             s.session.tracks[i].notes[j].velocity = next
         }
         s.session.status_msg = "Velocity    $vel"
@@ -148,7 +145,6 @@ priv fn brush_beats(mut s: StudioState, bar: u32, pitch: u8, ev: ui.DragEvent) f
     }
     let (notes, next) = edited_row(s.session, row)?
     if notes == s.session.tracks[i].notes { return }
-    if !s.beats.saved { s.session.tracks[i].push_undo(); s.beats.saved = true }
     s.session.tracks[i].notes = move notes
     s.session.next_note_id = next
     if s.beats.audition && !s.beats.erasing && !s.session.playing {
