@@ -12,6 +12,8 @@ tympanic studio --model YOUR_LOCAL_MODEL --port 8080 --mcp-review "$XDG_RUNTIME_
 3. Write a request and press **Ctrl+Enter**. Try “Give the selected phrase a lighter touch and move the bass slightly left.” For mastering advice, run **Analyze** in **Master** first.
 4. Compare **A** and **B**. Choose **Apply** for one undo step or **Reject** to discard the proposal. An advice-only reply leaves the project alone.
 
+You can keep playing while Studio prepares a batch on a copy of the project. If an export is running, the batch waits for it. Editing, withdrawing the request or receiving an answer from another client prevents an old result from taking over.
+
 The model can propose a native accompaniment, [measured expression changes](MIX_ASSIST.md), a measured master, or a batch of up to 16 edits. A batch can include notes, drum steps on a kit, a MIDI transform, mix settings, inserts, automation and tempo points. Tempo and envelope edits return to the existing arrangement at loop end. Inserts use free slots or adjust a named slot's settings. Mix and rack changes affect the whole track.
 
 For a master proposal, choose the whole song in **Master** and **Co-producer**, then run **Analyze**. The model can request the measured chain only if the analysis is usable and still current. Studio supplies the exact settings and shares [up to three measured bars](MASTERING.md#finding-trouble-by-bar) covering peaks, average energy and mono loss. A model cannot supply its own master gain or limiter parameters.

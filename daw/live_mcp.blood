@@ -106,10 +106,13 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
         }
         return .Some(LinkReply { ok: true, text })
     }
-    if call.tool == "analyze_master" || call.tool == "analyze_mix" || call.tool == "render_preview_wav" ||
+    if call.tool == "propose_edits" || call.tool == "analyze_master" || call.tool == "analyze_mix" || call.tool == "render_preview_wav" ||
         call.tool == "export_flac" || call.tool == "export_stems" {
         let action: OfflineAction = try {
-            if call.tool == "analyze_master" { .Analyze { args: std.json.decode<AnalyzeArgs>(call.arguments)? } }
+            if call.tool == "propose_edits" {
+                .Edits { args: std.json.decode<ProposalArgs>(call.arguments)?, review_only: state.review_only,
+                    bank: if state.review_only { "" } else { state.session.sounds_path.clone() } }
+            } else if call.tool == "analyze_master" { .Analyze { args: std.json.decode<AnalyzeArgs>(call.arguments)? } }
             else if call.tool == "analyze_mix" { .Focus { args: std.json.decode<FocusArgs>(call.arguments)? } }
             else if call.tool == "export_flac" { .Flac { args: std.json.decode<RenderArgs>(call.arguments)? } }
             else if call.tool == "export_stems" { .Stems { args: std.json.decode<StemArgs>(call.arguments)? } }
@@ -129,7 +132,7 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
     let result = match handle_session_tool(mut state.session, call.tool, call.arguments, state.review_only) {
         .Err(text) => LinkReply { ok: false, text }
         .Ok(text) => {
-            if call.tool == "propose_edits" || call.tool == "suggest_part" { state.co.change_page = 0 }
+            if call.tool == "suggest_part" { state.co.change_page = 0 }
             if call.tool == "save_user_sound" && state.page == .Library { refresh_bank(mut state) }
             if call.tool == "reply_to_artist" { state.co.reply_page = 0 }
             if call.tool == "import_midi" { project_opened(mut state, "", true) }

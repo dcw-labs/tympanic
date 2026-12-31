@@ -7,6 +7,7 @@ priv struct ModelPanel {
     port: u16 = 11434
     pending: Option<str> = .None
     busy: bool = false
+    batch: Option<ModelBatch> = .None
     measured: Option<tympanic.synth.MasterConfig> = .None
     sent_mix: Option<str> = .None
 }
@@ -289,14 +290,18 @@ priv fn model_curve_edit(mut trial: DawSession, b: TickRange, curve: ModelCurve)
     trial.tracks[i].replace_lane(move result)?
 }
 
+priv fn model_edit_count(plan: ModelPlan) -> u64 {
+    plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
+        (if plan.tempos.is_empty() { 0u64 } else { 1u64 }) + (if plan.fx.is_some() { 1u64 } else { 0u64 }) +
+        (if plan.notes.is_empty() { 0u64 } else { 1u64 })
+}
+
 priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
     measured: Option<tympanic.synth.MasterConfig>, mix: Option<FocusScan>) fails { StudioError }
 {
     let span = MusicRange { start_bar: brief.start_bar, bars: .Some(brief.bars) }
     let b = music_bounds(s, span)?
-    let edits = plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
-        (if plan.tempos.is_empty() { 0u64 } else { 1u64 }) + (if plan.fx.is_some() { 1u64 } else { 0u64 }) +
-        (if plan.notes.is_empty() { 0u64 } else { 1u64 })
+    let edits = model_edit_count(plan)
     if plan.use_measured_mix {
         if plan.use_measured_master || edits > 0 || plan.part.is_some() {
             fail StudioError { detail: "A measured mix needs its own review" }
@@ -328,9 +333,15 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
         return
     }
     if edits == 0 { return }
-    if edits > 16 || plan.notes.len() > 64 { fail StudioError { detail: "Request a smaller model edit" } }
+    let draft = prepare_model_batch(StudioSessionDoc.from_session(s), brief, plan, b)?
+    let _ = publish_draft(mut s, move draft)?
+}
+
+priv fn prepare_model_batch(move original: StudioSessionDoc, brief: ArtistBrief, plan: ModelPlan, b: TickRange)
+    -> EditDraft fails { StudioError }
+{
+    if model_edit_count(plan) > 16 || plan.notes.len() > 64 { fail StudioError { detail: "Request a smaller model edit" } }
     check_name(plan.title)?
-    let original = StudioSessionDoc.from_session(s)
     let trial = original.to_session()?
     let steps: Vec<str> = []
     if !plan.tempos.is_empty() {
@@ -374,7 +385,7 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
     if plan.fx is .Some(config) {
         let ids = brief.selected_ids.clone()
         if ids.is_empty() {
-            for n in s.tracks[brief.track_idx].notes {
+            for n in original.tracks[brief.track_idx].notes {
                 if n.start_tick >= b.start && n.start_tick < b.end { ids.push(n.id) }
             }
         }
@@ -398,12 +409,19 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
         trial.edit_beats(row)?
         steps.push("Drum ${row.pitch} in bar ${row.bar + 1} on track ${row.track_idx + 1}")
     }
-    let _ = stage_proposal(mut s, plan.title.clone(), short_text(plan.reply, 512), move steps, move original,
-        StudioSessionDoc.from_session(trial))?
+    assemble_draft(brief.revision, plan.title.clone(), short_text(plan.reply, 512), move steps, move original,
+        StudioSessionDoc.from_session(trial), .Some(brief.id), .Some(plan.reply.clone()))?
 }
 
 priv fn accept_model_reply(mut s: DawSession, id: u64, revision: u64, bytes: [u8],
     measured: Option<tympanic.synth.MasterConfig> = .None, mix: Option<FocusScan> = .None) fails { StudioError }
+{
+    let (brief, plan) = decode_plan(s, id, revision, bytes)?
+    complete_plan(mut s, brief, move plan, measured, mix)?
+}
+
+priv fn decode_plan(s: DawSession, id: u64, revision: u64, bytes: [u8])
+    -> (ArtistBrief, ModelPlan) fails { StudioError }
 {
     require_brief(s, id, revision)?
     check_proposal(s, revision)?
@@ -419,15 +437,32 @@ priv fn accept_model_reply(mut s: DawSession, id: u64, revision: u64, bytes: [u8
     if plan.reply.trim().is_empty() || plan.reply.len() > 2048 || plan.reply.contains("\0") {
         fail StudioError { detail: "Expected a short model reply" }
     }
+    (brief, plan)
+}
+
+priv fn complete_plan(mut s: DawSession, brief: ArtistBrief, move plan: ModelPlan,
+    measured: Option<tympanic.synth.MasterConfig>, mix: Option<FocusScan> = .None) fails { StudioError }
+{
     stage_model_plan(mut s, brief, plan, measured, mix)?
-    let _ = reply_to_artist(mut s, ReplyArgs { id, expected_revision: revision, message: move plan.reply })?
+    if model_edit_count(plan) == 0 {
+        let _ = reply_to_artist(mut s, ReplyArgs { id: brief.id, expected_revision: brief.revision, message: move plan.reply })?
+    }
 }
 
 // The artist may have excluded a track or remeasured while a response was
 // in flight. Re-check the exact summary shared at request time.
 priv fn accept_studio_reply(mut s: StudioState, id: u64, revision: u64, bytes: [u8]) fails { StudioError } {
+    let (brief, plan) = decode_plan(s.session, id, revision, bytes)?
+    if !plan.use_measured_master && !plan.use_measured_mix && plan.part.is_none() && model_edit_count(plan) > 0 {
+        let bounds = music_bounds(s.session, MusicRange { start_bar: brief.start_bar, bars: .Some(brief.bars) })?
+        s.model.batch = .Some(ModelBatch { brief, plan, bounds })
+        s.model.busy = true
+        s.session.status_msg = "Preparing the model proposal…"
+        submit_model_batch(mut s)
+        return
+    }
     if s.model.sent_mix is .Some(sent) && model_mix_report(s, assist_range(s)) is .Some(summary) &&
         sent == std.json.encode(summary) {
-        accept_model_reply(mut s.session, id, revision, bytes, s.model.measured, s.spotlight.scan)?
-    } else { accept_model_reply(mut s.session, id, revision, bytes, s.model.measured)? }
+        complete_plan(mut s.session, brief, move plan, s.model.measured, s.spotlight.scan)?
+    } else { complete_plan(mut s.session, brief, move plan, s.model.measured)? }
 }

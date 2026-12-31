@@ -1,9 +1,11 @@
-/// Native-window analysis and audio exports run on a worker. A bounded, single
+/// Analysis, exports and proposal batches run on a worker. A bounded, single
 /// pending request owns a project snapshot. The GUI never lends the worker
 /// live DSP buffers. Stale measurements can be returned but cannot be applied.
 namespace tympanic.daw
 
 priv enum OfflineAction {
+    Edits { args: ProposalArgs, review_only: bool, bank: str }
+    Model { batch: ModelBatch }
     Analyze { args: AnalyzeArgs }
     Focus { args: FocusArgs }
     Render { args: RenderArgs }
@@ -18,6 +20,7 @@ priv struct OfflineJob {
 }
 
 priv enum OfflineResult {
+    Draft { value: EditDraft }
     Analysis { value: MasterAnalysis }
     Focus { value: FocusScan }
     Bounce { value: PreviewInfo, format: StemFormat }
@@ -30,6 +33,7 @@ priv struct OfflineQueue {
     busy: bool = false
     remote: bool = false
     from_preview: bool = false
+    model_id: Option<u64> = .None
     reply: Option<LinkReply> = .None
     bounce: Option<PreviewInfo> = .None
     stems: Option<StemReport> = .None
@@ -37,12 +41,19 @@ priv struct OfflineQueue {
 
 priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote: bool) fails { StudioError } {
     if action is .Focus { args } { check_focus(state.session, args)? }
+    if action is .Edits { args, review_only, .. } { validate_batch(state.session, args, review_only)? }
+    if action is .Model { batch } {
+        check_proposal(state.session, batch.brief.revision)?
+        require_brief(state.session, batch.brief.id, batch.brief.revision)?
+    }
     if state.session.take.active { fail StudioError { detail: "Finish the recording before rendering" } }
     if state.offline.busy || state.offline.reply.is_some() {
-        fail StudioError { detail: "Studio is already analyzing or rendering" }
+        fail StudioError { detail: "Studio is already preparing a proposal, analysis or export" }
     }
     if state.session.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
+    state.offline.model_id = if action is .Model { batch } { .Some(batch.brief.id) } else { .None }
     state.session.status_msg = match action {
+        .Edits { .. } | .Model { .. } => "Preparing a proposal…"
         .Analyze { .. } => "Analyzing mix…"
         .Focus { .. } => "Measuring overlap between tracks…"
         .Render { .. } => "Rendering WAV…"
@@ -58,9 +69,27 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
 }
 
 // Filesystem capability follows the job. Long writes and encoders stay off
-// the UI and audio pump. Only compact measurements cross back to Studio.
+// the UI and audio pump. Drafts carry editable state, never an engine.
 priv fn run_offline(move job: OfflineJob) -> OfflineResult needs { std.sys.Fs } {
-    match job.action {
+    match move job.action {
+        .Edits { args, bank, .. } => {
+            let value = prepare_batch(move job.doc, move args, bank) catch {
+                StudioError { detail } => return .Failed { message: detail }
+                audio.Error { detail } => return .Failed { message: detail }
+                std.json.Bad { at, field, expected, found } => {
+                    let bad = std.json.Bad { at, field, expected, found }
+                    return .Failed { message: bad.format() }
+                }
+                err => return .Failed { message: "$err" }
+            }
+            .Draft { value }
+        }
+        .Model { batch } => {
+            let value = prepare_model_batch(move job.doc, batch.brief, batch.plan, batch.bounds) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Draft { value }
+        }
         .Focus { args } => {
             let value = analyze_focus(job.doc, job.revision, args) catch {
                 StudioError { detail } => return .Failed { message: detail }
@@ -99,7 +128,16 @@ priv fn run_offline(move job: OfflineJob) -> OfflineResult needs { std.sys.Fs } 
 priv fn offline_done(mut state: StudioState, move result: OfflineResult) {
     state.offline.busy = false
     let remote = state.offline.remote
+    let local = std.mem.replace(mut state.offline.model_id, .None)
+    if local is .Some(id) {
+        // A withdrawn or superseded model run cannot replace a newer answer.
+        if !state.model.busy { return }
+        if state.session.brief is .Some(b) && b.id != id { return }
+        state.model.busy = false
+        if !(state.session.brief is .Some(b) && b.reply.is_none()) { return }
+    }
     let reply = match move result {
+        .Draft { value } => draft_ready(mut state, move value, remote)
         .Failed { message } => {
             state.session.status_msg = message.clone()
             LinkReply { ok: false, text: message }

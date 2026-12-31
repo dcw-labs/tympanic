@@ -66,22 +66,19 @@ priv fn check_proposal(s: DawSession, revision: u64) fails { StudioError } {
 priv fn stage_proposal(mut s: DawSession, move title: str, move reason: str, move steps: Vec<str>,
     move original: StudioSessionDoc, move proposed: StudioSessionDoc) -> ProposalInfo fails { StudioError }
 {
-    let _ = proposed.validate()?
-    if !content_changed(original, proposed.clone()) {
-        fail StudioError { detail: "This proposal makes no project changes" }
-    }
-    s.proposal_seq += 1
-    let changes = proposal_changes(original, proposed)
-    if changes.is_empty() { fail StudioError { detail: "The proposal has no audible or project changes" } }
-    let info = ProposalInfo { id: s.proposal_seq, base_revision: s.revision(), title, reason, steps, changes }
-    s.status_msg = "Review • ${info.title}"
-    s.proposal = .Some(StudioProposal { info: info.clone(), original, proposed })
-    info
+    let draft = assemble_draft(s.revision(), move title, move reason, move steps, move original, move proposed)?
+    publish_draft(mut s, move draft)?
 }
 
 priv fn propose_edits(mut s: DawSession, move args: ProposalArgs, review_only: bool = false) -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
+    validate_batch(s, args, review_only)?
+    let draft = prepare_batch(StudioSessionDoc.from_session(s), move args, s.sounds_path)?
+    std.json.encode(publish_draft(mut s, move draft)?)
+}
+
+priv fn validate_batch(s: DawSession, args: ProposalArgs, review_only: bool) fails { StudioError } {
     check_proposal(s, args.expected_revision)?
     if args.brief_id is .Some(id) { require_brief(s, id, args.expected_revision)? }
     check_name(args.title)?
@@ -96,9 +93,13 @@ priv fn propose_edits(mut s: DawSession, move args: ProposalArgs, review_only: b
             fail StudioError { detail: "Expected a permitted edit and arguments object, got ${edit.tool}" }
         }
     }
-    let original = StudioSessionDoc.from_session(s)
+}
+
+priv fn prepare_batch(move original: StudioSessionDoc, move args: ProposalArgs, bank: str) -> EditDraft
+    needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
+{
     let trial = original.to_session()?
-    trial.sounds_path = s.sounds_path.clone()
+    trial.sounds_path = bank.clone()
     let steps: Vec<str> = []
     for edit in args.edits {
         let arg = edit.arguments.encode()
@@ -108,8 +109,8 @@ priv fn propose_edits(mut s: DawSession, move args: ProposalArgs, review_only: b
         let _ = dispatch_studio_tool(mut trial, edit.tool, arg)?
         steps.push(row)
     }
-    std.json.encode(stage_proposal(mut s, move args.title, move args.reason, move steps, move original,
-        StudioSessionDoc.from_session(trial))?)
+    assemble_draft(args.expected_revision, move args.title, move args.reason, move steps, move original,
+        StudioSessionDoc.from_session(trial), args.brief_id)?
 }
 
 /// During comparison the two snapshots are immutable. Keeping the original

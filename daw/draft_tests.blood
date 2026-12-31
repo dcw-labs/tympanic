@@ -1,0 +1,100 @@
+namespace tympanic.daw
+
+priv fn draft_request(batch: str) -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(std.json.encode(LinkCall { tool: "propose_edits", arguments: batch.clone() }))
+    wire
+}
+
+test "Proposal worker keeps live playback available and rejects results after an edit, even after undo" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let s = StudioState.new(false)
+        s.review_only = true
+        s.session.toggle_play()
+        let raw = draft_request(STAGED_IDEA)
+        let before = std.json.encode(StudioSessionDoc.from_session(s.session))
+        assert link_result(mut s, raw).is_none() && s.offline.busy && s.session.proposal.is_none()
+        assert link_result(mut s, raw) is .Some(busy) && !busy.ok
+        assert handle_session_tool(mut s.session, "session_info", "{}", true) is .Ok(_)
+        let .Some(job) = std.mem.replace(mut s.offline.pending, .None) else { assert false; return }
+        let result = run_offline(move job)
+        assert result is .Draft { .. }
+        for _ in 0..6 { let _ = playback_budget(mut s.session) }
+        assert s.session.playhead_frames == 6 * DAW_BLOCK && s.session.proposal.is_none()
+        s.session.begin_edit("level")
+        s.session.tracks[0].volume = 0.3
+        assert s.session.finish_edit() && s.session.history_step(false)
+        assert std.json.encode(StudioSessionDoc.from_session(s.session)) == before
+        offline_done(mut s, move result)
+        assert !s.offline.busy && !s.session.modified() && s.session.proposal.is_none()
+        assert s.offline.reply is .Some(reply) && !reply.ok && reply.text.contains("changed")
+    }
+}
+
+test "Proposal worker validates review access before dispatch, and checks the brief again before publication" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let s = StudioState.new(false)
+        s.review_only = true
+        let denied = draft_request(STAGED_IDEA.replace("set_session", "load_user_sound"))
+        assert link_result(mut s, denied) is .Some(blocked) && !blocked.ok && !s.offline.busy
+        post_brief(mut s.session, "Keep the lead", MusicRange {})?
+        let request = draft_request(STAGED_IDEA.replace("\"expected_revision\":0", "\"expected_revision\":0,\"brief_id\":1"))
+        assert link_result(mut s, request).is_none()
+        let .Some(job) = std.mem.replace(mut s.offline.pending, .None) else { assert false; return }
+        do_assist(mut s, .Withdraw)?
+        offline_done(mut s, run_offline(move job))
+        assert s.session.proposal.is_none() && s.session.brief.is_none()
+        assert std.mem.replace(mut s.offline.reply, .None) is .Some(old) && !old.ok
+        let retry = draft_request(STAGED_IDEA)
+        assert link_result(mut s, retry).is_none()
+        let .Some(next) = std.mem.replace(mut s.offline.pending, .None) else { assert false; return }
+        offline_done(mut s, run_offline(move next))
+        let .Some(reply) = s.offline.reply else { assert false; return }
+        let info: ProposalInfo = std.json.decode(reply.text)?
+        assert reply.ok && info.id == 1 && info.steps.len() == 4 && !s.session.modified()
+        assert s.session.proposal is .Some(p) && !p.info.previewing && p.info.id == info.id
+    }
+}
+
+test "Proposal worker queues a local plan behind a render without losing the remote reply" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let s = StudioState.new(false)
+        post_brief(mut s.session, "Less lead", MusicRange {})?
+        queue_offline(mut s, .Render { args: RenderArgs { bars: .Some(1), out_path: "plan.wav" } }, true)?
+        let bytes = mock_model(r#"{"reply":"Turn down the first track","mix":[{"track_idx":0,"volume":0.21}]}"#)
+        accept_studio_reply(mut s, 1, 0, bytes.view_of())?
+        assert s.model.busy && s.model.batch.is_some() && s.session.proposal.is_none()
+        let .Some(print) = std.mem.replace(mut s.offline.pending, .None) else { assert false; return }
+        offline_done(mut s, run_offline(move print))
+        submit_model_batch(mut s)
+        assert s.model.batch.is_some() && !s.offline.busy
+        assert std.mem.replace(mut s.offline.reply, .None) is .Some(file) && file.ok
+        submit_model_batch(mut s)
+        assert s.offline.model_id == .Some(1) && s.offline.busy && s.model.batch.is_none()
+        let .Some(job) = std.mem.replace(mut s.offline.pending, .None) else { assert false; return }
+        offline_done(mut s, run_offline(move job))
+        assert s.session.proposal.is_some() && s.session.brief is .Some(b) && b.reply.is_some()
+        assert s.offline.reply.is_none() && !s.offline.busy && !s.model.busy && s.offline.model_id.is_none()
+        assert !s.session.modified()
+        s.session.review(1, .Apply)?
+        assert s.session.tracks[0].volume == 0.21 && s.session.history_step(false)
+    }
+}
+
+test "Proposal worker drops a withdrawn plan and respects a competing artist reply" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let s = StudioState.new(false)
+        let bytes = mock_model(r#"{"reply":"Side to side","mix":[{"track_idx":0,"pan":0.42}]}"#)
+        for i in 1..=2u64 {
+            post_brief(mut s.session, "Test", MusicRange {})?
+            accept_studio_reply(mut s, i, 0, bytes.view_of())?
+            let .Some(job) = std.mem.replace(mut s.offline.pending, .None) else { assert false; return }
+            let value = run_offline(move job)
+            if i == 1 { do_assist(mut s, .Withdraw)? }
+            else { let _ = reply_to_artist(mut s.session, ReplyArgs { id: i, expected_revision: 0, message: "Keep it centered" })? }
+            offline_done(mut s, move value)
+            assert !s.model.busy && !s.offline.busy && s.session.proposal.is_none()
+        }
+        assert s.session.brief is .Some(b) && b.reply == .Some("Keep it centered")
+    }
+}
