@@ -60,10 +60,13 @@ typedef int  (*fn_pa_simple_write)(void *s, const void *data, size_t bytes, int 
 typedef void (*fn_pa_simple_free)(void *s);
 
 static float             g_ring[TYMP_RING_FRAMES * 2u];
-static _Atomic uint32_t  g_rpos = 0u;
-static _Atomic uint32_t  g_wpos = 0u;
+/* Monotonic frame positions keep a clear boundary meaningful even after
+ * the old 32-bit counters would have wrapped (about 25 hours at 48 kHz).
+ * Only the consumer advances rpos. Only the producer publishes wpos/cut. */
+static _Atomic uint64_t  g_rpos = 0u;
+static _Atomic uint64_t  g_wpos = 0u;
+static _Atomic uint64_t  g_cut = 0u;
 static _Atomic uint32_t  g_running = 0u;
-static _Atomic uint32_t  g_clear_req = 0u;
 static pthread_t         g_thread;
 static void             *g_dl = NULL;
 static void             *g_pa = NULL;
@@ -77,30 +80,30 @@ static inline float tymp_clip(float x) {
     return x;
 }
 
+static uint32_t tymp_audio_pull(float *block) {
+    uint64_t r = atomic_load_explicit(&g_rpos, memory_order_relaxed);
+    uint64_t w = atomic_load_explicit(&g_wpos, memory_order_acquire);
+    uint64_t cut = atomic_load_explicit(&g_cut, memory_order_acquire);
+    /* A concurrent seek can be newer than this snapshot of w. Consume
+     * only published frames, leaving the first new downbeat in the ring. */
+    if (cut > r) r = cut < w ? cut : w;
+    uint32_t avail = (uint32_t)(w - r);
+    uint32_t take = avail < TYMP_CHUNK ? avail : TYMP_CHUNK;
+    for (uint32_t i = 0u; i < take; ++i) {
+        uint32_t idx = (uint32_t)((r + i) & TYMP_RING_MASK) * 2u;
+        block[i * 2u]      = tymp_clip(g_ring[idx]);
+        block[i * 2u + 1u] = tymp_clip(g_ring[idx + 1u]);
+    }
+    memset(block + 2u * take, 0, (TYMP_CHUNK - take) * 2u * sizeof(float));
+    atomic_store_explicit(&g_rpos, r + take, memory_order_release);
+    return take;
+}
+
 static void *tymp_audio_thread(void *arg) {
     (void)arg;
     float block[TYMP_CHUNK * 2u];
     while (atomic_load_explicit(&g_running, memory_order_acquire)) {
-        if (atomic_exchange_explicit(&g_clear_req, 0u, memory_order_acq_rel)) {
-            uint32_t w = atomic_load_explicit(&g_wpos, memory_order_acquire);
-            atomic_store_explicit(&g_rpos, w, memory_order_release);
-        }
-        uint32_t r = atomic_load_explicit(&g_rpos, memory_order_relaxed);
-        uint32_t w = atomic_load_explicit(&g_wpos, memory_order_acquire);
-        uint32_t avail = w - r;
-        uint32_t take = avail < TYMP_CHUNK ? avail : TYMP_CHUNK;
-        for (uint32_t i = 0u; i < take; ++i) {
-            uint32_t idx = ((r + i) & TYMP_RING_MASK) * 2u;
-            block[i * 2u]      = tymp_clip(g_ring[idx]);
-            block[i * 2u + 1u] = tymp_clip(g_ring[idx + 1u]);
-        }
-        for (uint32_t i = take; i < TYMP_CHUNK; ++i) {
-            block[i * 2u]      = 0.0f;
-            block[i * 2u + 1u] = 0.0f;
-        }
-        if (take > 0u) {
-            atomic_store_explicit(&g_rpos, r + take, memory_order_release);
-        }
+        tymp_audio_pull(block);
         int err = 0;
         if (g_pa_write(g_pa, block, sizeof(block), &err) < 0) {
             struct timespec ts = { 0, 5000000L };
@@ -125,7 +128,11 @@ int32_t tymp_audio_open(uint32_t sample_rate) {
         g_pa_new   = (fn_pa_simple_new)dlsym(g_dl, "pa_simple_new");
         g_pa_write = (fn_pa_simple_write)dlsym(g_dl, "pa_simple_write");
         g_pa_free  = (fn_pa_simple_free)dlsym(g_dl, "pa_simple_free");
-        if (!g_pa_new || !g_pa_write || !g_pa_free) return 0;
+        if (!g_pa_new || !g_pa_write || !g_pa_free) {
+            dlclose(g_dl);
+            g_dl = NULL;
+            return 0;
+        }
     }
     tymp_pa_sample_spec ss;
     ss.format   = 5; /* PA_SAMPLE_FLOAT32LE */
@@ -148,7 +155,7 @@ int32_t tymp_audio_open(uint32_t sample_rate) {
     memset(g_ring, 0, sizeof(g_ring));
     atomic_store_explicit(&g_rpos, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_wpos, 0u, memory_order_relaxed);
-    atomic_store_explicit(&g_clear_req, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_cut, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_running, 1u, memory_order_release);
     if (pthread_create(&g_thread, NULL, tymp_audio_thread, NULL) != 0) {
         atomic_store_explicit(&g_running, 0u, memory_order_release);
@@ -176,23 +183,33 @@ int32_t tymp_audio_is_open(void) {
 
 uint32_t tymp_audio_queued_frames(void) {
     if (!atomic_load_explicit(&g_running, memory_order_acquire)) return 0u;
-    uint32_t r = atomic_load_explicit(&g_rpos, memory_order_acquire);
-    uint32_t w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
-    return w - r;
+    uint64_t r = atomic_load_explicit(&g_rpos, memory_order_acquire);
+    uint64_t w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
+    uint64_t cut = atomic_load_explicit(&g_cut, memory_order_relaxed);
+    return (uint32_t)(w - (cut > r ? cut : r));
 }
 
 void tymp_audio_clear(void) {
-    atomic_store_explicit(&g_clear_req, 1u, memory_order_release);
+    /* Snapshot now. A boolean flush request could also discard everything
+     * written after the seek but before the next consumer wakeup. */
+    uint64_t w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
+    atomic_store_explicit(&g_cut, w, memory_order_release);
+}
+
+uint32_t tymp_audio_free_frames(void) {
+    if (!atomic_load_explicit(&g_running, memory_order_acquire)) return 0u;
+    uint64_t r = atomic_load_explicit(&g_rpos, memory_order_acquire);
+    uint64_t w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
+    return TYMP_RING_FRAMES - (uint32_t)(w - r);
 }
 
 uint32_t tymp_audio_write(const float *interleaved_lr, size_t float_count) {
     if (!interleaved_lr || float_count < 2u) return 0u;
     if (!atomic_load_explicit(&g_running, memory_order_acquire)) return 0u;
-    uint32_t frames = (uint32_t)(float_count / 2u);
-    uint32_t r = atomic_load_explicit(&g_rpos, memory_order_acquire);
-    uint32_t w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
-    uint32_t free_frames = TYMP_RING_FRAMES - (w - r);
-    uint32_t put = frames < free_frames ? frames : free_frames;
+    size_t frames = float_count / 2u;
+    uint64_t w = atomic_load_explicit(&g_wpos, memory_order_relaxed);
+    uint32_t free_frames = tymp_audio_free_frames();
+    uint32_t put = frames < free_frames ? (uint32_t)frames : free_frames;
     for (uint32_t i = 0u; i < put; ++i) {
         uint32_t idx = ((w + i) & TYMP_RING_MASK) * 2u;
         g_ring[idx]      = interleaved_lr[i * 2u];

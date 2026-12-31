@@ -132,3 +132,36 @@ test "Master monitor controls accept real clicks and toggle off at both window s
         }
     }
 }
+
+priv fn prime_master_delay(mut s: DawSession) {
+    let l: [f32; 256] = [0.1; 256]
+    let r: [f32; 256] = [-0.1; 256]
+    monitor_start(mut s.monitor_path, s.monitor, s.master, s.master_chain.latency_frames(), l, r)
+    s.master_chain.process_block(mut l, mut r, DAW_BLOCK, s.master)
+    for i in 0..DAW_BLOCK { let _ = monitor_frame(mut s.monitor_path, i, l[i], r[i]) }
+}
+
+test "Master monitor and limiter forget pre-seek frames but retain lookahead through an in-block loop" {
+    let s = DawSession.new_project()
+    s.master.enabled = true
+    s.set_loop(0, 1)
+    s.playing = true
+    for listen in [MasterListen.Full, .Delta, .Phone] {
+        s.monitor.listen = listen
+        prime_master_delay(mut s)
+        assert s.monitor_path.active && s.monitor_path.ready
+        s.seek(960)
+        assert !s.monitor_path.active && !s.monitor_path.ready
+        assert playback_budget(mut s) < 1.0e-12f32
+    }
+    s.monitor.listen = .Full
+    s.seek(1917)
+    prime_master_delay(mut s)
+    let start = s.playhead_frames
+    let stop = s.frame_at(1920.0)
+    assert stop > start && stop - start < DAW_BLOCK
+    let energy = playback_budget(mut s)
+    assert s.playhead_frames == start + DAW_BLOCK - stop && energy > 0.5
+    s.rewind()
+    assert playback_budget(mut s) < 1.0e-12f32
+}
