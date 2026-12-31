@@ -1,0 +1,471 @@
+namespace tympanic.synth
+
+priv fn insert_single(cfg: InsertConfig) -> [InsertConfig; 4] {
+    [cfg, InsertConfig {}, InsertConfig {}, InsertConfig {}]
+}
+
+@derive(std.Json)
+priv struct InsertTestDoc {
+    slots: Vec<InsertConfig>
+}
+
+test "insert controls, defaults and nested session JSON agree on normalized four-knob configs" {
+    let doc = InsertTestDoc { slots: [] }
+    let kinds = insert_kinds()
+    assert kinds.len() == 12
+    assert kinds[0] == .Off
+    for kind in kinds {
+        let cfg = kind.defaults()
+        cfg.bypass = true
+        assert cfg.valid() && cfg.kind == kind
+        assert !kind.label().is_empty()
+        let labels = kind.param_labels()
+        for i in 0..4u64 {
+            assert !labels[i].is_empty()
+            assert !cfg.value_text(i).is_empty()
+        }
+        assert labels[3] == "Mix"
+        assert cfg.value_text(4) == "-"
+        doc.slots.push(cfg)
+    }
+    let raw = std.json.encode(doc)
+    let back: InsertTestDoc = std.json.decode(raw) ?? InsertTestDoc { slots: [] }
+    assert back.slots.len() == kinds.len()
+    for i in 0..kinds.len() {
+        assert back.slots[i].kind == kinds[i] && back.slots[i].bypass
+        for k in 0..4u64 { assert back.slots[i].params[k] == doc.slots[i].params[k] }
+    }
+    assert InsertKind.BeatDelay.defaults().value_text(0) == "1/8D"
+    assert InsertKind.Compressor.defaults().value_text(0) == "-20.0 dB"
+    let bad = try std.json.decode<InsertConfig>(r#"{"params":[1,2,3]}"#)
+    assert bad.is_err()
+    let extra = try std.json.decode<InsertConfig>(r#"{"params":[0,0,0,0,0]}"#)
+    assert extra.is_err()
+    let missing: InsertConfig = std.json.decode("{}") ?? InsertKind.Gate.defaults()
+    assert missing.kind == .Off
+    let invalid = InsertConfig {}
+    for x in [std.f32.NAN, std.f32.INFINITY, -0.1f32, 1.1f32] {
+        invalid.params[3] = x
+        assert !invalid.valid()
+    }
+}
+
+test "inserts are bit-transparent when off, bypassed or dry and respect both buffer bounds" {
+    let rack = InsertRack.new(48000.0)
+    let l: [f32; 4] = [0.245, -2.0, -0.0, 0.78]
+    let r: [f32; 3] = [-0.14, 0.3, 0.97]
+    let dry_l = l
+    let dry_r = r
+    let slots: [InsertConfig; 4] = [InsertConfig {}; 4]
+    rack.process_block(mut l, mut r, [], [], std.u64.MAX, 120.0, slots)
+    slots[0] = InsertKind.Tape.defaults()
+    slots[0].bypass = true
+    slots[2] = InsertKind.Chorus.defaults()
+    slots[2].params[3] = 0.0
+    rack.process_block(mut l, mut r, [], [], 4, 120.0, slots)
+    for i in 0..3u64 {
+        assert l[i].to_bits() == dry_l[i].to_bits()
+        assert r[i].to_bits() == dry_r[i].to_bits()
+    }
+    assert l[3] == dry_l[3]
+    rack.reset()
+    slots[1] = InsertConfig { kind: .Stereo, params: [0.0, 0.5, 0.5, 1.0] }
+    rack.process_block(mut l, mut r, [], [], 2, 120.0, slots)
+    assert l[0] == r[0] && l[1] == r[1] && l[0] != dry_l[0]
+    assert l[2] == dry_l[2] && r[2] == dry_r[2] && l[3] == dry_l[3]
+}
+
+test "insert compressor uses either external key channel, links gain and falls back to self" {
+    let rack = InsertRack.new(48000.0)
+    let l: [f32; 4096] = [0.05; 4096]
+    let r: [f32; 4096] = [-0.025; 4096]
+    let zero: [f32; 4096] = [0.0; 4096]
+    let hit: [f32; 4096] = [1.0; 4096]
+    let cfg = InsertKind.Compressor.defaults()
+    let slots = insert_single(cfg)
+    rack.process_block(mut l, mut r, [], [], 4096, 120.0, slots)
+    assert l[4095] == 0.05 && rack.reduction_db(0) == 0.0
+    rack.process_block(mut l, mut r, zero, hit, 4096, 120.0, slots)
+    assert l[4095] < 0.012 && r[4095] == -0.5 * l[4095]
+    assert rack.reduction_db(0) > 14.5 && rack.reduction_db(0) < 15.5
+    assert rack.reduction_db(4) == 0.0
+    rack.reset()
+    assert rack.reduction_db(0) == 0.0
+    l = hit
+    r = hit
+    rack.process_block(mut l, mut r, zero, zero, 4096, 120.0, slots)
+    assert l[4095] == 1.0 && r[4095] == 1.0
+    rack.process_block(mut l, mut r, zero, [0.0f32], 4096, 120.0, slots)
+    assert l[4095] < 0.2 && l[4095] == r[4095]
+    rack.reset()
+    slots[0].params[3] = 0.5
+    rack.process_block(mut l, mut r, hit, zero, 4096, 120.0, slots)
+    assert rack.reduction_db(0) > 4.0 && rack.reduction_db(0) < 5.0
+}
+
+test "insert gate rejects the floor, opens on one channel, holds and releases in stereo" {
+    let rack = InsertRack.new(10000.0)
+    let slots = insert_single(InsertConfig { kind: .Gate, params: [0.6, 0.08, 0.0, 1.0] })
+    let l: [f32; 1024] = [0.001; 1024]
+    let r: [f32; 1024] = [-0.001; 1024]
+    for i in 64..128u64 { r[i] = -0.5 }
+    rack.process_block(mut l, mut r, [], [], 1024, 120.0, slots)
+    assert l[63] == 0.0 && r[63] == 0.0
+    assert l[127] > 0.00099 && r[127] < -0.499
+    // 20 ms hold and a 5 ms exponential release at 10 kHz.
+    assert l[327] > 0.00099
+    assert l[377] > 0.00035 && l[377] < 0.00039
+    assert l[1023] < 1.0e-8 && rack.reduction_db(0) > 90.0
+}
+
+test "transient insert separates the onset from sustain and scales both channels together" {
+    let rack = InsertRack.new(16000.0)
+    let l: [f32; 4096] = [0.2; 4096]
+    let r: [f32; 4096] = [-0.1; 4096]
+    let slots = insert_single(InsertConfig { kind: .Transient, params: [0.75, 0.25, 0.5, 1.0] })
+    rack.process_block(mut l, mut r, [], [], 4096, 120.0, slots)
+    assert l[40] > 0.32 && r[40] == -0.5 * l[40]
+    assert l[4095] > 0.099 && l[4095] < 0.102
+    assert rack.reduction_db(0) > 5.9
+}
+
+test "insert order is audible, with independent gain and saturation in repeated slots" {
+    let rack = InsertRack.new(48000.0)
+    let l: [f32; 256] = [0.4; 256]
+    let r: [f32; 256] = [0.0; 256]
+    let gain = InsertConfig { kind: .Stereo, params: [0.5, 0.5, 0.75, 1.0] }
+    let tape = InsertConfig { kind: .Tape, params: [1.0, 0.0, 0.5, 1.0] }
+    rack.process_block(mut l, mut r, [], [], 256, 120.0, [gain, tape, InsertConfig {}, InsertConfig {}])
+    let driven = l[255]
+    assert driven > 0.19 && driven < 0.22 && r[255] == 0.0
+    rack.reset()
+    l = [0.4; 256]
+    rack.process_block(mut l, mut r, [], [], 256, 120.0, [tape, gain, InsertConfig {}, InsertConfig {}])
+    assert l[255] > driven * 1.9 && r[255] == 0.0
+    rack.reset()
+    l = [0.01; 256]
+    rack.process_block(mut l, mut r, [], [], 256, 120.0, [gain; 4])
+    assert l[255] > 0.158 && l[255] < 0.159 && r[255] == 0.0
+}
+
+test "stereo insert folds to mono, widens side without changing mid, and balances to one ear" {
+    let rack = InsertRack.new(44100.0)
+    let l: [f32; 1] = [0.75]
+    let r: [f32; 1] = [0.25]
+    let slots = insert_single(InsertConfig { kind: .Stereo, params: [1.0, 0.5, 0.5, 1.0] })
+    rack.process_block(mut l, mut r, [], [], 1, 120.0, slots)
+    assert l[0] == 1.0 && r[0] == 0.0
+    rack.reset()
+    slots[0].params[0] = 0.0
+    rack.process_block(mut l, mut r, [], [], 1, 120.0, slots)
+    assert l[0] == 0.5 && r[0] == 0.5
+    rack.reset()
+    slots[0].params[1] = 1.0
+    rack.process_block(mut l, mut r, [], [], 1, 120.0, slots)
+    assert l[0] == 0.0 && r[0] == 0.5
+}
+
+test "insert filter morphs between low, band and high pass without channel leakage" {
+    let rack = InsertRack.new(48000.0)
+    let l: [f32; 2048] = [0.0; 2048]
+    let r: [f32; 2048] = [0.0; 2048]
+    for mode in [0.0f32, 0.5f32, 1.0f32] {
+        rack.reset()
+        let slots = insert_single(InsertConfig { kind: .Filter, params: [0.6, 0.2, mode, 1.0] })
+        for i in 0..2048u64 {
+            l[i] = 0.5
+            r[i] = if i % 2 == 0 { 0.5 } else { -0.5 }
+        }
+        rack.process_block(mut l, mut r, [], [], 2048, 120.0, slots)
+        if mode == 0.0 { assert l[2047] > 0.49 } else { assert l[2047].abs() < 0.00001 }
+        if mode == 1.0 { assert r[2047] < -0.49 } else { assert r[2047].abs() < 0.00001 }
+    }
+    rack.reset()
+    l = [0.0; 2048]
+    r = [0.0; 2048]
+    for i in 0..2048u64 { l[i] = audio.fast_sin01(i.to_f32() / 37.0) }
+    let band = insert_single(InsertConfig { kind: .Filter, params: [0.6, 0.2, 0.5, 1.0] })
+    rack.process_block(mut l, mut r, [], [], 2048, 120.0, band)
+    let peak = 0.0f32
+    for i in 1024..2048u64 {
+        peak = std.f32.max(peak, l[i].abs())
+        assert r[i] == 0.0
+    }
+    assert peak > 0.97
+}
+
+test "auto pan conserves stereo power while tremolo moves both channels in phase" {
+    let rack = InsertRack.new(8000.0)
+    let l: [f32; 400] = [0.5; 400]
+    let r: [f32; 400] = [0.5; 400]
+    let cfg = InsertConfig { kind: .AutoPan, params: [1.0, 1.0, 0.0, 1.0] }
+    rack.process_block(mut l, mut r, [], [], 400, 120.0, insert_single(cfg))
+    assert l[100] < 0.001 && r[100] > 0.70 && l[300] > 0.70 && r[300] < 0.001
+    for i in 0..400u64 {
+        assert (l[i] * l[i] + r[i] * r[i] - 0.5).abs() < 0.00001
+    }
+    rack.reset()
+    cfg.kind = .Tremolo
+    l = [0.5; 400]
+    r = l
+    rack.process_block(mut l, mut r, [], [], 400, 120.0, insert_single(cfg))
+    assert l[100] < 0.0001 && l[300] > 0.4999
+    for i in 0..400u64 { assert l[i] == r[i] }
+}
+
+test "beat delay places repeats on the grid, crosses feedback and discards old history on reset" {
+    let rack = InsertRack.new(8000.0)
+    let l: [f32; 1600] = [0.0; 1600]
+    let r: [f32; 1600] = [0.0; 1600]
+    let slots = insert_single(InsertConfig { kind: .BeatDelay, params: [0.0, 0.5, 1.0, 1.0] })
+    l[0] = 1.0
+    rack.process_block(mut l, mut r, [], [], 1600, 120.0, slots)
+    for i in 0..500u64 { assert l[i] == 0.0 && r[i] == 0.0 }
+    assert l[500] == 1.0 && r[500] == 0.0
+    assert l[1000] == 0.0 && r[1000] > 0.42 && r[1000] < 0.44
+    assert l[1500] > 0.17 && l[1500] < 0.20
+    rack.reset()
+    l = [0.0; 1600]
+    r = [0.0; 1600]
+    r[0] = 0.75
+    rack.process_block(mut l, mut r, [], [], 1600, 60.0, slots)
+    for i in 0..1600u64 {
+        assert l[i] == 0.0
+        if i == 1000 { assert r[i] == 0.75 } else { assert r[i] == 0.0 }
+    }
+    rack.reset()
+    // The longest legal tap must survive wrap on four independent rings.
+    slots[0].params = [1.0, 0.0, 0.0, 1.0]
+    for block in 0..31u64 {
+        l = [0.0; 1600]
+        r = [0.0; 1600]
+        if block == 0 { l[2] = 0.2 }
+        rack.process_block(mut l, mut r, [], [], 1600, 40.0, [slots[0]; 4])
+        for i in 0..1600u64 {
+            if block == 30 && i == 2 { assert l[i] == 0.2 } else { assert l[i] == 0.0 }
+            assert r[i] == 0.0
+        }
+    }
+}
+
+test "delay automation crossfades fixed taps instead of dropping a sample or sweeping pitch" {
+    let rack = InsertRack.new(8000.0)
+    let l: [f32; 800] = [0.5; 800]
+    let r: [f32; 800] = [-0.5; 800]
+    let slots = insert_single(InsertConfig { kind: .BeatDelay, params: [0.0, 0.0, 0.0, 1.0] })
+    rack.process_block(mut l, mut r, [], [], 800, 120.0, slots)
+    assert l[799] == 0.5
+    slots[0].params[0] = 1.0
+    rack.process_block(mut l, mut r, [], [], 800, 120.0, slots)
+    assert l[0] > 0.49 && l[0] < 0.5 && l[79] > 0.24 && l[79] < 0.26
+    assert l[161] == 0.0
+    for i in 1..200u64 {
+        assert l[i] == -r[i] && (l[i] - l[i - 1]).abs() < 0.004
+    }
+}
+
+test "chorus and flanger use distinct stereo moving taps with silent prehistory" {
+    let rack = InsertRack.new(8000.0)
+    let l: [f32; 512] = [0.0; 512]
+    let r: [f32; 512] = [0.0; 512]
+    for kind in [InsertKind.Chorus, InsertKind.Flanger] {
+        rack.reset()
+        let slots = insert_single(InsertConfig { kind, params: [0.0, 1.0, 0.5, 1.0] })
+        l = [0.0; 512]
+        l[0] = 1.0
+        r = l
+        rack.process_block(mut l, mut r, [], [], 512, 120.0, slots)
+        let left: u64 = if kind == .Chorus { 112 } else { 20 }
+        let right: u64 = if kind == .Chorus { 160 } else { 36 }
+        assert l[left] > 0.85 && r[right] > 0.99
+        assert r[left] == 0.0 && l[right] == 0.0
+        rack.reset()
+        l = [0.0; 512]
+        r = l
+        rack.process_block(mut l, mut r, [], [], 512, 120.0, slots)
+        for i in 0..512u64 { assert l[i] == 0.0 && r[i] == 0.0 }
+    }
+}
+
+test "insert switches and bypass fade continuously, including changes interrupted by other edits" {
+    let rack = InsertRack.new(8000.0)
+    let l: [f32; 128] = [1.0; 128]
+    let r: [f32; 128] = [1.0; 128]
+    let slots = insert_single(InsertConfig { kind: .Stereo, params: [0.5, 1.0, 0.5, 1.0] })
+    rack.process_block(mut l, mut r, [], [], 128, 120.0, slots)
+    assert l[127] == 0.0
+    slots[0].bypass = true
+    l = [1.0; 128]
+    rack.process_block(mut l, mut r, [], [], 128, 120.0, slots)
+    assert l[0] < 0.025 && l[23] == 0.5 && l[47] == 1.0 && l[127] == 1.0
+    slots[0].bypass = false
+    l = [1.0; 128]
+    rack.process_block(mut l, mut r, [], [], 128, 120.0, slots)
+    assert l[0] > 0.975 && l[47] == 0.0 && l[127] == 0.0
+    slots[0].kind = .BeatDelay
+    l = [1.0; 128]
+    rack.process_block(mut l, mut r, [], [], 128, 120.0, slots)
+    assert l[47] == 1.0 && l[95] == 0.0
+    for i in 1..128u64 { assert (l[i] - l[i - 1]).abs() < 0.025 }
+    slots[0] = InsertConfig {}
+    l = [1.0; 128]
+    rack.process_block(mut l, mut r, [], [], 12, 120.0, slots)
+    assert l[11] == 0.25
+    slots[0] = InsertKind.Stereo.defaults()
+    l = [1.0; 128]
+    r = [1.0; 128]
+    rack.process_block(mut l, mut r, [], [], 128, 120.0, slots)
+    assert l[0] > 0.25 && l[0] < 0.275 && l[127] == 1.0
+}
+
+test "insert automation is invariant to block partition including one-frame callbacks" {
+    let whole = InsertRack.new(8000.0)
+    let split = InsertRack.new(8000.0)
+    let cfg: [InsertConfig; 4] = [
+        InsertKind.Filter.defaults(), InsertKind.Tape.defaults(),
+        InsertKind.Flanger.defaults(), InsertKind.Stereo.defaults(),
+    ]
+    let l: [f32; 128] = [0.0; 128]
+    let r: [f32; 128] = [0.0; 128]
+    for block in 0..6u64 {
+        for i in 0..128u64 {
+            l[i] = audio.fast_sin01(i.to_f32() / 16.0) * 0.3
+            r[i] = l[i] * 0.75
+        }
+        if block == 1 {
+            cfg[0].params[0] = 0.05
+            cfg[1].params[0] = 1.0
+            cfg[2].params[1] = 0.05
+            cfg[3].params[1] = 1.0
+        }
+        if block == 2 { cfg[2] = InsertKind.Compressor.defaults() }
+        if block == 3 { cfg[1].bypass = true }
+        if block == 4 { cfg[3].params[3] = 0.0 }
+        let sl = l
+        let sr = r
+        whole.process_block(mut l, mut r, [], [], 128, 120.0, cfg)
+        for i in 0..128u64 {
+            let x: [f32; 1] = [sl[i]]
+            let y: [f32; 1] = [sr[i]]
+            split.process_block(mut x, mut y, [], [], 1, 120.0, cfg)
+            assert l[i] == x[0] && r[i] == y[0]
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn insert_budget(mut rack: InsertRack, kinds: [InsertKind], mut l: [f32], mut r: [f32], key: [f32]) {
+    // Include cold use, every processor, parameter automation, tempo, bypass,
+    // reassignment, first fill, ring wrap, transport reset and metering.
+    let slots: [InsertConfig; 4] = [InsertConfig {}; 4]
+    for kind in kinds {
+        rack.reset()
+        for k in 0..4u64 { slots[k] = kind.defaults() }
+        for block in 0..64u64 {
+            for i in 0..l.len() {
+                l[i] = key[i] * 0.25
+                r[i] = key[i] * -0.5
+            }
+            slots[block % 4].params[(block / 4) % 4] = (block % 11).to_f32() * 0.1
+            slots[1].bypass = block >= 18 && block < 21
+            if block == 49 { slots[2] = InsertKind.BeatDelay.defaults() }
+            rack.process_block(mut l, mut r, key, key, l.len(), 60.0 + block.to_f32(), slots)
+            for k in 0..4u64 { assert std.f32.is_finite(rack.reduction_db(k)) }
+            for i in 0..l.len() {
+                assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i])
+            }
+        }
+    }
+    rack.reset()
+}
+
+test "insert rack and live automation allocate and copy zero buffers" {
+    let rack = InsertRack.new(8000.0)
+    let kinds = insert_kinds()
+    let l: [f32; 256] = [0.0; 256]
+    let r: [f32; 256] = [0.0; 256]
+    let key: [f32; 256] = [0.0; 256]
+    for i in 0..256u64 { key[i] = audio.fast_sin01(i.to_f32() * 0.0625) }
+    insert_budget(mut rack, kinds.view_of(), mut l, mut r, key)
+}
+
+test "insert extreme settings stay finite and malformed knobs or audio cannot poison subsequent blocks" {
+    let kinds = insert_kinds()
+    for rate in [8000.0f32, 44100.0f32, 192000.0f32, std.f32.NAN, -1.0f32] {
+        let rack = InsertRack.new(rate)
+        let l: [f32; 256] = [0.0; 256]
+        let r: [f32; 256] = [0.0; 256]
+        let side: [f32; 3] = [std.f32.NAN, std.f32.INFINITY, -std.f32.MAX]
+        for kind in kinds {
+            let cfg = kind.defaults()
+            for mask in 0..8u64 {
+                rack.reset()
+                for k in 0..3u64 { cfg.params[k] = ((mask >> k) & 1).to_f32() }
+                cfg.params[3] = 1.0
+                for i in 0..256u64 {
+                    l[i] = if i % 2 == 0 { 1.0 } else { -1.0 }
+                    r[i] = -0.8 * l[i]
+                }
+                l[0] = std.f32.NAN
+                r[1] = std.f32.INFINITY
+                l[2] = -std.f32.MAX
+                r[3] = std.f32.NEG_INFINITY
+                rack.process_block(mut l, mut r, side, side, std.u64.MAX, std.f32.NAN, [cfg; 4])
+                for i in 0..256u64 { assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i]) }
+                l = [0.01; 256]
+                r = [-0.01; 256]
+                rack.process_block(mut l, mut r, [], [], 256, std.f32.INFINITY, [cfg; 4])
+                for i in 0..256u64 { assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i]) }
+            }
+        }
+        rack.reset()
+        let cfg = InsertKind.BeatDelay.defaults()
+        cfg.params[0] = std.f32.NAN
+        assert !cfg.valid() && cfg.value_text(0) == "-"
+        l = [0.123; 256]
+        r = [-0.456; 256]
+        rack.process_block(mut l, mut r, [], [], 256, 0.0, [cfg; 4])
+        assert l[255] == 0.123 && r[255] == -0.456
+    }
+}
+
+// 128-frame audio callbacks at 48 kHz with four active inserts and automation.
+pub fn bench_insert_rack(mut b: std.perf.Bencher) -> u64 {
+    let rack = InsertRack.new(48000.0)
+    let l: [f32; 128] = [0.0; 128]
+    let r: [f32; 128] = [0.0; 128]
+    let signal: [f32; 128] = [0.0; 128]
+    for i in 0..128u64 { signal[i] = audio.fast_sin01(i.to_f32() / 128.0) * 0.6 }
+    let cfg: [InsertConfig; 4] = [
+        InsertKind.Compressor.defaults(), InsertKind.Filter.defaults(),
+        InsertKind.Chorus.defaults(), InsertKind.BeatDelay.defaults(),
+    ]
+    let it: u64 = 0
+    let sum = 0.0f32
+    while b.step() {
+        l = signal
+        r = signal
+        cfg[1].params[0] = 0.55 + signal[it & 127] * 0.4
+        rack.process_block(mut l, mut r, signal, signal, 128, 120.0, cfg)
+        sum += l[53] + r[101]
+        it += 1
+    }
+    sum.to_bits().to_u64()
+}
+
+test "a running automation lane does not extend the mix fade" {
+    let rack = InsertRack.new(8000.0)
+    let cfg = InsertConfig { kind: .Stereo, params: [0.5, 1.0, 0.5, 1.0] }
+    let l: [f32; 1] = [1.0]
+    let r: [f32; 1] = [1.0]
+    rack.process_block(mut l, mut r, [], [], 1, 120.0, insert_single(cfg))
+    assert l[0] == 0.0
+    cfg.params[3] = 0.0
+    for i in 1..=48u64 {
+        cfg.params[0] = i.to_f32() / 48.0
+        l[0] = 1.0
+        r[0] = 1.0
+        rack.process_block(mut l, mut r, [], [], 1, 120.0, insert_single(cfg))
+    }
+    assert l[0] == 1.0
+}
