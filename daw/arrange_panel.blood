@@ -41,9 +41,9 @@ priv fn arrange_target(s: StudioState) -> u64 {
     if i < s.session.tracks.len() { i } else { s.session.selected_track }
 }
 
-priv fn bar_at_x(x: f32, width: f32, count: u32) -> u32 {
+priv fn bar_at_x(x: f32, width: f32, s: DawSession) -> u32 {
     let ratio = audio.clamp_f32(x / std.num.max(width, 1.0f32), 0.0, 1.0)
-    std.num.min((ratio * count.to_f32()).to_u32(), count - 1)
+    s.bar_index(std.num.min((ratio * s.song_ticks().to_f32()).to_u32(), s.song_ticks() - 1))
 }
 
 priv fn select_region(mut s: StudioState, start: u32, bars: u32) {
@@ -79,7 +79,7 @@ priv fn arrange_edit(mut s: StudioState, kind: RegionAction) needs { LiveAudio }
     else if kind == .DeleteTime || kind == .InsertTime { select_region(mut s, first, bars) }
     if kind == .Mark || kind == .RemoveMarker {
         s.arrange.naming = false
-        let idx = s.session.markers.view_of().partition_point { m => m.tick < first * BAR_TICKS }
+        let idx = s.session.markers.view_of().partition_point { m => m.tick < s.session.bar_start(first) }
         s.arrange.cue_page = idx / 4
     }
     s.lane.selected = .None
@@ -105,14 +105,14 @@ priv fn arrange_action(mut s: StudioState, move action: ArrangeAction) needs { L
         .Range { track, ev } => {
             if ev.kind == .Cancel || track >= s.session.tracks.len() { return }
             if s.session.selected_track != track { select_track(mut s, track) }
-            let a = bar_at_x(ev.start_x, ev.rect.w, s.session.song_bars)
-            let b = bar_at_x(ev.x, ev.rect.w, s.session.song_bars)
+            let a = bar_at_x(ev.start_x, ev.rect.w, s.session)
+            let b = bar_at_x(ev.x, ev.rect.w, s.session)
             let first = std.num.min(a, b)
             select_region(mut s, first, std.num.max(a, b) + 1 - first)
             s.session.status_msg = "Right-click a destination to copy or move"
         }
         .Target { track, x, w } => {
-            s.arrange.dest = bar_at_x(x, w, s.session.song_bars)
+            s.arrange.dest = bar_at_x(x, w, s.session)
             s.arrange.to_track = .Some(track)
             s.session.status_msg = "Copy or move replaces the highlighted destination"
         }
@@ -128,9 +128,9 @@ priv fn arrange_action(mut s: StudioState, move action: ArrangeAction) needs { L
         .Cues { page } => s.arrange.cue_page = page
         .Cue { tick } => {
             let next = for cue in s.session.markers {
-                if cue.tick / BAR_TICKS > tick / BAR_TICKS { break cue.tick / BAR_TICKS }
+                if s.session.bar_index(cue.tick) > s.session.bar_index(tick) { break s.session.bar_index(cue.tick) }
             } else { s.session.song_bars }
-            let bar = std.num.min(tick / BAR_TICKS, s.session.song_bars - 1)
+            let bar = std.num.min(s.session.bar_index(tick), s.session.song_bars - 1)
             select_region(mut s, bar, std.num.max(next, bar + 1) - bar)
             s.session.seek(tick)
             if s.audio_live { LiveAudio.clear() }
@@ -138,12 +138,12 @@ priv fn arrange_action(mut s: StudioState, move action: ArrangeAction) needs { L
         .Scope => { s.arrange.all = !s.arrange.all; s.arrange.to_track = .None }
         .Automation => s.arrange.automation = !s.arrange.automation
         .Roll => {
-            set_view(mut s, (start * BAR_TICKS).to_f32(), (bars * BAR_TICKS).to_f32())
+            set_view(mut s, s.session.bar_start(start).to_f32(), (s.session.bar_start(start + bars) - s.session.bar_start(start)).to_f32())
             open_page(mut s, .Roll)
         }
         .Name => {
             s.arrange.label = for m in s.session.markers {
-                if m.tick == start * BAR_TICKS { break m.name.clone() }
+                if m.tick == s.session.bar_start(start) { break m.name.clone() }
             } else { "" }
             s.arrange.naming = true
         }

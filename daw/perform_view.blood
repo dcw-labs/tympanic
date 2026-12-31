@@ -77,12 +77,14 @@ priv fn take_plot_note(mut c: ui.canvas.Ctx, n: DawNote, start: u32, end: u32, w
 priv fn take_plot_grid(mut c: ui.canvas.Ctx, s: DawSession, w: f32, h: f32) {
     let first = s.bar_start(s.loop_start_bar)
     let end = s.bar_start(s.loop_end_bar)
-    let beats = (s.loop_end_bar - s.loop_start_bar).to_u64() * 4
     canvas_rect(mut c, 0.0, 0.0, w, h, ui.Color.from_rgb(BG_ROOT, 1.0))
-    for i in 0..beats {
-        if beats > 64 && i % 4 != 0 { continue }
-        let x = w * i.to_f32() / beats.to_f32()
-        stroke_line(mut c, x, 0.0, x, h, 1.0, ui.Color.from_rgb(BORDER_HI, if i % 4 == 0 { 0.9 } else { 0.3 }))
+    let tick = first
+    while tick < end {
+        let x = w * (tick - first).to_f32() / (end - first).to_f32()
+        let b = s.bar_index(tick)
+        let down = s.bar_start(b) == tick
+        stroke_line(mut c, x, 0.0, x, h, 1.0, ui.Color.from_rgb(BORDER_HI, if down { 0.9 } else { 0.3 }))
+        tick = if end - first <= 38400 { s.conductor.next_beat_tick(tick) } else { s.bar_start(b + 1) }
     }
     if s.take.active {
         for i in 24..109 {

@@ -62,6 +62,7 @@ pub enum StudioMsg {
     Device { action: DeviceAction }
     Perform { action: PerformAction }
     Arrange { action: ArrangeAction }
+    Tempo { action: TempoAction }
     Beat { action: BeatAction }
     Mixer { action: MixerAction }
     Master { action: MasterAction }
@@ -127,6 +128,7 @@ pub struct StudioState {
     priv device: DeviceEditor = DeviceEditor {}
     priv keys: PerformPanel = PerformPanel {}
     priv arrange: ArrangePanel = ArrangePanel {}
+    priv tempo: TempoPanel = TempoPanel {}
     priv beats: BeatPanel = BeatPanel {}
     priv insert_slot: u64 = 0
     priv desk: MasterForm = MasterForm {}
@@ -216,14 +218,14 @@ priv fn tick_to_x(s: StudioState, tick: f32, w: f32) -> f32 {
 
 priv fn set_view(mut s: StudioState, start: f32, span: f32) {
     let total = s.session.song_ticks().to_f32()
-    s.view_span_ticks = audio.clamp_f32(span, BAR_TICKS.to_f32(), total)
+    s.view_span_ticks = audio.clamp_f32(span, MIN_VIEW_TICKS, total)
     s.view_start_tick = audio.clamp_f32(start, 0.0f32, total - s.view_span_ticks)
 }
 
 priv fn set_length(mut s: StudioState, bars: u32) {
     let fit = s.view_span_ticks >= s.session.song_ticks().to_f32()
     s.session.set_song_bars(bars)
-    let span = if fit { s.session.song_ticks().to_f32() } else { s.view_span_ticks }
+    let span = if fit || s.view_start_tick >= s.session.song_ticks().to_f32() { s.session.song_ticks().to_f32() } else { s.view_span_ticks }
     let start = s.view_start_tick
     set_view(mut s, start, span)
     s.session.status_msg = "${s.session.song_bars} bars"
@@ -469,26 +471,7 @@ priv fn paint_grid(mut c: ui.canvas.Ctx, s: StudioState, pitches: [u8], w: f32, 
         canvas_rect(mut c, KEY_GUTTER_W, y, grid_w(w), row_h, bg)
         stroke_line(mut c, KEY_GUTTER_W, y, w, y, 0.7f32, ui.Color.from_rgb(0x252A39u32, 1.0f32))
     }
-    // Coarsen only the subdivisions. Triplets and dotted divisions can
-    // land between bar lines, so the bar layer stays independent.
-    let step = std.num.max(s.session.grid_ticks, 30u32)
-    while step < BAR_TICKS && (s.view_span_ticks / step.to_f32() > 144.0f32 || step.to_f32() * grid_w(w) < 7.0f32 * s.view_span_ticks) {
-        step *= 2u32
-    }
-    if step > BAR_TICKS { step = BAR_TICKS }
-    let t = s.view_start_tick.to_u32() / step * step
-    while t.to_f32() <= s.view_start_tick + s.view_span_ticks {
-        let x = tick_to_x(s, t.to_f32(), w)
-        if x >= KEY_GUTTER_W && t % BAR_TICKS != 0 {
-            let col = if t % DAW_PPQN == 0 { 0x363D51u32 } else { 0x252A39u32 }
-            stroke_line(mut c, x, 0.0f32, x, h, 0.8, ui.Color.from_rgb(col, 1.0))
-        }
-        t += step
-    }
-    for bar in 0..s.session.song_bars.to_u64() {
-        let x = tick_to_x(s, (bar.to_u32() * BAR_TICKS).to_f32(), w)
-        if x >= KEY_GUTTER_W && x < w { stroke_line(mut c, x, 0.0, x, h, 1.4, ui.Color.from_rgb(0x535D7C, 1.0)) }
-    }
+    paint_measures(mut c, s, w, h, false)
 }
 
 priv fn paint_keys(mut c: ui.canvas.Ctx, s: StudioState, pitches: [u8], h: f32, accent: ui.Color) {
@@ -567,8 +550,8 @@ priv fn paint_velocity(mut c: ui.canvas.Ctx, s: StudioState, w: f32, h: f32, fir
 priv fn paint_ruler(mut c: ui.canvas.Ctx, s: StudioState, w: f32) {
     let cyan = ui.Color.from_rgb(ACCENT_CYAN, 1.0f32)
     canvas_rect(mut c, 0.0f32, 0.0f32, w, RULER_H, ui.Color.from_rgb(BG_CARD, 1.0f32))
-    let left = std.num.max(KEY_GUTTER_W, tick_to_x(s, (s.session.loop_start_bar * BAR_TICKS).to_f32(), w))
-    let right = std.num.min(w, tick_to_x(s, (s.session.loop_end_bar * BAR_TICKS).to_f32(), w))
+    let left = std.num.max(KEY_GUTTER_W, tick_to_x(s, s.session.bar_start(s.session.loop_start_bar).to_f32(), w))
+    let right = std.num.min(w, tick_to_x(s, s.session.bar_start(s.session.loop_end_bar).to_f32(), w))
     if right > left {
         canvas_rect(mut c, left, 0.0f32, right - left, RULER_H, cyan.with_alpha(0.12f32))
         canvas_rect(mut c, left, 0.0f32, right - left, 4.0f32, cyan.with_alpha(0.86f32))
@@ -578,7 +561,7 @@ priv fn paint_ruler(mut c: ui.canvas.Ctx, s: StudioState, w: f32) {
         }
     }
     for b in 0..s.session.song_bars.to_u64() {
-        let x = tick_to_x(s, b.to_f32() * BAR_TICKS.to_f32(), w)
+        let x = tick_to_x(s, s.session.bar_start(b.to_u32()).to_f32(), w)
         if x >= KEY_GUTTER_W && x < w {
             stroke_line(mut c, x, 7.0f32, x, RULER_H, 1.0f32, ui.Color.from_rgb(INK_MUTED, 1.0f32))
         }
@@ -723,17 +706,18 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
         v.row("legend", ui.Box { pad: ui.Insets { left: 6.0f32, top: 5.0f32 } }) { mut v =>
             v.text("bars", "BARS", label)
         }
-        let stride = 1u64
-        while stride.to_f32() * BAR_TICKS.to_f32() * grid_w(w) < 32.0f32 * s.view_span_ticks { stride *= 2u64 }
-        let b = 0u64
-        while b < s.session.song_bars.to_u64() {
-            let x = tick_to_x(s, b.to_f32() * BAR_TICKS.to_f32(), w)
-            if x >= KEY_GUTTER_W && x < w - 22.0f32 {
+        let next = KEY_GUTTER_W
+        for b in 0..s.session.song_bars.to_u64() {
+            let x = tick_to_x(s, s.session.bar_start(b.to_u32()).to_f32(), w)
+            if x >= next && x < w - 22.0f32 {
+                let m = s.session.conductor.meter_at(b.to_u32())
+                let width = s.session.bar_ticks(b.to_u32()).to_f32() * grid_w(w) / s.view_span_ticks
+                let meter = m.bar == b.to_u32() && (m.num != 4 || m.den != 4 || b > 0) && width >= 78.0 && x < w - 70.0
+                next = x + (if meter { 78.0f32 } else { 32.0f32 })
                 v.row_ix(b, ui.Box { pad: ui.Insets { left: x + 5.0f32, top: 5.0f32 } }) { mut v =>
-                    v.text("number", "${b + 1u64}", mono)
+                    v.text("number", if meter { "${b + 1}  ${m.num}/${m.den}" } else { "${b + 1}" }, mono)
                 }
             }
-            b += stride
         }
     }
     v.on_drag { ev => .Some(StudioMsg.RulerDrag { ev: local_drag(ev) }) }
@@ -830,7 +814,20 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
         v.key(.Char { ch: 'k' }, mods, .Assist { action: .Tab { tab: .Ask } })
         v.key(.Char { ch: 'g' }, mods, .Page { page: .Arrange })
+        v.key(.Char { ch: 't' }, mods, .Page { page: .Tempo })
         v.key(.Char { ch: 'b' }, mods, .Page { page: .Beats })
+    }
+    if s.page == .Tempo {
+        v.key(.Left, plain, .Tempo { action: .Bar { delta: -1 } })
+        v.key(.Right, plain, .Tempo { action: .Bar { delta: 1 } })
+        v.key(.Up, plain, .Tempo { action: .Nudge { delta: 1 } })
+        v.key(.Down, plain, .Tempo { action: .Nudge { delta: -1 } })
+        v.key(.Delete, plain, .Tempo { action: .Remove })
+        v.key(.Enter, plain, .Tempo { action: .Seek })
+        v.key(.Char { ch: '1' }, plain, .Tempo { action: .Tool { mode: .Draw } })
+        v.key(.Char { ch: '2' }, plain, .Tempo { action: .Tool { mode: .Ramp } })
+        v.key(.Char { ch: '3' }, plain, .Tempo { action: .Tool { mode: .Erase } })
+        v.key(.Char { ch: 'g' }, plain, .Tempo { action: .Grid })
     }
     if s.page == .Beats {
         v.key(.Left, plain, .Beat { action: .Bar { delta: -1 } })
@@ -964,12 +961,12 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 pill_btn(mut v, "rec", if s.session.take.active { "KEEP" } else { "REC" }, s.session.take.active, ACCENT_MUTE, .Perform { action: .Record })
                 pill_btn(mut v, "play", if s.session.playing { "STOP" } else { "PLAY" }, s.session.playing, ACCENT_PLAY, .TogglePlay)
                 pill_btn(mut v, "rew", "|<", false, BORDER_HI, .Rewind)
-                let beat_i = (s.session.playhead_tick / 480.0f32).to_u32()
-                let bar_num = (beat_i / 4u32) + 1u32
-                let beat_num = (beat_i % 4u32) + 1u32
+                let tick = std.num.min(s.session.playhead_tick.to_u32(), s.session.song_ticks() - 1)
+                let bar_num = s.session.bar_index(tick) + 1
+                let beat_num = position_beat(s.session.conductor, tick)
                 v.text("pos", "BAR $bar_num.$beat_num", st_mono)
                 pill_btn(mut v, "bpm_m", "-", false, BORDER_HI, .BpmDelta { delta: -2i32 })
-                v.text("bpm", "${s.session.bpm.to_u32()} BPM", st_mono)
+                v.text("bpm", "${std.f32.round(s.session.tempo_now()).to_u32()} BPM", st_mono)
                 pill_btn(mut v, "bpm_p", "+", false, BORDER_HI, .BpmDelta { delta: 2i32 })
                 pill_btn(mut v, "shorter", "-4", false, BORDER_HI, .LengthDelta { bars: -4i32 })
                 pill_btn(mut v, "bars", "${s.session.song_bars} BARS", false, ACCENT_CYAN, .CycleLoopBars)
@@ -990,6 +987,10 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 
         // ---------------------------------------------------------------------
         draw_navigation(mut v, s, vw)
+        if s.page == .Tempo {
+            draw_tempo(mut v, s, vw, vh)
+            return
+        }
         if s.page == .Beats {
             draw_beats(mut v, s, vw, vh)
             return
@@ -1254,6 +1255,7 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Browse { action: .Load } | .Browse { action: .Add } => ("load instrument", .None)
         .Track { .. } => ("track", .None)
         .Arrange { action: .Edit { .. } } => ("arrangement", .None)
+        .Tempo { action } => tempo_identity(action)
         .Beat { action } => beat_identity(action)
         .Mixer { action: .SelectSlot { .. } } => ("", .None)
         .Mixer { .. } => ("mixer", .None)
@@ -1312,6 +1314,8 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
         s.lane.selected = .None
         s.lane.previous = .None
         s.beats.previous = .None
+        s.tempo.anchor = .None
+        s.tempo.initial.clear()
         return
     }
     if phase.is_some() && !s.session.in_gesture() { return }
@@ -1357,8 +1361,8 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             s.session.status_msg = if s.session.drums_on { "Drum groove ON" } else { "Drum groove muted" }
         }
         .BpmDelta { delta } => {
-            s.session.set_bpm(s.session.bpm + delta.to_f32())
-            s.session.status_msg = "Tempo ${s.session.bpm.to_u32()} BPM"
+            adjust_playing_tempo(mut s.session, delta) catch { StudioError { detail } => s.session.status_msg = detail }
+            if s.audio_live { LiveAudio.clear() }
         }
         .CycleLoopBars => {
             // The first four presets plus the stepper can reach every length up to 64.
@@ -1375,7 +1379,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         }
         .Zoom { closer, anchor } => {
             let old = s.view_span_ticks
-            let span = audio.clamp_f32(if closer { old * 0.5f32 } else { old * 2.0f32 }, BAR_TICKS.to_f32(), s.session.song_ticks().to_f32())
+            let span = audio.clamp_f32(if closer { old * 0.5f32 } else { old * 2.0f32 }, MIN_VIEW_TICKS, s.session.song_ticks().to_f32())
             let start = s.view_start_tick + (old - span) * anchor
             set_view(mut s, start, span)
         }
@@ -1409,13 +1413,13 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             if ev.kind == .Cancel || ev.start_x < KEY_GUTTER_W { return }
             let t = x_to_tick(s, ev.x, ev.rect.w)
             if ev.start_y < 8.0f32 && std.f32.abs(ev.x - ev.start_x) >= 2.0f32 {
-                let a = x_to_tick(s, ev.start_x, ev.rect.w) / BAR_TICKS
-                let b = t / BAR_TICKS
+                let a = s.session.bar_index(x_to_tick(s, ev.start_x, ev.rect.w))
+                let b = s.session.bar_index(t)
                 s.session.set_loop(std.num.min(a, b), std.num.max(a, b) + 1u32)
                 s.session.status_msg = "Loop  ${s.session.loop_start_bar + 1u32}–${s.session.loop_end_bar}"
             } else if ev.kind != .End {
                 s.session.seek(t)
-                s.session.status_msg = "Bar ${t / BAR_TICKS + 1u32}"
+                s.session.status_msg = "Bar ${s.session.bar_index(t) + 1u32}"
             }
             if s.audio_live { LiveAudio.clear() }
         }
@@ -1445,6 +1449,9 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             if s.page == .Perform && page != .Perform { stop_computer_keys(mut s) }
             open_page(mut s, page)
             if page == .Perform { focus_keys(mut cmds) }
+        }
+        .Tempo { action } => {
+            tempo_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
         }
         .Beat { action } => {
             beat_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
@@ -1507,18 +1514,18 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         }
         .SwapPreset { kind } => {
             s.eq_band = .None
-            s.session.tracks[ti].swap_preset(kind, s.session.bpm)
+            s.session.tracks[ti].swap_preset(kind, s.session.tempo_now())
             s.session.status_msg = "Loaded ${s.session.tracks[ti].name}"
         }
         .SwapDawPreset { preset } => {
             s.eq_band = .None
-            s.session.tracks[ti].swap_daw_preset(preset, s.session.bpm)
+            s.session.tracks[ti].swap_daw_preset(preset, s.session.tempo_now())
             s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
         }
         .StepPreset { delta } => {
             s.eq_band = .None
             let next = step_preset_in_bank(s.session.tracks[ti].preset, delta)
-            s.session.tracks[ti].swap_daw_preset(next, s.session.bpm)
+            s.session.tracks[ti].swap_daw_preset(next, s.session.tempo_now())
             s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
         }
         .SwitchEngine { engine } => {
@@ -1530,7 +1537,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
                 .Modal     => DawPresetId.Modal { kind: .FeltPiano }
                 .Drums     => DawPresetId.Drums { kind: .DeepCircuit }
             }
-            s.session.tracks[ti].swap_daw_preset(target, s.session.bpm)
+            s.session.tracks[ti].swap_daw_preset(target, s.session.tempo_now())
             s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
         }
         .ToggleDx7Bank => {
@@ -1539,7 +1546,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
                 .Dx7 { cart: .SnesJrpg, .. } => DawPresetId.Dx7 { cart: .Ps1Jrpg, voice_idx: 0u8 }
                 _ => DawPresetId.Dx7 { cart: .SnesJrpg, voice_idx: 0u8 }
             }
-            s.session.tracks[ti].swap_daw_preset(next, s.session.bpm)
+            s.session.tracks[ti].swap_daw_preset(next, s.session.tempo_now())
             s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
         }
         .ScrollPitch { delta_rows } => {
@@ -1692,6 +1699,21 @@ impl ui.App<StudioMsg> for StudioState {
 pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool needs { ui.WindowHost } {
     let state = StudioState.new(true)
     if page == "project" { open_page(mut state, .Project) }
+    if page == "tempo" || page == "mixed-roll" || page == "mixed-arrange" {
+        state.session.edit_conductor(ConductorEdit {
+            tempos: .Some([
+                TempoPoint { tick: 480, bpm: 120.0 }, TempoPoint { tick: 960, bpm: 115.0 },
+                TempoPoint { tick: 1440, bpm: 110.0 }, TempoPoint { tick: 1920, bpm: 104.0 },
+                TempoPoint { tick: 2640, bpm: 98.0 }, TempoPoint { tick: 3360, bpm: 148.0 },
+                TempoPoint { tick: 4800, bpm: 156.0 }, TempoPoint { tick: 5040, bpm: 132.0 }
+            ]), meters: .Some([MeterPoint { bar: 1, num: 6, den: 8 }, MeterPoint { bar: 2, num: 7, den: 8 },
+                MeterPoint { bar: 3, num: 4, den: 4 }])
+        }) catch { StudioError { .. } => return false }
+        let len = state.session.song_ticks().to_f32()
+        set_view(mut state, 0.0, len)
+        if page == "tempo" { open_page(mut state, .Tempo); state.tempo.tick = 3360 }
+        if page == "mixed-arrange" { open_page(mut state, .Arrange) }
+    }
     if page == "stems" {
         open_page(mut state, .Project)
         state.files.stems = true
@@ -1987,7 +2009,7 @@ test "Studio zoom, mouse anchor, pan, overview and independent 64 bar ruler use 
             update_studio(mut s, .Zoom { closer: true, anchor: 0.5f32 }, mut cmds)
             update_studio(mut s, .ZoomRows { delta: -4i32 }, mut cmds)
         }
-        assert s.view_span_ticks == 1920.0f32 && pitch_window(s).len() == 12u64
+        assert s.view_span_ticks == MIN_VIEW_TICKS && pitch_window(s).len() == 12u64
         for _ in 0..8u64 { update_studio(mut s, .ZoomRows { delta: 4i32 }, mut cmds) }
         assert pitch_window(s).len() == 32u64
         update_studio(mut s, .CycleLoopBars, mut cmds)

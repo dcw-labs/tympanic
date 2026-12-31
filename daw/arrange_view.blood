@@ -55,7 +55,7 @@ priv fn arrange_markers(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
             arr_edit(mut v, "save", "Set at bar ${start + 1}", .Mark, ACCENT_GOLD)
             arr_btn(mut v, "cancel", "Cancel", BORDER_HI, .Cancel)
         } else {
-            let marked = for m in s.session.markers { if m.tick == start * BAR_TICKS { break true } } else { false }
+            let marked = for m in s.session.markers { if m.tick == s.session.bar_start(start) { break true } } else { false }
             arr_btn(mut v, "new", if marked { "Rename" } else { "+ Bar ${start + 1}" }, ACCENT_GOLD, .Name)
             if marked { arr_edit(mut v, "remove", "Remove", .RemoveMarker, ACCENT_MUTE) }
             if visible == 0 { v.text("hint", "Name sections to jump between them.", minor) }
@@ -63,7 +63,7 @@ priv fn arrange_markers(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
             for i in (page * 4)..std.num.min(page * 4 + 4, visible) {
                 let m = s.session.markers[i]
                 let name = short_text(m.name, if w < 1150.0 { 11u64 } else { 18u64 })
-                arr_btn(mut v, "cue$i", "${m.tick / BAR_TICKS + 1}    $name", ACCENT_GOLD, .Cue { tick: m.tick }, m.tick == start * BAR_TICKS)
+                arr_btn(mut v, "cue$i", "${s.session.bar_index(m.tick) + 1}    $name", ACCENT_GOLD, .Cue { tick: m.tick }, m.tick == s.session.bar_start(start))
             }
             if pages > 1 { arr_btn(mut v, "next", ">", BORDER_HI, .Cues { page: (page + 1) % pages }) }
         }
@@ -98,8 +98,7 @@ priv fn arrange_footer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
 
 priv fn arrange_ruler(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, shown: u64, first: u64) {
     let ink = studio_text(mut v, 11.0, INK_MUTED, true)
-    let step = w / s.session.song_bars.to_f32()
-    let stride = if step < 22.0 { 2u64 } else { 1u64 }
+    let px = w / s.session.song_ticks().to_f32()
     v.row("ruler", ui.Box { w: .Fill, h: ui.Sizing.fixed(ARR_RULE_H), align: .Center, gap: 8.0 }) { mut v =>
         v.row("head", ui.Box { w: ui.Sizing.fixed(ARR_HEADERS), align: .Center }) { mut v =>
             track_header(mut v, s, first, shown, ink)
@@ -107,19 +106,22 @@ priv fn arrange_ruler(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, shown: 
         v.stack("time", ui.Box.fixed(w, ARR_RULE_H)) { mut v =>
             v.canvas_static("loop", ui.Size.new(w, ARR_RULE_H)) { mut c =>
                 canvas_rect(mut c, 0.0, 0.0, w, ARR_RULE_H, ui.Color.from_rgb(BG_CARD, 1.0))
-                let x = s.session.loop_start_bar.to_f32() * step
-                let size = (s.session.loop_end_bar - s.session.loop_start_bar).to_f32() * step
+                let x = s.session.bar_start(s.session.loop_start_bar).to_f32() * px
+                let size = s.session.loop_ticks().to_f32() * px
                 canvas_rect(mut c, x, 0.0, size, ARR_RULE_H, ui.Color.from_rgb(ACCENT_CYAN, 0.08))
                 canvas_rect(mut c, x, 0.0, size, 3.0, ui.Color.from_rgb(ACCENT_CYAN, 0.9))
                 for cue in s.session.markers {
                     if cue.tick >= s.session.song_ticks() { continue }
-                    let px = step * cue.tick.to_f32() / BAR_TICKS.to_f32()
-                    stroke_line(mut c, px + 1.0, 5.0, px + 1.0, ARR_RULE_H, 2.0, ui.Color.from_rgb(ACCENT_GOLD, 1.0))
+                    let cue_x = cue.tick.to_f32() * px
+                    stroke_line(mut c, cue_x + 1.0, 5.0, cue_x + 1.0, ARR_RULE_H, 2.0, ui.Color.from_rgb(ACCENT_GOLD, 1.0))
                 }
             }
+            let next = 0.0f32
             for b in 0..s.session.song_bars.to_u64() {
-                if b % stride == 0 {
-                    v.row_ix(b, ui.Box { pad: ui.Insets { left: b.to_f32() * step + 5.0, top: 9.0 } }) { mut v =>
+                let x = s.session.bar_start(b.to_u32()).to_f32() * px
+                if x >= next && x < w - 16.0 {
+                    next = x + 22.0
+                    v.row_ix(b, ui.Box { pad: ui.Insets { left: x + 5.0, top: 9.0 } }) { mut v =>
                         v.text("number", "${b + 1}", ink)
                     }
                 }
@@ -131,37 +133,41 @@ priv fn arrange_ruler(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, shown: 
 
 priv fn arrange_grid(mut c: ui.canvas.Ctx, s: StudioState, track: u64, w: f32, h: f32) {
     let n = s.session.song_bars.to_u64()
-    let step = w / n.to_f32()
+    let px = w / s.session.song_ticks().to_f32()
     let tr = s.session.tracks[track]
     let active = track == s.session.selected_track
     let color = ui.Color.from_rgb(tr.color_rgb, 1.0)
     let bars = [false; 64]
     for note in tr.notes {
-        let lo = (note.start_tick / BAR_TICKS).to_u64()
-        let hi = std.num.min(n, ((note.start_tick + note.dur_tick - 1) / BAR_TICKS + 1).to_u64())
+        let lo = s.session.bar_index(note.start_tick).to_u64()
+        let hi = std.num.min(n, (s.session.bar_index(note.start_tick + note.dur_tick - 1) + 1).to_u64())
         if lo < hi { for i in lo..hi { bars[i] = true } }
     }
     canvas_rect(mut c, 0.0, 0.0, w, h, ui.Color.from_rgb(if active { BG_CARD } else { BG_GRID_OUT }, 1.0))
     let i = 0u64
     while i < n {
-        let x = i.to_f32() * step
+        let x = s.session.bar_start(i.to_u32()).to_f32() * px
         if bars[i] {
             let j = i + 1
             while j < n && bars[j] { j += 1 }
-            let size = (j - i).to_f32() * step - 2.0
+            let size = std.num.max(1.0f32, s.session.bar_start(j.to_u32()).to_f32() * px - x - 2.0)
             canvas_rect(mut c, x + 1.0, 1.0, size, h - 2.0, color.with_alpha(if tr.muted { 0.045f32 } else { 0.12f32 }))
             stroke_line(mut c, x + 1.0, 2.0, x + size + 1.0, 2.0, 2.3, color.with_alpha(if tr.muted { 0.3f32 } else { 0.7f32 }))
             i = j
         } else { i += 1 }
     }
+    let subs = 0u64
     for b in 0..n {
-        let x = b.to_f32() * step
+        let tick = s.session.bar_start(b.to_u32())
+        let x = tick.to_f32() * px
         stroke_line(mut c, x, 0.0, x, h, 1.0, ui.Color.from_rgb(BORDER_HI, if b % 4 == 0 { 0.85f32 } else { 0.43f32 }))
-        if step >= 72.0 && n <= 48 {
-            for beat in 1..4 {
-                let beat_x = x + beat.to_f32() * step * 0.25
-                stroke_line(mut c, beat_x, 0.0, beat_x, h, 1.0, ui.Color.from_rgb(BORDER_HI, 0.22))
-            }
+        let end = s.session.bar_start(b.to_u32() + 1)
+        let beat = s.session.conductor.next_beat_tick(tick)
+        while beat < end && px * 240.0 >= 10.0 && subs < 144 {
+            let beat_x = beat.to_f32() * px
+            stroke_line(mut c, beat_x, 0.0, beat_x, h, 1.0, ui.Color.from_rgb(BORDER_HI, 0.22))
+            subs += 1
+            beat = s.session.conductor.next_beat_tick(beat)
         }
     }
 }
@@ -183,7 +189,7 @@ priv fn arrange_note_plot(mut c: ui.canvas.Ctx, s: DawSession, track: u64, w: f3
 
 priv fn arrange_overlay(mut c: ui.canvas.Ctx, s: StudioState, track: u64, w: f32, h: f32) {
     let tr = s.session.tracks[track]
-    let size = w / s.session.song_bars.to_f32()
+    let px = w / s.session.song_ticks().to_f32()
     let (start, count) = arrange_range(s)
     let y = h - 2.0
     if !tr.automation.is_empty() {
@@ -200,9 +206,10 @@ priv fn arrange_overlay(mut c: ui.canvas.Ctx, s: StudioState, track: u64, w: f32
     for layer in 0..2 {
         let src = layer == 0
         if !s.arrange.all && track != (if src { s.session.selected_track } else { arrange_target(s) }) { continue }
-        let x = size * (if src { start } else { s.arrange.dest }).to_f32()
+        let bar = if src { start } else { s.arrange.dest }
+        let x = s.session.bar_start(bar).to_f32() * px
         if x >= w { continue }
-        let span = std.num.min(w - x, size * count.to_f32())
+        let span = std.num.min(w, s.session.bar_start(bar + count).to_f32() * px) - x
         let col = ui.Color.from_rgb(if src { ACCENT_CYAN } else { ACCENT_GOLD }, 1.0)
         canvas_rect(mut c, x, 0.0, span, h, col.with_alpha(if src { 0.14f32 } else { 0.06f32 }))
         for edge in [x + 0.8f32, x + span - 0.8f32] {

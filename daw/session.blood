@@ -262,7 +262,18 @@ pub fn DawSession.visible_pitches(s: DawSession, low_midi: u8, high_midi: u8) ->
 
 pub fn DawSession.snap_tick(s: DawSession, tick: u32) -> u32 {
     let g = std.num.max(s.grid_ticks, 30u32)
-    (tick / g) * g
+    let bar = s.bar_start(s.bar_index(tick))
+    bar + (tick - bar) / g * g
+}
+
+/// A partial last cell can be shorter than the grid, e.g. 7/8 in quarters.
+/// Its right edge is the next downbeat, regardless of the prior bar's size.
+pub fn DawSession.nearest_tick(s: DawSession, tick: f32) -> u32 {
+    let at = audio.clamp_f32(tick, 0.0, s.song_ticks().to_f32())
+    let left = s.snap_tick(at.to_u32())
+    let downbeat = s.bar_start(s.bar_index(left) + 1)
+    let right = std.num.min(left + s.grid_ticks, downbeat)
+    if 2.0f32 * at >= (left + right).to_f32() { right } else { left }
 }
 
 pub fn DawSession.add_note(mut s: DawSession, track_idx: u64, start_tick: u32, dur_tick: u32, pitch: u8, velocity: u8) -> u64 {
@@ -411,14 +422,13 @@ pub fn DawSession.nudge_selected(mut s: DawSession, track_idx: u64, steps: i32) 
 
 pub fn DawSession.quantize_selected(mut s: DawSession, track_idx: u64) {
     if track_idx >= s.tracks.len() { return }
-    let g = std.num.max(s.grid_ticks, 30u32)
     let end = s.song_ticks()
-    let last_cell = if end > g { end - g } else { 0u32 }
+    let last_cell = s.snap_tick(end - 1)
     let changed = false
     for i in 0..s.tracks[track_idx].notes.len() {
         let n = s.tracks[track_idx].notes[i]
         if !n.selected || n.start_tick >= end || n.dur_tick > end { continue }
-        let st = std.num.min(((n.start_tick + g / 2u32) / g) * g, last_cell)
+        let st = std.num.min(s.nearest_tick(n.start_tick.to_f32()), last_cell)
         let du = std.num.min(n.dur_tick, end - st)
         if st == n.start_tick && du == n.dur_tick { continue }
         if !changed { s.tracks[track_idx].push_undo(); changed = true }

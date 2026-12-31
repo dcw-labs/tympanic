@@ -1,0 +1,229 @@
+/// The graphical conductor edits MIDI tempo events. Ramps are authored as a
+/// series of held values, so the saved project and exported SMF sound alike.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum TempoTool { Draw, Ramp, Erase }
+
+@derive(Copy, Eq)
+pub enum TempoAction {
+    Select { tick: u32 }
+    Point { back: bool }
+    Bar { delta: i32 }
+    Nudge { delta: i32 }
+    Remove
+    Seek
+    View
+    Grid
+    Tool { mode: TempoTool }
+    Stroke { ev: ui.DragEvent }
+    Clear { tick: u32 }
+    Meter { num: u8, den: u8 }
+    Count { delta: i32 }
+    Denominator
+    Inherit
+    ClearTempos
+    ClearMeters
+}
+
+priv struct TempoPanel {
+    tick: u32 = 0
+    step: u32 = 480
+    view: u32 = 0
+    tool: TempoTool = .Draw
+    anchor: Option<TempoPoint> = .None
+    initial: Vec<TempoPoint> = []
+    base: f32 = 120.0
+}
+
+@derive(Copy)
+pub struct TempoWindow {
+    first: u32
+    last: u32
+    start: u32
+    end: u32
+}
+
+priv fn tempo_identity(action: TempoAction) -> (str, Option<ui.DragKind>) {
+    match action {
+        .Stroke { ev } => ("draw tempo", .Some(ev.kind))
+        .Nudge { .. } | .Clear { .. } | .Remove | .ClearTempos => ("tempo change", .None)
+        .Meter { .. } | .Count { .. } | .Denominator | .Inherit | .ClearMeters => ("time signature", .None)
+        _ => ("", .None)
+    }
+}
+
+priv fn focus_tick(s: StudioState) -> u32 {
+    std.num.min(s.tempo.tick, s.session.song_ticks() - 1)
+}
+
+priv fn tempo_window(s: StudioState) -> TempoWindow {
+    let width = if s.tempo.view == 0 { s.session.song_bars } else { s.tempo.view }
+    let bar = s.session.bar_index(focus_tick(s))
+    let first = bar / width * width
+    let last = std.num.min(s.session.song_bars, first + width)
+    TempoWindow { first, last, start: s.session.bar_start(first), end: s.session.bar_start(last) }
+}
+
+pub fn TempoWindow.pos(view: TempoWindow, tick: u32, w: f32) -> f32 {
+    let clamped = std.num.clamp(tick, view.start, view.end)
+    (clamped - view.start).to_f32() * w / (view.end - view.start).to_f32()
+}
+
+pub fn TempoWindow.at(view: TempoWindow, x: f32, w: f32) -> u32 {
+    let t = audio.clamp_f32(x / std.num.max(1.0f32, w), 0.0, 1.0)
+    std.num.min(view.end - 1, view.start + (t * (view.end - view.start).to_f32()).to_u32())
+}
+
+priv fn tempo_cell(s: StudioState, tick: u32) -> u32 {
+    let bar = s.session.bar_start(s.session.bar_index(tick))
+    let step = s.tempo.step
+    if step == 0 { bar } else if step == 1 { s.session.conductor.beat_start(tick) }
+    else { bar + (tick - bar) / step * step }
+}
+
+priv fn next_tempo_cell(s: StudioState, tick: u32) -> u32 {
+    let next = s.session.bar_start(s.session.bar_index(tick) + 1)
+    if s.tempo.step == 0 { next } else if s.tempo.step == 1 { s.session.conductor.next_beat_tick(tick) }
+    else { std.num.min(tick + s.tempo.step, next) }
+}
+
+priv fn tempo_y(bpm: f32, h: f32) -> f32 {
+    10.0f32 + (220.0f32 - bpm) * (h - 20.0f32) / 170.0f32
+}
+
+priv fn tempo_value(y: f32, h: f32) -> f32 {
+    std.f32.round(audio.clamp_f32(220.0f32 - (y - 10.0f32) * 170.0 / std.num.max(1.0f32, h - 20.0f32), 50.0, 220.0))
+}
+
+priv fn erase_tempo(mut s: StudioState, start: u32, end: u32) fails { StudioError } {
+    let kept: Vec<TempoPoint> = []
+    for p in s.session.conductor.tempo_points() {
+        if p.tick < start || p.tick >= end { kept.push(p) }
+    }
+    s.tempo.tick = start
+    if kept.len() == s.session.conductor.tempo_points().len() {
+        s.session.status_msg = if start == 0 { "Adjust the starting tempo with + or −" } else { "No tempo change here" }
+        return
+    }
+    s.session.edit_conductor(ConductorEdit { tempos: .Some(kept) })?
+    s.session.status_msg = "Tempo change removed"
+}
+
+// Evaluate each swept grid boundary. Ramp always reads the mouse-down copy,
+// allowing the musician to drag back across the start without leaving a tail.
+priv fn tempo_stroke(mut s: StudioState, ev: ui.DragEvent) fails { StudioError } {
+    let view = tempo_window(s)
+    let tick = tempo_cell(s, view.at(ev.x, ev.rect.w))
+    let p = TempoPoint { tick, bpm: tempo_value(ev.y, ev.rect.h) }
+    let ramp = s.tempo.tool == .Ramp
+    if ev.kind == .Start {
+        s.tempo.anchor = .Some(p)
+        if ramp {
+            s.tempo.initial = s.session.conductor.tempo_points().to_vec()
+            s.tempo.base = s.session.bpm
+        }
+    }
+    let .Some(prev) = s.tempo.anchor else { return }
+    let from = if prev.tick < tick { prev } else { p }
+    let to = if prev.tick < tick { p } else { prev }
+    let after = next_tempo_cell(s, to.tick)
+    if s.tempo.tool == .Erase {
+        erase_tempo(mut s, from.tick, after)?
+    } else {
+        let prior = if ramp { s.tempo.initial.view_of() } else { s.session.conductor.tempo_points() }
+        let result: Vec<TempoPoint> = []
+        for pt in prior { if pt.tick < from.tick { result.push(pt) } else { break } }
+        let base = if ramp { s.tempo.base } else { s.session.bpm }
+        let at = from.tick
+        while at <= to.tick {
+            let ratio = (at - from.tick).to_f32() / std.num.max(1u32, to.tick - from.tick).to_f32()
+            let bpm = std.f32.round(std.f32.lerp(from.bpm, to.bpm, ratio) * 10.0) / 10.0f32
+            if at == 0 { base = bpm } else { result.push(TempoPoint { tick: at, bpm }) }
+            at = next_tempo_cell(s, at)
+        }
+        for pt in prior { if pt.tick >= after { result.push(pt) } }
+        s.session.edit_conductor(ConductorEdit { bpm: .Some(base), tempos: .Some(result) })?
+        s.session.status_msg = "${p.bpm.to_u32()} BPM    •    Tick $tick"
+    }
+    s.tempo.tick = tick
+    if !ramp { s.tempo.anchor = .Some(p) }
+    if ev.kind == .End { s.tempo.anchor = .None; s.tempo.initial.clear() }
+}
+
+priv fn apply_meter(mut s: StudioState, bar: u32, m: Option<MeterPoint>) fails { StudioError } {
+    let fit = s.view_span_ticks >= s.session.song_ticks().to_f32()
+    if m is .Some(value) {
+        s.session.edit_conductor(ConductorEdit { meters: .Some([value]), merge: true })?
+    } else {
+        let points: Vec<MeterPoint> = []
+        for p in s.session.conductor.meter_points() { if p.bar != bar { points.push(p) } }
+        s.session.edit_conductor(ConductorEdit { meters: .Some(points) })?
+    }
+    s.tempo.tick = s.session.bar_start(bar)
+    let active = s.session.conductor.meter_at(bar)
+    let span = if fit { s.session.song_ticks().to_f32() } else { s.view_span_ticks }
+    let scroll = s.view_start_tick
+    set_view(mut s, scroll, span)
+    s.session.status_msg = "Bar ${bar + 1}    •    ${active.num}/${active.den}    •    MIDI stays at its original ticks"
+}
+
+priv fn tempo_action(mut s: StudioState, action: TempoAction) needs { LiveAudio } fails { StudioError } {
+    let tick = focus_tick(s)
+    let bar = s.session.bar_index(tick)
+    let m = s.session.conductor.meter_at(bar)
+    match action {
+        .Select { tick: at } => s.tempo.tick = tempo_cell(s, std.num.min(at, s.session.song_ticks() - 1))
+        .Point { back } => {
+            let points = s.session.conductor.tempo_points()
+            let i = points.partition_point { p => p.tick < tick || (!back && p.tick == tick) }
+            if back { s.tempo.tick = if i == 0 { 0 } else { points[i - 1].tick } }
+            else if i < points.len() && points[i].tick < s.session.song_ticks() { s.tempo.tick = points[i].tick }
+            else { s.tempo.tick = 0 }
+        }
+        .Bar { delta } => {
+            let b = std.num.clamp(bar.to_i32() + delta, 0i32, s.session.song_bars.to_i32() - 1)
+            s.tempo.tick = s.session.bar_start(b.to_u32())
+        }
+        .Nudge { delta } => {
+            let bpm = audio.clamp_f32(s.session.conductor.tempo_at(tick) + delta.to_f32(), 50.0, 220.0)
+            if tick == 0 { s.session.set_bpm(bpm) }
+            else { s.session.edit_conductor(ConductorEdit { tempos: .Some([TempoPoint { tick, bpm }]), merge: true })? }
+            s.session.status_msg = "Tick $tick    •    ${audio.fmt_fixed(bpm, 1)} BPM"
+        }
+        .Seek => s.session.seek(tick)
+        .Grid => s.tempo.step = match s.tempo.step { 0 => 1, 1 => 480, 480 => 240, 240 => 120, 120 => 60, _ => 0 }
+        .View => s.tempo.view = match s.tempo.view { 0 => 4, 4 => 1, _ => 0 }
+        .Tool { mode } => s.tempo.tool = mode
+        .Stroke { ev } => tempo_stroke(mut s, ev)?
+        .Remove => erase_tempo(mut s, tick, tick + 1)?
+        .Clear { tick: raw } => {
+            let a = tempo_cell(s, raw)
+            let b = next_tempo_cell(s, a)
+            erase_tempo(mut s, a, b)?
+        }
+        .Meter { num, den } => apply_meter(mut s, bar, .Some(MeterPoint { bar, num, den }))?
+        .Count { delta } => {
+            let max = if m.den == 4 { 8i32 } else { 16i32 }
+            let num = std.num.clamp(m.num.to_i32() + delta, 1i32, max).to_u8()
+            apply_meter(mut s, bar, .Some(MeterPoint { bar, num, den: m.den }))?
+        }
+        .Denominator => {
+            let den = if m.den == 4 { 8u8 } else { 4u8 }
+            let num = if den == 4 { std.num.min(m.num, 8u8) } else { m.num }
+            apply_meter(mut s, bar, .Some(MeterPoint { bar, num, den }))?
+        }
+        .Inherit => apply_meter(mut s, bar, .None)?
+        .ClearTempos => s.session.edit_conductor(ConductorEdit { tempos: .Some([]) })?
+        .ClearMeters => {
+            let fit = s.view_span_ticks >= s.session.song_ticks().to_f32()
+            s.session.edit_conductor(ConductorEdit { meters: .Some([]) })?
+            s.tempo.tick = s.session.bar_start(bar)
+            let span = if fit { s.session.song_ticks().to_f32() } else { s.view_span_ticks }
+            let scroll = s.view_start_tick
+            set_view(mut s, scroll, span)
+        }
+    }
+    let (what, phase) = tempo_identity(action)
+    if s.audio_live && (action == .Seek || (!what.is_empty() && (phase.is_none() || phase == .Some(.End)))) { LiveAudio.clear() }
+}

@@ -1,0 +1,95 @@
+namespace tympanic.daw
+
+test "Tempo presented ramps restore unswept events and undo in one step at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let initial = TempoPoint { tick: 3100, bpm: 102.0 }
+            p.state.session.edit_conductor(ConductorEdit { tempos: .Some([initial]) })?
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let ctrl = ui.Mods { ctrl: true }
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 't' }, mods: ctrl })
+            assert p.state.page == .Tempo
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root").child("tempo")
+            let .Some(plot) = scene.rect_of(root.child("graph").child("canvas")) else { assert false; return }
+            let .Some(ruler) = scene.rect_of(root.child("ruler").child("strip")) else { assert false; return }
+            let .Some(sig) = scene.rect_of(root.child("meter").child("quick").child("sig7-8")) else { assert false; return }
+            let .Some(ramp) = scene.rect_of(root.child("tools").child("modes").child("ramp")) else { assert false; return }
+            assert plot.x == ruler.x && plot.w == ruler.w && plot.x + plot.w <= size.w && sig.y + sig.h < size.h
+            studio_input(mut scene, mut p, .Down { x: ramp.x + 4.0, y: ramp.y + 6.0 })
+            studio_input(mut scene, mut p, .Up { x: ramp.x + 4.0, y: ramp.y + 6.0 })
+            assert p.state.tempo.tool == .Ramp
+            let dx = plot.w * 480.0 / p.state.session.song_ticks().to_f32()
+            let x = plot.x + 0.25f32 * dx
+            let hi = plot.y + tempo_y(155.0, plot.h)
+            let lo = plot.y + tempo_y(95.0, plot.h)
+            studio_input(mut scene, mut p, .Down { x: x + dx, y: lo })
+            studio_input(mut scene, mut p, .Move { x: x + dx * 7.0, y: hi })
+            assert p.state.session.conductor.tempo_points().len() == 7
+            studio_input(mut scene, mut p, .Move { x: x + dx * 4.0, y: hi })
+            studio_input(mut scene, mut p, .Up { x: x + dx * 4.0, y: hi })
+            let points = p.state.session.conductor.tempo_points().to_vec()
+            assert points.len() == 5 && points[4] == initial
+            for k in 0..4 {
+                assert points[k].tick == (k.to_u32() + 1) * 480 && points[k].bpm == 95.0 + 20.0 * k.to_f32()
+            }
+            assert p.state.session.revision() == 1 && p.state.tempo.anchor.is_none()
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ctrl })
+            assert p.state.session.conductor.tempo_points().len() == 1 && p.state.session.conductor.tempo_points()[0] == initial
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'y' }, mods: ctrl })
+            assert p.state.session.conductor.tempo_points().to_vec() == points
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_right(mut scene, mut p.state, x + dx * 6.0, hi)
+            studio_input(mut scene, mut p, .Up { x: x + dx * 6.0, y: hi })
+            assert p.state.session.conductor.tempo_points().len() == 4
+            studio_input(mut scene, mut p, .Down { x: x + dx * 8.0, y: ruler.y + 9.0 })
+            studio_input(mut scene, mut p, .Up { x: x + dx * 8.0, y: ruler.y + 9.0 })
+            assert p.state.tempo.tick == 3840
+            studio_input(mut scene, mut p, .Down { x: sig.x + 2.0, y: sig.y + 4.0 })
+            studio_input(mut scene, mut p, .Up { x: sig.x + 2.0, y: sig.y + 4.0 })
+            assert p.state.session.bar_start(3) == 5520 && p.state.session.bar_start(2) == 3840
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ctrl })
+            assert p.state.session.bar_start(3) == 5760
+        }
+    }
+}
+
+test "Tempo grid, roll snap and beat positions reset at real downbeats" {
+    let s = StudioState.new(false)
+    s.session = mixed_take()?
+    s.session.grid_ticks = 480
+    assert s.session.snap_tick(3119) == 2880 && s.session.snap_tick(3120) == 3120
+    assert s.session.nearest_tick(2999.0) == 2880 && s.session.nearest_tick(3000.0) == 3120
+    assert tempo_cell(s, 3121) == 3120 && next_tempo_cell(s, 2880) == 3120
+    s.tempo.step = 1
+    assert tempo_cell(s, 1000) == 720 && next_tempo_cell(s, 720) == 1440
+    assert tempo_cell(s, 3119) == 2400 && next_tempo_cell(s, 2400) == 3120
+    for (tick, beat) in [(0u32, 1u32), (719, 1), (720, 2), (1440, 1), (1920, 2), (2400, 3), (3119, 3), (3120, 1)] {
+        assert position_beat(s.session.conductor, tick) == beat
+    }
+    s.tempo.view = 1
+    s.tempo.tick = 2231
+    let v = tempo_window(s)
+    assert v.start == 1440 && v.end == 3120 && v.at(-10.0, 800.0) == 1440 && v.at(810.0, 800.0) == 3119
+    set_view(mut s, 3100.0, 20.0)
+    assert s.view_span_ticks == MIN_VIEW_TICKS
+}
+
+test "Tempo graph draws a full map within canvas budgets" {
+    let s = StudioState.new(false)
+    s.session.set_song_bars(64)
+    let points: Vec<TempoPoint> = []
+    for i in 0..MAX_TEMPO_POINTS { points.push(TempoPoint { tick: i.to_u32() * 29 + 1, bpm: 90.0 + (i % 111).to_f32() }) }
+    s.session.edit_conductor(ConductorEdit { tempos: .Some(points) })?
+    s.page = .Tempo
+    for width in [0u32, 4, 1] {
+        s.tempo.view = width
+        let v = ui.View.new<StudioMsg>(1024, 1024.0, 720.0)
+        v.begin()
+        draw_studio(s, mut v)
+        for rec in v.decl.canvases { assert rec.dropped == 0 }
+    }
+}

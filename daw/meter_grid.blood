@@ -1,0 +1,60 @@
+/// Bar and beat marks share one absolute tick axis with the playhead.
+/// Limit minor lines separately so every bar survives dense, wide meters.
+namespace tympanic.daw
+
+priv const MIN_VIEW_TICKS: f32 = 120.0
+
+priv fn position_beat(c: Conductor, tick: u32) -> u32 {
+    let start = c.bar_start(c.bar_index(tick))
+    let count = 1u32
+    while start < tick {
+        let next = c.next_beat_tick(start)
+        if next <= start || next > tick { break }
+        start = next
+        count += 1
+    }
+    count
+}
+
+priv fn paint_measures(mut c: ui.canvas.Ctx, s: StudioState, w: f32, h: f32, lanes: bool) {
+    let step = std.num.max(s.session.grid_ticks, 30u32)
+    let budget = if lanes { 92.0f32 } else { 140.0f32 }
+    while s.view_span_ticks / step.to_f32() > budget || step.to_f32() * grid_w(w) < 7.0f32 * s.view_span_ticks {
+        step *= 2
+    }
+    let bar_ink = ui.Color.from_rgb(if lanes { BORDER_HI } else { 0x535D7Cu32 }, 1.0)
+    let beat_ink = ui.Color.from_rgb(if lanes { BORDER_DIM } else { 0x363D51u32 }, 1.0)
+    let minor_ink = ui.Color.from_rgb(0x252A39u32, 1.0)
+    let left = s.view_start_tick.to_u32()
+    let right = (s.view_start_tick + s.view_span_ticks).to_u32()
+    for b in s.session.bar_index(left).to_u64()..s.session.song_bars.to_u64() {
+        let start = s.session.bar_start(b.to_u32())
+        if start > right { break }
+        let x = tick_to_x(s, start.to_f32(), w)
+        if x >= KEY_GUTTER_W && x < w { stroke_line(mut c, x, 0.0, x, h, 1.4, bar_ink) }
+        let end = s.session.bar_start(b.to_u32() + 1)
+        let m = s.session.conductor.meter_at(b.to_u32())
+        let t = start + step
+        while t < end && t <= right {
+            let px = tick_to_x(s, t.to_f32(), w)
+            if px >= KEY_GUTTER_W && px < w {
+                let is_beat = m.beat_offset(t - start) == t - start
+                stroke_line(mut c, px, 0.0, px, h, 0.8, if is_beat { beat_ink } else { minor_ink })
+            }
+            t += step
+        }
+    }
+}
+
+priv fn adjust_playing_tempo(mut s: DawSession, delta: i32) fails { StudioError } {
+    let tick = s.playhead_tick.to_u32()
+    let points = s.conductor.tempo_points()
+    let i = points.partition_point { p => p.tick <= tick }
+    let bpm = audio.clamp_f32(s.tempo_now() + delta.to_f32(), 50.0, 220.0)
+    if i == 0 { s.set_bpm(bpm) }
+    else {
+        let p = TempoPoint { tick: points[i - 1].tick, bpm }
+        s.edit_conductor(ConductorEdit { tempos: .Some([p]), merge: true })?
+    }
+    s.status_msg = "Tempo   ${audio.fmt_fixed(bpm, 1)} BPM"
+}

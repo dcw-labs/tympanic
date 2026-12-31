@@ -163,13 +163,12 @@ priv fn commit_take(mut s: DawSession, move take: MidiTake, end: u32) fails { St
         fail StudioError { detail: "Take exceeds the track note limit. Shorten the recording or use another track" }
     }
     let next = s.next_note_id
-    let grid = std.num.max(s.grid_ticks, 1u32)
     for n in move take.notes {
         n.id = next
         next += 1
         if take.settings.quantize {
-            let snapped = ((n.start_tick + grid / 2) / grid) * grid
-            let last = ((end - 1) / grid) * grid
+            let snapped = s.nearest_tick(n.start_tick.to_f32())
+            let last = s.snap_tick(end - 1)
             n.start_tick = std.num.max(take.first, std.num.min(snapped, last))
             n.dur_tick = std.num.min(n.dur_tick, end - n.start_tick)
         }
