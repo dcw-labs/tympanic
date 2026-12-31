@@ -137,6 +137,91 @@ pub fn hall_bus(sends: [f64; 16], bus_vol: f64, decay: str) -> tympanic.reaper.R
     }
 }
 
+/// Lush 100%-wet Concert Hall return followed by Abbey-Road EQ (HPF 260 Hz, 420 Hz mud dip, 7.5 kHz air).
+pub fn hall_bus_eq(sends: [f64; 16], bus_vol: f64, decay: str) -> tympanic.reaper.RppTrackSpec {
+    let recvs: Vec<tympanic.reaper.RppAuxRecv> = []
+    for i in 0..16u64 {
+        if sends[i] > 0.01 {
+            recvs.push(tympanic.reaper.RppAuxRecv { src_track_idx: i.to_u32(), vol_lin: sends[i] })
+        }
+    }
+    let eq = tympanic.reaper.lsp_para_eq8_fx([
+        tympanic.reaper.LspEqBand { kind: .HiPass, freq_hz: 260.0, q: 0.707, slope: 1u8 }
+        tympanic.reaper.LspEqBand { kind: .Bell, freq_hz: 420.0, gain_db: -3.0, q: 1.0 }
+        tympanic.reaper.LspEqBand { kind: .HiShelf, freq_hz: 7500.0, gain_db: 2.2, q: 0.7 }
+    ])
+    tympanic.reaper.RppTrackSpec {
+        name: "18. PS1 CONCERT HALL (Hall + EQ)"
+        color_rgb: 0x2C7FA8u32
+        vol_lin: bus_vol
+        notes: []
+        ccs: []
+        fx: [tympanic.reaper.dragonfly_hall_fx(decay, "32"), eq]
+        aux_recvs: recvs
+    }
+}
+
+/// Glossy 100%-wet Plate Reverb return (leads, harp, fiddle, snare) with Abbey-Road EQ sculpting.
+pub fn plate_bus(sends: [f64; 16], bus_vol: f64, decay: str) -> tympanic.reaper.RppTrackSpec {
+    let recvs: Vec<tympanic.reaper.RppAuxRecv> = []
+    for i in 0..16u64 {
+        if sends[i] > 0.01 {
+            recvs.push(tympanic.reaper.RppAuxRecv { src_track_idx: i.to_u32(), vol_lin: sends[i] })
+        }
+    }
+    let plate = tympanic.reaper.dragonfly_plate_fx(tympanic.reaper.PlateReverbConfig {
+        decay: decay.clone(), predelay: "18", low_cut: "200", high_cut: "12000", damp: "7200", width: "125", wet_level: "90"
+    })
+    let eq = tympanic.reaper.lsp_para_eq8_fx([
+        tympanic.reaper.LspEqBand { kind: .HiPass, freq_hz: 320.0, q: 0.707, slope: 1u8 }
+        tympanic.reaper.LspEqBand { kind: .Bell, freq_hz: 520.0, gain_db: -2.4, q: 1.0 }
+        tympanic.reaper.LspEqBand { kind: .HiShelf, freq_hz: 6800.0, gain_db: 2.6, q: 0.7 }
+    ])
+    tympanic.reaper.RppTrackSpec {
+        name: "19. LEAD PLATE (Plate + EQ)"
+        color_rgb: 0x7A5BB5u32
+        vol_lin: bus_vol
+        notes: []
+        ccs: []
+        fx: [plate, eq]
+        aux_recvs: recvs
+    }
+}
+
+/// Tempo-locked 100%-wet stereo ping-pong filtered echo return (SNES SPC700 / PS1 SPU lineage).
+pub fn echo_bus(
+    sends: [f64; 16],
+    bus_vol: f64,
+    bpm: f64,
+    time_num: u8,
+    time_den: u8,
+    style: tympanic.corpus.Style,
+) -> tympanic.reaper.RppTrackSpec {
+    let recvs: Vec<tympanic.reaper.RppAuxRecv> = []
+    for i in 0..16u64 {
+        if sends[i] > 0.01 {
+            recvs.push(tympanic.reaper.RppAuxRecv { src_track_idx: i.to_u32(), vol_lin: sends[i] })
+        }
+    }
+    let (lt, rt) = tympanic.fx.stereo_echo_times(bpm, time_num, time_den)
+    let fb_l = if style == .Dungeon { 0.44 } else if style == .Boss || style == .Battle { 0.28 } else { 0.36 }
+    let fb_r = if style == .Dungeon { 0.40 } else if style == .Boss || style == .Battle { 0.24 } else { 0.32 }
+    let hi_cut = if style == .Dungeon { 2900.0 } else if style == .Boss || style == .Battle { 4200.0 } else { 3600.0 }
+    let dly = tympanic.reaper.lsp_art_delay_fx(tympanic.reaper.StereoEchoConfig {
+        left_sec: lt, right_sec: rt, fb_left: fb_l, fb_right: fb_r,
+        low_cut_hz: 260.0, high_cut_hz: hi_cut, gain_left: 0.92, gain_right: 0.86,
+    })
+    tympanic.reaper.RppTrackSpec {
+        name: "20. STEREO ECHO (LSP Art Delay)"
+        color_rgb: 0xC97B36u32
+        vol_lin: bus_vol
+        notes: []
+        ccs: []
+        fx: [dly]
+        aux_recvs: recvs
+    }
+}
+
 /// Active -14 LUFS master with optional bypassed tape.
 pub fn master_chain(input_gain_db: str) -> Vec<tympanic.reaper.RppClapFx> {
     master_chain_with_levels(tympanic.reaper.MasterMeLevels { input_gain_db: input_gain_db.clone() })
@@ -145,6 +230,22 @@ pub fn master_chain(input_gain_db: str) -> Vec<tympanic.reaper.RppClapFx> {
 pub fn master_chain_with_levels(levels: tympanic.reaper.MasterMeLevels) -> Vec<tympanic.reaper.RppClapFx> {
     [
         tympanic.reaper.master_me_fx("-14", "1.5", levels)
+        tympanic.reaper.chow_tape_fx(true)
+    ]
+}
+
+/// Studio master chain: surgical clarity EQ (carves 360 Hz mud, lifts 3.2 kHz presence & 8 kHz air)
+/// feeding active -14 LUFS `master_me` + optional bypassed tape.
+pub fn master_chain_studio(levels: tympanic.reaper.MasterMeLevels) -> Vec<tympanic.reaper.RppClapFx> {
+    let eq = tympanic.reaper.lsp_para_eq8_fx([
+        tympanic.reaper.LspEqBand { kind: .HiPass, freq_hz: 30.0, q: 0.707, slope: 1u8 }
+        tympanic.reaper.LspEqBand { kind: .Bell, freq_hz: 360.0, gain_db: -2.8, q: 0.85 }
+        tympanic.reaper.LspEqBand { kind: .Bell, freq_hz: 3200.0, gain_db: 2.6, q: 0.75 }
+        tympanic.reaper.LspEqBand { kind: .HiShelf, freq_hz: 7500.0, gain_db: 3.8, q: 0.7 }
+    ])
+    [
+        eq
+        tympanic.reaper.master_me_fx("-14", "1.8", levels)
         tympanic.reaper.chow_tape_fx(true)
     ]
 }

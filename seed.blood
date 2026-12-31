@@ -3,6 +3,7 @@ namespace tympanic.seed
 /// Options controlling sketch arrangement (`arrange-midi`).
 pub struct ArrangeOptions {
     pub style: tympanic.corpus.Style = .Auto
+    pub fx_profile: tympanic.fx.FxProfile = .Lush
     pub key_override: Option<(u8, tympanic.theory.Mode)> = .None
     pub chords_override: Vec<tympanic.theory.Chord> = []
     pub humanize: bool = true
@@ -574,6 +575,10 @@ priv fn build_companion_midi(
     den_pow2: u8,
     tonic: u8,
     mode: tympanic.theory.Mode,
+    hall_sends: [f64; 16],
+    echo_sends: [f64; 16],
+    fx_scale: f64,
+    total_ticks: u32,
 ) -> tympanic.midi.MidiFile {
     let (key_sharps, is_minor) = tonic_to_key_sig(tonic, mode)
     let tracks: Vec<tympanic.midi.MidiTrack> = []
@@ -586,7 +591,28 @@ priv fn build_companion_midi(
             let nc = if tr.preserve_channels { n.channel } else { ch }
             notes_ch.push(tympanic.midi.MidiNote { channel: nc, ..n })
         }
-        let ccs_ch: Vec<tympanic.midi.MidiCc> = Vec.with_capacity(tr.ccs.len())
+        let ccs_ch: Vec<tympanic.midi.MidiCc> = Vec.with_capacity(tr.ccs.len() + 16u64)
+        // Emit standard MIDI spatial/FX mix CCs (CC10 Pan, CC91 Reverb, CC93 Chorus, CC94 Delay, CC74 Brightness)
+        // so standalone .mid files carry the spatial arrangement into any GM/GS/XG DAW or synth!
+        if ti < 16u64 && !tr.preserve_channels {
+            let rev_cc = std.num.clamp(std.f64.round(hall_sends[ti] * fx_scale * 118.0).to_i32(), 0i32, 127i32).to_u8()
+            let dly_cc = std.num.clamp(std.f64.round(echo_sends[ti] * fx_scale * 118.0).to_i32(), 0i32, 127i32).to_u8()
+            let chr_cc: u8 = if ti == 7u64 || ti == 8u64 { 42u8 } else if ti == 5u64 { 28u8 } else { 0u8 }
+            let brt_cc: u8 = if ti == 2u64 || ti == 3u64 || ti == 6u64 { 92u8 } else { 80u8 }
+            let init_fx = tympanic.fx.init_track_ccs(tympanic.fx.MidiFxInit {
+                channel: ch, pan: tr.pan, reverb: rev_cc, chorus: chr_cc, delay: dly_cc, brightness: brt_cc,
+            })
+            tympanic.fx.append_ccs(mut ccs_ch, init_fx.view_of())
+            // Dynamic section CC91 reverb swell & CC74 brightness arc on melodic/pad voices.
+            if ti == 2u64 || ti == 3u64 || ti == 7u64 || ti == 8u64 {
+                let rev_hi = std.num.min(127u8, rev_cc + 24u8)
+                let rev_lo = if rev_cc > 14u8 { rev_cc - 14u8 } else { 0u8 }
+                let rev_arc = tympanic.fx.cc_curve(total_ticks, tympanic.fx.CC_REVERB, ch, [rev_lo, rev_cc, rev_hi, rev_cc])
+                tympanic.fx.append_ccs(mut ccs_ch, rev_arc.view_of())
+                let brt_arc = tympanic.fx.cc_curve(total_ticks, tympanic.fx.CC_BRIGHT, ch, [72u8, 88u8, 76u8, 102u8])
+                tympanic.fx.append_ccs(mut ccs_ch, brt_arc.view_of())
+            }
+        }
         for c in tr.ccs {
             let cc_ch = if tr.preserve_channels { c.channel } else { ch }
             ccs_ch.push(tympanic.midi.MidiCc { channel: cc_ch, ..c })
@@ -841,7 +867,21 @@ pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> Arran
     let vol_pad = if style == .Boss || style == .Dungeon { 0.38 } else { 0.28 }
     let vol_bass = if style == .Boss { 0.48 } else { 0.36 }
 
-    let hall_decay = if style == .Boss || style == .Battle { "1.8" } else if style == .Dungeon { "3.1" } else { "2.4" }
+    let hall_decay = if style == .Boss || style == .Battle { "2.0" } else if style == .Dungeon { "3.4" } else { "2.6" }
+    let plate_decay = if style == .Boss || style == .Battle { "1.4" } else if style == .Dungeon { "2.4" } else { "1.8" }
+    let fx_hint = tympanic.fx.analyze_sketch_fx(file)
+    let prof_scale = opts.fx_profile.return_scale()
+    let rev_scale = prof_scale * fx_hint.reverb_scale
+    let dly_scale = prof_scale * fx_hint.delay_scale
+
+    // 4-bus studio FX sends across the 16 instrument tracks:
+    //   0:Orig1, 1:Orig2/Cello, 2:Lead2, 3:Lead3, 4:Rhythm1, 5:Rhythm2, 6:Harp, 7:Strings,
+    //   8:Pad, 9:Kalimba, 10:Reeds, 11:Bass, 12:Kick, 13:Snare, 14:Shaker, 15:Timpani
+    let room_sends: [f64; 16] = [0.34, 0.30, 0.30, 0.34, 0.48, 0.46, 0.34, 0.22, 0.14, 0.36, 0.34, 0.08, 0.26, 0.46, 0.42, 0.44]
+    let hall_sends: [f64; 16] = [0.46, 0.40, 0.58, 0.56, 0.30, 0.34, 0.64, 0.68, 0.74, 0.42, 0.38, 0.04, 0.04, 0.18, 0.14, 0.28]
+    let plate_sends: [f64; 16] = [0.44, 0.28, 0.62, 0.60, 0.20, 0.24, 0.52, 0.32, 0.26, 0.48, 0.26, 0.00, 0.00, 0.52, 0.24, 0.20]
+    let echo_sends: [f64; 16] = [0.34, 0.16, 0.50, 0.44, 0.24, 0.22, 0.54, 0.14, 0.22, 0.56, 0.18, 0.00, 0.00, 0.08, 0.06, 0.08]
+
     let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
         original(file.tracks[grid.first], span, 1, first_vol, first_fx)
         second_spec
@@ -856,11 +896,13 @@ pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> Arran
         tympanic.ps1.track(name_reeds, 0xBF8326, -0.24, 0.28, move reeds, dynamics, fx_reeds)
         tympanic.ps1.track(name_bass, 0x2B4C7E, 0.00, vol_bass, move bass, no_cc, fx_bass)
         tympanic.ps1.track("13. Kick", 0xCC5858, 0.00, 0.48, move kick, no_cc, pal.s_kick)
-        tympanic.ps1.track("14. Snare", 0xB84646, -0.10, 0.42, move snare, no_cc, pal.s_snare)
-        tympanic.ps1.track("15. Shaker", 0x5CA88C, 0.36, 0.48, move shaker, no_cc, pal.s_shaker)
+        tympanic.ps1.track("14. Snare", 0xB84646, -0.10, 0.44, move snare, no_cc, pal.s_snare)
+        tympanic.ps1.track("15. Shaker", 0x5CA88C, 0.36, 0.50, move shaker, no_cc, pal.s_shaker)
         tympanic.ps1.track("16. Timpani", 0xA86A3A, -0.28, 0.36, move timpani, no_cc, pal.s_timpani)
-        tympanic.ps1.room_bus([0.28, 0.24, 0.25, 0.28, 0.41, 0.40, 0.28, 0.16, 0.08, 0.28, 0.26, 0.07, 0.20, 0.36, 0.32, 0.38], 0.54)
-        tympanic.ps1.hall_bus([0.30, 0.24, 0.42, 0.40, 0.16, 0.18, 0.45, 0.48, 0.55, 0.25, 0.25, 0.05, 0.06, 0.13, 0.10, 0.16], 0.58, hall_decay)
+        tympanic.ps1.room_bus(room_sends, 0.72 * rev_scale)
+        tympanic.ps1.hall_bus_eq(hall_sends, 0.88 * rev_scale, hall_decay)
+        tympanic.ps1.plate_bus(plate_sends, 0.76 * rev_scale, plate_decay)
+        tympanic.ps1.echo_bus(echo_sends, 0.52 * dly_scale, file.bpm, file.time_num, grid.den, style)
     ]
     for tr in tracks {
         if tr.fx[0].state_bytes.is_empty() {
@@ -878,7 +920,7 @@ pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> Arran
         .Dungeon => "III. Cello and harp"
         _        => "III. Fiddle and harp"
     }
-    let master_levels = tympanic.reaper.MasterMeLevels { input_gain_db: "3", ceiling_dbfs: "-1.6" }
+    let master_levels = tympanic.reaper.MasterMeLevels { input_gain_db: "2.7", ceiling_dbfs: "-2.0" }
     let project = tympanic.reaper.RppProject {
         title: "${file.title} — ${style.label()} arrangement", ppqn: file.ppqn, bpm: file.bpm,
         time_num: file.time_num, time_den: grid.den, sample_rate: audio.SR, total_bars: 4 * grid.bars,
@@ -888,9 +930,9 @@ pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> Arran
             tympanic.reaper.RppMarker { id: 3, time_sec: 2.0 * seconds, name: m3_name, color_rgb: 0x9775BC }
             tympanic.reaper.RppMarker { id: 4, time_sec: 3.0 * seconds, name: "IV. Return", color_rgb: 0x3B73B8 }
         ]
-        tracks, master_fx: tympanic.ps1.master_chain_with_levels(master_levels)
+        tracks, master_fx: tympanic.ps1.master_chain_studio(master_levels)
     }
-    let midi = build_companion_midi(project, file.time_den_pow2, tonic, mode)
+    let midi = build_companion_midi(project, file.time_den_pow2, tonic, mode, hall_sends, echo_sends, prof_scale, 4u32 * span)
     ArrangeResult { project, midi, tonic_pc: tonic, mode, style, chords }
 }
 
@@ -1007,7 +1049,8 @@ test "arrange MIDI preserves expressive channels and native ticks through a 960 
         let decoded = tympanic.midi.decode_smf(tympanic.midi.encode_smf(file))?
         let project = arrange(decoded)?
         assert project.total_bars == 16 && project.ppqn == 960 && project.bpm == 125.0
-        assert project.time_num == 7 && project.time_den == 8 && project.tracks.len() == 18
+        assert project.time_num == 7 && project.time_den == 8 && project.tracks.len() == 20
+        assert project.tracks[17].fx.len() == 2 && project.tracks[18].fx.len() == 2 && project.tracks[19].fx[0].clap_id == "in.lsp-plug.art_delay_stereo"
         assert project.tracks[0].notes[0] == lead.notes[0] && project.tracks[0].notes[1] == lead.notes[1]
         assert project.tracks[0].ccs[0] == lead.ccs[0]
         assert project.tracks[0].notes[2].start_tick == 3 * 4 * 3360 + 117

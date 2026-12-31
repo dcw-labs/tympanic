@@ -30,6 +30,8 @@ CHORDS = {
 DEGREES = "I bII ii bIII iii IV #IV V bVI vi bVII vii".split()
 MOODS = {(1, 1): "Bright/Field", (1, -1): "Calm/Town",
          (-1, 1): "Tense/Battle-Boss", (-1, -1): "Melancholic/Dungeon"}
+FX_CCS = {91: "Reverb", 93: "Chorus", 94: "Delay/variation", 74: "Brightness",
+          71: "Resonance", 10: "Pan", 7: "Volume", 11: "Expression"}
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,7 @@ class Song:
     tempos: dict = field(default_factory=lambda: {0: 500000})
     keys: dict = field(default_factory=dict)
     names: dict = field(default_factory=dict)
+    ccs: dict = field(default_factory=dict)
 
 
 def vlq(buf, pos):
@@ -186,6 +189,8 @@ def parse_smf(raw):
                     deferred[bus].append(note)
                 else:
                     finish(note, tick)
+        elif a in FX_CCS:
+            song.ccs.setdefault(a, []).append((tick, port, ch, b))
         elif a == 64 and b >= 64:
             pedal.add(bus)
         elif a in (64, 120, 121, 123):
@@ -384,6 +389,53 @@ def rhythm(notes, bars, ppq):
     return dict(meters=meters, slots=dict(slots), off=off, sync=sync, onsets=len(notes))
 
 
+def measure_fx(song, bars):
+    result = {}
+    for cc, events in song.ccs.items():
+        # The final write at one tick sets the state heard until the next.
+        # Count all writes for adoption and pan, only state changes for motion.
+        lanes = defaultdict(dict)
+        values = []
+        for tick, port, ch, value in events:
+            lanes[port, ch][tick] = value
+            values.append(value)
+        changes = span = 0
+        for lane in lanes.values():
+            states = list(lane.values())  # parse_smf merged tracks in tick order
+            changes += sum(a != b for a, b in zip(states, states[1:]))
+            span = max(span, max(states) - min(states))
+        stats = dict(events=len(values), median_value=median(values), dynamic=bool(changes),
+                     dynamic_range=span, events_per_bar=len(values)/bars,
+                     changes_per_bar=changes/bars)
+        if cc == 10:
+            stats.update(mean_abs_deviation=mean(abs(v - 64) for v in values),
+                         distinct_positions=len(set(values)))
+        result[f"cc{cc}"] = stats
+    return result
+
+
+def summarize_fx(rows):
+    result = {}
+    for cc in FX_CCS:
+        key = f"cc{cc}"
+        files = [r["fx"][key] for r in rows if key in r["fx"]]
+
+        def middle(field):
+            return median(f[field] for f in files) if files else None
+
+        stats = dict(files=len(files), adoption_rate=len(files)/len(rows) if rows else None,
+                     median_value=middle("median_value"),
+                     dynamic_rate=mean(f["dynamic"] for f in files) if files else None,
+                     median_dynamic_range=middle("dynamic_range"),
+                     median_events_per_bar=middle("events_per_bar"),
+                     median_changes_per_bar=middle("changes_per_bar"))
+        if cc == 10:
+            stats.update(median_mean_abs_deviation=middle("mean_abs_deviation"),
+                         median_distinct_positions=middle("distinct_positions"))
+        result[key] = stats
+    return result
+
+
 def analyze(song, split=False, drums="auto"):
     def pitched(n):
         if drums == "keep":
@@ -430,7 +482,7 @@ def analyze(song, split=False, drums="auto"):
         bars.pop()
         full.pop()
         del half[-2:]
-    return dict(tonic=tonic, mode=mode, color_rate=color,
+    return dict(tonic=tonic, mode=mode, color_rate=color, fx=measure_fx(song, len(bars)),
                 bass=weighted_median(lows), gap=weighted_median(gaps),
                 voices=voices/duration, pitch_classes=pcs/duration, low_triad_rate=closed/duration,
                 bar=harmony(full), half_bar=harmony(half), turnaround=turnaround(full),
@@ -479,8 +531,9 @@ def summarize_harmony(rows, matrices):
 
 def summarize(rows, matrices=True):
     if not rows:
-        return {"pieces": 0, "bar": {"transitions": None}, "half_bar": {"transitions": None}}
-    result = {"pieces": len(rows)}
+        return {"pieces": 0, "bar": {"transitions": None}, "half_bar": {"transitions": None},
+                "fx": summarize_fx(rows)}
+    result = {"pieces": len(rows), "fx": summarize_fx(rows) if matrices else rows[0]["fx"]}
     for name in ("bass", "gap", "rest_ratio", "climax", "phrase_quarters", "voices",
                  "pitch_classes", "low_triad_rate", "color_rate"):
         values = [r[name] for r in rows if r[name] is not None]
@@ -624,6 +677,31 @@ def collect(args):
                 pieces=pieces, skipped=skipped)
 
 
+def fx_report(active):
+    if not all("fx" in r for _, r in active):
+        return []  # Saved schema-v1 reports predate FX telemetry.
+    lines = ["", "## FX telemetry", "",
+              "Each controller shows adoption across files / median of file medians / dynamic share of adopters. "
+              "Motion counts changes over time on a port/channel. Pan and expression columns are file medians among adopters.",
+              "", "| Cohort | " + " | ".join(f"CC{cc} {name}" for cc, name in FX_CCS.items()) +
+              " | Pan deviation / positions | CC11 range / changes per bar |",
+              "|---|" + "---:|" * (len(FX_CCS) + 2)]
+    for k, r in active:
+        fx = r["fx"]
+        cells = [k]
+        for cc in FX_CCS:
+            s = fx[f"cc{cc}"]
+            cells.append(f"{s['adoption_rate']:.1%} / {s['median_value']:g} / {s['dynamic_rate']:.1%}"
+                         if s["files"] else "0% / — / —")
+        pan, expr = fx["cc10"], fx["cc11"]
+        cells.append(f"{pan['median_mean_abs_deviation']:.2f} / {pan['median_distinct_positions']:g}"
+                     if pan["files"] else "—")
+        cells.append(f"{expr['median_dynamic_range']:g} / {expr['median_changes_per_bar']:.2f}"
+                     if expr["files"] else "—")
+        lines.append("| " + " | ".join(cells) + " |")
+    return lines
+
+
 def report(data):
     groups = data["cohorts"]
     lines = ["# Math of Music", "", f"Analyzed {len(data['pieces'])} MIDI files. Skipped {len(data['skipped'])}."]
@@ -644,6 +722,7 @@ def report(data):
         gap = r["gap"] if r["gap"] is not None else "—"
         lines.append(f"| {k} | {r['pieces']} | {r['rest_ratio']:.1%} | {r['bass']} | {gap} | "
                      f"{r['low_triad_rate']:.1%} | {r['voices']:.2f} | {r['pitch_classes']:.2f} | {r['syncopation_rate']:.1%} |")
+    lines += fx_report(active)
     lines += ["", "## Estimated harmony", "",
               "Root labels indicate semitone offsets from the fitted tonic. Counts exclude repeated roots in the ranked changes only.",
               "", "| Cohort | Modes | Outside scale | Top bar changes | Top half-bar changes | Most common seam ending |",

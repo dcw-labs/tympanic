@@ -91,6 +91,70 @@ class MidiTest(unittest.TestCase):
                 ca.parse_smf(data)
 
 
+class FxTest(unittest.TestCase):
+    notes = track((0, 144, 60, 80), (768, 128, 60, 0))
+
+    def measure(self, *controls):
+        return ca.analyze(ca.parse_smf(smf(self.notes, *controls)))
+
+    def test_running_status_all_controllers_and_drum_sends(self):
+        writes = track((0, 185, 91, 0), (0, 93, 20), (0, 94, 21), (0, 74, 22),
+                       (0, 71, 23), (0, 10, 64), (0, 7, 127), (0, 11, 80),
+                       (0, 64, 127), (0, 1, 15), (0, 123, 0))
+        fx = self.measure(writes)["fx"]
+        self.assertEqual({k: s["median_value"] for k, s in fx.items()},
+                         dict(cc91=0, cc93=20, cc94=21, cc74=22, cc71=23, cc10=64, cc7=127, cc11=80))
+        self.assertTrue(all(s["events"] == 1 and not s["dynamic"] for s in fx.values()))
+        self.assertEqual(fx["cc10"]["mean_abs_deviation"], 0)
+
+    def test_static_pan_layout_is_not_automation(self):
+        fx = self.measure(track((0, 176, 10, 0), (96, 177, 10, 127)),
+                          track((0, 255, 33, 1, 2), (192, 176, 10, 64)))["fx"]["cc10"]
+        self.assertEqual(fx["distinct_positions"], 3)
+        self.assertEqual(fx["mean_abs_deviation"], (64+63)/3)
+        self.assertEqual(fx["median_value"], 64)
+        self.assertFalse(fx["dynamic"])
+        self.assertEqual(fx["dynamic_range"], 0)
+
+    def test_expression_across_tracks_and_simultaneous_writes(self):
+        # Same port/channel across tracks. At tick 96 the final write wins.
+        expr = self.measure(track((0, 176, 11, 30), (96, 11, 0), (288, 11, 100)),
+                            track((96, 176, 11, 30), (96, 11, 60), (576, 11, 80)))["fx"]["cc11"]
+        self.assertEqual(expr, dict(events=6, median_value=45, dynamic=True, dynamic_range=70,
+                                    events_per_bar=3, changes_per_bar=1.5))
+
+    def test_density_uses_meter_changes_and_ignores_release_bar(self):
+        controls = track((0, 176, 7, 100), (384, 255, 88, 4, 2, 2, 24, 8),
+                         (192, 176, 7, 90), (192, 7, 90), tail=10)
+        row = self.measure(controls)
+        self.assertEqual(row["bar"]["windows"], 3)
+        self.assertEqual(row["fx"]["cc7"]["events_per_bar"], 1)
+        self.assertEqual(row["fx"]["cc7"]["changes_per_bar"], 1/3)
+
+    def test_equal_file_weight_missing_and_zero(self):
+        rows = [self.measure(track((0, 176, 91, 0))), self.measure(),
+                self.measure(track((0, 176, 91, 110), (10, 91, 120), (10, 91, 120)))]
+        fx = ca.summarize(rows)["fx"]
+        self.assertEqual(fx["cc91"]["files"], 2)
+        self.assertEqual(fx["cc91"]["adoption_rate"], 2/3)
+        self.assertEqual(fx["cc91"]["dynamic_rate"], .5)
+        self.assertEqual(fx["cc91"]["median_value"], 60)
+        self.assertEqual(fx["cc93"]["adoption_rate"], 0)
+        self.assertIsNone(fx["cc93"]["dynamic_rate"])
+        self.assertIsNone(fx["cc93"]["median_value"])
+        self.assertIsNone(ca.summarize([])["fx"]["cc91"]["adoption_rate"])
+        self.assertEqual(ca.summarize([rows[1]], False)["fx"], {})
+
+    def test_fx_adds_only_telemetry(self):
+        plain = self.measure()
+        with_fx = self.measure(track((0, 176, 11, 64), (96, 11, 100), (0, 91, 32)))
+        for matrices in (True, False):
+            original = ca.summarize([plain], matrices)
+            enriched = ca.summarize([with_fx], matrices)
+            self.assertNotEqual(original.pop("fx"), enriched.pop("fx"))
+            self.assertEqual(original, enriched)
+
+
 class MathTest(unittest.TestCase):
     def test_modes_all_transpositions(self):
         for name, offsets in ca.MODES.items():
@@ -218,7 +282,8 @@ class CliTest(unittest.TestCase):
             for name in ("A_0.MID", "B.mid", "C.midi"):
                 (ref/name).write_bytes(blocks())
             (ref/"bad.mid").write_bytes(b"bad")
-            (pack/"A_0.MID").write_bytes(blocks())
+            (pack/"A_0.MID").write_bytes(smf(FxTest.notes, track((0, 176, 91, 30),
+                                           (0, 10, 54), (96, 10, 74), (0, 11, 60), (96, 11, 90))))
             out = root/"stats.json"
             md = root/"stats.md"
             run = [sys.executable, "-B", ca.__file__, str(ref), "--out", str(out), "--report", str(md),
@@ -231,6 +296,15 @@ class CliTest(unittest.TestCase):
             self.assertEqual(groups["overall"]["pieces"], 3)
             self.assertEqual(groups["platform:SNES"]["pieces"], 1)
             self.assertEqual(groups["compare:demo"]["pieces"], 1)
+            self.assertEqual(groups["overall"]["fx"]["cc91"]["files"], 0)
+            fx = groups["compare:demo"]["fx"]
+            self.assertEqual(fx["cc91"]["adoption_rate"], 1)
+            self.assertEqual(fx["cc10"]["median_mean_abs_deviation"], 10)
+            self.assertEqual(fx["cc10"]["median_distinct_positions"], 2)
+            self.assertEqual(fx["cc11"]["median_dynamic_range"], 30)
+            self.assertEqual(data["pieces"][-1]["fx"]["cc11"]["changes_per_bar"], .5)
+            self.assertIn("## FX telemetry", md.read_text())
+            self.assertIn("10.00 / 2 | 30 / 0.50", md.read_text())
             self.assertEqual(groups["Bright/Field"]["pieces"], 1)
             self.assertEqual(groups["Melancholic/Dungeon"]["pieces"], 1)
             self.assertEqual(groups["Tense/Battle-Boss"]["pieces"], 0)
@@ -240,6 +314,11 @@ class CliTest(unittest.TestCase):
             self.assertIn("demo", md.read_text())
             self.assertNotIn('"notes"', out.read_text())
             self.assertNotIn("transitions", data["pieces"][0]["bar"])
+            for group in groups.values():
+                del group["fx"]
+            legacy = ca.report(data)
+            self.assertNotIn("## FX telemetry", legacy)
+            self.assertIn("## Estimated harmony", legacy)
 
 
 if __name__ == "__main__":

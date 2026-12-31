@@ -2,21 +2,22 @@
 
 **Pure-Blood MIDI composition, synthesizer preset forging, and REAPER 7 session engine.**
 
-Tympanic is a human-directed, code-as-DAW music creation toolkit built in [Blood](https://github.com/anomalyco/blood). Instead of black-box AI audio generation, music lives as deterministic, version-controlled code that outputs authentic, editable **Standard MIDI (`.mid`)** and **REAPER 7 (`.RPP`)** projects—complete with pre-loaded **Surge XT**, **Dexed**, **Dragonfly Reverb**, and **`master_me` (`-14 LUFS`)** CLAP plugin states ready to play or edit the moment you open your DAW.
+Tympanic is a human-directed, code-as-DAW music creation toolkit built in [Blood](https://github.com/anomalyco/blood). Instead of black-box AI audio generation, music lives as deterministic, version-controlled code that outputs authentic, editable **Standard MIDI (`.mid`)** and **REAPER 7 (`.RPP`)** projects—complete with pre-loaded **Surge XT**, **Dexed**, **Dragonfly Room/Hall/Plate Reverb**, **LSP Parametric EQ & Stereo Echo**, and **`master_me` (`-14 LUFS`)** CLAP plugin states ready to play or edit the moment you open your DAW.
 
 ---
 
 ## Features
 
 - **Standard MIDI** reads Type 0 and 1 files and writes Type 1 with notes, controller events, pitch bends, aftertouch, key signatures and time signatures.
-- **Math-of-Music corpus analyzer (`scripts/corpus_analyze.py`, `corpus.blood`):** Extracts aggregate modal, harmonic-transition, register-spacing, contour, and loop-turnaround math from VGM MIDI corpora (e.g. VGMIDI or VGMTrans SNES/PS1 rips — zero copied melodies) and compiles smoothed priors into Blood.
-- **Corpus-driven sketch arranger (`seed.blood`)** builds a steerable, editable 16-instrument PS1 session (`.RPP` + companion `.mid`) from a short `.mid` or `.RPP` performance across five game-music styles (`field`, `town`, `battle`, `boss`, `dungeon`).
+- **Math-of-Music & FX corpus analyzers (`scripts/corpus_analyze.py`, `scripts/spc_fx_analyze.py`, `corpus.blood`):** Extracts aggregate modal, harmonic-transition, register-spacing, contour, loop-turnaround, and MIDI FX controller (`CC91/93/94/74/71/10/7/11`) math from VGM MIDI corpora—plus SNES `.spc` S-DSP echo & 8-tap FIR filter frequency responses ([docs/FX_AND_MIXING_MATH.md](docs/FX_AND_MIXING_MATH.md))—and compiles smoothed harmonic priors into Blood.
+- **Corpus-driven sketch arranger (`seed.blood`, `fx.blood`)** builds a steerable, editable 20-track studio PS1 session (16 instruments + 4 FX returns, `.RPP` + companion `.mid`) from a short `.mid` or `.RPP` performance across five game-music styles (`field`, `town`, `battle`, `boss`, `dungeon`) and four wet-FX profiles (`--fx dry|subtle|lush|dreamy`).
 - **Two-way REAPER `.RPP` round-trip (`rpp-to-midi`, `arrange-midi edited.RPP`)** extracts edited inline MIDI, CCs, pitch bends, and aftertouch back out of REAPER projects.
-- **Offline CLAP preview & mix QA (`scripts/render_rpp_clap.py`)** renders a session, folder, solo track, or full pre-master stems through Flatpak or native CLAP plugins (including stepped tempo maps and `CHOWTapeModel`) and checks integrated loudness, true peak, and six-band spectral balance.
+- **Offline CLAP preview & mix QA (`scripts/render_rpp_clap.py`)** renders a session, folder, solo track, or full pre-master stems through Flatpak or native CLAP plugins (with chained track/return FX, CLAP 1.2 BPM transport, stepped tempo maps, LSP EQ/Delay, Dragonfly Plate, and `CHOWTapeModel`) and checks integrated loudness, true peak, and six-band spectral balance.
 - **REAPER 7 `.RPP` Generator (`reaper.blood`):** Emits clean MIDI-only REAPER projects (`<SOURCE MIDI>`, `VELLANE`, section `MARKER`s, `AUXRECV` send buses, mixed-meter `<TEMPOENVEX>` maps) with exact REAPER-canonical base64 CLAP `<STATE>` injection for:
   - **Surge XT** (`sub3` XML `.fxp` state extraction)
   - **Dexed** (`VC2!` + JUCE XML + custom base64 32-voice SysEx & 161-byte unpacked program state)
-  - **Dragonfly Room & Hall Reverb** (true 100%-wet `Dry = 0%` DPF send bus states)
+  - **Dragonfly Room, Hall & Plate Reverb** (true 100%-wet `Dry = 0%` DPF send bus states)
+  - **LSP Parametric EQ x8 & Artistic Delay Stereo** (binary `LSP ` v2 CLAP states for Abbey-Road return EQ, tempo-locked stereo ping-pong echo, and master clarity EQ)
   - **`master_me`** (active `-14 LUFS / -1.0 dBTP` mastering chain + optional bypassed `CHOWTapeModel`)
 - **Native Binary Synth Preset Forges (`presets.blood`, `ps1_presets.blood`):**
   - Generates **Surge XT `.fxp`** patches directly from Blood (cloning factory `Init Saw.fxp` with clean oscillator resets).
@@ -36,7 +37,8 @@ Tympanic is a human-directed, code-as-DAW music creation toolkit built in [Blood
 - **For opening `.RPP` sessions:** REAPER 7 + open-source CLAP plugins:
   - [Surge XT](https://surge-synthesizer.github.io/) (`org.surge-synth-team.surge-xt`)
   - [Dexed](https://asb2m10.github.io/dexed/) (`com.digital-suburban.dexed`)
-  - [Dragonfly Reverb](https://michaelwillis.github.io/dragonfly-reverb/) (`michaelwillis.dragonfly.room` / `.hall`)
+  - [Dragonfly Reverb](https://michaelwillis.github.io/dragonfly-reverb/) (`michaelwillis.dragonfly.room` / `.hall` / `.plate`)
+  - [LSP Plugins](https://lsp-plug.in/) (`in.lsp-plug.para_equalizer_x8_stereo` / `in.lsp-plug.art_delay_stereo`)
   - [master_me](https://github.com/trummerschlunk/master_me) (`trummerschlunk.master_me`)
   - *(Optional)* [CHOWTapeModel](https://chowdsp.com/products.html#tape) (`org.chowdsp.CHOWTapeModel`)
 
@@ -77,9 +79,9 @@ Export one or two pitched MIDI tracks from REAPER as a `.mid` file — or feed a
 # Auto-detect mode (all 9 modes), style, and Viterbi chord progression
 blood run -- arrange-midi sketch.mid out/sketch.RPP
 
-# Steer the style, key/mode, or exact bar-by-bar chord chart (also accepts .RPP input!)
+# Steer the style, wet-FX depth, key/mode, or exact bar-by-bar chord chart (also accepts .RPP input!)
 blood run -- arrange-midi sketch.RPP out/boss_sketch.RPP \
-  --style boss --key "Bb Phrygian" --chords "Bbm | B/Bb | Ab | F7" --force
+  --style boss --fx lush --key "Bb Phrygian" --chords "Bbm | B/Bb | Ab | F7" --force
 
 # Extract edited MIDI back out of any REAPER .RPP session
 blood run -- rpp-to-midi out/sketch.RPP out/sketch_edited.mid
@@ -92,7 +94,7 @@ Tympanic rounds the sketch up to a whole bar, counts trailing silence and pads a
 
 - **Corpus-guided harmony:** Uses a 9-mode key detector and a Viterbi chord decoder backed by smoothed VGMIDI transition priors ([corpus.blood](corpus.blood), documented in [docs/MATH_OF_MUSIC.md](docs/MATH_OF_MUSIC.md)), with meter-aware bar subdivisions (`3/4` splits `2+1`, `5/4` splits `3+2`, `7/8` splits `4+3`).
 - **Four sections with real contrast:** Opens with your exact takes (preserving notes, CCs, pitch bends, and aftertouch, automatically detecting melody vs. chords), develops through a style-matched lead + diatonic answering countermelody, opens into a percussion-free breakdown with register-clean (`>= C4`) voice-led pads and harp, and returns with full orchestration.
-- **Five styles (`--style`):** `auto`, `field`, `town`, `battle`, `boss`, `dungeon` — choosing appropriate grooves (`Folk4`, `Waltz3`, `Lilt6`, `Odd5`, `Prog7`, `Rock4`, `DoubleKick4`, `HalfTime4`), instrument palettes, and hall decay. Use `--no-humanize` to keep strictly quantized backing parts and `--force` to replace existing outputs.
+- **Five styles (`--style`) & four FX depths (`--fx`):** `auto`, `field`, `town`, `battle`, `boss`, `dungeon` — choosing appropriate grooves (`Folk4`, `Waltz3`, `Lilt6`, `Odd5`, `Prog7`, `Rock4`, `DoubleKick4`, `HalfTime4`), instrument palettes, and hall/plate decay — paired with `--fx dry|subtle|lush|dreamy` (default `lush`) driving 4 parallel 100%-wet returns (Acoustic Room, Hall + Abbey-Road EQ, Lead Plate + EQ, tempo-locked Stereo Ping-Pong Echo), Master Clarity EQ, and mirrored companion MIDI CCs (`CC10/91/93/94/74`). Explicit `CC91`/`CC94` events in an imported sketch also scale wetness automatically. Use `--no-humanize` to keep strictly quantized backing parts and `--force` to replace existing outputs.
 
 ## Render, solo, stems and spectral QA
 
@@ -111,7 +113,7 @@ scripts/render_rpp_clap.py out/sketch.RPP --native --spectral --json out/qa.json
 scripts/render_rpp_clap.py --help
 ```
 
-By default the tool writes a 48 kHz stereo float WAV under `previews/` beside the project, with three seconds of tail. It loads the project's embedded CLAP states (Surge XT, Dexed, Dragonfly Room/Hall, `master_me`, and active `CHOWTapeModel`), honors `MUTESOLO` flags, preserves channel pitch bend/aftertouch, and supports stepped tempo changes in `<TEMPOENVEX>`. The WAV contains the unscaled master; FFmpeg measures integrated loudness and true peak without normalization.
+By default the tool writes a 48 kHz stereo float WAV under `previews/` beside the project, with three seconds of tail. It loads the project's embedded CLAP states (Surge XT, Surge XT Effects, Dexed, Dragonfly Room/Hall/Plate/Early, LSP Parametric EQ & Artistic/Slap Delay, `master_me`, and active `CHOWTapeModel`), executes chained track and return FX, honors `MUTESOLO` flags, preserves channel pitch bend/aftertouch, and sends CLAP 1.2 transport events for stepped tempo changes in `<TEMPOENVEX>`. The WAV contains the unscaled master; FFmpeg measures integrated loudness and true peak without normalization.
 
 `--check` exits 1 if any render misses −14 LUFS-I by more than 1 LU or exceeds −1 dBTP. `--spectral` reports six musical bands (`sub`, `bass`, `low_mid`, `mid`, `pres`, `air` in dB relative to broadband RMS), crest factor, and stereo correlation. A render error exits 2. Existing files require `--force`.
 
@@ -140,10 +142,12 @@ let end = tympanic.arrange.call_and_response(mut whistle, mut cello, 0,
 | `theory.blood` | Explicit/extended chords, chord symbol parser, pad voicings, voice leading, and 9 modal scales |
 | `corpus.blood` | Empirical VGMIDI harmonic transition & modal priors (bar + half-bar, 4 mood quadrants + overall) |
 | `arrange.blood` | MIDI parts, meter-aware bar splits, deterministic humanization, countermelody, rests, grooves, and CC11/CC1 curves |
-| `seed.blood` | Sketch validation, 9-mode detection, Viterbi harmony decoding, 5 game-music styles, and four-section arrangement |
-| `ps1_session.blood` | Env-configurable preset palette, track builder, effects returns and mastering shared by PS1 projects |
-| `scripts/corpus_analyze.py` | Pure-Python/NumPy symbolic "Math of Music" analyzer for VGM MIDI corpora (see [docs/MATH_OF_MUSIC.md](docs/MATH_OF_MUSIC.md)) |
-| `scripts/render_rpp_clap.py` | CLI for Flatpak/native CLAP previews, `--solo`, `--stems`, stepped tempo maps, LUFS and spectral QA |
+| `fx.blood` | MIDI FX CCs (`CC10/91/93/94/74`), `--fx` wetness profiles (`dry`/`subtle`/`lush`/`dreamy`), sketch CC91/94 reader, and tempo-locked stereo echo math |
+| `seed.blood` | Sketch validation, 9-mode detection, Viterbi harmony decoding, 5 game-music styles, 4-bus studio FX wiring, and four-section arrangement |
+| `ps1_session.blood` | Env-configurable preset palette, track builder, 4-bus studio returns (Room, Hall+EQ, Plate+EQ, Stereo Echo) and Master Clarity EQ + `master_me` chain |
+| `scripts/corpus_analyze.py` | Pure-Python/NumPy symbolic "Math of Music" & MIDI FX telemetry analyzer for VGM MIDI corpora (see [docs/MATH_OF_MUSIC.md](docs/MATH_OF_MUSIC.md)) |
+| `scripts/spc_fx_analyze.py` | SNES `.spc` S-DSP echo register & 8-tap FIR FFT response analyzer (see [docs/FX_AND_MIXING_MATH.md](docs/FX_AND_MIXING_MATH.md)) |
+| `scripts/render_rpp_clap.py` | CLI for Flatpak/native CLAP previews (chained FX, CLAP 1.2 transport, `--solo`, `--stems`, stepped tempo maps, LUFS and spectral QA) |
 | `reaper.blood` | REAPER 7 `.RPP` encoder & MIDI extractor (`decode_rpp_midi`), `<TEMPOENVEX>`, CLAP `<STATE>` & DPF builders |
 | `presets.blood` | Surge XT `.fxp` & Yamaha DX7 `.syx` binary forge + 48-patch SNES/Uematsu JRPG bank |
 | `ps1_presets.blood` | 48-patch PS1 Mitsuda × Uematsu bank (nylon/12-string guitars, whistle, fiddle, acoustic kit) |

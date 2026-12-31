@@ -16,6 +16,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("Utilities & Two-Way REAPER Workflow:\n")?
     std.sys.Stdio.write_out("  arrange-midi <in.mid|in.RPP> <out.RPP> [options]\n")?
     std.sys.Stdio.write_out("      --style auto|field|town|battle|boss|dungeon\n")?
+    std.sys.Stdio.write_out("      --fx dry|subtle|lush|dreamy  wet reverb/plate/echo depth (default lush)\n")?
     std.sys.Stdio.write_out("      --key \"<Tonic> <Mode>\"      e.g. \"Eb Lydian\", \"Bb Phrygian\", \"D Dorian\"\n")?
     std.sys.Stdio.write_out("      --chords \"C|F/C|Am7|G\"      pipe-separated bar chord overrides\n")?
     std.sys.Stdio.write_out("      --no-humanize               keep quantized backing ticks\n")?
@@ -103,6 +104,12 @@ priv fn arrange_midi(args: [str])
             }
             opts.style = st
             i += 2
+        } else if a == "--fx" && i + 1 < args.len() {
+            let .Some(fp) = tympanic.fx.parse_fx_profile(args[i + 1]) else {
+                fail tympanic.midi.MidiError { detail: "unknown --fx '${args[i + 1]}' (use dry, subtle, lush, dreamy)" }
+            }
+            opts.fx_profile = fp
+            i += 2
         } else if a == "--key" && i + 1 < args.len() {
             let pair = parse_key_flag(args[i + 1])?
             opts.key_override = .Some(pair)
@@ -135,7 +142,7 @@ priv fn arrange_midi(args: [str])
     tympanic.midi.write_midi(mid_out, res.midi)?
     let key_str = "${tympanic.theory.pitch_name(res.tonic_pc)} ${res.mode.label()}"
     let chart_str = tympanic.seed.format_chart(res.chords.view_of())
-    std.sys.Stdio.write_out("Wrote $out_path + $mid_out (${res.project.total_bars} bars, ${res.project.time_num}/${res.project.time_den}, ${res.project.ppqn} PPQN, style=${res.style.label()})\n")?
+    std.sys.Stdio.write_out("Wrote $out_path + $mid_out (${res.project.total_bars} bars, ${res.project.time_num}/${res.project.time_den}, ${res.project.ppqn} PPQN, style=${res.style.label()}, fx=${opts.fx_profile.label()})\n")?
     std.sys.Stdio.write_out("  Key:    $key_str\n")?
     std.sys.Stdio.write_out("  Chords: $chart_str\n")?
 }

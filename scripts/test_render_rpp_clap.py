@@ -1,13 +1,19 @@
 """Offline tests for the parts that do not load native CLAP binaries."""
+from array import array
+import ctypes
+from fractions import Fraction
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from _clap_host import (ClapProcess, Plugin, TAPE, locate_plugin, parse_rpp,
-                        select_tracks, stereo, timeline)
+import _clap_host as host
+from _clap_host import (ART_DELAY, ClapEventTransport, ClapProcess, Plugin, TAPE,
+                        locate_plugin, parse_rpp, select_tracks, stereo, timeline,
+                        transport_blocks)
 from render_rpp_clap import measure, projects, publish, spectral, stem_outputs
 
 try:
@@ -50,6 +56,32 @@ RPP = """<REAPER_PROJECT
 >
 """
 
+EQ = "in.lsp-plug.para_equalizer_x8_stereo"
+PLATE = "michaelwillis.dragonfly.plate"
+ROOM = "michaelwillis.dragonfly.room"
+HALL = "michaelwillis.dragonfly.hall"
+DEXED = "com.digital-suburban.dexed"
+
+
+def fx(name, state=""):
+    preset = f"<STATE\n{state}\n>\n" if state else ""
+    return f'BYPASS 0 0 0\n<CLAP "FX" {name} ""\n{preset}>\n'
+
+
+def studio_project():
+    source = RPP[RPP.index("  <TRACK"):RPP.rindex(">")].replace(
+        "    >\n    <ITEM", fx(EQ) + "    >\n    <ITEM")
+    second = source.replace('"Take"', '"Lead"').replace("YWJj", "ZGVm")
+    project = ('<REAPER_PROJECT\nTEMPO 120 3 4\n<TEMPOENVEX\nPT .25 60 1\n>\n'
+               '<MASTERFXLIST\n' + fx(TAPE) + '>\n' + source + second)
+    for name, plugin in zip(("Room", "Hall", "Plate", "Echo"), (ROOM, HALL, PLATE, ART_DELAY)):
+        project += f'<TRACK\nNAME "{name}"\nAUXRECV 0 0 0.5 0\n'
+        if plugin != ROOM:
+            project += "AUXRECV 1 0 0.25 0\n"
+        project += "<FXCHAIN\n" + fx(plugin, "YWJj" if plugin in (ROOM, HALL) else "")
+        project += fx(EQ) + ">\n>\n"
+    return project + ">\n"
+
 
 class PreviewTest(unittest.TestCase):
     def setUp(self):
@@ -88,10 +120,13 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(tracks[0].events[1:6], expected)
         timeline(tempos, tracks, 48000, 0, 0)
         plugin = Plugin.__new__(Plugin)
+        plugin.delay_state = None
         plugin.events, plugin.pool, plugin.cursor = tracks[0].events, [], 0
         plugin.proc, plugin.output = ClapProcess(), stereo(64)
         plugin.ptr = SimpleNamespace(contents=SimpleNamespace(process=lambda *_: 1))
-        plugin.process(3072, 64)
+        event = next(transport_blocks(tempos, 48000, 64, 64))[2]
+        plugin.process(3072, 64, ctypes.pointer(event))
+        self.assertEqual([e.header.type for e in plugin.pool], [10] * len(plugin.pool))
         self.assertEqual([(e.header.time, *e.data) for e in plugin.pool[1:]],
                          [(tick * 25 - 3072, *data) for tick, *data in expected])
 
@@ -101,6 +136,20 @@ class PreviewTest(unittest.TestCase):
             with self.subTest(message=message), self.assertRaises(ValueError):
                 self.path.write_text(RPP.replace("93 40 54", message))
                 parse_rpp(self.path)
+
+    def test_art_delay_refreshes_saved_settings_only_at_bpm_changes(self):
+        self.path.write_text(studio_project())
+        tempos, _, _ = parse_rpp(self.path)
+        plugin = Plugin.__new__(Plugin)
+        plugin.name, plugin.delay_state = ART_DELAY, b"saved taps"
+        plugin.events, plugin.pool, plugin.cursor = [], [], 0
+        plugin.proc, plugin.output = ClapProcess(), stereo(16)
+        plugin.ptr = SimpleNamespace(contents=SimpleNamespace(process=lambda *_: 1))
+        with patch.object(host, "load_state", return_value=True) as load:
+            for pos, n, event in transport_blocks(tempos, 128, 16, 96):
+                plugin.process(pos, n, ctypes.pointer(event))
+                self.assertEqual(load.call_count, int(pos >= 32))
+            load.assert_called_once_with(plugin.ptr, b"saved taps")
 
     def test_tempo_steps_are_sorted_and_integrated_without_rounding_ticks(self):
         # At .1251 s the change lands at tick 240.192. The next 240 ticks
@@ -119,6 +168,46 @@ class PreviewTest(unittest.TestCase):
         for pt in ("0 inf", "0 nan", "1 0", "1 -5", "nan 100", "-1 100"):
             with self.subTest(pt=pt), self.assertRaises(ValueError):
                 self.path.write_text(RPP.replace("PT 7 120", "PT " + pt))
+                parse_rpp(self.path)
+
+    def test_transport_layout_and_stepped_tempo_with_meter_change(self):
+        self.assertEqual(ctypes.sizeof(ClapEventTransport), 104)
+        self.assertEqual([field.offset for field in (
+            ClapEventTransport.flags, ClapEventTransport.song_pos_beats,
+            ClapEventTransport.tempo, ClapEventTransport.bar_start,
+            ClapEventTransport.bar_number, ClapEventTransport.tsig_denom)],
+            [16, 24, 40, 88, 96, 102])
+        self.path.write_text(RPP.replace("PT 0 120 1 524295", "PT 1 60 1")
+                             .replace("PT 7 120", "PT 2.5 180"))
+        tempos, _, _ = parse_rpp(self.path)
+        blocks = list(transport_blocks(tempos, 100, 64, 450))
+        self.assertEqual([(p, n) for p, n, _ in blocks],
+                         [(0, 64), (64, 36), (100, 64), (164, 64), (228, 22),
+                          (250, 64), (314, 64), (378, 64), (442, 8)])
+        for pos, _, event in blocks:
+            h = event.header
+            self.assertEqual((h.size, h.time, h.space_id, h.type, h.flags), (104, 0, 0, 9, 0))
+            self.assertEqual((event.flags, event.tempo_inc), (31, 0))
+            self.assertEqual(event.tempo, 120 if pos < 100 else 60 if pos < 250 else 180)
+            seconds = Fraction(pos, 100)
+            beat = 2 * seconds if pos < 100 else seconds + 1 if pos < 250 else 3 * seconds - 4
+            self.assertEqual(event.song_pos_beats, round(beat * (1 << 31)))
+            self.assertEqual(event.song_pos_seconds, round(seconds * (1 << 31)))
+            self.assertEqual((event.tsig_num, event.tsig_denom), (7, 8) if pos < 250 else (4, 4))
+            bar = 0 if pos < 250 else 1 if pos < 384 else 2
+            self.assertEqual(event.bar_number, bar)
+            self.assertEqual(event.bar_start, (0, 7 << 30, 15 << 30)[bar])
+
+    def test_subsample_step_preserves_elapsed_beats(self):
+        self.path.write_text(RPP.replace("PT 7 120 1 262148", "PT .1251 60 1"))
+        tempos, _, _ = parse_rpp(self.path)
+        pos, n, event = list(transport_blocks(tempos, 48000, 256, 6006))[-1]
+        self.assertEqual((pos, n, event.tempo), (6005, 1, 60))
+        self.assertEqual(event.song_pos_beats,
+                         round((Fraction(6005, 48000) + Fraction(".1251")) * (1 << 31)))
+        for invalid in (RPP.replace("7 8", "0 8"), RPP.replace("524295", "7")):
+            self.path.write_text(invalid)
+            with self.assertRaisesRegex(ValueError, "time signature"):
                 parse_rpp(self.path)
 
     def routing(self, flags="0 0", bus="0 0"):
@@ -151,6 +240,86 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(len(select_tracks(self.routing(bus="1 0"))), 2)
         with self.assertRaisesRegex(ValueError, "No active"):
             select_tracks(self.routing("1 1"))
+
+    def test_instrument_and_return_chains_and_invalid_orders(self):
+        project = studio_project()
+        self.path.write_text(project)
+        _, tracks, master = parse_rpp(self.path)
+        self.assertEqual(master, [(TAPE, b"")])
+        self.assertEqual([[name for name, _ in t.effects] for t in tracks],
+                         [[name, EQ] for name in (DEXED, DEXED, ROOM, HALL, PLATE, ART_DELAY)])
+        self.assertEqual(tracks[-1].effects, [(ART_DELAY, b""), (EQ, b"")])
+        for bad in (project.replace(fx(EQ), fx(DEXED, "YWJj"), 1),
+                    project.replace(DEXED, EQ, 1).replace(fx(EQ), fx(DEXED, "YWJj"), 1),
+                    project.replace(fx(PLATE), fx(PLATE) + fx(DEXED, "YWJj")),
+                    project.replace(fx(PLATE), fx(DEXED, "YWJj")),
+                    project.replace(fx(ART_DELAY) + fx(EQ), ""),
+                    project.replace(fx(TAPE), fx(DEXED, "YWJj"))):
+            self.path.write_text(bad)
+            with self.assertRaises(ValueError):
+                parse_rpp(self.path)
+
+    def test_four_bus_mix_solo_and_stems_use_post_insert_audio(self):
+        # Run the real mixer and Plugin.process with deterministic CLAP callbacks.
+        root = self.path.parent
+        self.path.write_text(studio_project())
+        subprocess.run([os.getenv("CC", "cc"), "-shared", "-fPIC",
+                        str(Path(host.__file__).with_name("_mix.c")),
+                        "-o", str(root / "_mix.so"), "-lm"], check=True)
+        calls = []
+
+        def init(plugin, stack, effect, rate, block, events=None):
+            plugin.name, state = effect
+            plugin.delay_state = None
+            plugin.events, plugin.pool, plugin.cursor = events or [], [], 0
+            plugin.input = stereo(block) if events is None else None
+            plugin.output, plugin.proc = stereo(block), ClapProcess()
+
+            def process(ptr, proc):
+                block_info = ctypes.cast(proc, ctypes.POINTER(ClapProcess)).contents
+                calls.append((plugin.name, block_info.steady_time, block_info.transport.contents.tempo))
+                for ch, buf in enumerate(plugin.output):
+                    for i in range(block_info.frames_count):
+                        if plugin.name == DEXED:
+                            buf[i] = (1 if state == b"abc" else 4) * (ch + 1)
+                        else:
+                            gain = {EQ: 2, ROOM: 1, HALL: 2, PLATE: 3, ART_DELAY: 4, TAPE: .5}
+                            buf[i] = plugin.input[ch][i] * gain[plugin.name]
+                return 1
+
+            plugin.ptr = SimpleNamespace(contents=SimpleNamespace(process=process))
+
+        def check(file, left):
+            data = array("f", (root / file).read_bytes())
+            self.assertEqual(data.tolist(), [left, 2 * left] * 96)
+
+        with (patch.object(Plugin, "__init__", init), patch.object(host, "__file__", str(root / "host.py")),
+              patch("builtins.print"), patch("time.sleep") as sleep):
+            def run(**kwargs):
+                calls.clear()
+                host.render(self.path, root / "mix.raw", 128, 64, 0, 0, **kwargs)
+                for name, pos, bpm in calls:
+                    self.assertEqual(bpm, 120 if pos in (-1, 0) else 60)
+
+            # Two post-EQ signals (2, 8), sent at .5 and .25, with another
+            # x2 EQ after each return. Only the master goes through Tape.
+            run(stems=True)
+            check("01_Take.raw", 2 + 2 * 10)
+            check("02_Lead.raw", 8 + 4 * 9)
+            check("mix.raw", 33)
+            self.assertEqual(calls.count((ROOM, 0, 120)), 1)
+            self.assertEqual(calls.count((ART_DELAY, 0, 120)), 3)
+            self.assertEqual(calls.count((ART_DELAY, -1, 120)), 3)
+            sleep.assert_called_once()
+            run(solo="lead", stems=True)
+            check("mix.raw", 22)
+            check("02_Lead.raw", 44)
+            self.assertEqual(calls.count((ART_DELAY, 0, 120)), 1)
+            run(solo="take")
+            check("mix.raw", 11)
+            run(dry=True)
+            check("mix.raw", 5)
+            self.assertNotIn(ART_DELAY, [name for name, _, _ in calls])
 
     def test_solo_filters_only_active_instruments_and_dry_omits_returns(self):
         tracks = self.routing()
@@ -196,6 +365,35 @@ class PreviewTest(unittest.TestCase):
             extension.parent.mkdir(parents=True)
             extension.touch()
             self.assertEqual(locate_plugin(TAPE), extension)
+
+    def test_studio_discovery_and_shared_lsp_factory(self):
+        root = self.path.parent
+        names = {PLATE: "DragonflyPlateReverb.clap",
+                 "michaelwillis.dragonfly.early": "DragonflyEarlyReflections.clap",
+                 "org.surge-synth-team.surge-xt-fx": "Surge XT Effects.clap"}
+        lsp = (ART_DELAY, EQ, "in.lsp-plug.para_equalizer_x16_stereo", "in.lsp-plug.slap_delay_stereo")
+        names.update(dict.fromkeys(lsp, "lsp-plugins.clap"))
+        native = root / "native" / "vendor"
+        native.mkdir(parents=True)
+        with (patch.dict(os.environ, CLAP_PATH=str(native.parent)),
+              patch.object(host, "FLATPAK_PLUGINS", root / "plugins"),
+              patch.dict(host.PLUGIN_MAP, {k: str(root / v) for k, v in names.items()})):
+            for plugin, filename in names.items():
+                (native / filename).touch()
+                self.assertEqual(locate_plugin(plugin), native / filename)
+            factory = host.ClapPluginFactory()
+            entry = SimpleNamespace(init=lambda _: True, get_factory=lambda _: ctypes.addressof(factory))
+            with (patch.object(host, "_LOADED_LIBS", {}), patch("ctypes.CDLL") as load,
+                  patch.object(host.ClapPluginEntry, "in_dll", return_value=entry)):
+                factories = [host.get_factory(name)[1] for name in lsp]
+                self.assertTrue(all(f is factories[0] for f in factories))
+                load.assert_called_once_with(str(native / "lsp-plugins.clap"))
+            extension = root / "plugins" / "LSP" / "clap" / "lsp-plugins.clap"
+            extension.parent.mkdir(parents=True)
+            extension.touch()
+            self.assertEqual(locate_plugin(EQ), extension)
+        for plugin, filename in names.items():
+            self.assertEqual(Path(host.PLUGIN_MAP[plugin]).name, filename)
 
     @unittest.skipIf(np is None, "NumPy unavailable")
     def test_stereo_spectral_energy_crest_and_phase(self):

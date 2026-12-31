@@ -1125,6 +1125,201 @@ pub fn dragonfly_room_fx(decay: str, size: str) -> RppClapFx {
     }
 }
 
+/// Parameters for a 100%-wet (`dry_level=0`) Dragonfly Plate Reverb send bus.
+pub struct PlateReverbConfig {
+    pub decay: str = "1.7"
+    pub predelay: str = "18"
+    pub low_cut: str = "200"
+    pub high_cut: str = "11500"
+    pub damp: str = "6800"
+    pub width: str = "125"
+    pub wet_level: str = "85"
+}
+
+/// Builds a 100%-wet (`dry_level=0`) Dragonfly Plate Reverb CLAP FX for glossy leads, harp, and snare.
+pub fn dragonfly_plate_fx(cfg: PlateReverbConfig) -> RppClapFx {
+    let b = std.bytes.Bytes.with_capacity(320u64)
+    b.push_str("__dpf_state_begin__")
+    b.push_byte(0u8)
+    push_dpf_kv(mut b, "preset", "Clear Plate")
+    b.push_str("__dpf_state_end__")
+    b.push_byte(0u8)
+    b.push_str("__dpf_parameters_begin__")
+    b.push_byte(0u8)
+    push_dpf_kv(mut b, "dry_level", "0")
+    push_dpf_kv(mut b, "early_level", cfg.wet_level)
+    push_dpf_kv(mut b, "algorithm", "2")
+    push_dpf_kv(mut b, "width", cfg.width)
+    push_dpf_kv(mut b, "predelay", cfg.predelay)
+    push_dpf_kv(mut b, "decay", cfg.decay)
+    push_dpf_kv(mut b, "low_cut", cfg.low_cut)
+    push_dpf_kv(mut b, "high_cut", cfg.high_cut)
+    push_dpf_kv(mut b, "early_damp", cfg.damp)
+    b.push_str("__dpf_parameters_end__")
+    b.push_byte(0u8)
+    b.push_byte(0xFEu8)
+    b.push_byte(0u8)
+    RppClapFx {
+        display_name: "CLAP: Dragonfly Plate Reverb (Michael Willis)"
+        clap_id: "michaelwillis.dragonfly.plate"
+        bypassed: false
+        state_bytes: std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+priv fn push_lsp_f32(mut b: std.bytes.Bytes, key: str, val: f64) {
+    let raw = std.bytes.of_str(key)
+    b.push_byte(raw.len().to_u8())
+    b.push_bytes(raw.view_of())
+    b.push_byte(102u8) // 'f'
+    b.push_u32_le(std.f32.to_bits(val.to_f32()))
+}
+
+priv fn db_to_lin(db: f64) -> f64 {
+    std.f64.pow(10.0, db / 20.0)
+}
+
+/// Filter types for `in.lsp-plug.para_equalizer_x8_stereo` (`ft_N`).
+@derive(Copy, Eq, Show)
+pub enum LspEqKind {
+    Off, Bell, HiPass, HiShelf, LoPass, LoShelf, Notch
+}
+
+priv fn lsp_eq_kind_f64(k: LspEqKind) -> f64 {
+    match k {
+        .Off     => 0.0
+        .Bell    => 1.0
+        .HiPass  => 2.0
+        .HiShelf => 3.0
+        .LoPass  => 4.0
+        .LoShelf => 5.0
+        .Notch   => 6.0
+    }
+}
+
+/// Single band specification for `lsp_para_eq8_fx`.
+@derive(Copy)
+pub struct LspEqBand {
+    pub kind: LspEqKind = .Off
+    pub freq_hz: f64 = 1000.0
+    pub gain_db: f64 = 0.0
+    pub q: f64 = 0.707
+    pub slope: u8 = 0u8 // 0=x1 (12 dB/oct), 1=x2 (24 dB/oct), 2=x3, 3=x4
+}
+
+/// Builds a native LSP 8-band Parametric EQ Stereo CLAP state (`LSP \x02\0\0\0` binary KV stream).
+pub fn lsp_para_eq8_fx(bands: [LspEqBand]) -> RppClapFx {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("LSP ")
+    b.push_u32_le(2u32)
+    push_lsp_f32(mut b, "bypass", 0.0)
+    push_lsp_f32(mut b, "g_in", 1.0)
+    push_lsp_f32(mut b, "g_out", 1.0)
+    push_lsp_f32(mut b, "mode", 0.0)
+    let count = std.num.min(bands.len(), 8u64)
+    for i in 0..count {
+        let band = bands[i]
+        push_lsp_f32(mut b, "ft_$i", lsp_eq_kind_f64(band.kind))
+        push_lsp_f32(mut b, "fm_$i", 0.0)
+        push_lsp_f32(mut b, "s_$i", band.slope.to_f64())
+        push_lsp_f32(mut b, "xs_$i", 0.0)
+        push_lsp_f32(mut b, "xm_$i", 0.0)
+        push_lsp_f32(mut b, "f_$i", std.num.clamp(band.freq_hz, 16.0, 20000.0))
+        push_lsp_f32(mut b, "g_$i", db_to_lin(std.num.clamp(band.gain_db, -24.0, 24.0)))
+        push_lsp_f32(mut b, "q_$i", std.num.clamp(band.q, 0.0, 20.0))
+    }
+    RppClapFx {
+        display_name: "CLAP: Parametric Equalizer x8 Stereo (LSP)"
+        clap_id: "in.lsp-plug.para_equalizer_x8_stereo"
+        bypassed: false
+        state_bytes: std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+/// Parameters for a 100%-wet asymmetric stereo filtered echo return (`in.lsp-plug.art_delay_stereo`).
+@derive(Copy)
+pub struct StereoEchoConfig {
+    pub left_sec: f64 = 0.25
+    pub right_sec: f64 = 0.375
+    pub fb_left: f64 = 0.36
+    pub fb_right: f64 = 0.32
+    pub low_cut_hz: f64 = 250.0
+    pub high_cut_hz: f64 = 3500.0
+    pub gain_left: f64 = 0.90
+    pub gain_right: f64 = 0.85
+}
+
+/// Builds a 100%-wet (`dry_on=0`, `dry=0`, `wet_on=1`, `drywet=100`) LSP Artistic Delay Stereo
+/// CLAP FX with two warm SNES/PS1-style filtered ping-pong taps.
+pub fn lsp_art_delay_fx(cfg: StereoEchoConfig) -> RppClapFx {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("LSP ")
+    b.push_u32_le(2u32)
+    push_lsp_f32(mut b, "bypass", 0.0)
+    push_lsp_f32(mut b, "dmax", 3.0)
+    push_lsp_f32(mut b, "pl_in", -100.0)
+    push_lsp_f32(mut b, "pr_in", 100.0)
+    push_lsp_f32(mut b, "dry", 0.0)
+    push_lsp_f32(mut b, "wet", 1.0)
+    push_lsp_f32(mut b, "drywet", 100.0)
+    push_lsp_f32(mut b, "dry_on", 0.0)
+    push_lsp_f32(mut b, "wet_on", 1.0)
+    push_lsp_f32(mut b, "mono", 0.0)
+    push_lsp_f32(mut b, "fb", 1.0)
+    push_lsp_f32(mut b, "fbg", 1.0)
+    push_lsp_f32(mut b, "g_out", 1.0)
+    // Tap 0: Left-biased warm filtered echo
+    let lt = std.num.clamp(cfg.left_sec, 0.04, 2.0)
+    push_lsp_f32(mut b, "on0", 1.0)
+    push_lsp_f32(mut b, "tref0", 0.0)
+    push_lsp_f32(mut b, "dadd0", lt)
+    push_lsp_f32(mut b, "eq0", 1.0)
+    push_lsp_f32(mut b, "lc0", 1.0)
+    push_lsp_f32(mut b, "flc0", std.num.clamp(cfg.low_cut_hz, 40.0, 1200.0))
+    push_lsp_f32(mut b, "hc0", 1.0)
+    push_lsp_f32(mut b, "fhc0", std.num.clamp(cfg.high_cut_hz, 800.0, 16000.0))
+    push_lsp_f32(mut b, "fbs0", 1.0)
+    push_lsp_f32(mut b, "fbb0", 1.0)
+    push_lsp_f32(mut b, "fbm0", 1.0)
+    push_lsp_f32(mut b, "fbp0", 1.0)
+    push_lsp_f32(mut b, "fbt0", 1.0)
+    push_lsp_f32(mut b, "pl0", -90.0)
+    push_lsp_f32(mut b, "pr0", -20.0)
+    push_lsp_f32(mut b, "dg0", std.num.clamp(cfg.gain_left, 0.0, 2.0))
+    push_lsp_f32(mut b, "fbe0", 1.0)
+    push_lsp_f32(mut b, "fbg0", std.num.clamp(cfg.fb_left, 0.0, 0.85))
+    push_lsp_f32(mut b, "fbtr0", 0.0)
+    push_lsp_f32(mut b, "fbadd0", lt)
+    // Tap 1: Right-biased darker cascading echo
+    let rt = std.num.clamp(cfg.right_sec, 0.04, 2.0)
+    push_lsp_f32(mut b, "on1", 1.0)
+    push_lsp_f32(mut b, "tref1", 0.0)
+    push_lsp_f32(mut b, "dadd1", rt)
+    push_lsp_f32(mut b, "eq1", 1.0)
+    push_lsp_f32(mut b, "lc1", 1.0)
+    push_lsp_f32(mut b, "flc1", std.num.clamp(cfg.low_cut_hz * 1.1, 40.0, 1200.0))
+    push_lsp_f32(mut b, "hc1", 1.0)
+    push_lsp_f32(mut b, "fhc1", std.num.clamp(cfg.high_cut_hz * 0.88, 800.0, 16000.0))
+    push_lsp_f32(mut b, "fbs1", 1.0)
+    push_lsp_f32(mut b, "fbb1", 1.0)
+    push_lsp_f32(mut b, "fbm1", 1.0)
+    push_lsp_f32(mut b, "fbp1", 1.0)
+    push_lsp_f32(mut b, "fbt1", 1.0)
+    push_lsp_f32(mut b, "pl1", 20.0)
+    push_lsp_f32(mut b, "pr1", 90.0)
+    push_lsp_f32(mut b, "dg1", std.num.clamp(cfg.gain_right, 0.0, 2.0))
+    push_lsp_f32(mut b, "fbe1", 1.0)
+    push_lsp_f32(mut b, "fbg1", std.num.clamp(cfg.fb_right, 0.0, 0.85))
+    push_lsp_f32(mut b, "fbtr1", 0.0)
+    push_lsp_f32(mut b, "fbadd1", rt)
+    RppClapFx {
+        display_name: "CLAP: Artistic Delay Stereo (LSP)"
+        clap_id: "in.lsp-plug.art_delay_stereo"
+        bypassed: false
+        state_bytes: std.bytes.Bytes.into_vec(move b)
+    }
+}
+
 /// Input trim and sample ceiling are independent of the integrated loudness target.
 pub struct MasterMeLevels {
     pub input_gain_db: str = "0"
@@ -1335,4 +1530,19 @@ test "encode_rpp and decode_rpp_midi round trip notes, CCs, pitch bends, and aft
     assert back.tracks[0].ccs == tr.ccs
     assert back.tracks[0].pitch_bends == tr.pitch_bends
     assert back.tracks[0].aftertouches == tr.aftertouches
+}
+
+test "studio FX state builders emit valid DPF Plate and LSP binary EQ/Delay chunks" {
+    let plate = dragonfly_plate_fx(PlateReverbConfig {})
+    assert plate.clap_id == "michaelwillis.dragonfly.plate"
+    let plate_txt = std.text.from_utf8_slice(plate.state_bytes[0..plate.state_bytes.len() - 2])?
+    assert plate_txt.contains("dry_level") && plate_txt.contains("early_level")
+    let eq = lsp_para_eq8_fx([
+        LspEqBand { kind: .HiPass, freq_hz: 32.0, q: 0.7, slope: 1u8 }
+        LspEqBand { kind: .Bell, freq_hz: 380.0, gain_db: -2.5, q: 1.0 }
+        LspEqBand { kind: .HiShelf, freq_hz: 7500.0, gain_db: 3.0, q: 0.7 }
+    ])
+    assert eq.state_bytes.len() > 32 && eq.state_bytes[0] == 76u8 && eq.state_bytes[1] == 83u8 && eq.state_bytes[2] == 80u8
+    let dly = lsp_art_delay_fx(StereoEchoConfig {})
+    assert dly.state_bytes.len() > 100 && dly.state_bytes[0] == 76u8 && dly.state_bytes[4] == 2u8
 }

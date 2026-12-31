@@ -22,11 +22,13 @@
 | `theory.blood` | Shared `Chord` (`maj/min/maj7/min7/dom7/sus2/sus4/m7b5/dim7/aug/6`), chord symbol parser/formatter, register-clean `pad_voicing` (`>= C4`), `voice_lead`, 9 modal scales and octave placement. |
 | `corpus.blood` | Empirical VGMIDI harmonic transition & modal priors (bar + half-bar smoothed log-priors across 3,850 overall + 4 Valence–Arousal mood quadrants; see `docs/MATH_OF_MUSIC.md`). |
 | `arrange.blood` | Editable MIDI `Part`, meter-aware `bar_split`, deterministic `humanize`, `counter_line`, sequential notes/rests, call-and-response, guitar/arpeggio patterns, 10 PS1 drum grooves (incl. `Waltz3`, `Odd5`) and paired CC11/CC1 curves. |
-| `seed.blood` | `tympanic.seed.arrange_with` / `arrange`: 9-mode key detection, Viterbi chord decoding with VGMIDI priors, 5 distinct styles (`field`/`town`/`battle`/`boss`/`dungeon`), `--key`/`--chords` overrides, companion `.mid` export, and register-clean four-section arrangement. |
-| `ps1_session.blood` | Env-configurable (`TYMPANIC_SURGE_PS1_DIR`, `TYMPANIC_DEXED_PS1_SYX`) PS1 preset palette, track builder, Room/Hall returns and master chain. |
-| `scripts/corpus_analyze.py` | Symbolic "Math of Music" MIDI corpus analyzer (pure Python + NumPy) extracting mode shares, transition matrices, bass gap / low-triad rate, melodic contour/rests, loop seams, and syncopation. |
-| `scripts/render_rpp_clap.py` | Python CLI + FFmpeg meter + NumPy 6-band spectral QA. Supports Flatpak and `--native` CLAPs, `--solo`, `--stems`, `--dry`, `--spectral`, `--json`, `MUTESOLO`, stepped `<TEMPOENVEX>`, `CHOWTapeModel`, and pitch bend/aftertouch. |
-| `reaper.blood` | REAPER 7 `.RPP` serializer (`<SOURCE MIDI>`, `VELLANE`, `MARKER`, `AUXRECV`, `<TEMPOENVEX>`, pitch bend/aftertouch), two-way `.RPP` MIDI extractor (`decode_rpp_midi` / `read_rpp_as_midi`), and verified base64 CLAP `<STATE>` builders. |
+| `fx.blood` | Standard MIDI FX CC helpers (`CC10/91/93/94/74`), `--fx` wetness profiles (`Dry`/`Subtle`/`Lush`/`Dreamy`), `analyze_sketch_fx` (reads sketch CC91/CC94), and BPM/meter-locked stereo ping-pong echo math (`stereo_echo_times`). |
+| `seed.blood` | `tympanic.seed.arrange_with` / `arrange`: 9-mode key detection, Viterbi chord decoding with VGMIDI priors, 5 distinct styles (`field`/`town`/`battle`/`boss`/`dungeon`), `--fx`/`--key`/`--chords` overrides, 4-bus studio FX + companion `.mid` FX CCs, and register-clean four-section arrangement. |
+| `ps1_session.blood` | Env-configurable (`TYMPANIC_SURGE_PS1_DIR`, `TYMPANIC_DEXED_PS1_SYX`) PS1 preset palette, track builder, 4-bus studio returns (`room_bus`, `hall_bus_eq`, `plate_bus`, `echo_bus`) and `master_chain_studio` (LSP Clarity EQ + `master_me`). |
+| `scripts/corpus_analyze.py` | Symbolic "Math of Music" & MIDI FX telemetry analyzer (pure Python + NumPy) extracting mode shares, transition matrices, bass gap / low-triad rate, melodic contour/rests, loop seams, syncopation, and `CC91/93/94/74/71/10/7/11` statistics. |
+| `scripts/spc_fx_analyze.py` | SNES `.spc` S-DSP 128-byte register + 8-tap FIR FFT frequency-response analyzer and DAW echo/EQ translator (documented in `docs/FX_AND_MIXING_MATH.md`). |
+| `scripts/render_rpp_clap.py` | Python CLI + FFmpeg meter + NumPy 6-band spectral QA. Supports Flatpak and `--native` CLAPs, chained instrument/return FX, Dragonfly Plate, LSP EQ & Art/Slap Delay, Surge XT FX, CLAP 1.2 BPM transport (event ID `9`), `--solo`, `--stems`, `--dry`, `--spectral`, `--json`, `MUTESOLO`, stepped `<TEMPOENVEX>`, `CHOWTapeModel`, and pitch bend/aftertouch. |
+| `reaper.blood` | REAPER 7 `.RPP` serializer (`<SOURCE MIDI>`, `VELLANE`, `MARKER`, `AUXRECV`, `<TEMPOENVEX>`, pitch bend/aftertouch), two-way `.RPP` MIDI extractor (`decode_rpp_midi` / `read_rpp_as_midi`), and verified base64 CLAP `<STATE>` builders (Surge XT, Dexed, Dragonfly Room/Hall/Plate, LSP Para EQ x8 & Art Delay Stereo, `master_me`, `CHOWTapeModel`). |
 | `presets.blood` | Reusable Surge XT `.fxp` XML cloner (`reset_surge_osc` + `SurgeEq3`/`SurgeChorus` FX slots) + 4,104-byte Yamaha DX7 `.syx` cartridge encoder + 48-patch SNES/Uematsu JRPG bank. |
 | `ps1_presets.blood` | 48-patch PS1 Mitsuda × Uematsu toolkit with per-patch Surge `a_lowcut` high-pass, 3-band EQ, silky strings/pad chorus, smoothed solo fiddle, and balanced snare/shaker presence. |
 | `ff6_pack.blood` | 5 SNES-era 10-track pure-MIDI `.RPP` + `.mid` sessions. |
@@ -45,9 +47,11 @@ Both PS1 packs pass absolute start ticks to the shared patterns at 480 PPQN. The
    - Followed by `CFG 0 0 0 ""` and `<STATE` with RFC-4648 base64 wrapped at **96 raw bytes (128 chars) per line**.
 2. **Surge XT Oscillator Resets (`reset_surge_osc`):**
    - Always clone Surge XT's factory `Init Saw.fxp` (`$SURGE_XT_INIT_SAW` or standard install paths) and replace the full `<a_oscN_type>..<a_oscN_param6>` block whenever changing oscillator types (`Sine=1`, `FM2=6`, `Modern=8`), or stale `Classic` defaults will cause whining pulse widths or FM feedback artifacts.
-3. **DPF CLAP States (`Dragonfly Room/Hall`, `master_me`):**
-   - NUL-delimited ASCII key/value tables terminated by `\xFE\x00`. Always set `dry_level=0` on reverb send buses so Track 17/18 never double dry audio.
-   - `master_me` limits sample peaks. Iron Pendulum and Skyward Clipper use `brickwall_ceiling=-1.8` dBFS to leave room for peaks between samples. Keep the measured limit at −1 dBTP and the loudness target at −14 LUFS-I. Check the full render after mix changes.
+3. **DPF & LSP CLAP States (`Dragonfly Room/Hall/Plate`, `LSP Para EQ x8`, `LSP Art Delay Stereo`, `master_me`):**
+   - **DPF:** NUL-delimited ASCII key/value tables terminated by `\xFE\x00`. Always set `dry_level=0` on reverb send buses (`early_level` is the wet control on `Dragonfly Plate`) so return tracks never double dry audio.
+   - **LSP binary v2:** `"LSP "` + `u32_le(2)` + `[u8 key_len][ascii key]['f'][f32_le raw_value]` records. In `para_equalizer_x8_stereo`, band gain `g_N` is linear gain (`10^(dB/20)`). In `art_delay_stereo`, set `dry_on=0`, `wet_on=1`, `drywet=100`, `trefK=0` + explicit BPM-computed `daddK`/`fbaddK` seconds, and `fbsK/fbbK/fbmK/fbpK/fbtK=1.0`; LSP 1.2.35 initializes delay memory asynchronously so `_clap_host.py` runs one silent preroll block + 100 ms wait before audio.
+   - **CLAP 1.2 Transport:** Event type ID is `9` (104-byte `clap_event_transport_t`), not `12` (MIDI 2).
+   - **`master_me` headroom:** `master_me` limits sample peaks; with Master Clarity EQ active, `ps1_v2` uses `brickwall_ceiling=-1.8` dBFS and `seed.blood` uses `-2.0` dBFS to hold true peak cleanly under −1.0 dBTP at −14 LUFS-I. Check full renders after mix changes.
 4. **Always Ear-Audit:**
    - Render new patches and `.RPP` sessions through the actual CLAP plugins (`Surge XT.clap`, `Dexed.clap`, `DragonflyRoomReverb.clap`, `DragonflyHallReverb.clap`, `master_me.clap`) and verify both ITU-R BS.1770 LUFS/True Peak and musical balance by ear before shipping.
 
@@ -66,7 +70,7 @@ To avoid generic LLM "composer gravity well" templates across projects:
 ## 5. Arrange, listen and verify
 
 ```bash
-blood run -- arrange-midi sketch.mid out/sketch.RPP [--style field|town|battle|boss|dungeon] [--key "D Dorian"] [--chords "Dm|G|Am|Dsus4"]
+blood run -- arrange-midi sketch.mid out/sketch.RPP [--style field|town|battle|boss|dungeon] [--fx dry|subtle|lush|dreamy] [--key "D Dorian"] [--chords "Dm|G|Am|Dsus4"]
 blood run -- rpp-to-midi out/sketch.RPP out/sketch_edited.mid
 scripts/render_rpp_clap.py out/sketch.RPP --spectral --check
 python3 -B -m unittest discover -s scripts -v
