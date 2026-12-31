@@ -5,7 +5,8 @@ namespace tympanic.synth
 @derive(Copy, Eq, Show, std.Json, std.JsonSchema)
 pub enum InsertKind {
     Off, Compressor, Gate, Transient, Tape, Chorus, Flanger,
-    AutoPan, Tremolo, BeatDelay, Filter, Stereo
+    AutoPan, Tremolo, BeatDelay, Filter, Stereo,
+    Phaser, AutoWah, BitCrusher, Amp, DeEsser, Plate
 }
 
 @derive(Copy, Eq)
@@ -17,7 +18,8 @@ pub struct InsertConfig {
 
 pub fn insert_kinds() -> Vec<InsertKind> {
     [.Off, .Compressor, .Gate, .Transient, .Tape, .Chorus, .Flanger,
-     .AutoPan, .Tremolo, .BeatDelay, .Filter, .Stereo]
+     .AutoPan, .Tremolo, .BeatDelay, .Filter, .Stereo,
+     .Phaser, .AutoWah, .BitCrusher, .Amp, .DeEsser, .Plate]
 }
 
 pub fn InsertConfig.valid(cfg: InsertConfig) -> bool {
@@ -82,6 +84,12 @@ pub fn InsertKind.label(kind: InsertKind) -> str {
         .BeatDelay => "Beat Delay"
         .Filter => "Filter"
         .Stereo => "Stereo"
+        .Phaser => "Phaser"
+        .AutoWah => "Auto Wah"
+        .BitCrusher => "Bit Crusher"
+        .Amp => "Amp"
+        .DeEsser => "De-Esser"
+        .Plate => "Plate"
     }
 }
 
@@ -92,11 +100,16 @@ pub fn InsertKind.param_labels(kind: InsertKind) -> [str; 4] {
         .Gate => ["Thresh", "Hold", "Release", "Mix"]
         .Transient => ["Attack", "Sustain", "Time", "Mix"]
         .Tape => ["Drive", "Warmth", "Trim", "Mix"]
-        .Chorus | .Flanger => ["Rate", "Depth", "Feedback", "Mix"]
+        .Chorus | .Flanger | .Phaser => ["Rate", "Depth", "Feedback", "Mix"]
         .AutoPan | .Tremolo => ["Rate", "Depth", "Shape", "Mix"]
         .BeatDelay => ["Time", "Feedback", "Ping Pong", "Mix"]
         .Filter => ["Cutoff", "Q", "Mode", "Mix"]
         .Stereo => ["Width", "Balance", "Gain", "Mix"]
+        .AutoWah => ["Sens", "Q", "Release", "Mix"]
+        .BitCrusher => ["Bits", "Rate", "Tone", "Mix"]
+        .Amp => ["Drive", "Tone", "Trim", "Mix"]
+        .DeEsser => ["Freq", "Thresh", "Range", "Mix"]
+        .Plate => ["Decay", "Damp", "Width", "Mix"]
     }
 }
 
@@ -114,6 +127,12 @@ pub fn InsertKind.defaults(kind: InsertKind) -> InsertConfig {
         .BeatDelay => [0.875, 0.42, 0.8, 0.25]
         .Filter => [0.7, 0.2, 0.0, 1.0]
         .Stereo => [0.6, 0.5, 0.5, 1.0]
+        .Phaser => [0.42, 0.74, 0.72, 0.5]
+        .AutoWah => [0.625, 0.55, 0.5, 0.7]
+        .BitCrusher => [0.42857143, 0.6666667, 0.65, 0.8]
+        .Amp => [0.45, 0.55, 0.5, 1.0]
+        .DeEsser => [0.5, 0.5, 0.5, 1.0]
+        .Plate => [0.625, 0.35, 0.9, 0.25]
     }
     InsertConfig { kind, params }
 }
@@ -152,6 +171,12 @@ priv fn InsertConfig.units(cfg: InsertConfig) -> [f32; 4] {
         .BeatDelay => [std.f32.round(8.0 * a), 0.88 * b, c, mix]
         .Filter => [insert_cutoff(a), 0.5 + 5.5 * b * b, c, mix]
         .Stereo => [2.0 * a, 2.0 * b - 1.0, 24.0 * c - 12.0, mix]
+        .Phaser => [0.05 * audio.fast_exp2(6.643856 * a), b, 1.5 * c - 0.75, mix]
+        .AutoWah => [48.0 * a - 24.0, 1.0 + 5.0 * b * b, 35.0 * audio.fast_exp2(4.0 * c), mix]
+        .BitCrusher => [std.f32.round(2.0 + 14.0 * a), audio.fast_exp2(6.0 * b - 6.0), c, mix]
+        .Amp => [36.0 * a, b, 24.0 * c - 12.0, mix]
+        .DeEsser => [3000.0 * audio.fast_exp2(2.0 * a), 48.0 * b - 54.0, 18.0 * c, mix]
+        .Plate => [0.15 * audio.fast_exp2(4.0 * a), b, c, mix]
     }
 }
 
@@ -162,14 +187,18 @@ pub fn InsertConfig.value_text(cfg: InsertConfig, slot: u64) -> str {
     if slot == 3 { return pct }
     match (cfg.kind, slot) {
         (.Compressor, 0) | (.Gate, 0) | (.Transient, 0) | (.Transient, 1) |
-        (.Tape, 0) | (.Tape, 2) | (.Stereo, 2) => "${std.text.fmt_f32_fixed(value, 1)} dB"
+        (.Tape, 0) | (.Tape, 2) | (.Stereo, 2) | (.AutoWah, 0) | (.Amp, 0) | (.Amp, 2) |
+        (.DeEsser, 1) | (.DeEsser, 2) => "${std.text.fmt_f32_fixed(value, 1)} dB"
         (.Compressor, 1) => "${std.text.fmt_f32_fixed(value, 1)}:1"
-        (.Gate, 1) | (.Gate, 2) | (.Compressor, 2) | (.Transient, 2) => "${std.text.fmt_f32_fixed(value, 0)} ms"
-        (.AutoPan, 0) | (.Tremolo, 0) | (.Chorus, 0) | (.Flanger, 0) => "${std.text.fmt_f32_fixed(value, 2)} Hz"
+        (.Gate, 1) | (.Gate, 2) | (.Compressor, 2) | (.Transient, 2) | (.AutoWah, 2) => "${std.text.fmt_f32_fixed(value, 0)} ms"
+        (.AutoPan, 0) | (.Tremolo, 0) | (.Chorus, 0) | (.Flanger, 0) | (.Phaser, 0) => "${std.text.fmt_f32_fixed(value, 2)} Hz"
         (.Chorus, 1) | (.Flanger, 1) => "${std.text.fmt_f32_fixed(value, 2)} ms"
         (.BeatDelay, 0) => INSERT_DIVISIONS[value.to_u64()]
-        (.Filter, 0) => "${std.text.fmt_f32_fixed(value, 0)} Hz"
-        (.Filter, 1) => std.text.fmt_f32_fixed(value, 2)
+        (.Filter, 0) | (.DeEsser, 0) => "${std.text.fmt_f32_fixed(value, 0)} Hz"
+        (.Filter, 1) | (.AutoWah, 1) => std.text.fmt_f32_fixed(value, 2)
+        (.BitCrusher, 0) => "${std.text.fmt_f32_fixed(value, 0)} bit"
+        (.BitCrusher, 1) => "${std.text.fmt_f32_fixed(value * 100.0, 1)}%"
+        (.Plate, 0) => "${std.text.fmt_f32_fixed(value, 2)} s"
         (.Filter, 2) => {
             if value == 0.0 { return "LP" }
             if value == 0.5 { return "BP" }
@@ -193,7 +222,6 @@ priv fn insert_coeff(ms: f32, sr: f32) -> f32 {
     1.0 - audio.fast_exp(-1000.0 / (ms * sr))
 }
 
-@derive(Copy)
 priv struct InsertClock {
     sr: f32
     ramp: u64
@@ -202,6 +230,10 @@ priv struct InsertClock {
     fast_attack: f32
     fast_release: f32
     feedback_lp: f32
+    ess_release: f32
+    amp_body: f32
+    plate_hp: f32
+    plate_taps: [u64; 16]
 }
 
 // Convert the knob snapshot once per block. The sample loop ramps coefficients
@@ -239,6 +271,29 @@ priv fn InsertConfig.targets(cfg: InsertConfig, sr: f32) -> [f32; 4] {
         .Stereo => p[2] = audio.db_to_lin(p[2])
         // Smooth cutoff in octaves, especially at the low end of a sweep.
         .Filter => p[0] = cfg.params[0]
+        .Phaser => p[0] /= sr
+        .AutoWah => {
+            p[0] = audio.db_to_lin(p[0])
+            p[2] = insert_coeff(p[2], sr)
+        }
+        .BitCrusher => {
+            p[0] = audio.fast_exp2(p[0] - 1.0)
+            // Smoothing after the hold. Fully open passes exact quantized steps.
+            p[2] = 1.0 - (1.0 - p[2]) * audio.fast_exp(-std.f32.TAU * 1200.0 / sr)
+        }
+        .Amp => {
+            p[0] = audio.db_to_lin(p[0])
+            p[1] = 1800.0 * audio.fast_exp2(2.0 * p[1])
+            p[2] = audio.db_to_lin(p[2])
+        }
+        .DeEsser => {
+            p[1] = audio.db_to_lin(p[1])
+            p[2] = audio.db_to_lin(-p[2])
+        }
+        .Plate => {
+            let hz = 16000.0 * audio.fast_exp2(-4.0 * p[1])
+            p[1] = 1.0 - audio.fast_exp(-std.f32.TAU * hz / sr)
+        }
         .Off => ()
     }
     p
@@ -292,7 +347,7 @@ priv fn InsertHistory.reset(mut h: InsertHistory, span: u64) {
 }
 
 @inline
-priv fn InsertHistory.write(mut h: InsertHistory, l: f32, r: f32) {
+priv fn insert_write(mut h: InsertHistory, l: f32, r: f32) {
     let pair: [f32; 2] = [audio.denorm_guard(l), audio.denorm_guard(r)]
     if h.head < h.samples.len() {
         h.samples[h.head] = pair
@@ -306,7 +361,7 @@ priv fn InsertHistory.write(mut h: InsertHistory, l: f32, r: f32) {
 }
 
 @inline
-priv fn InsertHistory.read(h: InsertHistory, age: u64) -> [f32; 2] {
+priv fn insert_read(h: InsertHistory, age: u64) -> [f32; 2] {
     if age > h.valid { return [0.0, 0.0] }
     let pos = if h.head >= age { h.head - age } else { h.head + h.span - age }
     h.samples[pos]
@@ -316,8 +371,8 @@ priv fn InsertHistory.read(h: InsertHistory, age: u64) -> [f32; 2] {
 priv fn InsertHistory.moving_tap(h: InsertHistory, channel: u64, frames: f32) -> f32 {
     // Even the minimum flanger tap exceeds two samples at 8 kHz.
     let n = frames.to_u64()
-    audio.hermite4(h.read(n - 1)[channel], h.read(n)[channel],
-        h.read(n + 1)[channel], h.read(n + 2)[channel], frames - n.to_f32())
+    audio.hermite4(insert_read(h, n - 1)[channel], insert_read(h, n)[channel],
+        insert_read(h, n + 1)[channel], insert_read(h, n + 2)[channel], frames - n.to_f32())
 }
 
 @derive(Copy)
@@ -333,12 +388,12 @@ priv struct InsertDelay {
 priv fn InsertDelay.step(mut d: InsertDelay, mut h: InsertHistory, clock: InsertClock,
     p: [f32; 4], l: f32, r: f32) -> (f32, f32) {
     if d.current == 0 { d.current = d.requested }
-    let tap = h.read(d.current)
+    let tap = insert_read(h, d.current)
     // Finish an in-flight fade before chasing the latest tempo/division. This
     // keeps rapid automation continuous without glissandi or extra delay lines.
     if d.incoming == 0 && d.current != d.requested { d.incoming = d.requested }
     if d.incoming != 0 {
-        let other = h.read(d.incoming)
+        let other = insert_read(h, d.incoming)
         d.blend = std.f32.min(1.0, d.blend + clock.tap_step)
         for c in 0..2u64 { tap[c] += (other[c] - tap[c]) * d.blend }
         if d.blend == 1.0 {
@@ -352,7 +407,7 @@ priv fn InsertDelay.step(mut d: InsertDelay, mut h: InsertHistory, clock: Insert
     d.tone_l = audio.denorm_guard(d.tone_l + clock.feedback_lp * (tap[0] - d.tone_l))
     d.tone_r = audio.denorm_guard(d.tone_r + clock.feedback_lp * (tap[1] - d.tone_r))
     let cross = (d.tone_r - d.tone_l) * p[2]
-    h.write(l + p[1] * (d.tone_l + cross), r + p[1] * (d.tone_r - cross))
+    insert_write(mut h, l + p[1] * (d.tone_l + cross), r + p[1] * (d.tone_r - cross))
     (tap[0], tap[1])
 }
 
@@ -366,13 +421,13 @@ priv struct InsertDynamics {
 }
 
 @inline
-priv fn InsertDynamics.follow(mut d: InsertDynamics, peak: f32, attack: f32, release: f32) {
+priv fn insert_follow(mut d: InsertDynamics, peak: f32, attack: f32, release: f32) {
     let k = if peak > d.envelope { attack } else { release }
     d.envelope = audio.denorm_guard(d.envelope + k * (peak - d.envelope))
 }
 
 priv fn InsertDynamics.compress(mut d: InsertDynamics, clock: InsertClock, p: [f32; 4], key: f32) -> f32 {
-    d.follow(key, clock.comp_attack, p[2])
+    insert_follow(mut d, key, clock.comp_attack, p[2])
     // Peak-linked downward compression, 6 dB soft knee. A short gain smoother
     // suppresses residual detector ripple, especially on bass and external keys.
     let over = 6.0206 * std.f32.log2(std.f32.max(d.envelope, 1.0e-6)) - p[0]
@@ -403,7 +458,7 @@ priv fn InsertDynamics.gate(mut d: InsertDynamics, clock: InsertClock, p: [f32; 
 }
 
 priv fn InsertDynamics.transient(mut d: InsertDynamics, clock: InsertClock, p: [f32; 4], peak: f32) -> f32 {
-    d.follow(peak, clock.fast_attack, clock.fast_release)
+    insert_follow(mut d, peak, clock.fast_attack, clock.fast_release)
     d.body = audio.denorm_guard(d.body + p[2] * (d.envelope - d.body))
     // Normalize the fast/slow difference so a quiet hit gets the same contour
     // as a loud one. Return to unity under the noise floor.
@@ -421,15 +476,20 @@ priv struct InsertTape {
 }
 
 @inline
-priv fn InsertTape.step(mut t: InsertTape, x: f32, p: [f32; 4]) -> f32 {
+priv fn insert_saturate(mut t: InsertTape, driven: f32) -> f32 {
     // First-order antiderivative antialiasing of x / sqrt(1 + x*x).
     // Rationalizing the difference of roots removes the divide-by-zero case
     // at equal samples and avoids a multi-sample wet-path oversampling delay.
-    let driven = x * p[0]
     let root = std.f32.sqrt(1.0 + driven * driven)
     let shaped = (driven + t.prev) / (root + t.root)
     t.prev = driven
     t.root = root
+    shaped
+}
+
+@inline
+priv fn InsertTape.step(mut t: InsertTape, x: f32, p: [f32; 4]) -> f32 {
+    let shaped = insert_saturate(mut t, x * p[0])
     t.tone = audio.denorm_guard(t.tone + p[1] * (shaped - t.tone))
     t.tone * p[2]
 }
@@ -455,12 +515,28 @@ priv struct InsertState {
     tape_r: InsertTape = InsertTape {}
     filter_l: audio.CytomicSvf = audio.CytomicSvf.new(1000.0, 0.707)
     filter_r: audio.CytomicSvf = audio.CytomicSvf.new(1000.0, 0.707)
+    phaser_l: InsertPhaser = InsertPhaser {}
+    phaser_r: InsertPhaser = InsertPhaser {}
+    crusher: InsertCrusher = InsertCrusher {}
+    amp_l: InsertAmp = InsertAmp {}
+    amp_r: InsertAmp = InsertAmp {}
+    plate: InsertPlate = InsertPlate {}
 }
 
-priv fn InsertState.tune(mut s: InsertState, sr: f32) {
-    let hz = insert_cutoff(s.knobs.value[0])
-    s.filter_l.set_params_at_sr(hz, s.knobs.value[1], sr)
-    s.filter_r.set_params_at_sr(hz, s.knobs.value[1], sr)
+priv fn InsertState.tune(mut s: InsertState, clock: InsertClock) {
+    let p = s.knobs.value
+    let (hz, q) = match s.kind {
+        .Filter => (insert_cutoff(p[0]), p[1])
+        .Amp => (p[1], 0.85f32)
+        .DeEsser => (p[0], 1.4f32)
+        .Plate => {
+            insert_plate_decay(mut s.plate, clock, p[0])
+            return
+        }
+        _ => return
+    }
+    s.filter_l.set_params_at_sr(hz, q, clock.sr)
+    s.filter_r.set_params_at_sr(hz, q, clock.sr)
 }
 
 priv fn InsertState.modulate(mut s: InsertState, mut h: InsertHistory, sr: f32,
@@ -469,11 +545,16 @@ priv fn InsertState.modulate(mut s: InsertState, mut h: InsertHistory, sr: f32,
     s.phase += p[0].to_f64()
     if s.phase >= 1.0 { s.phase -= 1.0 }
     let sine = audio.fast_sin01(phase)
+    if s.kind == .Phaser {
+        let left = insert_phase(mut s.phaser_l, l, p[1] * sine, sr, p[2])
+        let right = insert_phase(mut s.phaser_r, r, p[1] * audio.fast_sin01(phase + 0.25), sr, p[2])
+        return (left, right)
+    }
     if s.kind == .Chorus || s.kind == .Flanger {
         let base = sr * (if s.kind == .Chorus { 0.014 } else { 0.0025 })
         let left = h.moving_tap(0, base + p[1] * sine)
         let right = h.moving_tap(1, base + p[1] * audio.fast_sin01(phase + 0.25))
-        h.write(l + p[2] * left, r + p[2] * right)
+        insert_write(mut h, l + p[2] * left, r + p[2] * right)
         return (left, right)
     }
     // Sine to rounded square. Keep a finite slope at the zero crossings.
@@ -491,8 +572,14 @@ priv fn InsertState.process(mut s: InsertState, mut h: InsertHistory, clock: Ins
     let key_frames = std.num.min(side_l.len(), side_r.len())
     for i in start..end {
         if s.knobs.longest != 0 {
+            let tuning = match s.kind {
+                .Filter => s.knobs.remaining[0] > 0 || s.knobs.remaining[1] > 0
+                .DeEsser | .Plate => s.knobs.remaining[0] > 0
+                .Amp => s.knobs.remaining[1] > 0
+                _ => false
+            }
             s.knobs.advance()
-            if s.kind == .Filter { s.tune(clock.sr) }
+            if tuning { s.tune(clock) }
         }
         let p = s.knobs.value
         let a = audio.clamp_f32(l[i], -32.0, 32.0)
@@ -519,7 +606,7 @@ priv fn InsertState.process(mut s: InsertState, mut h: InsertHistory, clock: Ins
                 (a * gain, b * gain)
             }
             .Tape => (s.tape_l.step(a, p), s.tape_r.step(b, p))
-            .Chorus | .Flanger | .AutoPan | .Tremolo => s.modulate(mut h, clock.sr, p, a, b)
+            .Chorus | .Flanger | .AutoPan | .Tremolo | .Phaser => s.modulate(mut h, clock.sr, p, a, b)
             .BeatDelay => s.delay.step(mut h, clock, p, a, b)
             .Filter => (insert_filter(mut s.filter_l, a, p[2]), insert_filter(mut s.filter_r, b, p[2]))
             .Stereo => {
@@ -529,6 +616,11 @@ priv fn InsertState.process(mut s: InsertState, mut h: InsertHistory, clock: Ins
                 let gr = (1.0 + std.f32.min(p[1], 0.0)) * p[2]
                 ((mid + side) * gl, (mid - side) * gr)
             }
+            .AutoWah => insert_wah(mut s, clock, p, a, b)
+            .BitCrusher => insert_crush(mut s.crusher, mut s.phase, p, a, b)
+            .Amp => insert_amp(mut s, clock, p, a, b)
+            .DeEsser => insert_de_ess(mut s, clock, p, a, b)
+            .Plate => insert_plate(mut s.plate, mut h, mut s.phase, clock, p, a, b)
         }
         let wet = p[3]
         if wet > 0.0 {
@@ -574,7 +666,12 @@ priv fn InsertSlot.process(mut slot: InsertSlot, clock: InsertClock, fresh: bool
         if !fresh { slot.state.knobs.value[3] = 0.0 }
         slot.state.knobs.target = slot.state.knobs.value
         if kind == .Gate { slot.state.dyn.gain = 0.0 }
-        if kind == .Filter { slot.state.tune(clock.sr) }
+        slot.state.tune(clock)
+        if kind == .Amp {
+            slot.state.amp_l.bass.set_params_at_sr(95.0, 1.05, clock.sr)
+            slot.state.amp_r.bass.set_params_at_sr(95.0, 1.05, clock.sr)
+        }
+        if kind == .Plate { slot.history.reset(PLATE_STRIDE * clock.plate_taps[15]) }
         if kind == .Chorus || kind == .Flanger || kind == .BeatDelay {
             let seconds: f32 = if kind == .BeatDelay { 1.5 } else { 0.021 }
             slot.history.reset((seconds * clock.sr).to_u64() + 4)
@@ -611,6 +708,10 @@ pub fn InsertRack.new(sr: f32) -> InsertRack {
             fast_attack: insert_coeff(0.6, rate)
             fast_release: insert_coeff(12.0, rate)
             feedback_lp: 1.0 - audio.fast_exp(-std.f32.TAU * 5400.0 / rate)
+            ess_release: insert_coeff(50.0, rate)
+            amp_body: 1.0 - audio.fast_exp(-std.f32.TAU * 750.0 / rate)
+            plate_hp: 1.0 - audio.fast_exp(-std.f32.TAU * 110.0 / rate)
+            plate_taps: insert_plate_taps(rate)
         }
         slots: [InsertSlot.new(capacity), InsertSlot.new(capacity), InsertSlot.new(capacity), InsertSlot.new(capacity)]
     }

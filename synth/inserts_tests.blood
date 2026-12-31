@@ -12,8 +12,12 @@ priv struct InsertTestDoc {
 test "insert controls, defaults and nested session JSON agree on normalized four-knob configs" {
     let doc = InsertTestDoc { slots: [] }
     let kinds = insert_kinds()
-    assert kinds.len() == 12
-    assert kinds[0] == .Off
+    let expected: [InsertKind; 18] = [
+        .Off, .Compressor, .Gate, .Transient, .Tape, .Chorus, .Flanger, .AutoPan, .Tremolo,
+        .BeatDelay, .Filter, .Stereo, .Phaser, .AutoWah, .BitCrusher, .Amp, .DeEsser, .Plate,
+    ]
+    assert kinds.len() == expected.len()
+    for i in 0..kinds.len() { assert kinds[i] == expected[i] }
     for kind in kinds {
         let cfg = kind.defaults()
         cfg.bypass = true
@@ -431,15 +435,26 @@ test "insert extreme settings stay finite and malformed knobs or audio cannot po
 
 // 128-frame audio callbacks at 48 kHz with four active inserts and automation.
 pub fn bench_insert_rack(mut b: std.perf.Bencher) -> u64 {
+    bench_four_slots(mut b, [
+        InsertKind.Compressor.defaults(), InsertKind.Filter.defaults(),
+        InsertKind.Chorus.defaults(), InsertKind.BeatDelay.defaults(),
+    ])
+}
+
+pub fn bench_insert_devices(mut b: std.perf.Bencher) -> u64 {
+    bench_four_slots(mut b, [
+        InsertKind.Phaser.defaults(), InsertKind.AutoWah.defaults(),
+        InsertKind.Amp.defaults(), InsertKind.Plate.defaults(),
+    ])
+}
+
+priv fn bench_four_slots(mut b: std.perf.Bencher, initial: [InsertConfig; 4]) -> u64 {
     let rack = InsertRack.new(48000.0)
     let l: [f32; 128] = [0.0; 128]
     let r: [f32; 128] = [0.0; 128]
     let signal: [f32; 128] = [0.0; 128]
     for i in 0..128u64 { signal[i] = audio.fast_sin01(i.to_f32() / 128.0) * 0.6 }
-    let cfg: [InsertConfig; 4] = [
-        InsertKind.Compressor.defaults(), InsertKind.Filter.defaults(),
-        InsertKind.Chorus.defaults(), InsertKind.BeatDelay.defaults(),
-    ]
+    let cfg = initial
     let it: u64 = 0
     let sum = 0.0f32
     while b.step() {

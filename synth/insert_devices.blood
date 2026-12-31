@@ -1,0 +1,111 @@
+/// Per-sample processors for the assignable track rack. State is local to a
+/// slot, with the filters, oscillator clock and detector reused across kinds.
+namespace tympanic.synth
+
+@derive(Copy)
+priv struct InsertPhaser {
+    cells: [f32; 6] = [0.0; 6]
+    feedback: f32 = 0.0
+}
+
+priv fn insert_phase(mut ph: InsertPhaser, x: f32, sweep: f32, sr: f32, fb: f32) -> f32 {
+    let hz = std.f32.min(900.0 * audio.fast_exp2(2.25 * sweep), 0.4 * sr)
+    // Prewarp the -90 degree point. The negative coefficient at low
+    // frequencies puts the notches in the midrange, away from Nyquist.
+    let angle = 0.5 * hz / sr
+    let sn = audio.fast_sin01(angle)
+    let cs = audio.fast_sin01(angle + 0.25)
+    let a = (sn - cs) / (sn + cs)
+    let k = std.f32.sqrt(1.0 - a * a)
+    let y = x + fb * ph.feedback
+    // Each lattice rotation conserves signal + state energy even when the
+    // coefficient changes. Six stages put three notches in the 50/50 mix.
+    for cell in mut ph.cells {
+        let out = a * y + k * cell
+        cell = audio.denorm_guard(k * y - a * cell)
+        y = out
+    }
+    ph.feedback = audio.denorm_guard(audio.tanh7(y))
+    y * (1.0 - 0.45 * fb.abs())
+}
+
+priv fn insert_wah(mut s: InsertState, clock: InsertClock, p: [f32; 4], l: f32, r: f32) -> (f32, f32) {
+    insert_follow(mut s.dyn, std.f32.max(l.abs(), r.abs()), clock.comp_attack, p[2])
+    let level = s.dyn.envelope * p[0]
+    // Soft ceiling on the envelope avoids pinning the filter open on loud
+    // notes. Both channels follow the same sweep, including anti-phase bass.
+    let hz = 185.0 * audio.fast_exp2(4.25 * level / (level + 0.15))
+    s.filter_l.set_params_at_sr(hz, p[1], clock.sr)
+    s.filter_r.set_params_at_sr(hz, p[1], clock.sr)
+    let scale = 1.0 / std.f32.sqrt(p[1])
+    let left = s.filter_l.step(.BandPass, l)
+    let right = s.filter_r.step(.BandPass, r)
+    s.filter_l.flush_denorm()
+    s.filter_r.flush_denorm()
+    (left * scale, right * scale)
+}
+
+@derive(Copy)
+priv struct InsertCrusher {
+    hold_l: f32 = 0.0
+    hold_r: f32 = 0.0
+    tone_l: f32 = 0.0
+    tone_r: f32 = 0.0
+}
+
+priv fn insert_crush(mut c: InsertCrusher, mut phase: f64, p: [f32; 4], l: f32, r: f32) -> (f32, f32) {
+    // Take the first sample immediately. Carry fractional time across host
+    // boundaries and rate edits so both channels share the same clock.
+    if phase <= 0.0 {
+        phase += 1.0
+        c.hold_l = std.f32.round(l * p[0]) / p[0]
+        c.hold_r = std.f32.round(r * p[0]) / p[0]
+    }
+    phase -= p[1].to_f64()
+    let pole = 1.0 - p[2]
+    c.tone_l = audio.denorm_guard(p[2] * c.hold_l + pole * c.tone_l)
+    c.tone_r = audio.denorm_guard(p[2] * c.hold_r + pole * c.tone_r)
+    (c.tone_l, c.tone_r)
+}
+
+@derive(Copy)
+priv struct InsertAmp {
+    body: f32 = 0.0
+    bass: audio.CytomicSvf = audio.CytomicSvf.new(95.0, 1.05)
+}
+
+@inline
+priv fn insert_amp_channel(mut amp: InsertAmp, mut stage: InsertTape, mut cab: audio.CytomicSvf,
+    input: f32, body: f32, drive: f32) -> f32 {
+    // Tighten bass before breakup. Asymmetric power-stage curvature adds
+    // even harmonics. The cabinet's resonant high-pass also removes its DC.
+    amp.body = audio.denorm_guard(amp.body + body * (input - amp.body))
+    let y = insert_saturate(mut stage, (input - 0.45 * amp.body) * drive)
+    let speaker = amp.bass.step(.HighPass, y + 0.18 * y * y)
+    let out = cab.step(.LowPass, speaker)
+    amp.bass.flush_denorm()
+    cab.flush_denorm()
+    out
+}
+
+priv fn insert_amp(mut s: InsertState, clock: InsertClock, p: [f32; 4], l: f32, r: f32) -> (f32, f32) {
+    // Track the actual ramped drive for compensation during large gain moves.
+    let gain = p[2] * std.f32.sqrt((1.0 / (p[0] * p[0]) + 0.04) / 1.04)
+    let left = insert_amp_channel(mut s.amp_l, mut s.tape_l, mut s.filter_l, l, clock.amp_body, p[0])
+    let right = insert_amp_channel(mut s.amp_r, mut s.tape_r, mut s.filter_r, r, clock.amp_body, p[0])
+    (gain * left, gain * right)
+}
+
+priv fn insert_de_ess(mut s: InsertState, clock: InsertClock, p: [f32; 4], l: f32, r: f32) -> (f32, f32) {
+    // Subtract only the excess in a unity-peak band. With the detector idle
+    // this reconstructs the original waveform exactly, without crossover phase.
+    let left = insert_filter(mut s.filter_l, l, 0.5)
+    let right = insert_filter(mut s.filter_r, r, 0.5)
+    insert_follow(mut s.dyn, std.f32.max(left.abs(), right.abs()), clock.fast_attack, clock.ess_release)
+    let target = std.f32.max(p[2], p[1] / std.f32.max(p[1], s.dyn.envelope))
+    s.dyn.gain += clock.fast_attack * (target - s.dyn.gain)
+    // At high rates, f32 rounding can stall the final few steps to unity.
+    if target == 1.0 && s.dyn.gain > 0.999995 { s.dyn.gain = 1.0 }
+    let cut = 1.0 - s.dyn.gain
+    (l - cut * left, r - cut * right)
+}
