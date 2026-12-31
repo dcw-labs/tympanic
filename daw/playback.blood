@@ -136,13 +136,12 @@ pub fn DawSession.render_block_interleaved(mut s: DawSession) -> [f32] {
         s.preview = .Some(move voice)
     }
     let cfg = s.monitor_config()
+    monitor_start(mut s.monitor_path, s.monitor, cfg, s.master_chain.latency_frames(), s.mix_l.view_of(), s.mix_r.view_of())
     s.master_chain.process_block(mut s.mix_l.items.slice_mut(0, n), mut s.mix_r.items.slice_mut(0, n), n, cfg)
     let mpk_l = 0.0f32
     let mpk_r = 0.0f32
     for i in 0..n {
-        let l = s.mix_l[i]
-        let r = s.mix_r[i]
-        if s.monitor.mono { l = (l + r) * 0.5; r = l }
+        let (l, r) = monitor_frame(mut s.monitor_path, i, s.mix_l[i], s.mix_r[i])
         s.loudness.push(l, r)
         if s.meter_scope.active { scope_push(mut s.meter_scope, l, r) }
         s.out_lr[i * 2u64] = audio.clamp_f32(l + s.click_audio[i], -1.0, 1.0)

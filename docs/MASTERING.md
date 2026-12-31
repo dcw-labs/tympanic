@@ -46,6 +46,18 @@ The assistant then fits trim by rerendering the untouched source through the com
 
 Keep `enabled` true for aligned A/B. Set `bypass` for dry monitoring and `gain_match` for level comparison. The limiter protects both paths. Print with both monitor flags false.
 
+The Studio toolbar adds five temporary listening modes. Click the active mode again for full range. The meters and Scope follow what you hear. The project file, analysis, WAV, FLAC and stems ignore these switches.
+
+| Mode | What you hear |
+| --- | --- |
+| Small | Mono through 220 Hz high-pass and 7 kHz low-pass filters |
+| Phone | Mono through 450 Hz high-pass and 3.5 kHz low-pass filters |
+| Sides | Half the left-minus-right difference in both ears |
+| Bass | Mono through a 120 Hz low-pass filter |
+| Delta | Wet minus the 192-frame-aligned input with a 6 dB listening pad |
+
+Small and Phone are bandwidth checks. Delta needs an enabled master or active suggestion. Turn on **Match** to hear changes beyond level. The reference includes matching gain and headroom padding, so limiting remains audible in the difference. Filter states run continuously and listening modes crossfade over 5 ms. The ceiling describes the master output before these checks.
+
 `process_master(raw, cfg)` discards the 192-frame lead-in, drains the chain and keeps the original stereo frame count. A final measurement attenuates the file only if cropping its tail exposes an intersample peak above the ceiling. This finite-file correction can make the print quieter than the otherwise identical live stream.
 
 Run `blood test synth/master_tests.blood daw/mastering.blood --release --guard` for DSP, calibration, allocation, monitoring and project export checks.

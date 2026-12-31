@@ -36,6 +36,7 @@ Use `tools/list` for current argument schemas. The four read-only resources are 
 - Inspect notes, lane targets and controls before editing. In review mode, `describe_edit` with `{"tool":"draw_automation"}` returns the schema of the nested edit without running it.
 - Reply with `reply_to_artist` using the brief's `id` and `expected_revision`. Stage up to 32 validated edits on a private copy with `propose_edits`. Include `brief_id` when answering a specific request. Only one proposal can be pending. Refresh on a changed revision.
 - Inspect MIDI cells and [launch or propose a clip mix](CLIPS.md) with `get_clips`, `launch_clips` and `print_clips`.
+- In full access, `monitor_master` accepts `dry`, `gain_match`, `mono`, `suggestion` and `listen` (`full`, `small`, `phone`, `sides`, `bass`, `delta`). Delta requires a wet chain. Pass `{}` to return to project playback. See [monitor modes](MASTERING.md#monitoring-and-printing).
 - Measure the entire song with `analyze_master` before proposing `set_master`. Check `report.usable`, loudness, true peak and warnings. Review-mode analysis returns measurements without changing the artist's monitor or active comparison.
 - Full access can call editing tools directly. `save_session_json` needs explicit `overwrite: true` for an unrelated or externally changed file. See [save protection](RECOVERY.md) and [export behavior](STEMS.md).
 

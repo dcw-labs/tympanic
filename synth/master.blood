@@ -79,7 +79,7 @@ priv struct MasterGains {
     monitor: f32
 }
 
-priv fn master_gains(c: MasterConfig) -> MasterGains {
+priv fn match_levels(c: MasterConfig) -> (f32, f32) {
     let delta = if c.gain_match { c.trim_db + c.match_offset_db } else { 0.0f32 }
     let dry = std.num.min(0.0f32, delta)
     // If even the quieter reference would hit the limiter, pad both auditions
@@ -87,7 +87,19 @@ priv fn master_gains(c: MasterConfig) -> MasterGains {
     let pad = if c.gain_match {
         std.num.min(0.0f32, c.ceiling_dbtp - 0.12 - c.match_source_dbtp - dry)
     } else { 0.0f32 }
-    let monitor = if c.bypass { 1.0f32 } else { audio.db_to_lin(pad - std.num.max(0.0f32, delta)) }
+    (dry + pad, pad - std.num.max(0.0f32, delta))
+}
+
+/// Reference gain for a latency-aligned difference monitor, before limiting.
+pub fn MasterConfig.dry_monitor_gain(c: MasterConfig) -> f32 {
+    if !c.gain_match { return 1.0 }
+    let (reference, _) = match_levels(c)
+    audio.db_to_lin(reference)
+}
+
+priv fn master_gains(c: MasterConfig) -> MasterGains {
+    let (reference, attenuate) = match_levels(c)
+    let monitor = if c.bypass { 1.0f32 } else { audio.db_to_lin(attenuate) }
     MasterGains {
         trim: audio.db_to_lin(c.trim_db)
         low: audio.db_to_lin(c.low_db * 0.5) - 1.0
@@ -100,7 +112,7 @@ priv fn master_gains(c: MasterConfig) -> MasterGains {
         width: c.width
         side_cut: std.num.min(c.mono_bass_hz / 12.0, 1.0f32)
         side_hz: std.num.max(12.0f32, c.mono_bass_hz)
-        dry: if c.bypass { audio.db_to_lin(dry + pad) } else { 0.0 }
+        dry: if c.bypass { audio.db_to_lin(reference) } else { 0.0 }
         wet: if c.bypass { 0.0 } else { monitor }
         monitor
     }

@@ -21,6 +21,7 @@ pub enum MasterGoal { Target, Limit, Strength }
 @derive(Copy, Eq)
 pub enum MasterAction {
     Enable, Reset, ClearPeak, Dry, Match, Mono, Preview, Apply
+    Listen { mode: MasterListen }
     Style { style: tympanic.synth.MasterStyle }
     Range, Analyze, NextReason
     Goal { goal: MasterGoal, ev: ui.DragEvent }
@@ -52,9 +53,9 @@ priv fn master_goal(mut s: StudioState, goal: MasterGoal, ev: ui.DragEvent) {
 priv fn master_action(mut s: StudioState, action: MasterAction) fails { StudioError } {
     match action {
         .Enable => {
-            s.session.monitor.suggestion = false
             s.session.monitor.dry = false
             s.session.master.enabled = !s.session.master.enabled
+            return_to_project_master(mut s.session)
         }
         .Reset => {
             s.session.master = tympanic.synth.MasterConfig {}
@@ -65,7 +66,16 @@ priv fn master_action(mut s: StudioState, action: MasterAction) fails { StudioEr
             s.session.loudness.hold_db = -120.0
         }
         .Mono => s.session.monitor.mono = !s.session.monitor.mono
-        .Dry => s.session.monitor.dry = !s.session.monitor.dry
+        .Dry => {
+            if s.session.monitor.listen == .Delta { s.session.monitor.listen = .Full }
+            s.session.monitor.dry = !s.session.monitor.dry
+        }
+        .Listen { mode } => {
+            let mon = s.session.monitor
+            mon.listen = if mode == mon.listen { .Full } else { mode }
+            if mon.listen == .Delta { mon.dry = false }
+            s.session.monitor_master(mon)?
+        }
         .Match => s.session.monitor.gain_match = !s.session.monitor.gain_match
         .Goal { goal, ev } => master_goal(mut s, goal, ev)
         .Range => s.desk.loop_only = !s.desk.loop_only
@@ -84,6 +94,7 @@ priv fn master_action(mut s: StudioState, action: MasterAction) fails { StudioEr
         .Preview => {
             let mon = s.session.monitor
             mon.suggestion = !mon.suggestion
+            if !mon.suggestion && !s.session.master.enabled && mon.listen == .Delta { mon.listen = .Full }
             mon.dry = false
             s.session.monitor_master(mon)?
         }
@@ -226,7 +237,10 @@ priv fn master_meters(mut v: ui.View<StudioMsg>, s: StudioState, width: f32) {
                 canvas_rect(mut c, bar_w - span, 3.0, span, 6.0, ui.Color.from_rgb(BG_ROOT, 1.0))
                 if reduction > 0.0 { canvas_rect(mut c, bar_w - reduction, 3.0, reduction, 6.0, ui.Color.from_rgb(ACCENT_GOLD, 1.0)) }
             }
-            v.text("notes", if cfg.enabled { "4 ms lookahead    /    Wet and dry paths peak protected" } else { "Master off    /    Unprocessed stereo mix" }, text)
+            let legend = if s.session.monitor.listen != .Full { listen_caption(s.session.monitor.listen) }
+                else if cfg.enabled { "4 ms lookahead    /    Wet and dry paths peak protected" }
+                else { "Master off    /    Unprocessed mix" }
+            v.text("notes", legend, text)
         }
     }
 }
@@ -375,7 +389,7 @@ priv fn draw_master_report(mut v: ui.View<StudioMsg>, s: StudioState, width: f32
             v.text("title", if s.offline.busy { "MEASURING THE MIX…" } else { "BEFORE AND AFTER" }, caption)
             studio_lines(mut v, "measure", "Analyze a section or the full mix to compare loudness, true peak, dynamics and stereo balance.", note, width)
             studio_lines(mut v, "listen", "Play the suggestion and switch between Wet and Dry with Match enabled. Apply saves the chain to this project.", note, width)
-            studio_lines(mut v, "scope", "Dry, Match, Mono and the preview affect listening only. Project exports always use the saved chain.", caption, width)
+            studio_lines(mut v, "scope", "Click a listening mode again for full range. Delta isolates the chain’s changes. All monitor switches stay out of exports.", caption, width)
         }
     }
 }
@@ -420,8 +434,12 @@ priv fn draw_master(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
                 master_button(mut v, "dry", if mon.dry { "Dry" } else { "Wet" }, mon.dry, ACCENT_GOLD, .Dry)
                 master_button(mut v, "match", "Match", mon.gain_match, ACCENT_GOLD, .Match)
                 master_button(mut v, "mono", "Mono", mon.mono, ACCENT_GOLD, .Mono)
+                for mode in [MasterListen.Small, .Phone, .Sides, .Bass, .Delta] {
+                    let label = listen_name(mode)
+                    master_button(mut v, label, label, mon.listen == mode, ACCENT_CYAN, .Listen { mode })
+                }
             }
-            v.text("status", short_text(s.session.status_msg, ((w - 540.0) / 7.5).to_u64()), caption)
+            v.text("status", short_text(s.session.status_msg, std.num.max(8.0f32, (w - 734.0) / 7.5).to_u64()), caption)
             pill_btn(mut v, "bounce", "Export WAV", false, ACCENT_GOLD, .Page { page: .Project })
         }
         v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>

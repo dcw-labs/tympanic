@@ -9,6 +9,8 @@ pub struct MasterMonitor {
     pub dry: bool = false
     pub gain_match: bool = false
     pub mono: bool = false
+    /// Full, small or phone speaker, sides, mono bass or wet minus delayed dry.
+    pub listen: MasterListen = .Full
     /// Listen to the latest analysis without changing the committed chain.
     pub suggestion: bool = false
 }
@@ -92,9 +94,17 @@ pub fn DawSession.monitor_config(s: DawSession) -> tympanic.synth.MasterConfig {
     config
 }
 
+priv fn return_to_project_master(mut s: DawSession) {
+    s.monitor.suggestion = false
+    if !s.master.enabled && s.monitor.listen == .Delta { s.monitor.listen = .Full }
+}
+
 pub fn DawSession.monitor_master(mut s: DawSession, cfg: MasterMonitor) fails { StudioError } {
     if cfg.suggestion && !(s.current_analysis() && s.analysis is .Some(a) && a.report.config.enabled) {
         fail StudioError { detail: "Analyze this revision before auditioning a suggestion" }
+    }
+    if cfg.listen == .Delta && (cfg.dry || !(cfg.suggestion || s.master.enabled)) {
+        fail StudioError { detail: "Delta requires a wet master or a current suggestion" }
     }
     s.monitor = cfg
 }
