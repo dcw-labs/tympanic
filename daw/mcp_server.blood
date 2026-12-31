@@ -458,6 +458,11 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
                 presets: factory_library(), insert_kinds: tympanic.synth.insert_kinds(), midi_fx: midi_fx_kinds()
             })
         }
+        "edit_beats" => {
+            let row: BeatRow = std.json.decode(json)?
+            s.edit_beats(row)?
+            std.json.encode(track_info(s.tracks[row.track_idx], row.track_idx))
+        }
         "edit_region" => {
             s.edit_region(std.json.decode<RegionEdit>(json)?)?
             session_info(s)
@@ -578,7 +583,7 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
 
 priv fn is_edit_command(name: str) -> bool {
     match name {
-        "edit_track" | "edit_region" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
+        "edit_track" | "edit_region" | "edit_beats" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
         "set_session" | "set_track_mix" | "update_patch_json" | "apply_midi_fx" |
         "set_automation" | "set_insert" | "set_knob" | "set_returns" | "set_master" => true
         _ => false
@@ -671,6 +676,7 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<NoArgs>("list_library", "List every synthesized preset with its identifier, plus insert kinds and MIDI effects.")?
         studio_tool<TrackEditArgs>("edit_track", "Add, select, duplicate, move, rename or remove a track. print_groove converts the starter beat to drum MIDI.")?
         studio_tool<RegionEdit>("edit_region", "Edit zero-based bars. Copy/move replace the destination. Omit track_idx for all. Time edits ripple notes, markers and automation. Mark sets a label at the bar.")?
+        studio_tool<BeatRow>("edit_beats", "Write one GM kit row as MIDI. Bar and step start at zero. Velocity zero clears the cell. Supports 1–4 repeats, 50–75% swing and straight or triplet grids.")?
         studio_tool<MidiFxArgs>("apply_midi_fx", "Transform selected note IDs or an entire track with a deterministic MIDI effect. One undo restores the source.")?
         studio_tool<TrackArgs>("get_automation", "List supported lane targets, base and current values, and authored control points.")?
         studio_tool<LaneArgs>("set_automation", "Write one control envelope at 480 PPQN. Values 0..1, pan and bend center 0.5. Use [] to remove, merge to preserve other points.")?
@@ -786,6 +792,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("list_library", [], [])
             ("edit_track", ["action"], ["track_idx", "position", "name", "preset_index"])
             ("edit_region", ["action", "start_bar"], ["bars", "track_idx", "to_bar", "to_track", "automation", "label"])
+            ("edit_beats", ["track_idx", "bar", "pitch", "hits"], ["step_ticks", "swing", "replace"])
             ("apply_midi_fx", ["track_idx", "config"], ["ids"])
             ("get_automation", ["track_idx"], [])
             ("set_automation", ["track_idx", "target", "points"], ["enabled", "merge"])

@@ -1,0 +1,169 @@
+namespace tympanic.daw
+
+test "Beats validates a whole row before changing notes, selection or IDs" {
+    let s = DawSession.new_project()
+    let i = s.add_track(.Drums { kind: .DeepCircuit }, "")?
+    let id = s.add_note(i, 135, 22, 42, 84)
+    let keep = s.add_note(i, 777, 18, 42, 71)
+    s.tracks[i].notes[0].selected = true
+    let fresh = s.next_note_id
+    let row = BeatRow { track_idx: i, pitch: 42, bar: 0, swing: 75, hits: [
+        BeatHit { step: 1, velocity: 100, repeat: 4 },
+        BeatHit { step: 15, velocity: 120 }
+    ] }
+    s.edit_beats(row)?
+    assert s.tracks[i].notes.len() == 6 && s.next_note_id == fresh + 4
+    for k in 0..4 {
+        let n = s.tracks[i].notes[k]
+        assert n.start_tick == 180 + k.to_u32() * 15 && n.dur_tick == 15 && n.velocity == 100 - k.to_u8() * 11
+        assert n.selected && n.id == (if k == 0 { id } else { fresh + k - 1 })
+    }
+    assert s.tracks[i].notes[4].id == keep && s.tracks[i].notes[4].start_tick == 777
+    assert s.tracks[i].notes[5].start_tick == 1860
+    let before = s.tracks[i].notes.clone()
+    for k in 0..10 {
+        let bad = row.clone()
+        match k {
+            0 => bad.track_idx = 0
+            1 => bad.hits[1].step = 1
+            2 => bad.hits[0].step = 16
+            3 => bad.hits[1].velocity = 128
+            4 => bad.hits[0].repeat = 5
+            5 => bad.hits[1].repeat = 0
+            6 => bad.swing = 76
+            7 => bad.bar = 8
+            8 => bad.pitch = 82
+            _ => bad.step_ticks = 0
+        }
+        let failed = false
+        s.edit_beats(bad) catch { StudioError { .. } => failed = true }
+        assert failed && s.next_note_id == fresh + 4 && s.tracks[i].notes == before
+    }
+    let exported = tympanic.midi.encode_smf(s.to_midi_file())
+    let other = import_studio_midi(tympanic.midi.decode_smf(exported.view_of())?)?
+    let j = other.tracks.len() - 1
+    assert other.tracks[j].inst.kind == .Drums && other.tracks[j].notes.len() == 6
+    for k in 0..6 {
+        let n = other.tracks[j].notes[k]
+        assert n.start_tick == before[k].start_tick && n.velocity == before[k].velocity && n.dur_tick == before[k].dur_tick
+    }
+    row.hits[0].velocity = 0
+    row.hits[1].velocity = 0
+    s.edit_beats(row)?
+    assert s.tracks[i].notes.len() == 1 && s.tracks[i].notes[0].id == keep
+}
+
+test "Beats proposals permit safe audition, rejection, commit and undo on a kit" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        let _ = studio.session.add_track(.Drums { kind: .DustRoom }, "")?
+        let json = r#"{"expected_revision":0,"title":"Clap","reason":"Rhythm","edits":[{"tool":"edit_beats","arguments":{"track_idx":1,"bar":3,"pitch":39,"step_ticks":80,"hits":[{"step":23,"velocity":97,"repeat":3}]}}]}"#
+        let _ = call_studio(mut studio, "propose_edits", json)?
+        assert studio.session.tracks[1].notes.is_empty()
+        let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"preview"}"#)?
+        assert studio.session.tracks[1].notes.len() == 3 && studio.session.tracks[1].notes[0].start_tick == 7600
+        let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"reject"}"#)?
+        assert studio.session.tracks[1].notes.is_empty()
+        let _ = call_studio(mut studio, "propose_edits", json)?
+        let _ = call_studio(mut studio, "review_edits", r#"{"id":2,"action":"apply"}"#)?
+        assert studio.session.tracks[1].notes.len() == 3 && studio.session.modified()
+        let _ = call_studio(mut studio, "history", r#"{"action":"undo"}"#)?
+        assert studio.session.tracks[1].notes.is_empty() && !studio.session.modified()
+    }
+}
+
+test "Beats pulse fills distribute attacks and rotations without wrapping across the bar" {
+    for count in 1..65 {
+        for n in 1..count + 1 {
+            let hits = spaced_beats(count.to_u32(), n.to_u32(), 7, 76, 2)
+            assert hits.len() == n
+            for j in 0..hits.len() {
+                let left = hits[j].step.to_u64()
+                let right = if j + 1 == hits.len() { hits[0].step.to_u64() + count } else { hits[j + 1].step.to_u64() }
+                assert left < count && right > left && right - left >= count / n && right - left <= (count + n - 1) / n
+            }
+        }
+    }
+}
+
+test "Beats presented pads use local coordinates and group every sweep and velocity ramp" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let ctrl = ui.Mods { ctrl: true }
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'b' }, mods: ctrl })
+            assert p.state.page == .Beats && !p.state.session.modified()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let base = ui.Id.root().child("root")
+            let .Some(add) = scene.rect_of(base.child("choose").child("kits").child("kit2").child("add")) else { assert false; return }
+            studio_input(mut scene, mut p, .Down { x: add.x + 5.0, y: add.y + 7.0 })
+            studio_input(mut scene, mut p, .Up { x: add.x + 5.0, y: add.y + 7.0 })
+            let i = p.state.session.selected_track
+            assert i == 5 && p.state.session.tracks[i].preset == .Drums { kind: .DustRoom }
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = base.child("beats")
+            let .Some(pad) = scene.rect_of(root.child("rows").child("pad38").child("steps")) else { assert false; return }
+            let .Some(ruler) = scene.rect_of(root.child("ruler").child("steps")) else { assert false; return }
+            let .Some(fill) = scene.rect_of(root.child("pattern").child("fill")) else { assert false; return }
+            assert ruler.x == pad.x && ruler.w == pad.w && fill.y + fill.h < size.h && pad.x + pad.w < size.w
+            let x = pad.x + pad.w * 0.28
+            let y = pad.y + 4.0
+            studio_input(mut scene, mut p, .Down { x: pad.x + 1.0, y })
+            studio_input(mut scene, mut p, .Move { x, y })
+            studio_input(mut scene, mut p, .Up { x, y })
+            let first = p.state.session.tracks[i].notes.clone()
+            assert first.len() == 5 && first[0].start_tick == 0 && first[4].start_tick == 480 && first[4].pitch == 38
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: '2' } })
+            assert p.state.beats.tool == .Levels
+            studio_input(mut scene, mut p, .Down { x, y })
+            studio_input(mut scene, mut p, .Move { x: pad.x + 1.0, y: pad.y + pad.h - 2.0 })
+            studio_input(mut scene, mut p, .Up { x: pad.x + 1.0, y: pad.y + pad.h - 2.0 })
+            let second = p.state.session.tracks[i].notes.clone()
+            for k in 0..5 {
+                assert second[k].id == first[k].id && second[k].start_tick == first[k].start_tick && second[k].dur_tick == first[k].dur_tick
+                if k > 0 { assert second[k].velocity > second[k - 1].velocity }
+            }
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_right(mut scene, mut p.state, x, y)
+            studio_input(mut scene, mut p, .Up { x, y })
+            assert p.state.session.tracks[i].notes.len() == 4 && p.state.session.tracks[i].notes[3].start_tick == 360
+            for k in 0..3 {
+                studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ctrl })
+                if k == 0 { assert p.state.session.tracks[i].notes == second }
+                if k == 1 { assert p.state.session.tracks[i].notes == first }
+                if k == 2 { assert p.state.session.tracks[i].notes.is_empty() }
+            }
+            let seen = [false; 47]
+            for _ in 0..6 {
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(next) = scene.rect_of(root.child("ruler").child("pads").child("next")) else { assert false; return }
+                for pitch in 35..82 {
+                    if scene.rect_of(root.child("rows").child("pad$pitch").child("steps")).is_some() { seen[pitch - 35] = true }
+                }
+                studio_input(mut scene, mut p, .Down { x: next.x + 5.0, y: next.y + 7.0 })
+                studio_input(mut scene, mut p, .Up { x: next.x + 5.0, y: next.y + 7.0 })
+            }
+            for ok in seen { assert ok }
+            assert p.state.beats.first == 0
+        }
+    }
+}
+
+test "Beats cancelling a pending gesture never leaves notes or undo entries" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let i = s.session.add_track(.Drums { kind: .NeonDrive }, "")?
+        let cmds = ui.Cmds.new<StudioMsg>()
+        open_page(mut s, .Beats)
+        for phase in [ui.DragKind.Start, .Move, .Cancel] {
+            let ev = drag_at(phase, ui.Rect { x: 0.0, y: 0.0, w: 900.0, h: 48.0 }, 10.0, 12.0, if phase == .Start { 10.0f32 } else { 890.0f32 }, 30.0)
+            update_studio(mut s, .Beat { action: .Stroke { bar: 0, pitch: 60, ev } }, mut cmds)
+            if phase == .Move { assert s.session.tracks[i].notes.len() == 16 }
+        }
+        assert s.session.tracks[i].notes.is_empty() && !s.session.modified() && !s.session.can_undo()
+    }
+}

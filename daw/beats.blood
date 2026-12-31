@@ -1,0 +1,239 @@
+/// Step editing is localized to a single kit row. Velocity strokes adjust
+/// existing notes in place, preserving flams, timing, lengths and IDs.
+namespace tympanic.daw
+
+priv const BEAT_PITCHES: [u8; 47] = [
+    36, 38, 42, 46, 39, 37, 45, 50, 49, 51, 44, 35,
+    40, 41, 43, 47, 48, 52, 53, 54, 55, 56, 57, 59,
+    58, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70,
+    71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81,
+]
+
+@derive(Copy, Eq)
+pub enum BeatTool { Draw, Levels, Erase }
+
+@derive(Copy, Eq)
+pub enum BeatAction {
+    Add { kit: tympanic.synth.DrumFactoryPatch }
+    Hear { kit: tympanic.synth.DrumFactoryPatch, pitch: u8 }
+    Select { back: bool }
+    Bar { delta: i32 }
+    Page { start: u64 }
+    Preview { pitch: u8 }
+    Step
+    Swing { delta: i32 }
+    Velocity { delta: i32 }
+    Repeats
+    Follow
+    Audition
+    Tool { mode: BeatTool }
+    Stroke { bar: u32, pitch: u8, ev: ui.DragEvent }
+    Erase { bar: u32, pitch: u8, step: u32 }
+    Loop
+    RepeatBar
+    ToRoll
+    Pulses { delta: i32 }
+    Rotate { delta: i32 }
+    Fill
+    Clear
+}
+
+@derive(Copy)
+priv struct BeatPanel {
+    bar: u32 = 0
+    pitch: u8 = 36
+    first: u64 = 0
+    step: u32 = 120
+    velocity: u8 = 104
+    swing: u8 = 50
+    repeat: u8 = 1
+    pulses: u32 = 4
+    rotate: u32 = 0
+    tool: BeatTool = .Draw
+    audition: bool = true
+    follow: bool = false
+    erasing: bool = false
+    previous: Option<u32> = .None
+    last_level: u8 = 0
+    saved: bool = false
+}
+
+priv fn beat_identity(action: BeatAction) -> (str, Option<ui.DragKind>) {
+    match action {
+        .Stroke { ev, .. } => ("drum steps", .Some(ev.kind))
+        .Add { .. } => ("add drum kit", .None)
+        .Erase { .. } | .Clear | .Fill => ("drum pattern", .None)
+        .Loop => ("loop", .None)
+        .RepeatBar => ("repeat drum bar", .None)
+        _ => ("", .None)
+    }
+}
+
+priv fn visible_beat_bar(s: StudioState) -> u32 {
+    let current = if s.beats.follow && s.session.playing { s.session.playhead_tick.to_u32() / BAR_TICKS } else { s.beats.bar }
+    std.num.min(s.session.song_bars - 1, current)
+}
+
+priv fn next_kit(mut s: StudioState, back: bool) {
+    let count = s.session.tracks.len()
+    for j in 1..count + 1 {
+        let i = (s.session.selected_track + (if back { count - j } else { j })) % count
+        if s.session.tracks[i].inst.kind == .Drums { select_track(mut s, i); return }
+    }
+}
+
+priv fn focus_beats(mut s: StudioState) {
+    if s.session.tracks[s.session.selected_track].inst.kind != .Drums { next_kit(mut s, false) }
+    s.beats.bar = std.num.min(s.session.song_bars - 1, s.session.playhead_tick.to_u32() / BAR_TICKS)
+    s.beats.previous = .None
+}
+
+priv fn beat_row(s: StudioState, bar: u32, pitch: u8) -> BeatRow {
+    BeatRow { track_idx: s.session.selected_track, bar, pitch, step_ticks: s.beats.step, swing: s.beats.swing, hits: [] }
+}
+
+priv fn beat_level(ev: ui.DragEvent) -> u8 {
+    let ratio = audio.clamp_f32(1.0f32 - ev.y / std.num.max(1.0f32, ev.rect.h), 0.0, 1.0)
+    std.f32.round(1.0f32 + 126.0 * ratio).to_u8()
+}
+
+priv fn step_velocity(from: u32, to: u32, step: u32, first: u8, last: u8) -> u8 {
+    if from == to { return last }
+    let ratio = (step.to_f32() - from.to_f32()) / (to.to_f32() - from.to_f32())
+    std.f32.round(std.f32.lerp(first.to_f32(), last.to_f32(), ratio)).to_u8()
+}
+
+priv fn brush_beats(mut s: StudioState, bar: u32, pitch: u8, ev: ui.DragEvent) fails { StudioError } {
+    let i = s.session.selected_track
+    let grid = beat_span(s.session, bar, s.beats.step)
+    let col = grid.column(ev.x, ev.rect.w)
+    let vel = beat_level(ev)
+    if ev.kind == .Start {
+        s.beats.follow = false
+        s.beats.bar = bar
+        s.beats.pitch = pitch
+        s.beats.saved = false
+        s.beats.previous = .None
+        let hit = for n in s.session.tracks[i].notes {
+            if n.pitch == pitch && grid.cell(n.start_tick) == .Some(col.to_u64()) { break true }
+        } else { false }
+        s.beats.erasing = s.beats.tool == .Erase || (s.beats.tool == .Draw && hit)
+    }
+    let from = s.beats.previous ?? col
+    let lo = std.num.min(from, col)
+    let hi = std.num.max(from, col)
+    let previous = s.beats.last_level
+    let skip = s.beats.previous.is_some()
+    s.beats.previous = if ev.kind == .End { .None } else { .Some(col) }
+    s.beats.last_level = vel
+    if s.beats.tool == .Levels {
+        for j in 0..s.session.tracks[i].notes.len() {
+            let n = s.session.tracks[i].notes[j]
+            if n.pitch != pitch { continue }
+            let .Some(step) = grid.cell(n.start_tick) else { continue }
+            if step < lo.to_u64() || step > hi.to_u64() { continue }
+            let next = step_velocity(from, col, step.to_u32(), previous, vel)
+            if n.velocity == next { continue }
+            if !s.beats.saved { s.session.tracks[i].push_undo(); s.beats.saved = true }
+            s.session.tracks[i].notes[j].velocity = next
+        }
+        s.session.status_msg = "Velocity    $vel"
+        return
+    }
+    if skip && from == col { return }
+    let row = beat_row(s, bar, pitch)
+    for j in lo.to_u64()..hi.to_u64() + 1 {
+        if skip && j == from.to_u64() { continue }
+        row.hits.push(BeatHit { step: j.to_u32(), velocity: if s.beats.erasing { 0 } else { s.beats.velocity }, repeat: s.beats.repeat })
+    }
+    let (notes, next) = edited_row(s.session, row)?
+    if notes == s.session.tracks[i].notes { return }
+    if !s.beats.saved { s.session.tracks[i].push_undo(); s.beats.saved = true }
+    s.session.tracks[i].notes = move notes
+    s.session.next_note_id = next
+    if s.beats.audition && !s.beats.erasing && !s.session.playing {
+        s.session.preview_note(i, pitch, s.beats.velocity)
+    }
+    s.session.status_msg = "${tympanic.synth.gm_drum_name(pitch)}    •    Step ${col + 1}"
+}
+
+priv fn beat_action(mut s: StudioState, action: BeatAction) needs { LiveAudio } fails { StudioError } {
+    let ti = s.session.selected_track
+    let bar = visible_beat_bar(s)
+    let g = beat_span(s.session, bar, s.beats.step)
+    if s.session.tracks[ti].inst.kind != .Drums {
+        match action {
+            .Add { .. } | .Select { .. } | .Hear { .. } => ()
+            _ => fail StudioError { detail: "Select or add a drum kit" }
+        }
+    }
+    match action {
+        .Hear { kit, pitch } => start_audition(mut s.session, .Drums { kind: kit }, pitch)
+        .Add { kit } => {
+            let i = s.session.add_track(.Drums { kind: kit }, "")?
+            select_track(mut s, i)
+        }
+        .Select { back } => next_kit(mut s, back)
+        .Bar { delta } => {
+            s.beats.follow = false
+            s.beats.bar = std.num.clamp(bar.to_i32() + delta, 0i32, s.session.song_bars.to_i32() - 1).to_u32()
+        }
+        .Page { start } => {
+            s.beats.first = std.num.min(start, 46u64)
+            s.beats.pitch = BEAT_PITCHES[s.beats.first]
+        }
+        .Preview { pitch } => {
+            s.beats.pitch = pitch
+            s.session.preview_note(ti, pitch, s.beats.velocity)
+            s.session.status_msg = tympanic.synth.gm_drum_name(pitch)
+        }
+        .Step => {
+            s.beats.step = match s.beats.step {
+                120 => 80, 80 => 60, 60 => 480, 480 => 320, 320 => 240, 240 => 160, _ => 120
+            }
+            s.beats.rotate = 0
+        }
+        .Swing { delta } => s.beats.swing = std.num.clamp(s.beats.swing.to_i32() + delta, 50i32, 75i32).to_u8()
+        .Velocity { delta } => s.beats.velocity = std.num.clamp(s.beats.velocity.to_i32() + delta, 1i32, 127i32).to_u8()
+        .Repeats => s.beats.repeat = 1 + s.beats.repeat % 4
+        .Follow => { s.beats.bar = bar; s.beats.follow = !s.beats.follow }
+        .Audition => s.beats.audition = !s.beats.audition
+        .Tool { mode } => s.beats.tool = mode
+        .Stroke { bar: b, pitch, ev } => brush_beats(mut s, b, pitch, ev)?
+        .Erase { bar: b, pitch, step } => {
+            let row = beat_row(s, b, pitch)
+            row.hits.push(BeatHit { step, velocity: 0 })
+            s.session.edit_beats(row)?
+        }
+        .Loop => {
+            let one = s.session.loop_start_bar == bar && s.session.loop_end_bar == bar + 1
+            if one { s.session.set_loop(0, s.session.song_bars) }
+            else { s.session.set_loop(bar, bar + 1) }
+            if s.audio_live { LiveAudio.clear() }
+        }
+        .RepeatBar => {
+            s.session.edit_region(RegionEdit { action: .Copy, start_bar: bar, to_bar: .Some(bar + 1), track_idx: .Some(ti) })?
+            s.beats.bar = bar + 1
+            s.beats.follow = false
+            s.session.status_msg = "Copied kit and automation to bar ${bar + 2}"
+        }
+        .ToRoll => {
+            open_page(mut s, .Roll)
+            s.scroll_top_midi = std.num.min(108u8, s.beats.pitch + 8)
+            set_view(mut s, g.first.to_f32(), (g.end - g.first).to_f32())
+        }
+        .Pulses { delta } => {
+            s.beats.pulses = std.num.clamp(std.num.min(g.count, s.beats.pulses).to_i32() + delta, 1i32, g.count.to_i32()).to_u32()
+        }
+        .Rotate { delta } => s.beats.rotate = ((s.beats.rotate.to_i32() + delta + g.count.to_i32()) % g.count.to_i32()).to_u32()
+        .Fill | .Clear => {
+            let row = beat_row(s, bar, s.beats.pitch)
+            row.replace = true
+            if action == .Fill {
+                row.hits = spaced_beats(g.count, s.beats.pulses, s.beats.rotate, s.beats.velocity, s.beats.repeat)
+            }
+            s.session.edit_beats(row)?
+            s.session.status_msg = if action == .Fill { "Filled selected row" } else { "Cleared selected row" }
+        }
+    }
+}

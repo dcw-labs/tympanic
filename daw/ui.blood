@@ -62,6 +62,7 @@ pub enum StudioMsg {
     Device { action: DeviceAction }
     Perform { action: PerformAction }
     Arrange { action: ArrangeAction }
+    Beat { action: BeatAction }
     Mixer { action: MixerAction }
     Master { action: MasterAction }
     Scope { action: ScopeAction }
@@ -126,6 +127,7 @@ pub struct StudioState {
     priv device: DeviceEditor = DeviceEditor {}
     priv keys: PerformPanel = PerformPanel {}
     priv arrange: ArrangePanel = ArrangePanel {}
+    priv beats: BeatPanel = BeatPanel {}
     priv insert_slot: u64 = 0
     priv desk: MasterForm = MasterForm {}
     priv co: AssistPanel = AssistPanel {}
@@ -828,6 +830,15 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
         v.key(.Char { ch: 'k' }, mods, .Assist { action: .Tab { tab: .Ask } })
         v.key(.Char { ch: 'g' }, mods, .Page { page: .Arrange })
+        v.key(.Char { ch: 'b' }, mods, .Page { page: .Beats })
+    }
+    if s.page == .Beats {
+        v.key(.Left, plain, .Beat { action: .Bar { delta: -1 } })
+        v.key(.Right, plain, .Beat { action: .Bar { delta: 1 } })
+        v.key(.Char { ch: '1' }, plain, .Beat { action: .Tool { mode: .Draw } })
+        v.key(.Char { ch: '2' }, plain, .Beat { action: .Tool { mode: .Levels } })
+        v.key(.Char { ch: '3' }, plain, .Beat { action: .Tool { mode: .Erase } })
+        v.key(.Char { ch: 'g' }, plain, .Beat { action: .Step })
     }
     if s.page == .Arrange {
         arrange_keys(mut v, s)
@@ -979,6 +990,10 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 
         // ---------------------------------------------------------------------
         draw_navigation(mut v, s, vw)
+        if s.page == .Beats {
+            draw_beats(mut v, s, vw, vh)
+            return
+        }
         if s.page == .Arrange {
             draw_arrangement(mut v, s, vw, vh)
             return
@@ -1239,6 +1254,7 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Browse { action: .Load } | .Browse { action: .Add } => ("load instrument", .None)
         .Track { .. } => ("track", .None)
         .Arrange { action: .Edit { .. } } => ("arrangement", .None)
+        .Beat { action } => beat_identity(action)
         .Mixer { action: .SelectSlot { .. } } => ("", .None)
         .Mixer { .. } => ("mixer", .None)
         .Master { action: .Apply } | .Master { action: .Enable } | .Master { action: .Reset } => ("master bus", .None)
@@ -1295,6 +1311,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
         s.lane.grip = .None
         s.lane.selected = .None
         s.lane.previous = .None
+        s.beats.previous = .None
         return
     }
     if phase.is_some() && !s.session.in_gesture() { return }
@@ -1428,6 +1445,9 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             if s.page == .Perform && page != .Perform { stop_computer_keys(mut s) }
             open_page(mut s, page)
             if page == .Perform { focus_keys(mut cmds) }
+        }
+        .Beat { action } => {
+            beat_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
         }
         .Arrange { action } => {
             if action == .Name {
@@ -1672,6 +1692,10 @@ impl ui.App<StudioMsg> for StudioState {
 pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool needs { ui.WindowHost } {
     let state = StudioState.new(true)
     if page == "project" { open_page(mut state, .Project) }
+    if page == "beats" || page == "choose-kit" {
+        if page == "beats" { state.session.print_groove() catch { StudioError { .. } => return false } }
+        open_page(mut state, .Beats)
+    }
     if page == "mixer" { mixer_fixture(mut state) }
     if page == "scope" { scope_fixture(mut state) }
     if page.starts_with("device") { device_fixture(mut state, page) }
