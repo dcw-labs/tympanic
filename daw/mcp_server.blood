@@ -1,4 +1,4 @@
-/// Stateful, local MCP co-producer. One stdio connection owns one editable session.
+/// Local MCP co-producer. The catalog and handler are shared with the live editor.
 namespace tympanic.daw
 
 pub struct McpStudio {
@@ -15,16 +15,29 @@ priv struct TrackInfo {
     priv name: str
     priv engine: str = "TYMPWT"
     priv preset: tympanic.synth.WtFactoryPatch
+    priv daw_preset: DawPresetId
+    priv lane_count: u64
     priv patch_name: str
     priv note_count: u64
     priv volume: f32
     priv pan: f32
     priv muted: bool
     priv soloed: bool
+    priv send_room: f32
+    priv send_echo: f32
+    priv sidechain: Option<u64>
+    priv peak: f32
 }
 
 @derive(std.Json)
 priv struct SessionInfo {
+    priv revision: u64
+    priv modified: bool
+    priv can_undo: bool
+    priv can_redo: bool
+    priv playing: bool
+    priv playhead_tick: f32
+    priv selected_track: u64
     priv title: str
     priv bpm: f32
     priv root_pc: u8
@@ -32,6 +45,8 @@ priv struct SessionInfo {
     priv mode: str
     priv scale_fold: bool
     priv loop_bars: u32
+    priv loop_start_bar: u32
+    priv loop_end_bar: u32
     priv grid_ticks: u32
     priv ppqn: u32
     priv drums_on: bool
@@ -41,6 +56,8 @@ priv struct SessionInfo {
 priv fn track_info(tr: DawTrack, index: u64) -> TrackInfo {
     TrackInfo {
         index, name: tr.name.clone(), engine: tr.inst.bank_label(), preset: tr.preset_kind,
+        daw_preset: tr.preset, lane_count: tr.automation.len(), peak: std.num.max(tr.peak_l, tr.peak_r),
+        send_room: tr.send_room, send_echo: tr.send_echo, sidechain: tr.sidechain,
         patch_name: tr.inst.patch_name(), note_count: tr.notes.len(), volume: tr.volume,
         pan: tr.pan, muted: tr.muted, soloed: tr.soloed,
     }
@@ -50,6 +67,9 @@ priv fn session_info(s: DawSession) -> str {
     let tracks: Vec<TrackInfo> = []
     for i in 0..s.tracks.len() { tracks.push(track_info(s.tracks[i], i)) }
     std.json.encode(SessionInfo {
+        revision: s.revision(), modified: s.modified(), can_undo: s.can_undo(), can_redo: s.can_redo(),
+        playing: s.playing, playhead_tick: s.playhead_tick, selected_track: s.selected_track,
+        loop_start_bar: s.loop_start_bar, loop_end_bar: s.loop_end_bar,
         title: s.title.clone(), bpm: s.bpm, root_pc: s.root_pc, root: tympanic.theory.pitch_name(s.root_pc),
         mode: studio_mode(s.mode), scale_fold: s.scale_fold, loop_bars: s.song_bars,
         grid_ticks: s.grid_ticks, ppqn: DAW_PPQN, drums_on: s.drums_on, tracks,
@@ -59,6 +79,7 @@ priv fn session_info(s: DawSession) -> str {
 @derive(std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
 priv struct SessionArgs {
+    priv title: Option<str> = .None
     /// Quarter notes per minute, 50 to 220.
     priv bpm: Option<f32> = .None
     /// Pitch class such as F# or Eb.
@@ -67,6 +88,11 @@ priv struct SessionArgs {
     priv mode: Option<str> = .None
     /// 1 to 64 bars in 4/4. Shortening the song preserves later notes.
     priv loop_bars: Option<u32> = .None
+    /// Zero-based start bar and exclusive end. Omit both to keep the current loop.
+    priv loop_start_bar: Option<u32> = .None
+    priv loop_end_bar: Option<u32> = .None
+    priv grid_ticks: Option<u32> = .None
+    priv drum_vol: Option<f32> = .None
     priv drums_on: Option<bool> = .None
     priv scale_fold: Option<bool> = .None
 }
@@ -75,6 +101,15 @@ priv fn set_session(mut s: DawSession, args: SessionArgs) -> str fails { StudioE
     let bpm = args.bpm ?? s.bpm
     let bars = args.loop_bars ?? s.song_bars
     check_transport(bpm, bars)?
+    if args.title is .Some(title) { check_name(title)? }
+    let grid = args.grid_ticks ?? s.grid_ticks
+    let drum_vol = args.drum_vol ?? s.drum_vol
+    if grid < 30 || grid > BAR_TICKS { fail StudioError { detail: "Grid must be 30..1920 ticks" } }
+    check_mix(drum_vol, 0.0)?
+    let full = s.loop_start_bar == 0 && s.loop_end_bar == s.song_bars
+    let finish = args.loop_end_bar ?? (if full { bars } else { std.num.min(s.loop_end_bar, bars) })
+    let start = args.loop_start_bar ?? std.num.min(s.loop_start_bar, bars - 1)
+    if start >= finish || finish > bars { fail StudioError { detail: "Loop must fit inside the song" } }
     let root = s.root_pc
     let mode = s.mode
     if args.root is .Some(text) {
@@ -89,8 +124,12 @@ priv fn set_session(mut s: DawSession, args: SessionArgs) -> str fails { StudioE
         }
         mode = parsed
     }
-    s.set_bpm(bpm)
+    if s.bpm != bpm { s.set_bpm(bpm) }
     s.set_song_bars(bars)
+    if args.loop_start_bar.is_some() || args.loop_end_bar.is_some() { s.set_loop(start, finish) }
+    s.grid_ticks = grid
+    s.drum_vol = drum_vol
+    if args.title is .Some(title) { s.title = title.clone() }
     s.root_pc = root
     s.mode = mode
     s.drums_on = args.drums_on ?? s.drums_on
@@ -106,6 +145,9 @@ priv struct MixArgs {
     priv pan: Option<f32> = .None
     priv muted: Option<bool> = .None
     priv soloed: Option<bool> = .None
+    priv send_room: Option<f32> = .None
+    priv send_echo: Option<f32> = .None
+    priv sidechain: Option<i32> = .None
     priv preset: Option<tympanic.synth.WtFactoryPatch> = .None
     priv daw_preset: Option<DawPresetId> = .None
 }
@@ -120,13 +162,30 @@ priv fn set_mix(mut s: DawSession, args: MixArgs) -> str fails { StudioError } {
     let volume = args.volume ?? s.tracks[i].volume
     let pan = args.pan ?? s.tracks[i].pan
     check_mix(volume, pan)?
+    if args.daw_preset.is_some() && args.preset.is_some() { fail StudioError { detail: "Specify only one preset" } }
+    let room = args.send_room ?? s.tracks[i].send_room
+    let echo = args.send_echo ?? s.tracks[i].send_echo
+    if !(room >= 0.0 && room <= 1.0 && echo >= 0.0 && echo <= 1.0) {
+        fail StudioError { detail: "Send amounts must be in [0, 1]" }
+    }
+    let key = s.tracks[i].sidechain
+    if args.sidechain is .Some(k) {
+        if k < -1 || k == i.to_i32() || k >= s.tracks.len().to_i32() {
+            fail StudioError { detail: "Select another track as compressor key or -1 for internal" }
+        }
+        key = if k < 0 { .None } else { .Some(k.to_u64()) }
+    }
     if args.daw_preset is .Some(dp) {
+        check_preset(dp)?
         s.tracks[i].swap_daw_preset(dp, s.bpm)
     } else if args.preset is .Some(kind) {
         s.tracks[i].swap_preset(kind, s.bpm)
     }
     s.tracks[i].volume = volume
     s.tracks[i].pan = pan
+    s.tracks[i].send_room = room
+    s.tracks[i].send_echo = echo
+    s.tracks[i].sidechain = key
     s.tracks[i].muted = args.muted ?? s.tracks[i].muted
     s.tracks[i].soloed = args.soloed ?? s.tracks[i].soloed
     std.json.encode(track_info(s.tracks[i], i))
@@ -425,6 +484,41 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     match name {
+        "list_library" => {
+            let _ = std.json.decode<NoArgs>(json)?
+            std.json.encode(LibraryInfo {
+                presets: factory_library(), insert_kinds: tympanic.synth.insert_kinds(), midi_fx: midi_fx_kinds()
+            })
+        }
+        "edit_track" => {
+            edit_track(mut s, std.json.decode<TrackEditArgs>(json)?)?
+            session_info(s)
+        }
+        "apply_midi_fx" => {
+            let args: MidiFxArgs = std.json.decode(json)?
+            s.apply_midi_fx(args.track_idx, args.config, args.ids)?
+            std.json.encode(NoteList { track_idx: args.track_idx, notes: s.tracks[args.track_idx].notes.clone() })
+        }
+        "get_automation" | "get_inserts" => {
+            let args: TrackArgs = std.json.decode(json)?
+            let i = checked_track(s, args.track_idx)?
+            if name == "get_inserts" { rack_info(s, i) } else { lane_info(s, i) }
+        }
+        "set_automation" => set_envelope(mut s, std.json.decode<LaneArgs>(json)?)?
+        "set_insert" => set_insert(mut s, std.json.decode<InsertArgs>(json)?)?
+        "set_knob" => set_base_control(mut s, std.json.decode<SetKnobArgs>(json)?)?
+        "set_returns" => {
+            let cfg: ReturnSettings = std.json.decode(json)?
+            if !cfg.valid() { fail StudioError { detail: "Invalid room or echo parameters" } }
+            s.returns = cfg
+            std.json.encode(cfg)
+        }
+        "transport" => move_transport(mut s, std.json.decode<TransportArgs>(json)?)?
+        "history" => {
+            let args: HistoryArgs = std.json.decode(json)?
+            if !s.history_step(args.action == .Redo) { fail StudioError { detail: "Nothing to undo or redo" } }
+            session_info(s)
+        }
         "session_info" => {
             let _ = std.json.decode<NoArgs>(json)?
             session_info(s)
@@ -439,6 +533,7 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             if !s.tracks[i].notes.is_empty() {
                 s.tracks[i].push_undo()
                 s.tracks[i].notes.clear()
+                s.tracks[i].inst.all_notes_off()
             }
             std.json.encode(track_info(s.tracks[i], i))
         }
@@ -458,6 +553,7 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
                 tympanic.midi.write_midi(args.out_path, midi)?
             } else {
                 save_project(s, args.out_path)?
+                s.mark_saved()
             }
             std.json.encode(args)
         }
@@ -475,7 +571,35 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
 pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Result<str, str>
     needs { std.sys.Fs }
 {
-    let reply = dispatch_studio_tool(mut studio.session, name, args_json) catch {
+    handle_session_tool(mut studio.session, name, args_json)
+}
+
+priv fn is_edit_command(name: str) -> bool {
+    match name {
+        "edit_track" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
+        "set_session" | "set_track_mix" | "update_patch_json" | "apply_midi_fx" |
+        "set_automation" | "set_insert" | "set_knob" | "set_returns" => true
+        _ => false
+    }
+}
+
+priv fn session_call(mut s: DawSession, name: str, json: str) -> str
+    needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
+{
+    if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
+    if !is_edit_command(name) { return dispatch_studio_tool(mut s, name, json)? }
+    s.begin_edit(name)
+    errdefer { s.cancel_edit() }
+    let reply = dispatch_studio_tool(mut s, name, json)?
+    let _ = s.finish_edit()
+    if name == "edit_track" || name == "set_session" { return session_info(s) }
+    reply
+}
+
+pub fn handle_session_tool(mut s: DawSession, name: str, args_json: str) -> Result<str, str>
+    needs { std.sys.Fs }
+{
+    let reply = session_call(mut s, name, args_json) catch {
         StudioError { detail } => return .Err(detail)
         std.json.Bad { at, field, expected, found } => {
             let bad = std.json.Bad { at, field, expected, found }
@@ -501,31 +625,45 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
             "volume":{"type":"number","minimum":0,"maximum":1.25},
             "pan":{"type":"number","minimum":-1,"maximum":1},
             "muted":{"type":"boolean"},"soloed":{"type":"boolean"},
+            "send_room":{"type":"number","minimum":0,"maximum":1},
+            "send_echo":{"type":"number","minimum":0,"maximum":1},
+            "sidechain":{"type":"integer","minimum":-1,"maximum":15,"description":"Pre-insert compressor key by track index, or -1 to use the track itself."},
             "preset":{"type":"string","enum":["NeuroGrowlBass","HyperSupersawLead",
                 "CyberCombPluck","CelestialChoirPad","AcidReeseDrive","CrystalJrpgLead",
                 "SubPunch808","QuantumArpBell"]},
-            "daw_preset":{"type":"object","description":"Optional unified 3-synth preset (Wt, Fm, Va, or 64-voice JRPG Dx7)."}
+            "daw_preset":{"type":"object","description":"Copy a preset object from list_library. Supports Wt, Fm, Va, Dx7, Modal and Drums."}
         }
     }"#)?
     let patch = mcp.Schema.parse(r#"{
         "type":"object","additionalProperties":false,"required":["track_idx","patch_json"],
         "properties":{
             "track_idx":{"type":"integer","minimum":0},
-            "patch_json":{"description":"Full tympanic.wt.v1, tympanic.fm.v1, or tympanic.va.v1 document from get_patch_json.",
+            "patch_json":{"description":"Complete preset document from get_patch_json, including schema and FX.",
                 "oneOf":[{"type":"object"},{"type":"string"}]}
         }
     }"#)?
     let catalog = mcp.Catalog.new(tools: [
         studio_tool<NoArgs>("session_info", "Inspect tempo, key, loop, grid and zero-based instrument tracks.")?
+        studio_tool<NoArgs>("list_library", "List the 98 synthesized presets with identifiers, insert kinds and MIDI effects.")?
+        studio_tool<TrackEditArgs>("edit_track", "Add, select, duplicate, move, rename or remove a track. print_groove converts the starter beat to drum MIDI.")?
+        studio_tool<MidiFxArgs>("apply_midi_fx", "Transform selected note IDs or an entire track with a deterministic MIDI effect. One undo restores the source.")?
+        studio_tool<TrackArgs>("get_automation", "List supported lane targets, base and current values, and authored control points.")?
+        studio_tool<LaneArgs>("set_automation", "Write one control envelope at 480 PPQN. Values 0..1, pan and bend center 0.5. Use [] to remove, merge to preserve other points.")?
+        studio_tool<SetKnobArgs>("set_knob", "Set a mixer, synth, send or insert knob using a normalized get_automation target.")?
+        studio_tool<TrackArgs>("get_inserts", "Inspect insert order, parameters, gain reduction, sidechain source, sends and effects returns.")?
+        studio_tool<InsertArgs>("set_insert", "Set up, adjust, bypass or exchange two serial insert devices. Moving a device moves its envelopes.")?
+        studio_tool<ReturnSettings>("set_returns", "Replace room and echo return settings. Omitted values use defaults.")?
+        studio_tool<TransportArgs>("transport", "Seek, play, stop or rewind. Audio output is available in a linked Studio window.")?
+        studio_tool<HistoryArgs>("history", "Undo or redo the most recent project edit across all tracks.")?
         studio_tool<TrackArgs>("list_notes", "Read every note including ID, tick timing, pitch, velocity and selection.")?
         studio_tool<AddArgs>("add_notes", "Add notes in one undo step and return their IDs in order. Up to 4096 notes per track.")?
         studio_tool<NoteIds>("delete_notes", "Remove specific note IDs from one track in a single undo step.")?
         studio_tool<TrackArgs>("clear_track", "Remove all notes from one track, preserving undo and its instrument.")?
         studio_tool<ClipArgs>("edit_clip", "Edit the entire track or undo its last note edit. Duplicates must fit in the loop.")?
         studio_tool<SessionArgs>("set_session", "Change tempo, key, loop length, drums or piano roll scale folding.")?
-        mcp.Tool.new("set_track_mix", "Set gain, pan, mute, solo or load any TympWT, TympFM, TympVA, or 64-voice DX7 preset.", move mix)
-        studio_tool<TrackArgs>("get_patch_json", "Read the complete editable TympWT, TympFM, or TympVA preset including modulation, OTT and EQ.")?
-        mcp.Tool.new("update_patch_json", "Replace a track's complete TympWT, TympFM, or TympVA preset, including its FX rack.", move patch)
+        mcp.Tool.new("set_track_mix", "Set gain, pan, sends, compressor key, mute, solo or load a preset from list_library.", move mix)
+        studio_tool<TrackArgs>("get_patch_json", "Read the complete editable instrument patch, including modulation, OTT and EQ.")?
+        mcp.Tool.new("update_patch_json", "Replace a complete instrument preset, including its device FX rack.", move patch)
         studio_tool<RenderArgs>("render_preview_wav", "Write a stereo float WAV targeting -14 LUFS-I and -1.2 dBTP. Return loudness, crest, correlation, six bands and 64 FFT bins.")?
         studio_tool<OutputArgs>("export_midi", "Write all instrument tracks as a Standard MIDI file.")?
         studio_tool<OutputArgs>("save_session_json", "Save the editable session, including custom patches, as tympanic.studio.v1 JSON.")?
@@ -585,13 +723,24 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
         let tools = std.json.Value.parse(lines[1])?.get("result")?.get("tools")?
         let expected: Vec<(str, Vec<str>, Vec<str>)> = [
             ("session_info", [], [])
+            ("list_library", [], [])
+            ("edit_track", ["action"], ["track_idx", "position", "name", "preset_index"])
+            ("apply_midi_fx", ["track_idx", "config"], ["ids"])
+            ("get_automation", ["track_idx"], [])
+            ("set_automation", ["track_idx", "target", "points"], ["enabled", "merge"])
+            ("set_knob", ["track_idx", "target", "value"], [])
+            ("get_inserts", ["track_idx"], [])
+            ("set_insert", ["track_idx", "slot"], ["kind", "bypass", "params", "swap_with"])
+            ("set_returns", [], ["room_level", "decay_s", "predelay_ms", "damping", "echo_level", "division", "feedback", "crossfeed"])
+            ("transport", [], ["seek_tick", "playing", "rewind"])
+            ("history", ["action"], [])
             ("list_notes", ["track_idx"], [])
             ("add_notes", ["track_idx", "notes"], [])
             ("delete_notes", ["track_idx", "ids"], [])
             ("clear_track", ["track_idx"], [])
             ("edit_clip", ["track_idx", "action"], ["semitones"])
-            ("set_session", [], ["bpm", "root", "mode", "loop_bars", "drums_on", "scale_fold"])
-            ("set_track_mix", ["track_idx"], ["volume", "pan", "muted", "soloed", "preset", "daw_preset"])
+            ("set_session", [], ["title", "bpm", "root", "mode", "loop_bars", "loop_start_bar", "loop_end_bar", "grid_ticks", "drum_vol", "drums_on", "scale_fold"])
+            ("set_track_mix", ["track_idx"], ["volume", "pan", "muted", "soloed", "send_room", "send_echo", "sidechain", "preset", "daw_preset"])
             ("get_patch_json", ["track_idx"], [])
             ("update_patch_json", ["track_idx", "patch_json"], [])
             ("render_preview_wav", ["out_path"], ["bars"])

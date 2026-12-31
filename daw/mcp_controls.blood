@@ -1,0 +1,305 @@
+/// Typed commands for MIDI transformations, envelopes and routing. These are
+/// also the validated building blocks of a multi-command assistant proposal.
+namespace tympanic.daw
+
+@derive(std.Json)
+priv struct LibraryInfo {
+    presets: Vec<FactoryEntry>
+    insert_kinds: Vec<tympanic.synth.InsertKind>
+    midi_fx: Vec<MidiFxKind>
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct TrackEditArgs {
+    action: TrackEdit
+    /// Defaults to the selected track. Add and print_groove append a track.
+    track_idx: Option<u64> = .None
+    /// Destination index for move.
+    position: Option<u64> = .None
+    name: Option<str> = .None
+    /// Zero-based index from list_library for add. Defaults to Felt Piano.
+    preset_index: Option<u64> = .None
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum TrackEdit { Add, Duplicate, Rename, Move, Delete, Select, PrintGroove }
+
+priv fn edit_track(mut s: DawSession, args: TrackEditArgs) fails { StudioError } {
+    let i = checked_track(s, args.track_idx ?? s.selected_track)?
+    match args.action {
+        .Add => {
+            let preset = DawPresetId.Modal { kind: .FeltPiano }
+            if args.preset_index is .Some(j) {
+                let lib = factory_library()
+                if j >= lib.len() { fail StudioError { detail: "Preset index out of range" } }
+                preset = lib[j].preset
+            }
+            let _ = s.add_track(preset, args.name ?? "")?
+        }
+        .Duplicate => s.duplicate_track(i)?
+        .Rename => {
+            let name = args.name ?? ""
+            check_name(name)?
+            s.tracks[i].name = name.clone()
+        }
+        .Move => {
+            let .Some(dest) = args.position else { fail StudioError { detail: "Supply a destination position" } }
+            s.move_track(i, dest)?
+        }
+        .Delete => s.remove_track(i)?
+        .Select => s.selected_track = i
+        .PrintGroove => s.print_groove()?
+    }
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MidiFxArgs {
+    track_idx: u64
+    config: MidiFxConfig
+    /// Omit to process all visible notes. Otherwise pass the selected IDs.
+    ids: Option<Vec<u64>> = .None
+}
+
+@derive(std.Json)
+priv struct TargetInfo {
+    target: LaneId
+    label: str
+    base: f32
+    current: f32
+}
+
+@derive(std.Json)
+priv struct LaneInfo {
+    track_idx: u64
+    targets: Vec<TargetInfo>
+    lanes: Vec<AutomationLane>
+}
+
+priv fn lane_info(s: DawSession, i: u64) -> str {
+    let tr = s.tracks[i]
+    let targets: Vec<TargetInfo> = []
+    for target in tr.lane_targets() {
+        let base = tr.lane_base(target)
+        targets.push(TargetInfo { target, label: tr.lane_label(target), base, current: tr.control_at(target, s.playhead_tick, base) })
+    }
+    std.json.encode(LaneInfo { track_idx: i, targets, lanes: tr.automation.clone() })
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct LaneArgs {
+    track_idx: u64
+    target: LaneId
+    /// Explicit [] removes the lane. Ticks must strictly increase.
+    points: Vec<ControlPoint>
+    enabled: bool = true
+    /// Merge by tick instead of replacing the whole envelope.
+    merge: bool = false
+}
+
+priv fn set_envelope(mut s: DawSession, args: LaneArgs) -> str fails { StudioError } {
+    let i = checked_track(s, args.track_idx)?
+    let lane = AutomationLane { target: args.target, points: args.points.clone(), enabled: args.enabled }
+    if !lane.valid() { fail StudioError { detail: "Invalid lane, point order or value" } }
+    if args.merge {
+        if args.points.is_empty() { fail StudioError { detail: "Merge requires at least one point" } }
+        if s.tracks[i].lane_index(args.target) is .Some(old) {
+            lane.points = s.tracks[i].automation[old].points.clone()
+            for p in args.points {
+                if !lane.put(p) && point_at(lane, p.tick).is_none() {
+                    fail StudioError { detail: "Merged lane would exceed the point limit" }
+                }
+            }
+        }
+    }
+    s.tracks[i].replace_lane(move lane)?
+    lane_info(s, i)
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct SetKnobArgs {
+    track_idx: u64
+    /// A normalized target returned by get_automation. Performance messages require a lane.
+    target: LaneId
+    /// Normalized 0..1. Pan center 0.5, unity volume 0.8.
+    value: f32
+}
+
+priv fn set_base_control(mut s: DawSession, args: SetKnobArgs) -> str fails { StudioError } {
+    let i = checked_track(s, args.track_idx)?
+    let id = args.target
+    let value = args.value
+    if !id.valid() || !(value >= 0.0 && value <= 1.0) { fail StudioError { detail: "Invalid target or value" } }
+    let k = id.slot.to_u64()
+    match id.control {
+        .Volume => s.tracks[i].volume = 1.25f32 * value
+        .Pan => s.tracks[i].pan = 2.0f32 * value - 1.0f32
+        .Synth => s.tracks[i].inst.set_synth_knob(k, value)
+        .Fx => s.tracks[i].inst.set_fx_knob(k, value)
+        .Insert => s.tracks[i].inserts[k / 4].params[k % 4] = value
+        .Send => {
+            if k == 0 { s.tracks[i].send_room = value }
+            else { s.tracks[i].send_echo = value }
+        }
+        _ => fail StudioError { detail: "Use set_automation for MIDI performance controls" }
+    }
+    std.json.encode(TargetInfo {
+        target: id, label: s.tracks[i].lane_label(id), base: s.tracks[i].lane_base(id)
+        current: s.tracks[i].control_at(id, s.playhead_tick, value)
+    })
+}
+
+@derive(std.Json)
+priv struct InsertRow {
+    slot: u64
+    config: tympanic.synth.InsertConfig
+    parameters: Vec<str>
+    values: Vec<str>
+    reduction_db: f32
+}
+
+@derive(std.Json)
+priv struct RackInfo {
+    track_idx: u64
+    inserts: Vec<InsertRow>
+    sidechain: Option<u64>
+    send_room: f32
+    send_echo: f32
+    returns: ReturnSettings
+}
+
+priv fn rack_info(s: DawSession, i: u64) -> str {
+    let tr = s.tracks[i]
+    let rows: Vec<InsertRow> = []
+    for slot in 0..4u64 {
+        let config = tr.inserts[slot]
+        let labels = config.kind.param_labels()
+        let values: Vec<str> = []
+        for j in 0..4u64 { values.push(config.value_text(j)) }
+        rows.push(InsertRow { slot, config, parameters: labels[0..4].to_vec(), values, reduction_db: tr.insert_reduction(slot) })
+    }
+    std.json.encode(RackInfo {
+        track_idx: i, inserts: rows, sidechain: tr.sidechain, send_room: tr.send_room,
+        send_echo: tr.send_echo, returns: s.returns
+    })
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct InsertArgs {
+    track_idx: u64
+    /// Zero-based serial slot, 0..3.
+    slot: u64
+    /// Sets a fresh device with musical defaults.
+    kind: Option<tympanic.synth.InsertKind> = .None
+    bypass: Option<bool> = .None
+    /// Exactly four normalized controls. Last is always dry/wet mix.
+    params: Option<Vec<f32>> = .None
+    /// Exclusive operation. Move both devices' automation with them.
+    swap_with: Option<u64> = .None
+}
+
+priv fn set_insert(mut s: DawSession, args: InsertArgs) -> str fails { StudioError } {
+    let i = checked_track(s, args.track_idx)?
+    if args.slot >= 4 { fail StudioError { detail: "Insert slot must be 0..3" } }
+    if args.swap_with is .Some(j) {
+        if j >= 4 || args.kind.is_some() || args.bypass.is_some() || args.params.is_some() {
+            fail StudioError { detail: "Specify just swap_with and two valid slots" }
+        }
+        s.tracks[i].swap_inserts(args.slot, j)
+    } else {
+        let cfg = if args.kind is .Some(kind) { kind.defaults() } else { s.tracks[i].inserts[args.slot] }
+        cfg.bypass = args.bypass ?? cfg.bypass
+        if args.params is .Some(params) {
+            if params.len() != 4 { fail StudioError { detail: "Expected four normalized controls" } }
+            for j in 0..4u64 { cfg.params[j] = params[j] }
+        }
+        if !cfg.valid() { fail StudioError { detail: "Insert parameters must be in [0, 1]" } }
+        s.tracks[i].inserts[args.slot] = cfg
+    }
+    rack_info(s, i)
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct HistoryArgs { action: HistoryAction }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum HistoryAction { Undo, Redo }
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct TransportArgs {
+    /// Absolute song tick. Set position before play or stop.
+    seek_tick: Option<u32> = .None
+    playing: Option<bool> = .None
+    rewind: bool = false
+}
+
+priv fn move_transport(mut s: DawSession, args: TransportArgs) -> str fails { StudioError } {
+    if args.seek_tick is .Some(tick) {
+        if tick >= s.song_ticks() || args.rewind { fail StudioError { detail: "Invalid seek tick or conflicting rewind" } }
+        s.seek(tick)
+    } else if args.rewind { s.rewind() }
+    if args.playing is .Some(on) && on != s.playing { s.toggle_play() }
+    session_info(s)
+}
+
+test "MCP MIDI production commands share one project history and expose playable devices" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        let lib: LibraryInfo = std.json.decode(call_studio(mut studio, "list_library", "{}")?)?
+        assert lib.presets.len() == 98 && lib.insert_kinds.len() == 12 && lib.midi_fx.len() == 14
+        let _ = call_studio(mut studio, "edit_track", r#"{"action":"add","name":"Air","preset_index":0}"#)?
+        let _ = call_studio(mut studio, "set_track_mix", r#"{"track_idx":1,"send_room":0.3,"sidechain":0}"#)?
+        let _ = call_studio(mut studio, "set_insert", r#"{"track_idx":1,"slot":2,"kind":"Compressor"}"#)?
+        let _ = call_studio(mut studio, "set_knob", r#"{"track_idx":1,"target":{"control":"insert","slot":8},"value":0.25}"#)?
+        let _ = call_studio(mut studio, "set_automation", r#"{"track_idx":1,"target":{"control":"insert","slot":8},"points":[{"tick":0,"value":0.5,"curve":"smooth"}]}"#)?
+        let _ = call_studio(mut studio, "set_automation", r#"{"track_idx":1,"target":{"control":"insert","slot":8},"merge":true,"points":[{"tick":480,"value":0.8}]}"#)?
+        let rack: RackInfo = std.json.decode(call_studio(mut studio, "set_insert", r#"{"track_idx":1,"slot":2,"swap_with":0}"#)?)?
+        assert rack.sidechain == .Some(0) && rack.inserts[0].config.kind == .Compressor
+        assert rack.inserts[0].config.params[0] == 0.25 && rack.inserts[0].values.len() == 4
+        let lanes: LaneInfo = std.json.decode(call_studio(mut studio, "get_automation", r#"{"track_idx":1}"#)?)?
+        assert lanes.lanes[0].target.slot == 0 && lanes.lanes[0].points.len() == 2
+        let _ = call_studio(mut studio, "add_notes", r#"{"track_idx":1,"notes":[{"pitch":60,"velocity":82,"start_tick":0,"dur_tick":480}]}"#)?
+        let _ = call_studio(mut studio, "apply_midi_fx", r#"{"track_idx":1,"config":{"kind":"chord"}}"#)?
+        assert studio.session.tracks[1].notes.len() == 3
+        let orig: SessionInfo = std.json.decode(call_studio(mut studio, "history", r#"{"action":"undo"}"#)?)?
+        assert orig.revision == 10 && orig.can_redo && orig.tracks[1].note_count == 1
+        let _ = call_studio(mut studio, "history", r#"{"action":"redo"}"#)?
+        assert studio.session.tracks[1].notes.len() == 3
+    }
+}
+
+test "MCP invalid mixer, routing, edit and envelope calls preserve content, playhead and redo" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        studio.session.set_loop(1, 3)
+        let _ = call_studio(mut studio, "set_track_mix", r#"{"track_idx":1,"muted":true}"#)?
+        let _ = call_studio(mut studio, "history", r#"{"action":"undo"}"#)?
+        let _ = call_studio(mut studio, "transport", r#"{"seek_tick":42,"playing":true}"#)?
+        let before = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        let cases: Vec<(str, str)> = [
+            ("set_track_mix", r#"{"track_idx":2,"volume":0.5,"sidechain":2}"#)
+            ("set_insert", r#"{"track_idx":1,"slot":4}"#)
+            ("set_insert", r#"{"track_idx":1,"slot":2,"kind":"Gate","params":[0.2,0,1,-0.1]}"#)
+            ("set_returns", r#"{"feedback":1.5}"#)
+            ("set_automation", r#"{"track_idx":2,"target":{"control":"pan"},"points":[{"tick":1,"value":0.5},{"tick":1,"value":0.4}]}"#)
+            ("set_knob", r#"{"track_idx":0,"target":{"control":"insert","slot":16},"value":0}"#)
+            ("edit_track", r#"{"action":"move","position":19}"#)
+            ("set_session", r#"{"loop_start_bar":2,"loop_end_bar":2}"#)
+            ("apply_midi_fx", r#"{"track_idx":0,"ids":[9999999],"config":{"kind":"repeat"}}"#)
+        ]
+        for (name, text) in cases {
+            assert handle_mcp_tool(mut studio, name, text) is .Err(_)
+            assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == before
+            assert studio.session.can_redo() && studio.session.revision() == 2
+            assert studio.session.playhead_tick == 42.0 && studio.session.playing
+        }
+    }
+}
