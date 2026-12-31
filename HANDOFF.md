@@ -1,16 +1,16 @@
 # Tympanic — Architecture, Engineering Notes & Composition Rules
 
-**Purpose:** A human-directed, AI-enhanced **native GPU DAW (`Tympanic Studio`), pure-Blood 3-synth suite (`TympWT`, `TympFM` + DX7, `TympVA`), stdio MCP AI co-producer, MIDI composition engine, and REAPER 7 session forge** built in [Blood](https://github.com/anomalyco/blood) (`0.0.28`).
+[Tympanic Studio](docs/STUDIO.md) is a native MIDI workstation built with Blood 0.0.28. Its instruments use wavetable, FM including DX7, virtual analog, modal and drum synthesis. The [assistant](docs/MCP.md), [local model](docs/LOCAL_MODEL.md) and desktop edit the same session. The package also includes the MIDI composition and REAPER 7 session tools below.
 
-**Core Philosophy:** **Authentic, editable MIDI, zero-alloc pure-Blood DSP, and inspectable synth patches—never black-box AI audio.** Human composers and AI agents edit the exact same live multi-track DAW model with full undo/redo, JSON synth patches, and deterministic `.mid` / `.wav` / `.RPP` outputs.
+Preserve editable MIDI and human review. Keep model calls, project copies, file operations and heap allocation outside the audio pump. A suggested edit stays separate until approved. Committed notes, curves, patches and the master chain belong in the Studio project.
 
 ---
 
 ## 1. Environment & Blood Toolchain (`0.0.28`)
 
-- **Package:** `tympanic 0.1.0` (`package.blood`, entry `tympanic.main`, deps: `audio`, `flac`, `ui`, `mcp`, `mcp.stdio`).
+- **Package:** `tympanic 0.1.0` (`package.blood`, entry `tympanic.main`, deps: `audio`, `flac`, `ui`, `ui.app`, `mcp`, `mcp.stdio`).
 - **Native GPU build:** `wgpu-native` (`v29.0.1.1`) installed in `/usr/local/{include/webgpu,lib}` (`libwgpu_native.so` via `ldconfig`); plain `blood build --release -o out/tympanic-studio` links Vulkan natively. `native/live_audio.c` includes a constructor that defaults `WGPU_BACKEND=vulkan` when unset so Mesa EGL probe warnings stay silent.
-- **Verification gate:** `blood check && blood lint && blood test` (0 lint findings required; Clang 21 + LLD 21 installed).
+- **[Verification](docs/VERIFY.md)** requires `blood check && blood lint && BLOOD_TEST_TIMEOUT_MS=120000 blood test` with zero lint findings. Also run the release, audio and live checks when changing DSP, editor behavior or MCP.
 - **Skill / offline docs:** `$HOME/.blood/toolchains/v0.0.28/share/skill/SKILL.md`, `blood guide`, `blood map --sig`.
 
 ---
@@ -19,12 +19,17 @@
 
 | Module | Responsibility |
 |---|---|
-| `synth/` (`wavetable`, `mod`, `wt_synth`, `fm_synth`, `va_synth`, `fx`, `meter`, `preset`) | Zero-alloc (`@budget(max_heap_allocs: 0)`) pure-Blood 3-synth engine (`TympWT` 8.5× RT, `TympFM` + DX7 `.syx` 16.6× RT, `TympVA` 7.5× RT), studio FX rack (Crunch, Hyper, 3-band OTT, Phaser, 8-band Visual EQ, Echo, FDN Reverb, Glue), and BS.1770 LUFS / 6-band spectral / 64-bin FFT metering. |
-| `daw/instrument.blood` | Unified `DawInstrument` polymorphic wrapper (single-slot `Vec` fields for zero-copy `&mut` dispatch) uniting `TympWT`, `TympFM`, `TympVA`, and all 64 forged SNES/PS1 JRPG DX7 `.syx` voices with contextual knobs, waveform scopes, live EQ band editing, and JSON hot-swap. |
-| `daw/session.blood` | Multi-track `DawSession` (1–64 bars, independent loop brace, scale folding, live drums, clip edit/undo/redo, live audition, MIDI export). |
-| `daw/ui.blood` | Native GPU `Tympanic Studio` UI (`pkg/ui` + `pkg/ui/app`): Ableton-12 Piano Roll with local `DragEvent` coordinate normalization, Linux `MOD_PRIMARY` (`cmd: true`) shortcuts, H/V zoom & overview pan, left/right note resize, labeled keys, 3-synth + 64-DX7 rack switcher, interactive draggable 8-band Visual EQ, and offscreen PNG screenshot capture. |
-| `daw/mcp_server.blood` | Pure-Blood `pkg/mcp` + `pkg/mcp/stdio` AI Co-Producer server (`tympanic mcp`) exposing 14 typed tools with atomic validation, single-step batch undo, 3-synth JSON patch editing, `-14 LUFS` WAV preview QA, and `tympanic.studio.v1` session save/load. |
-| `daw/audio_out.blood`, `native/live_audio.c` | C11 `dlopen("libpulse-simple.so.0")` + `pthread` lock-free SPSC stereo ring buffer for low-latency PipeWire/PulseAudio playback (graceful headless fallback). |
+| `synth/` | Voice engines, modulation, device effects, [23 inserts](docs/INSERTS.md), [master DSP](docs/MASTER_DSP.md) and meters. Preserve zero-heap budgets across every render path. |
+| `daw/instrument.blood`, `device.blood`, `library.blood`, `user_sounds.blood` | Engine dispatch, patch editing, 128 stable factory indices, favorites and private user bank. Keep the preset identity and raw knob snapshot separate. |
+| `daw/session.blood`, `conductor.blood`, `playback.blood`, `mixer.blood` | 16 strips, 64 bars, 480 PPQN and 48 kHz. Split 256-frame blocks at tempo, loop and clip boundaries. Preserve master history on loop wraps. Explicit seek resets limiter and monitor together. |
+| `daw/project.blood`, `history.blood`, `recovery.blood` | Validated `tympanic.studio.v1` snapshots, grouped undo/redo, file conflict checks and private crash recovery. Revision and next note ID stay monotonic across undo. |
+| `daw/ui.blood`, `workspace.blood`, `finder.blood` | Native views, shortcuts and search. Normalize window-relative drag coordinates once. Pointer input is already local. Test presented hit boxes at 1024×720 and 1320×820. |
+| `daw/automation.blood`, `automation_shapes.blood`, `touch.blood`, `recording.blood` | [42 possible targets](docs/AUTOMATION.md), region splices, Touch and Latch, note and CC takes. Apply transient controls without modifying stored patches. |
+| `daw/insights.blood`, `chords.blood`, `parts.blood`, `groove.blood` | Analysis, [artist chord pins](docs/CHORDS.md), generated parts and [timing transfer](docs/MIDI_FX.md#groove-transfer). Protect explicit rests and note IDs. |
+| `daw/mcp_server.blood`, `live_mcp.blood`, `review_link.blood` | Stdio server and optional same-user Unix socket. Full mode has 57 tools. Review mode has 18 including schema lookup. Enforce permissions in Studio and check the nested edit allowlist. |
+| `daw/model.blood`, `draft.blood`, `offline.blood` | Typed local proposals, revision checks and background work. Recheck the request and revision before publishing. |
+| `daw/mastering.blood`, `mix_assist.blood`, `monitor.blood`, `stems.blood` | Offline analysis, mix and master suggestions, gain-matched monitoring, stereo bounces and pre-master stems. Keep audition and metronome out of export. |
+| `daw/audio_out.blood`, `native/live_audio.c`, `native/midi_input.c` | PulseAudio/PipeWire output ring and opt-in ALSA MIDI input. Only the consumer advances the read position. A clear marks the last pre-seek write position. |
 | `midi.blood` | SMF Type 0/1 reader and Type 1 writer. Keeps per-event channels, CCs, pitch bends, aftertouch, end silence and key metadata. Flags tempo and meter changes on import. |
 | `theory.blood` | Shared `Chord` (`maj/min/maj7/min7/dom7/sus2/sus4/m7b5/dim7/aug/6`), chord symbol parser/formatter, register-clean `pad_voicing` (`>= C4`), `voice_lead`, 9 modal scales and octave placement. |
 | `corpus.blood` | Empirical VGMIDI harmonic transition & modal priors (bar + half-bar smoothed log-priors across 3,850 overall + 4 Valence–Arousal mood quadrants; see `docs/MATH_OF_MUSIC.md`). |

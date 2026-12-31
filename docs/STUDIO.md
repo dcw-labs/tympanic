@@ -1,0 +1,41 @@
+# Tympanic Studio
+
+Build and run from the project root with [Blood 0.0.28 and wgpu-native](../README.md#requirements).
+
+```sh
+mkdir -p out
+blood build --release -o out/tympanic-studio
+out/tympanic-studio studio
+```
+
+Press **Space** to hear the example. **Ctrl+N** starts with a blank eight-bar piano project. Open an existing project or [MIDI file](MIDI_IMPORT.md) with **Ctrl+O** or `studio --open sketch.mid`. Save the Studio JSON to keep your instrument settings, automation, chord chart and mix. Use **Ctrl+Shift+S** for Save As. [Recovery](RECOVERY.md) keeps unsaved work on this computer.
+
+**Ctrl+P** or **F1** opens **Quick Find**. Try `bar 3`, `expression`, `Rose Marimba`, a marker name or a track name. Choose with ↑ and ↓, then press Enter. Esc returns to your previous view. A sound opens in the browser for audition. **Load on track** changes the track.
+
+## Build a phrase
+
+| In Studio | Try this |
+| --- | --- |
+| **Perform** · Ctrl+M | Play the on-screen keys or [connect MIDI](MIDI_PORT.md). **R** records, Space keeps the take and Esc discards it. **Ctrl+.** releases held notes. |
+| **Roll** | Press **1–4** for Draw, Box, Slice or Erase. Drag note ends to resize. Use **S** for snap, **G** for division and **T** for straight, triplet or dotted timing. **Ctrl+U** quantizes. |
+| **Roll** | **Ctrl+plus/minus** zooms, **0** fits the song, **X** expands the editor and **H** shows other tracks. Cut, copy and paste use Ctrl+X/C/V. Ctrl+Shift+V pastes in place. Ctrl+D duplicates. Ctrl+E splits and Ctrl+J joins. |
+| **Beats** · Ctrl+B | Pick a synthesized kit. Draw steps, velocity, repeats and swing. To edit the example’s backing rhythm, use **Project → Print drums to MIDI**. |
+| **Arrange** · Ctrl+G | Select bars and right-click a destination. Ctrl+L sets the loop. Try [Clips](CLIPS.md) with Ctrl+Shift+G. Print a scene to keep it. |
+| **Tempo** · Ctrl+T | Draw a [tempo map](CONDUCTOR.md), ramp or change meter at a bar line. Home returns to loop start. |
+
+**Ctrl+Z** undoes and **Ctrl+Shift+Z** redoes. Use the transport bar count for song length. The loop is a separate playback range.
+
+## Develop the arrangement
+
+- **Ctrl+H** opens [Chords](CHORDS.md). Pin harmony or rests. Stage a bass or keyboard part and compare it to the original before applying. **Ctrl+Shift+H** opens [Groove](MIDI_FX.md#groove-transfer) to borrow another track’s timing and accents.
+- Try a [sound](SOUND_BANK.md), adjust its [device](DEVICES.md), then save it to your personal bank. For a live [arpeggiator](MIDI_FX.md#live-arpeggiator), open Perform.
+- **Ctrl+K** opens Ask. From Quick Find it copies the query into an empty draft. Studio sends nothing until you choose **Ask model** or **Post to MCP**. See [local setup](LOCAL_MODEL.md) and [review-only MCP](MCP.md). Built-in suggestions need neither service.
+
+## Finish the mix
+
+1. Right-click a control to open its lane. **A** shows automation in Roll. **B** toggles the pencil. Draw a shape or [record a mixer pass](AUTOMATION.md) with Touch or Latch.
+2. Add [inserts](INSERTS.md) and sends. Choose your lead and press **Ctrl+Shift+M** to [make space](MIX_ASSIST.md). Check phase and loudness in [Scope](SCOPE.md).
+3. In [Master](MASTERING.md), choose **Auto**, set the loudness and peak targets and analyze the whole song. Compare at matched gain and check the loudest bars. Apply the chain before printing.
+4. Use **Project** to export MIDI, a stereo WAV or FLAC, or [pre-master stems](STEMS.md). Monitor filters and metronome stay out of the print.
+
+Studio supports 16 tracks, 64 bars, 4,096 notes per track and 480 ticks per quarter note. Its instruments synthesize audio at 48 kHz. The optional offline SFZ renderer and REAPER session tools are separate CLI workflows.

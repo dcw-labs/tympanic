@@ -1,4 +1,4 @@
-This is a Blood package (`package.blood` + `.blood` files) for **Tympanic**, a pure-Blood native GPU DAW (`Tympanic Studio`), 3-engine synthesizer suite (`TympWT`, `TympFM` + native DX7 `.syx`, `TympVA`), stdio MCP AI co-producer server, MIDI composition & preset forge, and REAPER 7 `.RPP` session engine built on Blood `0.0.28` (`pkg/audio`, `pkg/flac`, `pkg/ui`, `pkg/mcp`).
+This is a Blood package (`package.blood` + `.blood` files) for **Tympanic**, a pure-Blood native GPU DAW (`Tympanic Studio`), synthesis suite (`TympWT`, `TympFM` + native DX7 `.syx`, `TympVA`, modal instruments and drum kits), stdio MCP AI co-producer server, MIDI composition & preset forge, and REAPER 7 `.RPP` session engine built on Blood `0.0.28` (`pkg/audio`, `pkg/flac`, `pkg/ui`, `pkg/mcp`).
 
 Before making changes:
 1. Read `HANDOFF.md` for architecture notes, zero-alloc audio invariants, CLAP serialization details, and musical composition rules.

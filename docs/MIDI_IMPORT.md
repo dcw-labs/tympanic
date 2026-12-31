@@ -4,14 +4,14 @@ Open **Project**, enter a MIDI path, then choose **Import MIDI**. You can also l
 
 Studio reads a regular file up to 4 MiB and builds the replacement before changing the open project. Live MCP refuses to replace unsaved work or a pending review. The arrangement CLI keeps its separate, permissive MIDI reader.
 
-**Export MIDI** writes a Type 1 file with all tracks, even muted ones. Enabled starter drums become an extra GM percussion track. Printing them into the score first keeps the same rhythm and makes it editable. Channel 10 is reserved for drums. Extra kits and the sixteenth melodic part use a separate MIDI Port meta event. Players that ignore MIDI ports can combine those channels. A 16-track project with additional automatic drums exports 17 parts, so print the drums into an available strip before a Studio round trip.
+**Export MIDI** writes a Type 1 file with all tracks, even muted ones. Enabled arpeggiators export their generated notes. Enabled starter drums become an extra GM percussion track. Printing them into the score first keeps the same rhythm and makes it editable. Channel 10 is reserved for drums. Extra kits and the sixteenth melodic part use a separate MIDI Port meta event. Players that ignore MIDI ports can combine those channels. A 16-track project with additional automatic drums exports 17 parts, so print the drums into an available strip before a Studio round trip.
 
 Modes export with their parent key signature. For example, F♯ Dorian uses the four sharps of E major. Save a Studio project to preserve the exact mode, note IDs, native synthesis, insert effects, high-resolution curves and mastering chain.
 
 ## Timing and project bounds
 
 - Type 0 and Type 1 with 1–32,767 ticks per quarter note are accepted. Convert SMPTE timecode or independent Type 2 sequences first. Each track needs a final end-of-track event. Overlapping strikes of the same key on the same channel pair with releases in onset order. EOT releases any remaining strikes.
-- Use one tempo from 50 to 220 BPM and 4/4 throughout. A missing tempo or meter defaults to 120 BPM or 4/4. Tempo and meter changes fail the import.
+- Studio reads [tempo and meter maps](CONDUCTOR.md). Tempo can change at any tick within 50–220 BPM. Meter changes must land on bar boundaries, with 1–8 quarter notes or 1–16 eighth notes per bar. A missing initial tempo or meter defaults to 120 BPM or 4/4.
 - Both note endpoints and every control time are rounded independently to the nearest 480 PPQN tick, halfway up. A positive note shorter than the available resolution gets at least one tick. A note that cannot fit at the end of bar 64 fails. Velocities 1–127 and melodic pitches 24–108 remain unchanged.
 - The longest source time, including releases, controls and EOT rests, determines the full-song loop. A partial bar rounds up. The 64-bar bound is checked before rounding, even for a fraction of a tick over the limit. A partial final bar therefore acquires silence on MIDI re-export.
 - Studio permits 16 tracks after splitting, 4,096 notes per track, 4,096 points per lane and 16,384 points per track including any added initial values. The resulting project must also fit the 16 MiB save limit. Oversized input fails without returning a partial project.
