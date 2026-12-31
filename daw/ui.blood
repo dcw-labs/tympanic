@@ -61,6 +61,7 @@ pub enum StudioMsg {
     Browse { action: BrowseAction }
     Device { action: DeviceAction }
     Perform { action: PerformAction }
+    Arrange { action: ArrangeAction }
     Mixer { action: MixerAction }
     Master { action: MasterAction }
     Assist { action: AssistAction }
@@ -122,6 +123,7 @@ pub struct StudioState {
     priv browser: InstrumentBrowser = instrument_browser()
     priv device: DeviceEditor = DeviceEditor {}
     priv keys: PerformPanel = PerformPanel {}
+    priv arrange: ArrangePanel = ArrangePanel {}
     priv insert_slot: u64 = 0
     priv desk: MasterForm = MasterForm {}
     priv co: AssistPanel = AssistPanel {}
@@ -893,6 +895,11 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'n' }, mods, .File { action: .New })
         v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
         v.key(.Char { ch: 'k' }, mods, .Assist { action: .Tab { tab: .Ask } })
+        v.key(.Char { ch: 'g' }, mods, .Page { page: .Arrange })
+    }
+    if s.page == .Arrange {
+        arrange_keys(mut v, s)
+        if s.arrange.naming { return }
     }
     if s.page == .Assistant && s.co.tab == .Ask && !s.model.name.is_empty() {
         for mods in primary { v.key(.Enter, mods, .Assist { action: .AskModel }) }
@@ -1039,6 +1046,10 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 
         // ---------------------------------------------------------------------
         draw_navigation(mut v, s, vw)
+        if s.page == .Arrange {
+            draw_arrangement(mut v, s, vw, vh)
+            return
+        }
         if s.page == .Project {
             draw_project(mut v, s, vw)
             return
@@ -1288,6 +1299,7 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
     match msg {
         .Browse { action: .Load } | .Browse { action: .Add } => ("load instrument", .None)
         .Track { .. } => ("track", .None)
+        .Arrange { action: .Edit { .. } } => ("arrangement", .None)
         .Mixer { action: .SelectSlot { .. } } => ("", .None)
         .Mixer { .. } => ("mixer", .None)
         .Master { action: .Apply } | .Master { action: .Enable } | .Master { action: .Reset } => ("master bus", .None)
@@ -1478,6 +1490,12 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             if s.page == .Perform && page != .Perform { stop_computer_keys(mut s) }
             open_page(mut s, page)
             if page == .Perform { focus_keys(mut cmds) }
+        }
+        .Arrange { action } => {
+            if action == .Name {
+                cmds.focus(ui.Id.root().child("root").child("arrange").child("markers").child("name"))
+            }
+            arrange_action(mut s, move action) catch { StudioError { detail } => s.session.status_msg = detail }
         }
         .Perform { action } => {
             perform_action(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
@@ -1716,6 +1734,7 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     if page == "mixer" { mixer_fixture(mut state) }
     if page.starts_with("device") { device_fixture(mut state, page) }
     if page == "perform" { performance_fixture(mut state) }
+    if page == "arrange" { arrangement_fixture(mut state) catch { StudioError { .. } => return false } }
     if page == "assistant" || page == "midi-fx" || page == "review" || page == "brief" {
         open_page(mut state, .Assistant)
         if page == "midi-fx" { state.co.tab = .MidiFx }

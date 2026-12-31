@@ -1,0 +1,193 @@
+/// Arrangement selection and destination are workspace state. Only a command
+/// that changes the song enters project history.
+namespace tympanic.daw
+
+priv struct ArrangePanel {
+    start: u32 = 0
+    bars: u32 = 1
+    all: bool = false
+    automation: bool = true
+    dest: u32 = 1
+    to_track: Option<u64> = .None
+    naming: bool = false
+    label: str = ""
+    cue_page: u64 = 0
+}
+
+@derive(Eq)
+pub enum ArrangeAction {
+    Range { track: u64, ev: ui.DragEvent }
+    Target { track: u64, x: f32, w: f32 }
+    Seek { ev: ui.DragEvent }
+    Cue { tick: u32 }
+    Cues { page: u64 }
+    Dest { delta: i32 }
+    Scope
+    Automation
+    Roll
+    Name
+    Cancel
+    Label { value: str }
+    Edit { kind: RegionAction }
+}
+
+priv fn arrange_range(s: StudioState) -> (u32, u32) {
+    let first = std.num.min(s.arrange.start, s.session.song_bars - 1)
+    (first, std.num.clamp(s.arrange.bars, 1u32, s.session.song_bars - first))
+}
+
+priv fn arrange_target(s: StudioState) -> u64 {
+    let i = s.arrange.to_track ?? s.session.selected_track
+    if i < s.session.tracks.len() { i } else { s.session.selected_track }
+}
+
+priv fn bar_at_x(x: f32, width: f32, count: u32) -> u32 {
+    let ratio = audio.clamp_f32(x / std.num.max(width, 1.0f32), 0.0, 1.0)
+    std.num.min((ratio * count.to_f32()).to_u32(), count - 1)
+}
+
+priv fn select_region(mut s: StudioState, start: u32, bars: u32) {
+    s.arrange.start = std.num.min(start, s.session.song_bars - 1)
+    s.arrange.bars = std.num.min(bars, s.session.song_bars - s.arrange.start)
+    s.arrange.dest = std.num.min(s.arrange.start + s.arrange.bars, STUDIO_MAX_BARS - s.arrange.bars)
+    s.arrange.to_track = .None
+    s.arrange.naming = false
+}
+
+priv fn arrange_edit(mut s: StudioState, kind: RegionAction) needs { LiveAudio } fails { StudioError } {
+    let (first, bars) = arrange_range(s)
+    let arg = RegionEdit { action: kind, start_bar: first, bars }
+    let transferring = kind == .Copy || kind == .Move
+    if transferring || kind == .Clear {
+        if !s.arrange.all { arg.track_idx = .Some(s.session.selected_track) }
+        arg.automation = s.arrange.automation
+    }
+    let target = arrange_target(s)
+    let dest = s.arrange.dest
+    if transferring {
+        arg.to_bar = .Some(dest)
+        if !s.arrange.all { arg.to_track = .Some(target) }
+    }
+    if kind == .Mark || kind == .RemoveMarker { arg.bars = 1 }
+    if kind == .Mark { arg.label = .Some(s.arrange.label.trim().clone()) }
+    s.session.edit_region(arg)?
+    if s.audio_live { LiveAudio.clear() }
+    if transferring {
+        if !s.arrange.all { select_track(mut s, target) }
+        select_region(mut s, dest, bars)
+    } else if kind == .DuplicateTime { select_region(mut s, first + bars, bars) }
+    else if kind == .DeleteTime || kind == .InsertTime { select_region(mut s, first, bars) }
+    if kind == .Mark || kind == .RemoveMarker {
+        s.arrange.naming = false
+        let idx = s.session.markers.view_of().partition_point { m => m.tick < first * BAR_TICKS }
+        s.arrange.cue_page = idx / 4
+    }
+    s.lane.selected = .None
+    let span = s.view_span_ticks
+    let scroll = s.view_start_tick
+    set_view(mut s, scroll, span)
+    s.session.status_msg = match kind {
+        .Copy => "Copied to bar ${dest + 1}"
+        .Move => "Moved to bar ${dest + 1}"
+        .Clear => "Cleared the selection"
+        .Loop => "Loop bars ${first + 1}–${first + bars}"
+        .Mark => "Marked bar ${first + 1}"
+        .RemoveMarker => "Removed marker at bar ${first + 1}"
+        .DuplicateTime => "Repeated $bars bars on every track"
+        .InsertTime => "Inserted $bars bars before bar ${first + 1}"
+        .DeleteTime => "Removed $bars bars on every track"
+    }
+}
+
+priv fn arrange_action(mut s: StudioState, move action: ArrangeAction) needs { LiveAudio } fails { StudioError } {
+    let (start, bars) = arrange_range(s)
+    match move action {
+        .Range { track, ev } => {
+            if ev.kind == .Cancel || track >= s.session.tracks.len() { return }
+            if s.session.selected_track != track { select_track(mut s, track) }
+            let a = bar_at_x(ev.start_x, ev.rect.w, s.session.song_bars)
+            let b = bar_at_x(ev.x, ev.rect.w, s.session.song_bars)
+            let first = std.num.min(a, b)
+            select_region(mut s, first, std.num.max(a, b) + 1 - first)
+            s.session.status_msg = "Right-click a destination to copy or move"
+        }
+        .Target { track, x, w } => {
+            s.arrange.dest = bar_at_x(x, w, s.session.song_bars)
+            s.arrange.to_track = .Some(track)
+            s.session.status_msg = "Copy or move replaces the highlighted destination"
+        }
+        .Dest { delta } => {
+            s.arrange.dest = std.num.clamp(s.arrange.dest.to_i32() + delta, 0i32, (STUDIO_MAX_BARS - bars).to_i32()).to_u32()
+        }
+        .Seek { ev } => {
+            let ratio = audio.clamp_f32(ev.x / std.num.max(1.0f32, ev.rect.w), 0.0, 1.0)
+            let tick = (ratio * s.session.song_ticks().to_f32()).to_u32()
+            s.session.seek(tick)
+            if s.audio_live { LiveAudio.clear() }
+        }
+        .Cues { page } => s.arrange.cue_page = page
+        .Cue { tick } => {
+            let next = for cue in s.session.markers {
+                if cue.tick / BAR_TICKS > tick / BAR_TICKS { break cue.tick / BAR_TICKS }
+            } else { s.session.song_bars }
+            let bar = std.num.min(tick / BAR_TICKS, s.session.song_bars - 1)
+            select_region(mut s, bar, std.num.max(next, bar + 1) - bar)
+            s.session.seek(tick)
+            if s.audio_live { LiveAudio.clear() }
+        }
+        .Scope => { s.arrange.all = !s.arrange.all; s.arrange.to_track = .None }
+        .Automation => s.arrange.automation = !s.arrange.automation
+        .Roll => {
+            set_view(mut s, (start * BAR_TICKS).to_f32(), (bars * BAR_TICKS).to_f32())
+            open_page(mut s, .Roll)
+        }
+        .Name => {
+            s.arrange.label = for m in s.session.markers {
+                if m.tick == start * BAR_TICKS { break m.name.clone() }
+            } else { "" }
+            s.arrange.naming = true
+        }
+        .Cancel => s.arrange.naming = false
+        .Label { value } => s.arrange.label = move value
+        .Edit { kind } => arrange_edit(mut s, kind)?
+    }
+}
+
+priv fn arrange_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let plain = ui.Mods {}
+    if s.arrange.naming {
+        v.key(.Enter, plain, .Arrange { action: .Edit { kind: .Mark } })
+        v.key(.Escape, plain, .Arrange { action: .Cancel })
+        return
+    }
+    for mods in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] {
+        v.key(.Char { ch: 'd' }, mods, .Arrange { action: .Edit { kind: .DuplicateTime } })
+        v.key(.Char { ch: 'l' }, mods, .Arrange { action: .Edit { kind: .Loop } })
+    }
+    v.key(.Enter, plain, .Arrange { action: .Roll })
+    v.key(.Delete, plain, .Arrange { action: .Edit { kind: .Clear } })
+    v.key(.Backspace, plain, .Arrange { action: .Edit { kind: .Clear } })
+    v.key(.Left, plain, .Arrange { action: .Dest { delta: -1 } })
+    v.key(.Right, plain, .Arrange { action: .Dest { delta: 1 } })
+}
+
+priv fn arrangement_fixture(mut s: StudioState) fails { StudioError } {
+    open_page(mut s, .Arrange)
+    s.session.edit_region(RegionEdit { action: .Mark, start_bar: 0, label: .Some("Opening") })?
+    s.session.edit_region(RegionEdit { action: .DuplicateTime, start_bar: 0, bars: 4 })?
+    s.session.edit_region(RegionEdit { action: .Mark, start_bar: 4, label: .Some("Reprise") })?
+    s.session.edit_region(RegionEdit { action: .Clear, start_bar: 3, track_idx: .Some(1) })?
+    s.session.edit_region(RegionEdit { action: .Clear, start_bar: 6, bars: 2, track_idx: .Some(2) })?
+    s.session.print_groove()?
+    s.session.tracks[3].replace_lane(AutomationLane { target: LaneId { control: .Expression }, points: [
+        ControlPoint { tick: 0, value: 0.5, curve: .Smooth }
+        ControlPoint { tick: 3200, value: 1.0, curve: .EaseOut }
+        ControlPoint { tick: 7800, value: 0.28, curve: .Smooth }
+        ControlPoint { tick: 11600, value: 0.85 }
+    ] })?
+    select_track(mut s, 3)
+    select_region(mut s, 1, 2)
+    s.arrange.to_track = .Some(4)
+    s.arrange.dest = 5
+    s.session.set_loop(0, 4)
+}
