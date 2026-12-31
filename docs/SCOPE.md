@@ -1,6 +1,6 @@
 # Studio Scope
 
-Open **Scope** and play the project. The page measures the 48 kHz stereo monitor after the master chain, A/B gain matching and mono switch, just before the audio driver's ±1 clamp. It sees effect tails, previews and overloads. Scope controls leave the mix, transport, project file and undo history alone.
+Open **Scope** and play the project. The page measures the 48 kHz stereo monitor after the master chain, A/B gain matching and mono switch. It sees effect tails, previews and overloads before the monitor click and the audio driver's ±1 clamp. Scope controls leave the mix, transport, project file and undo history alone.
 
 - **Freeze** keeps the entire display still while the music continues. Inspect the captured spectrum or change the display scales. **Resume** starts fresh analysis windows and keeps the accumulated peaks and history.
 - **Clear peaks** clears the gold spectrum trace and the L/R maxima, including overload warnings. The live readings and loudness history remain.
