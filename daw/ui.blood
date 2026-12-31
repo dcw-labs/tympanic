@@ -1453,6 +1453,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .Page { page } => {
             if s.page == .Perform && page != .Perform { stop_computer_keys(mut s) }
             open_page(mut s, page)
+            if page == .Library { refresh_bank(mut s) }
             if page == .Perform { focus_keys(mut cmds) }
         }
         .Tempo { action } => {
@@ -1649,7 +1650,7 @@ priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
 // =============================================================================
 
 /// Launch the interactive Vulkan/Metal/D3D12 `Tympanic Studio` desktop window with live PipeWire audio.
-pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}) -> u8
+pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "") -> u8
     needs { ui.WindowHost, LiveAudio, MidiPort, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads, std.sys.Process }
     fails { std.sys.IoError }
 {
@@ -1661,6 +1662,7 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}) -> u8
 
     let state = StudioState.new(audio_live)
     launch_project(mut state, opts.open)?
+    state.session.sounds_path = sounds_path.clone()
     state.keys.want_port = opts.midi
     defer MidiPort.close()
     state.model = ModelPanel { name: opts.model.clone(), port: opts.port }
@@ -1761,8 +1763,20 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         state.session.analysis = .Some(move analysis)
         state.session.status_msg = "Master suggestion ready"
     }
-    if page == "library" || page == "kits" {
+    if page == "library" || page == "kits" || page == "user-sounds" {
         open_page(mut state, .Library)
+        if page == "user-sounds" {
+            let bank = empty_sounds()
+            for i in 0..state.session.tracks.len() {
+                let item = capture_sound(state.session.tracks[i], ["Amber Current", "Blown Glass", "Vespers", "Rain on Slate", "Arc Light"][i]) catch { StudioError { .. } => return false }
+                item.favorite = i == 2 || i == 3
+                bank.sounds.push(move item)
+            }
+            state.browser.bank = 8
+            state.browser.selected = state.browser.factory_count + 3
+            install_bank(mut state.browser, move bank)
+            preview_sound(mut state, 64) catch { StudioError { .. } => return false }
+        }
         if page == "kits" {
             state.browser.bank = 5
             filter_library(mut state.browser)

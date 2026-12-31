@@ -131,6 +131,16 @@ def exercise(binary, work):
             assert "propose_edits" in {t["name"] for t in tools}
             info = observer.call("session_info")
             assert info["revision"] == 0
+            assert not producer.call("list_user_sounds")["sounds"]
+            saved = producer.call("save_user_sound", name="Studio copper", track_idx=1)
+            assert saved["sounds"][0]["name"] == "Studio copper"
+            assert (work / "data/tympanic/sounds.json").is_file()
+            with process(binary, "mcp") as standalone:
+                other = Client(standalone)
+                other.call("save_user_sound", name="Studio copper", track_idx=2, expect_error=True)
+                other.call("load_user_sound", name="Studio copper", track_idx=2)
+                assert other.call("get_patch_json", track_idx=2) == producer.call("get_patch_json", track_idx=1)
+            assert not observer.call("session_info")["modified"]
             assert len(producer.send("resources/list", {})["resources"]) == 4
             assert observer.resource("session")["title"] == info["title"]
             assert observer.resource("brief").get("brief") is None
@@ -225,6 +235,7 @@ def exercise(binary, work):
             client = Client(link)
             info = client.call("session_info")
             assert info["modified"] and info["title"] == imported["title"]
+            assert client.call("list_user_sounds")["sounds"] == saved["sounds"]
             assert info["tracks"] == imported["tracks"]
             client.call("save_session_json", out_path=str(work / "launch.json"))
             request_close(wid)
@@ -248,6 +259,8 @@ def run_isolated(script, description, check):
                         "-B", script, args.binary.resolve(), "--isolated"], env=env, check=True, timeout=100)
     else:
         with tempfile.TemporaryDirectory(prefix="tympanic-link-") as work:
+            os.environ["XDG_DATA_HOME"] = str(Path(work) / "data")
+            os.environ["XDG_STATE_HOME"] = str(Path(work) / "state")
             check(args.binary.resolve(), Path(work))
 
 

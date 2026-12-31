@@ -78,3 +78,13 @@ out/studio-device studio-shot out/device-compact.png device compact
 ```
 
 Other capture pages are `device-fm`, `device-dx`, `device-va`, `device-model`, `device-kit`, `device-motion` and `device-fx`.
+
+## Personal sounds
+
+Open **Sounds**, name the current track instrument and choose **Save copy**. This captures the patch, voice count, macros and its built-in effects. **User** lists these sounds. Star a factory or personal sound to pin it in **Favorites**. Search works within each bank. **Refresh** reads changes made by another Studio or MCP session.
+
+**Preview** uses a separate voice. **Load on track** changes the instrument and track name while keeping the existing MIDI, automation, insert rack and sends. **+ New track** keeps the original track intact. Undo works for both. Projects embed a complete copy of the loaded instrument.
+
+Studio keeps up to 256 unique names in `$XDG_DATA_HOME/tympanic/sounds.json`, falling back to `~/.local/share/tympanic/sounds.json`. Bank writes use a lock and atomic replacement. Saving a duplicate name fails. Favorites and saves leave project history alone. Back up this file to move your library.
+
+MCP exposes `list_user_sounds`, `save_user_sound` and `load_user_sound`. Save and load take `track_idx` and `name`. A proposed load keeps a copy of the patch for review. Saving to the library is a separate explicit call.

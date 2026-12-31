@@ -400,7 +400,7 @@ priv fn update_patch(mut s: DawSession, args: PatchArgs) -> str fails { StudioEr
     let voices = s.tracks[i].inst.max_voices()
     let schema = std.json.Cursor.new(raw).field("schema")?.as_str()?
     if schema != "tympanic.wt.v1" {
-        s.tracks[i].inst.apply_preset_json(raw, s.bpm, voices)?
+        s.tracks[i].inst.apply_preset_json(raw, s.tempo_now(), voices)?
         s.tracks[i].preset = s.tracks[i].inst.preset
         reset_track_voices(mut s.tracks[i])
         return std.json.encode(track_info(s.tracks[i], i))
@@ -412,7 +412,7 @@ priv fn update_patch(mut s: DawSession, args: PatchArgs) -> str fails { StudioEr
     // patches exactly, keeping the current WT bank for custom edits.
     let base = DawPresetId.Wt { kind: s.tracks[i].preset_kind }
     let preset = legacy_preset(base, .Wavetable, doc.name)
-    s.tracks[i].inst = studio_instrument(doc, preset, voices, s.bpm)
+    s.tracks[i].inst = studio_instrument(doc, preset, voices, s.tempo_now())
     s.tracks[i].preset = preset
     if preset is .Wt { kind } { s.tracks[i].preset_kind = kind }
     reset_track_voices(mut s.tracks[i])
@@ -465,6 +465,11 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
                 presets: factory_library(), insert_kinds: tympanic.synth.insert_kinds(), midi_fx: midi_fx_kinds()
             })
         }
+        "list_user_sounds" => {
+            let _ = std.json.decode<NoArgs>(json)?
+            sound_catalog(read_sounds(s.sounds_path)?)
+        }
+        "load_user_sound" | "save_user_sound" => user_sound_tool(mut s, name, std.json.decode<UserSoundArgs>(json)?)?
         "get_conductor" => {
             let _ = std.json.decode<NoArgs>(json)?
             conductor_info(s)
@@ -602,7 +607,7 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
 priv fn is_edit_command(name: str) -> bool {
     match name {
         "edit_track" | "edit_region" | "edit_beats" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
-        "set_session" | "set_conductor" | "set_track_mix" | "update_patch_json" | "apply_midi_fx" |
+        "set_session" | "set_conductor" | "set_track_mix" | "update_patch_json" | "load_user_sound" | "apply_midi_fx" |
         "set_automation" | "set_midi_mapping" | "set_insert" | "set_knob" | "set_returns" | "set_master" => true
         _ => false
     }
@@ -624,7 +629,7 @@ priv fn session_call(mut s: DawSession, name: str, json: str) -> str
         return session_info(s)
     }
     if s.auditioning() && (is_edit_command(name) || name == "history" || name == "load_session_json" || name == "import_midi" ||
-        name == "save_session_json") {
+        name == "save_session_json" || name == "save_user_sound") {
         fail StudioError { detail: "Finish the proposal preview first" }
     }
     if !is_edit_command(name) { return dispatch_studio_tool(mut s, name, json)? }
@@ -693,6 +698,9 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<PartRequest>("suggest_part", "Stage an editable bass line, chord voicings, melodic answer or backing duo based on the sounding parts. Review with review_edits.")?
         propose_tool()?
         studio_tool<ReviewArgs>("review_edits", "Preview or return to the original. Apply the pending proposal as one undo step or reject it.")?
+        studio_tool<NoArgs>("list_user_sounds", "List saved instrument names and favorite presets from this computer's personal bank.")?
+        studio_tool<UserSoundArgs>("load_user_sound", "Load a saved instrument and its internal FX on this track, keeping notes, automation and channel inserts.")?
+        studio_tool<UserSoundArgs>("save_user_sound", "Save a named copy of an instrument with its internal FX in the local library. Existing names are protected.")?
         studio_tool<NoArgs>("list_library", "List every synthesized preset with its identifier, plus insert kinds and MIDI effects.")?
         studio_tool<TrackEditArgs>("edit_track", "Add, select, duplicate, move, rename or remove a track. print_groove converts the starter beat to drum MIDI.")?
         studio_tool<RegionEdit>("edit_region", "Edit zero-based bars. Copy/move replace the destination. Omit track_idx for all. Time edits ripple notes, markers and automation. Mark sets a label at the bar.")?
@@ -734,8 +742,9 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
 
 /// The first-party runner owns framing, handshake, discovery, ping and EOF.
 /// Only application calls reach the mutable studio. Never log to stdout.
-pub fn run_mcp_server() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_mcp_server(sounds_path: str = "") needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let studio = McpStudio.new()
+    studio.session.sounds_path = sounds_path.clone()
     serve_mcp(|name, args| handle_mcp_tool(mut studio, name, args))?
 }
 
@@ -812,6 +821,9 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("suggest_part", ["kind", "expected_revision"], ["track_idx", "start_bar", "bars", "seed", "preset_index"])
             ("propose_edits", ["title", "reason", "expected_revision", "edits"], ["brief_id"])
             ("review_edits", ["id", "action"], [])
+            ("list_user_sounds", [], [])
+            ("load_user_sound", ["track_idx", "name"], [])
+            ("save_user_sound", ["track_idx", "name"], [])
             ("list_library", [], [])
             ("edit_track", ["action"], ["track_idx", "position", "name", "preset_index"])
             ("edit_region", ["action", "start_bar"], ["bars", "track_idx", "to_bar", "to_track", "automation", "label"])
