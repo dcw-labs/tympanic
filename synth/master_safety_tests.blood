@@ -1,0 +1,90 @@
+namespace tympanic.synth
+
+test "master limits an 18 kHz quadrature pair and a broadband half-sample peak" {
+    let cfg = MasterConfig { enabled: true }
+    let ceiling = audio.db_to_lin(cfg.ceiling_dbtp)
+    let raw = audio.Buffer.silent(audio.SR, 48000)
+    for i in 0..raw.frames() {
+        let fade = std.num.min(1.0f32, std.num.min(i, raw.frames() - 1 - i).to_f32() / 480.0)
+        let x = fade * (1.2 * std.f64.sin(std.f64.TAU * (0.375 * i.to_f64() + 0.0625))).to_f32()
+        raw.samples[2 * i] = x
+        raw.samples[2 * i + 1] = -0.25 * x
+    }
+    let live = audio.Buffer.silent(audio.SR, raw.frames())
+    let _ = master_test_stream(raw, cfg, mut live)
+    // Two frames at 18 kHz span 270 degrees. Their vector length recovers
+    // the amplitude independently of the detector or a resampling library.
+    let amplitude = std.f32.hypot(live.samples[48000], live.samples[48004])
+    assert amplitude <= ceiling && amplitude > 0.97 * ceiling
+    assert live.samples == process_master(raw, cfg).samples
+
+    // Alternating on either side of a same-sign centre pair maximizes
+    // half-sample ringing. Reconstruct that instant with a Blackman sinc.
+    let burst = audio.Buffer.silent(audio.SR, 2000)
+    for i in 0..16u64 {
+        let x = if i % 2 == 0 { 0.7f32 } else { -0.7f32 }
+        burst.samples[2 * (999 - i) + 1] = x
+        burst.samples[2 * (1000 + i) + 1] = x
+    }
+    let out = audio.Buffer.silent(audio.SR, burst.frames())
+    let _ = master_test_stream(burst, cfg, mut out)
+    let sum = 0.0
+    let norm = 0.0
+    for i in 0..16u64 {
+        let p = std.f64.PI * (i.to_f64() + 0.5)
+        let w = std.f64.sin(p) / p * (0.42 + 0.5 * std.f64.cos(p / 16.0) + 0.08 * std.f64.cos(p / 8.0))
+        sum += w * (out.samples[2 * (999 - i) + 1] + out.samples[2 * (1000 + i) + 1]).to_f64()
+        norm += 2.0 * w
+    }
+    assert (sum / norm).abs() <= ceiling.to_f64()
+    assert (sum / norm).abs() > 0.95 * ceiling.to_f64()
+}
+
+test "master file guard considers a reflected start as well as a zero-padded endpoint" {
+    let raw = audio.Buffer.silent(audio.SR, 24000)
+    for i in 0..raw.frames() {
+        raw.samples[2 * i] = if i % 4 < 2 { 0.8 } else { -0.8 }
+    }
+    let cfg = MasterConfig { enabled: true }
+    let wet = process_master(raw, cfg)
+    // FFmpeg 8 at 192 kHz reconstructs frame 2.5 at 1.5154 times the
+    // opening sample amplitude with this phase and reflected prehistory.
+    assert 1.5154 * wet.samples[0] <= audio.db_to_lin(cfg.ceiling_dbtp)
+    assert audio.measure_lufs(wet.samples.view_of(), audio.SR).true_peak_dbtp <= cfg.ceiling_dbtp
+}
+
+test "master peak protection handles hot files shorter than the interpolation window" {
+    let cfg = MasterConfig { enabled: true, ceiling_dbtp: -12.0, trim_db: 18.0, presence_db: 3.0 }
+    for n in 1..=33u64 {
+        let raw = audio.Buffer.silent(audio.SR, n)
+        for i in 0..n {
+            raw.samples[2 * i] = if i % 4 < 2 { 0.98 } else { -0.98 }
+            raw.samples[2 * i + 1] = 0.6 * master_test_sine(i, 17000.0)
+        }
+        let out = process_master(raw, cfg)
+        assert out.frames() == n && out.all_finite()
+        let peak = audio.measure_lufs(out.samples.view_of(), audio.SR).true_peak_dbtp
+        assert peak > -20.0 && peak <= cfg.ceiling_dbtp
+        assert master_file_peak(out, peak, cfg.ceiling_dbtp) <= cfg.ceiling_dbtp
+    }
+}
+
+test "master recurring hits reduce gain modulation on the other channel and let it recover" {
+    let raw = audio.Buffer.silent(audio.SR, 72000)
+    for i in 0..raw.frames() {
+        raw.samples[2 * i] = if i < 36000 && i % 6000 == 2000 { 1.4 } else { 0.0 }
+        raw.samples[2 * i + 1] = 0.10
+    }
+    let cfg = MasterConfig { enabled: true }
+    let wet = process_master(raw, cfg)
+    let lo = 1.0f32
+    let hi = 0.0f32
+    for i in 18000..24000u64 {
+        lo = std.num.min(lo, wet.samples[2 * i + 1])
+        hi = std.num.max(hi, wet.samples[2 * i + 1])
+    }
+    assert lo > 0.05 && lo < 0.065
+    assert audio.lin_to_db((hi / lo).to_f64()) < 2.0
+    assert wet.samples[wet.samples.len() - 1] > 0.099
+    assert audio.measure_lufs(wet.samples.view_of(), audio.SR).true_peak_dbtp <= cfg.ceiling_dbtp
+}

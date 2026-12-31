@@ -1,0 +1,222 @@
+/// Offline only. Rank actual renders of the same source through MasterChain.
+namespace tympanic.synth
+
+priv const MASTER_AUTO_WINDOW: u64 = 48000
+priv const MASTER_AUTO_FRAMES: u64 = 3 * MASTER_AUTO_WINDOW
+
+// One second from each third. Keep the strongest peak in the whole mix,
+// otherwise center the most energetic 100 ms in that third. The small
+// fades at internal cuts avoid presenting splices as hits to the limiter.
+priv fn master_auto_excerpt(raw: audio.Buffer) -> audio.Buffer {
+    let n = raw.frames()
+    if n <= MASTER_AUTO_FRAMES { return raw.clone() }
+    let centers: [u64; 3] = [0; 3]
+    let peak = 0.0f32
+    let peak_at = 0u64
+    let peak_part = 0u64
+    for part in 0..3u64 {
+        let start = n * part / 3
+        let end = n * (part + 1) / 3
+        let best = 0.0
+        centers[part] = (start + end) / 2
+        while start < end {
+            let stop = std.num.min(end, start + 4800)
+            let energy = 0.0
+            for i in start..stop {
+                let a = raw.samples[2 * i]
+                let b = raw.samples[2 * i + 1]
+                let p = std.num.max(a.abs(), b.abs())
+                if p > peak {
+                    peak = p
+                    peak_at = i
+                    peak_part = part
+                }
+                energy += (a * a + b * b).to_f64()
+            }
+            if energy > best {
+                best = energy
+                centers[part] = (start + stop) / 2
+            }
+            start = stop
+        }
+    }
+    centers[peak_part] = peak_at
+    let excerpt = audio.Buffer.silent(audio.SR, MASTER_AUTO_FRAMES)
+    let half = MASTER_AUTO_WINDOW / 2
+    let fade = 240u64
+    for part in 0..3u64 {
+        let start = std.num.clamp(centers[part], half, n - half) - half
+        for i in 0..MASTER_AUTO_WINDOW {
+            let gain = 1.0f32
+            if i < fade && start > 0 { gain = i.to_f32() / fade.to_f32() }
+            if i >= MASTER_AUTO_WINDOW - fade && start + MASTER_AUTO_WINDOW < n {
+                gain = (MASTER_AUTO_WINDOW - 1 - i).to_f32() / fade.to_f32()
+            }
+            let src = 2 * (start + i)
+            let dst = 2 * (part * MASTER_AUTO_WINDOW + i)
+            excerpt.samples[dst] = raw.samples[src] * gain
+            excerpt.samples[dst + 1] = raw.samples[src + 1] * gain
+        }
+    }
+    excerpt
+}
+
+// Compare changes in band-to-band balance, independent of common gain.
+// The target is a gentle correction toward the existing broad anchors.
+// Silence in a band supplies no evidence that it should be boosted.
+priv fn master_auto_balance(dry: MasterMetrics, wet: MasterMetrics, strength: f32) -> (f32, [f32; 5]) {
+    let a = dry.bands_db.view_of()
+    let b = wet.bands_db.view_of()
+    let start: [f32; 5] = [master_low_db(dry), a[2], a[3], a[4], a[5]]
+    let end: [f32; 5] = [master_low_db(wet), b[2], b[3], b[4], b[5]]
+    let mid = audio.clamp_f32((a[3] + 8.0) * 0.25, -1.5, 1.5)
+    let anchors: [f32; 5] = [-5.5, -6.5 + mid, a[3], -11.5 + mid, -17.0]
+    let error: [f32; 5] = [0.0; 5]
+    let weight: [f32; 5] = [0.0; 5]
+    let sum = 0.0f32
+    let count = 0.0f32
+    for i in 0..5u64 {
+        error[i] = end[i] - start[i] - strength * master_tone_delta(start[i], anchors[i], 0.0)
+        weight[i] = audio.clamp_f32((start[i] + 36.0) / 16.0, 0.0, 1.0)
+        sum += weight[i] * error[i]
+        count += weight[i]
+    }
+    if count <= 0.0 { return (0.0f32, [0.0; 5]) }
+    let common = sum / count
+    let cost = 0.0f32
+    let bound = 0.45f32 * strength
+    for i in 0..5u64 {
+        let delta = error[i] - common
+        cost += weight[i] * delta * delta
+        // Suggest a small, damped second step on audible bands only.
+        error[i] = weight[i] * audio.clamp_f32(-0.75 * delta, -bound, bound)
+    }
+    (2.0 * cost / count, error)
+}
+
+// Explain the largest measured tonal move after compression and limiting.
+priv fn master_auto_tone_note(dry: MasterMetrics, wet: MasterMetrics, mut reasons: Vec<str>) {
+    let labels: [str; 4] = ["Bass", "Low mids", "Presence", "Air"]
+    let a: [f32; 4] = [master_low_db(dry), dry.bands_db[2], dry.bands_db[4], dry.bands_db[5]]
+    let b: [f32; 4] = [master_low_db(wet), wet.bands_db[2], wet.bands_db[4], wet.bands_db[5]]
+    let largest = 0u64
+    let change = 0.0f32
+    for i in 0..4u64 {
+        if a[i] > -36.0 && (b[i] - a[i]).abs() > change.abs() {
+            largest = i
+            change = b[i] - a[i]
+        }
+    }
+    if change.abs() < 0.2 { return }
+    let band = labels[largest]
+    let db = audio.fmt_fixed(change.abs(), 1)
+    let direction = if change < 0.0 { "lower" } else { "higher" }
+    reasons.push("$band measured $db dB $direction relative to total power in the trial.")
+}
+
+// Lower is better. Preserve transient contrast and keep a weak stereo
+// image from getting weaker. Prefer some space under the peak ceiling,
+// without making a loudness miss a cheap way to buy that space.
+priv fn master_auto_cost(dry: MasterMetrics, wet: MasterMetrics, target: f32, ceiling: f32, strength: f32) -> f32 {
+    let miss = (wet.lufs_i - target).abs()
+    let peak = std.num.max(0.0f32, wet.true_peak_dbtp - ceiling + 0.8)
+    let lost = std.num.max(0.0f32, dry.crest_db - wet.crest_db - 0.25 - 0.5 * strength)
+    let weak = std.num.max(0.0f32, 0.15 - wet.correlation)
+    let drop = std.num.max(0.0f32, std.num.min(dry.correlation, 0.5f32) - wet.correlation)
+    let side = 0.0f32
+    if master_low_db(dry) > -18.0 && dry.bass_side_share <= 0.40 {
+        let goal = dry.bass_side_share * (1.0 - 0.6 * strength)
+        side = (wet.bass_side_share - goal).abs()
+    }
+    let (tone, _) = master_auto_balance(dry, wet, strength)
+    let unsafe = if wet.true_peak_dbtp > ceiling || wet.correlation < -0.25 { 1000.0f32 } else { 0.0f32 }
+    unsafe + 1.5 * miss * miss + 0.25 * peak * peak + tone
+        + 0.35 * lost * lost + 5.0 * weak * weak + 4.0 * drop * drop + 3.0 * side
+}
+
+priv fn master_auto_adjust(mut cfg: MasterConfig, dry: MasterMetrics, wet: MasterMetrics, strength: f32) -> bool {
+    let (_, step) = master_auto_balance(dry, wet, strength)
+    let lo = -2.0f32 * strength
+    let hi = 1.4f32 * strength
+    let original = cfg.clone()
+    cfg.low_db = audio.clamp_f32(cfg.low_db + step[0], lo, hi)
+    cfg.body_db = audio.clamp_f32(cfg.body_db + step[1], lo, hi)
+    cfg.presence_db = audio.clamp_f32(cfg.presence_db + step[3], lo, hi)
+    cfg.air_db = audio.clamp_f32(cfg.air_db + step[4], lo, hi)
+    (cfg.low_db - original.low_db).abs() + (cfg.body_db - original.body_db).abs()
+        + (cfg.presence_db - original.presence_db).abs() + (cfg.air_db - original.air_db).abs() >= 0.10
+}
+
+priv fn choose_auto_master(raw: audio.Buffer, mut cfg: MasterConfig, before: MasterMetrics, limit: f32,
+    strength: f32, sparse: bool, mut reasons: Vec<str>) -> bool {
+    let probe = master_auto_excerpt(raw)
+    let sampled = raw.frames() > MASTER_AUTO_FRAMES
+    let dry = if sampled { master_metrics(probe, audio.measure_lufs(probe.samples.view_of(), audio.SR)) }
+        else { before.clone() }
+    if dry.lufs_i <= -70.0 {
+        reasons.push("Trial sections fell below the loudness gate. Preview trim and peak protection only.")
+        return false
+    }
+    // A louder excerpt should stay louder than the program average. Fit
+    // the same LU change here, then fit the absolute goal on the full mix.
+    let goal = dry.lufs_i + (cfg.target_lufs - before.lufs_i)
+    let fit = MasterFit { goal, passes: 2, trial: true }
+    let initial = cfg.clone()
+    let best = std.f32.MAX
+    let selected = MasterStyle.Auto
+    let result = dry.clone()
+    let notes: Vec<str> = []
+    for style in [MasterStyle.Auto, .Balanced, .Warm, .Punch, .Open] {
+        let trial = initial.clone()
+        notes.clear()
+        choose_master_color(mut trial, before, style, strength, mut notes)
+        if style != .Auto { choose_master_control(probe, mut trial, strength, sparse, mut notes) }
+        let wet = fit_master_trim(probe, mut trial, limit, fit)
+        // Keep trim alone when processing buys only a marginal improvement.
+        let penalty = if style == .Auto { 0.0f32 } else { 0.02f32 }
+        let score = master_auto_cost(dry, wet, goal, cfg.ceiling_dbtp, strength) + penalty
+        if score < best {
+            best = score
+            selected = style
+            cfg = move trial
+            result = move wet
+        }
+    }
+
+    // Refine the best chain once. Keep the edit only if another render
+    // improves the joint score, including actual mono and peak behavior.
+    let adjusted = cfg.clone()
+    let trials = 5u64
+    let refined = false
+    if master_auto_adjust(mut adjusted, dry, result, strength) {
+        let wet = fit_master_trim(probe, mut adjusted, limit, fit)
+        trials += 1
+        if master_auto_cost(dry, wet, goal, cfg.ceiling_dbtp, strength) + 0.025 < best {
+            refined = true
+            cfg = move adjusted
+            result = move wet
+        }
+    }
+    let name = if selected == .Auto {
+        if refined { "trim and EQ" } else { "trim only" }
+    } else if refined { "${selected.label()} with adjusted EQ" } else { selected.label() }
+    let scope = if sampled { "three 1 s excerpts" } else { "the full selection" }
+    reasons.push("Auto chose $name from $trials chains tested on $scope.")
+    if selected == .Auto && !refined {
+        reasons.push("Changing tone, dynamics or width gave no clear improvement over trim alone.")
+    } else { master_auto_tone_note(dry, result, mut reasons) }
+    let initial_crest = audio.fmt_fixed(dry.crest_db, 1)
+    let final_crest = audio.fmt_fixed(result.crest_db, 1)
+    let mono = audio.fmt_fixed(result.correlation, 2)
+    reasons.push("Trial crest went from $initial_crest to $final_crest dB. Stereo correlation was $mono.")
+    if before.correlation < 0.10 {
+        reasons.push("Weak stereo correlation. Listen in mono before applying.")
+    } else if master_low_db(before) > -18.0 && before.bass_side_share > 0.40 {
+        reasons.push("Much of the bass is in the side channel. Check polarity before folding it down.")
+    } else if cfg.mono_bass_hz > 0.0 && master_low_db(dry) > -18.0 {
+        let a = audio.fmt_fixed(100.0 * dry.bass_side_share, 0)
+        let b = audio.fmt_fixed(100.0 * result.bass_side_share, 0)
+        reasons.push("In the trial, the side channel carried $a% of bass energy before processing and $b% after.")
+    }
+    true
+}

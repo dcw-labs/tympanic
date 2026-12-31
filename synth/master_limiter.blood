@@ -21,6 +21,27 @@ priv const MASTER_TP_3: [f32; 12] = [
     0.080460957033, -0.038569045286, 0.016517717384, -0.005519950981,
 ]
 
+// A second reconstruction covers fast transients and upper-octave peaks
+// underestimated by the short meter FIR. Normalized sinc(x) times a Kaiser
+// window (beta 9, radius 16), x = tap - 15 - phase. The 3/4 phase reverses
+// the 1/4 row and the 1/2 row is symmetric. No filter design on the audio thread.
+priv const MASTER_QUARTER: [f32; 32] = [
+    -0.000052802138, 0.000176863251, -0.000440455288, 0.000932653668,
+    -0.001773256816, 0.003116895514, -0.005158776161, 0.008145922303,
+    -0.012402250981, 0.018386052482, -0.026825418394, 0.039060513455,
+    -0.058035310806, 0.091950366645, -0.175456007069, 0.899392381739,
+    0.297322381842, -0.122236062401, 0.072143998761, -0.047398910293,
+    0.032342342372, -0.022235902200, 0.015141514244, -0.010090977367,
+    0.006516195997, -0.004036527795, 0.002371038423, -0.001300609626,
+    0.000651257219, -0.000286324516, 0.000101868064, -0.000022654129,
+]
+priv const MASTER_HALF: [f32; 16] = [
+    -0.000050552662, 0.000191807890, -0.000505016246, 0.001106175310,
+    -0.002153321302, 0.003852211494, -0.006463513733, 0.010315985045,
+    -0.015835369223, 0.023610359550, -0.034546495613, 0.050246324247,
+    -0.074065732820, 0.114729729472, -0.204426794271, 0.633994202861,
+]
+
 priv const MASTER_LOOKAHEAD: u64 = 181
 
 priv struct MasterLimiter {
@@ -34,12 +55,29 @@ priv struct MasterLimiter {
     bucket: u64 = 0
     elapsed: u64 = 0
     envelope: f64 = 1.0
-    first: [f64; 84] = [1.0; 84]
-    second: [f64; 84] = [1.0; 84]
-    sum1: f64 = 84.0
-    sum2: f64 = 84.0
+    quiet: u64 = 9600
+    repeated: bool = false
+    first: [f64; 75] = [1.0; 75]
+    second: [f64; 75] = [1.0; 75]
+    sum1: f64 = 75.0
+    sum2: f64 = 75.0
     pos: u64 = 0
     gain: f32 = 1.0
+}
+
+@inline
+priv fn master_wide_peak(x: [f32; 256], head: u64) -> f32 {
+    let a = 0.0f32
+    let b = 0.0f32
+    let c = 0.0f32
+    for i in 0..16u64 {
+        let l = x[(head + 256 - 31 + i) & 255]
+        let r = x[(head + 256 - i) & 255]
+        a += MASTER_QUARTER[i] * l + MASTER_QUARTER[31 - i] * r
+        b += MASTER_HALF[i] * (l + r)
+        c += MASTER_QUARTER[31 - i] * l + MASTER_QUARTER[i] * r
+    }
+    std.num.max(a.abs(), std.num.max(b.abs(), c.abs()))
 }
 
 @inline
@@ -72,44 +110,56 @@ priv fn MasterLimiter.observe(mut lim: MasterLimiter, peak: f32) -> f32 {
     std.num.max(lim.held, lim.peak)
 }
 
-// Two cascaded moving averages give a 166-sample rounded attack. Even a peak
-// detected 11 samples late reaches full reduction before its first contributing
-// sample leaves the delay. Release slows from about 55 to 130 ms on deep hits.
+// A 148-sample rounded attack plus 31 samples of FIR history fits in the
+// existing 181-frame delay. Keep the normal 55..130 ms release on single
+// hits. For distinct hits separated by 10..200 ms, slow the recovery between
+// hits to reduce pumping, easing back to the normal rate over that interval.
 priv fn MasterLimiter.smooth(mut lim: MasterLimiter, target: f64) -> f32 {
+    if target < 1.0 {
+        if lim.quiet > 0 { lim.repeated = lim.quiet > 480 && lim.quiet < 9600 }
+        lim.quiet = 0
+    } else if lim.quiet < 9600 {
+        lim.quiet += 1
+    }
     if target < lim.envelope {
         lim.envelope = target
     } else {
-        lim.envelope += (target - lim.envelope) / (2640.0 + 3600.0 * (1.0 - lim.envelope))
+        let extra = if lim.repeated { 1.5 * (9600 - lim.quiet).to_f64() } else { 0.0 }
+        lim.envelope += (target - lim.envelope) / (2640.0 + 3600.0 * (1.0 - lim.envelope) + extra)
     }
     let p = lim.pos
     lim.sum1 += lim.envelope - lim.first[p]
     lim.first[p] = lim.envelope
-    let avg = lim.sum1 / 84.0
+    let avg = lim.sum1 / 75.0
     lim.sum2 += avg - lim.second[p]
     lim.second[p] = avg
-    lim.pos = if p == 83 { 0 } else { p + 1 }
-    audio.clamp_f64(lim.sum2 / 84.0, 0.0, 1.0).to_f32()
+    lim.pos = if p == 74 { 0 } else { p + 1 }
+    audio.clamp_f64(lim.sum2 / 75.0, 0.0, 1.0).to_f32()
 }
 
 @budget(max_heap_allocs: 0)
-priv fn master_limit(mut lim: MasterLimiter, l: f32, r: f32, ceiling: f32) -> (f32, f32) {
+priv fn master_limit(mut lim: MasterLimiter, l: f32, r: f32, ceiling: f32, wide_ceiling: f32) -> (f32, f32) {
     let h = lim.head
     lim.left[h] = l
     lim.right[h] = r
     lim.head = (h + 1) & 255
     let peak = std.num.max(l.abs(), r.abs())
-    // Maximum absolute FIR row sum < 1.87. A sample below half the ceiling
-    // cannot cause a crossing if its eleven neighbours also meet this bound.
-    if peak > ceiling * 0.5 { lim.hot = 12 }
+    let wide = 0.0f32
+    // Both FIRs have absolute row sum < 2.36. Skip only when the entire
+    // longer window is at or below 42% of the ceiling (2.36 * .42 < 1).
+    if peak > ceiling * 0.42 { lim.hot = 32 }
     if lim.hot > 0 {
         lim.hot -= 1
         peak = std.num.max(peak, master_intersample(lim.left, h))
         peak = std.num.max(peak, master_intersample(lim.right, h))
+        wide = std.num.max(master_wide_peak(lim.left, h), master_wide_peak(lim.right, h))
     }
     // Hold peak-to-ceiling ratios, so each sample keeps the threshold it
     // entered with. A lower ceiling gets the same lookahead as a new peak
     // instead of hard clipping samples already waiting in the delay.
-    let ahead = lim.observe(if peak > ceiling { peak / ceiling } else { 1.0f32 })
+    let ratio = if peak > ceiling { peak / ceiling } else { 1.0f32 }
+    if wide > wide_ceiling { ratio = std.num.max(ratio, wide / wide_ceiling) }
+    let ahead = lim.observe(ratio)
     lim.gain = lim.smooth(1.0 / ahead.to_f64())
     let read = (h + 256 - MASTER_LOOKAHEAD) & 255
     (lim.left[read] * lim.gain, lim.right[read] * lim.gain)
