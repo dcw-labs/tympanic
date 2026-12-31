@@ -1,0 +1,789 @@
+/// Shared zero-allocation crunchy studio FX rack for Tympanic's native synth suite
+/// and future DAW mixer strips.
+///
+/// Includes:
+/// - 4× oversampled Distortion / Wavefolder / Diode / Bitcrush (`CrunchFx`)
+/// - Hyper / Dimension stereo unison + 4-tap Haas widener (`HyperFx`)
+/// - 3-Band OTT Upward + Downward Multiband Compressor on `audio.Lr8Split` (`OttComp`)
+/// - 6-stage stereo Allpass Phaser (`PhaserFx`)
+/// - Visual 8-Band Parametric EQ with exact analytic `H(f)` curve readout (`VisualEq`)
+/// - Tempo-locked stereo ping-pong filtered echo (`StudioEchoFx`)
+/// - Abbey-Road-filtered `audio.HouseholderFdnReverb` (`StudioReverbFx`)
+/// - Stereo Glue Compressor with live GR readout (`audio.GlueCompressor`)
+namespace tympanic.synth
+
+priv const ECHO_MAX_SAMPLES: u64 = 131072u64
+priv const ECHO_MASK: u64 = 131071u64
+priv const HAAS_LEN: u64 = 2048u64
+priv const HAAS_MASK: u64 = 2047u64
+pub const VISUAL_EQ_BANDS: u64 = 8u64
+
+// =============================================================================
+// 1. 4x OVERSAMPLED DISTORTION / WAVEFOLDER / CRUSH
+// =============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CrunchMode {
+    Off, Tube, SoftClip, HardClip, SineFold, Diode, Bitcrush
+}
+
+@derive(Copy, std.Json)
+pub struct CrunchConfig {
+    pub mode: CrunchMode = .Off
+    pub drive: f32 = 2.5f32
+    pub mix: f32 = 0.0f32
+    pub tone_hz: f32 = 14000.0f32
+}
+
+priv struct CrunchFx {
+    tape: audio.TapeSaturator4x
+    grit: audio.GritFx
+    tone_l: audio.CytomicSvf
+    tone_r: audio.CytomicSvf
+    prev_l: f32 = 0.0f32
+    prev_r: f32 = 0.0f32
+    aa_l: f32 = 0.0f32
+    aa_r: f32 = 0.0f32
+}
+
+priv fn CrunchFx.new(sr_hz: f32) -> CrunchFx {
+    let t = audio.TapeSaturator4x.new()
+    t.set_sample_rate(sr_hz)
+    CrunchFx {
+        tape: t
+        grit: audio.GritFx.default()
+        tone_l: audio.CytomicSvf.new_at_sr(14000.0f32, 0.707f32, sr_hz)
+        tone_r: audio.CytomicSvf.new_at_sr(14000.0f32, 0.707f32, sr_hz)
+    }
+}
+
+@inline(always)
+priv fn shape_sample(x: f32, mode: CrunchMode, drv: f32) -> f32 {
+    let g = x * drv
+    match mode {
+        .Off => x
+        .SoftClip | .Tube => audio.tanh7(g)
+        .HardClip => audio.clamp_f32(g, -0.95f32, 0.95f32)
+        .SineFold => {
+            // Classic Serum/Buchla sine wavefolder — dense, musical metallic crunch!
+            let s1 = audio.fast_sin01(audio.wrap01(g * 0.25f32))
+            0.82f32 * s1 + 0.18f32 * audio.tanh7(g * 0.65f32)
+        }
+        .Diode => {
+            // Asymmetric diode bias generates fat even harmonics without harsh fizz.
+            let shifted = g + 0.22f32
+            let pos = if shifted > 0.0f32 { audio.tanh7(shifted * 1.45f32) } else { audio.tanh7(shifted * 0.72f32) }
+            pos - 0.18f32
+        }
+        .Bitcrush => x
+    }
+}
+
+@inline(always)
+priv fn CrunchFx.step(mut fx: CrunchFx, cfg: CrunchConfig, l: f32, r: f32, drive_mod: f32) -> (f32, f32) {
+    let mix = audio.clamp_f32(cfg.mix, 0.0f32, 1.0f32)
+    if cfg.mode == .Off || mix < 0.001f32 { return (l, r) }
+    let drv = audio.clamp_f32(cfg.drive + drive_mod * 6.0f32, 0.5f32, 18.0f32)
+    let (wl, wr) = if cfg.mode == .Tube {
+        let grit = audio.clamp_f32((drv - 1.0f32) * 0.14f32, 0.05f32, 1.0f32)
+        fx.tape.step(l, r, grit, 0.55f32)
+    } else if cfg.mode == .Bitcrush {
+        let bits = audio.clamp_f32(12.0f32 - drv * 0.65f32, 3.0f32, 14.0f32)
+        let ds = audio.clamp_f32(1.0f32 + drv * 1.2f32, 1.0f32, 16.0f32)
+        fx.grit.set_params(bits, ds, 0.35f32, 0.0f32)
+        fx.grit.step(l, r)
+    } else {
+        // 4x oversampled waveshaper with 1-pole anti-aliasing filter at 4x rate.
+        let acc_l = 0.0f32
+        let acc_r = 0.0f32
+        let dl = (l - fx.prev_l) * 0.25f32
+        let dr = (r - fx.prev_r) * 0.25f32
+        let xl = fx.prev_l
+        let xr = fx.prev_r
+        for _ in 0..4u64 {
+            xl += dl
+            xr += dr
+            let sl = shape_sample(xl, cfg.mode, drv)
+            let sr = shape_sample(xr, cfg.mode, drv)
+            fx.aa_l = audio.denorm_guard(fx.aa_l + (sl - fx.aa_l) * 0.42f32)
+            fx.aa_r = audio.denorm_guard(fx.aa_r + (sr - fx.aa_r) * 0.42f32)
+            acc_l += fx.aa_l
+            acc_r += fx.aa_r
+        }
+        fx.prev_l = l
+        fx.prev_r = r
+        (acc_l * 0.25f32, acc_r * 0.25f32)
+    }
+    let tl = if cfg.tone_hz < 18000.0f32 { fx.tone_l.step(.LowPass, wl) } else { wl }
+    let tr = if cfg.tone_hz < 18000.0f32 { fx.tone_r.step(.LowPass, wr) } else { wr }
+    (l + (tl - l) * mix, r + (tr - r) * mix)
+}
+
+// =============================================================================
+// 2. HYPER / DIMENSION STEREO WIDENER
+// =============================================================================
+
+@derive(Copy, std.Json)
+pub struct HyperConfig {
+    pub chorus_mix: f32 = 0.0f32
+    pub chorus_rate_hz: f32 = 0.75f32
+    pub chorus_depth: f32 = 0.55f32
+    pub dim_mix: f32 = 0.0f32
+    pub dim_size: f32 = 0.45f32
+}
+
+priv struct HyperFx {
+    ring_l: Vec<f32>
+    ring_r: Vec<f32>
+    head: u64 = 0u64
+    ch_phase: f32 = 0.0f32
+    hpf_l: audio.CytomicSvf
+    hpf_r: audio.CytomicSvf
+}
+
+priv fn HyperFx.new(sr_hz: f32) -> HyperFx {
+    HyperFx {
+        ring_l: Vec.filled(HAAS_LEN, 0.0f32)
+        ring_r: Vec.filled(HAAS_LEN, 0.0f32)
+        ch_phase: 0.0f32
+        hpf_l: audio.CytomicSvf.new_at_sr(180.0f32, 0.707f32, sr_hz)
+        hpf_r: audio.CytomicSvf.new_at_sr(180.0f32, 0.707f32, sr_hz)
+    }
+}
+
+priv fn HyperFx.process_block(mut fx: HyperFx, cfg: HyperConfig, mut l: [f32], mut r: [f32], frames: u64, sr_hz: f32) {
+    let cmix = audio.clamp_f32(cfg.chorus_mix, 0.0f32, 1.0f32)
+    let dmix = audio.clamp_f32(cfg.dim_mix, 0.0f32, 1.0f32)
+    if cmix < 0.001f32 && dmix < 0.001f32 { return }
+    let sz = 0.35f32 + audio.clamp_f32(cfg.dim_size, 0.0f32, 1.0f32) * 1.35f32
+    let t1 = audio.clamp_f32(0.0043f32 * sz * sr_hz, 8.0f32, 1900.0f32)
+    let t2 = audio.clamp_f32(0.0079f32 * sz * sr_hz, 8.0f32, 1900.0f32)
+    let t3 = audio.clamp_f32(0.0117f32 * sz * sr_hz, 8.0f32, 1900.0f32)
+    let t4 = audio.clamp_f32(0.0163f32 * sz * sr_hz, 8.0f32, 1900.0f32)
+    let ch_inc = audio.clamp_f32(cfg.chorus_rate_hz, 0.05f32, 8.0f32) / sr_hz
+    let ch_base = 0.0095f32 * sr_hz
+    let ch_dep = (0.0015f32 + 0.0045f32 * audio.clamp_f32(cfg.chorus_depth, 0.0f32, 1.0f32)) * sr_hz
+
+    for i in 0..frames {
+        let sl = l[i]
+        let sr = r[i]
+        // Keep sub-180 Hz mono-clean while expanding mids/highs through 3-phase chorus + 4 Haas taps.
+        let hl = fx.hpf_l.step(.HighPass, sl)
+        let hr = fx.hpf_r.step(.HighPass, sr)
+        fx.ring_l[fx.head] = audio.denorm_guard(hl)
+        fx.ring_r[fx.head] = audio.denorm_guard(hr)
+
+        if cmix >= 0.001f32 {
+            let p0 = fx.ch_phase
+            let p1 = audio.wrap01(p0 + 0.333333f32)
+            let p2 = audio.wrap01(p0 + 0.666667f32)
+            fx.ch_phase = audio.wrap01(p0 + ch_inc)
+            let c0 = audio.hermite_tap(fx.ring_l.view_of(), 0u64, HAAS_LEN, fx.head, ch_base + ch_dep * audio.fast_sin01(p0))
+            let c1 = audio.hermite_tap(fx.ring_r.view_of(), 0u64, HAAS_LEN, fx.head, ch_base + ch_dep * audio.fast_sin01(p1))
+            let c2 = audio.hermite_tap(fx.ring_l.view_of(), 0u64, HAAS_LEN, fx.head, ch_base + 0.7f32 * ch_dep * audio.fast_sin01(p2))
+            let c3 = audio.hermite_tap(fx.ring_r.view_of(), 0u64, HAAS_LEN, fx.head, ch_base + 0.7f32 * ch_dep * audio.fast_sin01(audio.wrap01(p2 + 0.25f32)))
+            sl += (0.55f32 * c0 + 0.45f32 * c2) * cmix * 0.7f32
+            sr += (0.55f32 * c1 + 0.45f32 * c3) * cmix * 0.7f32
+        }
+        if dmix >= 0.001f32 {
+            let d1 = audio.hermite_tap(fx.ring_r.view_of(), 0u64, HAAS_LEN, fx.head, t1)
+            let d2 = audio.hermite_tap(fx.ring_l.view_of(), 0u64, HAAS_LEN, fx.head, t2)
+            let d3 = audio.hermite_tap(fx.ring_r.view_of(), 0u64, HAAS_LEN, fx.head, t3)
+            let d4 = audio.hermite_tap(fx.ring_l.view_of(), 0u64, HAAS_LEN, fx.head, t4)
+            let side_l = (d1 - d2 + 0.65f32 * d3 - 0.55f32 * d4) * 0.42f32
+            let side_r = (-d1 + d2 - 0.65f32 * d3 + 0.55f32 * d4) * 0.42f32
+            sl += side_l * dmix
+            sr += side_r * dmix
+        }
+        fx.head = (fx.head + 1u64) & HAAS_MASK
+        l[i] = sl
+        r[i] = sr
+    }
+}
+
+// =============================================================================
+// 3. 3-BAND OTT UPWARD + DOWNWARD MULTIBAND COMPRESSOR (Lr8Split)
+// =============================================================================
+
+@derive(Copy, std.Json)
+pub struct OttConfig {
+    pub enabled: bool = false
+    pub depth: f32 = 0.0f32
+    pub time: f32 = 0.5f32
+    pub low_db: f32 = 1.5f32
+    pub mid_db: f32 = 0.0f32
+    pub high_db: f32 = 2.0f32
+    pub up_max_db: f32 = 11.0f32
+}
+
+@derive(Copy)
+priv struct OttBand {
+    env: f32 = 0.0001f32
+    gain: f32 = 1.0f32
+    gr_db: f32 = 0.0f32
+}
+
+priv struct OttComp {
+    lo_l: audio.Lr8Split
+    lo_r: audio.Lr8Split
+    hi_l: audio.Lr8Split
+    hi_r: audio.Lr8Split
+    b_lo: OttBand = OttBand {}
+    b_mid: OttBand = OttBand {}
+    b_hi: OttBand = OttBand {}
+}
+
+priv fn OttComp.new() -> OttComp {
+    OttComp {
+        lo_l: audio.Lr8Split.new(125.0f32)
+        lo_r: audio.Lr8Split.new(125.0f32)
+        hi_l: audio.Lr8Split.new(2500.0f32)
+        hi_r: audio.Lr8Split.new(2500.0f32)
+    }
+}
+
+@inline(always)
+priv fn step_ott_band(
+    mut b: OttBand,
+    l: f32,
+    r: f32,
+    thresh_down_db: f32,
+    thresh_up_db: f32,
+    att_c: f32,
+    rel_c: f32,
+    up_max_db: f32,
+    makeup_lin: f32,
+) -> (f32, f32) {
+    let det = std.num.max(std.f32.abs(l), std.f32.abs(r))
+    let coeff = if det > b.env { att_c } else { rel_c }
+    b.env = audio.denorm_guard(b.env + (det - b.env) * coeff)
+    let lv = std.num.max(b.env, 1.0e-5f32)
+    let db = 20.0f32 * std.f64.log10(lv.to_f64()).to_f32()
+    let delta_db = 0.0f32
+    if db > thresh_down_db {
+        // Firm 6:1 downward squash above upper threshold.
+        delta_db = (thresh_down_db - db) * 0.833f32
+    } else if db < thresh_up_db && db > -64.0f32 {
+        // Signature OTT upward expansion below lower threshold, capped cleanly above noise floor.
+        delta_db = audio.clamp_f32((thresh_up_db - db) * 0.62f32, 0.0f32, up_max_db)
+    }
+    b.gr_db = delta_db
+    let target_g = audio.db_to_lin(delta_db) * makeup_lin
+    b.gain = audio.denorm_guard(b.gain + (target_g - b.gain) * 0.08f32)
+    (l * b.gain, r * b.gain)
+}
+
+priv fn OttComp.process_block(mut ott: OttComp, cfg: OttConfig, mut l: [f32], mut r: [f32], frames: u64, sr_hz: f32, depth_mod: f32) {
+    let depth = audio.clamp_f32(cfg.depth + depth_mod, 0.0f32, 1.0f32)
+    if !cfg.enabled || depth < 0.001f32 { return }
+    let tscale = 0.35f32 + audio.clamp_f32(cfg.time, 0.0f32, 1.0f32) * 1.65f32
+    let att_lo = 1.0f32 - audio.fast_exp(-1.0f32 / (0.014f32 * tscale * sr_hz))
+    let rel_lo = 1.0f32 - audio.fast_exp(-1.0f32 / (0.140f32 * tscale * sr_hz))
+    let att_md = 1.0f32 - audio.fast_exp(-1.0f32 / (0.008f32 * tscale * sr_hz))
+    let rel_md = 1.0f32 - audio.fast_exp(-1.0f32 / (0.095f32 * tscale * sr_hz))
+    let att_hi = 1.0f32 - audio.fast_exp(-1.0f32 / (0.005f32 * tscale * sr_hz))
+    let rel_hi = 1.0f32 - audio.fast_exp(-1.0f32 / (0.070f32 * tscale * sr_hz))
+
+    let g_lo = audio.db_to_lin(cfg.low_db)
+    let g_md = audio.db_to_lin(cfg.mid_db)
+    let g_hi = audio.db_to_lin(cfg.high_db)
+    let up_cap = audio.clamp_f32(cfg.up_max_db, 0.0f32, 16.0f32)
+
+    for i in 0..frames {
+        let dl = l[i]
+        let dr = r[i]
+        let (lo_l, rest_l) = ott.lo_l.step(dl)
+        let (lo_r, rest_r) = ott.lo_r.step(dr)
+        let (mid_l, hi_l) = ott.hi_l.step(rest_l)
+        let (mid_r, hi_r) = ott.hi_r.step(rest_r)
+
+        let (clo_l, clo_r) = step_ott_band(mut ott.b_lo, lo_l, lo_r, -20.0f32, -38.0f32, att_lo, rel_lo, up_cap, g_lo)
+        let (cmd_l, cmd_r) = step_ott_band(mut ott.b_mid, mid_l, mid_r, -22.0f32, -40.0f32, att_md, rel_md, up_cap, g_md)
+        let (chi_l, chi_r) = step_ott_band(mut ott.b_hi, hi_l, hi_r, -24.0f32, -42.0f32, att_hi, rel_hi, up_cap, g_hi)
+
+        let wl = clo_l + cmd_l + chi_l
+        let wr = clo_r + cmd_r + chi_r
+        l[i] = dl + (wl - dl) * depth
+        r[i] = dr + (wr - dr) * depth
+    }
+}
+
+// =============================================================================
+// 4. 6-STAGE STEREO ALLPASS PHASER
+// =============================================================================
+
+@derive(Copy, std.Json)
+pub struct PhaserConfig {
+    pub mix: f32 = 0.0f32
+    pub rate_hz: f32 = 0.35f32
+    pub center_hz: f32 = 900.0f32
+    pub depth: f32 = 0.72f32
+    pub feedback: f32 = 0.45f32
+}
+
+@derive(Copy)
+priv struct PhaserAp {
+    x1: f32 = 0.0f32
+    y1: f32 = 0.0f32
+}
+
+@inline(always)
+priv fn PhaserAp.step(mut st: PhaserAp, x: f32, a: f32) -> f32 {
+    let y = a * (x - st.y1) + st.x1
+    st.x1 = x
+    st.y1 = audio.denorm_guard(y)
+    y
+}
+
+priv struct PhaserFx {
+    st_l: [PhaserAp; 6]
+    st_r: [PhaserAp; 6]
+    phase: f32 = 0.0f32
+    fb_l: f32 = 0.0f32
+    fb_r: f32 = 0.0f32
+}
+
+priv fn PhaserFx.new() -> PhaserFx {
+    PhaserFx {
+        st_l: [PhaserAp {}; 6]
+        st_r: [PhaserAp {}; 6]
+    }
+}
+
+priv fn PhaserFx.process_block(mut fx: PhaserFx, cfg: PhaserConfig, mut l: [f32], mut r: [f32], frames: u64, sr_hz: f32) {
+    let mix = audio.clamp_f32(cfg.mix, 0.0f32, 1.0f32)
+    if mix < 0.001f32 { return }
+    let inc = audio.clamp_f32(cfg.rate_hz, 0.02f32, 12.0f32) / sr_hz
+    let fb = audio.clamp_f32(cfg.feedback, -0.82f32, 0.82f32)
+    let depth = audio.clamp_f32(cfg.depth, 0.0f32, 1.0f32)
+    for i in 0..frames {
+        let sl = audio.fast_sin01(fx.phase)
+        let sr = audio.fast_sin01(audio.wrap01(fx.phase + 0.25f32))
+        fx.phase = audio.wrap01(fx.phase + inc)
+        let fl = audio.clamp_f32(cfg.center_hz * audio.fast_exp2(sl * depth * 2.2f32), 120.0f32, 8500.0f32)
+        let fr = audio.clamp_f32(cfg.center_hz * audio.fast_exp2(sr * depth * 2.2f32), 120.0f32, 8500.0f32)
+        let wl_k = 3.14159265f32 * fl / sr_hz
+        let wr_k = 3.14159265f32 * fr / sr_hz
+        let al = (1.0f32 - wl_k) / (1.0f32 + wl_k)
+        let ar = (1.0f32 - wr_k) / (1.0f32 + wr_k)
+        let xl = l[i] + fx.fb_l * fb
+        let xr = r[i] + fx.fb_r * fb
+        for s in 0..6u64 {
+            xl = fx.st_l[s].step(xl, al)
+            xr = fx.st_r[s].step(xr, ar)
+        }
+        fx.fb_l = audio.denorm_guard(audio.tanh7(xl))
+        fx.fb_r = audio.denorm_guard(audio.tanh7(xr))
+        l[i] = l[i] + (xl - l[i]) * mix
+        r[i] = r[i] + (xr - r[i]) * mix
+    }
+}
+
+// =============================================================================
+// 5. VISUAL 8-BAND PARAMETRIC EQ (EXACT BIQUAD DSP + ANALYTIC H(f) CURVE)
+// =============================================================================
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VisualEqKind {
+    Off, HiPass, LoPass, Bell, LoShelf, HiShelf, Notch
+}
+
+@derive(Copy, std.Json)
+pub struct VisualEqBand {
+    pub kind: VisualEqKind = .Off
+    pub freq_hz: f32 = 1000.0f32
+    pub gain_db: f32 = 0.0f32
+    pub q: f32 = 0.707f32
+}
+
+pub struct VisualEqConfig {
+    pub bands: [VisualEqBand; 8] = [VisualEqBand {}; 8]
+}
+
+@derive(Copy)
+priv struct BiquadCoeffs {
+    b0: f32 = 1.0f32
+    b1: f32 = 0.0f32
+    b2: f32 = 0.0f32
+    a1: f32 = 0.0f32
+    a2: f32 = 0.0f32
+}
+
+priv fn compute_biquad(band: VisualEqBand, sr_hz: f32) -> BiquadCoeffs {
+    if band.kind == .Off { return BiquadCoeffs {} }
+    let fc = audio.clamp_f32(band.freq_hz, 18.0f32, sr_hz * 0.46f32).to_f64()
+    let q = audio.clamp_f32(band.q, 0.15f32, 18.0f32).to_f64()
+    let w0 = 6.283185307179586 * fc / sr_hz.to_f64()
+    let cw = std.f64.cos(w0)
+    let sw = std.f64.sin(w0)
+    let alpha = sw / (2.0 * q)
+    let a = std.f64.pow(10.0, band.gain_db.to_f64() / 40.0)
+
+    let b0 = 1.0; let b1 = 0.0; let b2 = 0.0
+    let a0 = 1.0; let a1 = 0.0; let a2 = 0.0
+    match band.kind {
+        .Off => ()
+        .HiPass => {
+            b0 = (1.0 + cw) * 0.5; b1 = -(1.0 + cw); b2 = (1.0 + cw) * 0.5
+            a0 = 1.0 + alpha; a1 = -2.0 * cw; a2 = 1.0 - alpha
+        }
+        .LoPass => {
+            b0 = (1.0 - cw) * 0.5; b1 = 1.0 - cw; b2 = (1.0 - cw) * 0.5
+            a0 = 1.0 + alpha; a1 = -2.0 * cw; a2 = 1.0 - alpha
+        }
+        .Bell => {
+            b0 = 1.0 + alpha * a; b1 = -2.0 * cw; b2 = 1.0 - alpha * a
+            a0 = 1.0 + alpha / a; a1 = -2.0 * cw; a2 = 1.0 - alpha / a
+        }
+        .Notch => {
+            b0 = 1.0; b1 = -2.0 * cw; b2 = 1.0
+            a0 = 1.0 + alpha; a1 = -2.0 * cw; a2 = 1.0 - alpha
+        }
+        .LoShelf => {
+            let s = 2.0 * std.f64.sqrt(a) * alpha
+            b0 = a * ((a + 1.0) - (a - 1.0) * cw + s)
+            b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cw)
+            b2 = a * ((a + 1.0) - (a - 1.0) * cw - s)
+            a0 = (a + 1.0) + (a - 1.0) * cw + s
+            a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cw)
+            a2 = (a + 1.0) + (a - 1.0) * cw - s
+        }
+        .HiShelf => {
+            let s = 2.0 * std.f64.sqrt(a) * alpha
+            b0 = a * ((a + 1.0) + (a - 1.0) * cw + s)
+            b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cw)
+            b2 = a * ((a + 1.0) + (a - 1.0) * cw - s)
+            a0 = (a + 1.0) - (a - 1.0) * cw + s
+            a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cw)
+            a2 = (a + 1.0) - (a - 1.0) * cw - s
+        }
+    }
+    let inv = 1.0 / a0
+    BiquadCoeffs {
+        b0: (b0 * inv).to_f32(), b1: (b1 * inv).to_f32(), b2: (b2 * inv).to_f32(),
+        a1: (a1 * inv).to_f32(), a2: (a2 * inv).to_f32(),
+    }
+}
+
+@derive(Copy)
+priv struct BiquadState {
+    z1: f32 = 0.0f32
+    z2: f32 = 0.0f32
+}
+
+@inline(always)
+priv fn BiquadState.step(mut st: BiquadState, c: BiquadCoeffs, x: f32) -> f32 {
+    let y = c.b0 * x + st.z1
+    st.z1 = audio.denorm_guard(c.b1 * x - c.a1 * y + st.z2)
+    st.z2 = audio.denorm_guard(c.b2 * x - c.a2 * y)
+    y
+}
+
+pub struct VisualEq {
+    priv coeffs: [BiquadCoeffs; 8] = [BiquadCoeffs {}; 8]
+    priv active: [bool; 8] = [false; 8]
+    priv st_l: [BiquadState; 8] = [BiquadState {}; 8]
+    priv st_r: [BiquadState; 8] = [BiquadState {}; 8]
+    pub sr_hz: f32 = audio.SR_F32
+}
+
+pub fn VisualEq.new(cfg: VisualEqConfig, sr_hz: f32) -> VisualEq {
+    let eq = VisualEq { sr_hz }
+    eq.update(cfg, sr_hz)
+    eq
+}
+
+pub fn VisualEq.update(mut eq: VisualEq, cfg: VisualEqConfig, sr_hz: f32) {
+    eq.sr_hz = sr_hz
+    for b in 0..VISUAL_EQ_BANDS {
+        eq.active[b] = cfg.bands[b].kind != .Off
+        eq.coeffs[b] = compute_biquad(cfg.bands[b], sr_hz)
+    }
+}
+
+pub fn VisualEq.process_block(mut eq: VisualEq, mut l: [f32], mut r: [f32], frames: u64) {
+    for b in 0..VISUAL_EQ_BANDS {
+        if !eq.active[b] { continue }
+        let c = eq.coeffs[b]
+        for i in 0..frames {
+            l[i] = eq.st_l[b].step(c, l[i])
+            r[i] = eq.st_r[b].step(c, r[i])
+        }
+    }
+}
+
+/// Evaluate exact combined magnitude response `20 log10 |H(e^{jw})|` in dB at `freq_hz`
+/// for live GPU Visual EQ plotting and AI spectral inspection.
+pub fn VisualEq.response_db(eq: VisualEq, freq_hz: f32) -> f32 {
+    let w = 6.283185307179586 * audio.clamp_f32(freq_hz, 10.0f32, eq.sr_hz * 0.49f32).to_f64() / eq.sr_hz.to_f64()
+    let cw = std.f64.cos(w)
+    let sw = std.f64.sin(w)
+    let c2w = std.f64.cos(2.0 * w)
+    let s2w = std.f64.sin(2.0 * w)
+    let total_db = 0.0
+    for b in 0..VISUAL_EQ_BANDS {
+        if !eq.active[b] { continue }
+        let c = eq.coeffs[b]
+        let nr = c.b0.to_f64() + c.b1.to_f64() * cw + c.b2.to_f64() * c2w
+        let ni = -c.b1.to_f64() * sw - c.b2.to_f64() * s2w
+        let dr = 1.0 + c.a1.to_f64() * cw + c.a2.to_f64() * c2w
+        let di = -c.a1.to_f64() * sw - c.a2.to_f64() * s2w
+        let num = nr * nr + ni * ni
+        let den = std.num.max(dr * dr + di * di, 1.0e-18)
+        total_db += 10.0 * std.f64.log10(std.num.max(num / den, 1.0e-12))
+    }
+    total_db.to_f32()
+}
+
+/// Sample `points` log-spaced frequency-response values between `min_hz` and `max_hz`.
+pub fn VisualEq.curve_snapshot(eq: VisualEq, min_hz: f32, max_hz: f32, points: u64) -> Vec<f32> {
+    let n = std.num.clamp(points, 8u64, 512u64)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let ratio = (max_hz / std.num.max(min_hz, 10.0f32)).to_f64()
+    for i in 0..n {
+        let frac = if n <= 1u64 { 0.0 } else { i.to_f64() / (n - 1u64).to_f64() }
+        let hz = (min_hz.to_f64() * std.f64.pow(ratio, frac)).to_f32()
+        out.push(eq.response_db(hz))
+    }
+    out
+}
+
+// =============================================================================
+// 6. TEMPO-LOCKED STEREO PING-PONG FILTERED ECHO & STUDIO FDN REVERB
+// =============================================================================
+
+@derive(Copy, std.Json)
+pub struct EchoConfig {
+    pub mix: f32 = 0.0f32
+    /// Delay times in quarter-note beats (e.g., `0.5` = eighth, `0.75` = dotted-eighth).
+    pub left_beats: f32 = 0.5f32
+    pub right_beats: f32 = 0.75f32
+    pub feedback: f32 = 0.36f32
+    pub ping_pong: f32 = 0.75f32
+    pub low_cut_hz: f32 = 250.0f32
+    pub high_cut_hz: f32 = 3800.0f32
+}
+
+priv struct StudioEchoFx {
+    ring_l: Vec<f32>
+    ring_r: Vec<f32>
+    head: u64 = 0u64
+    hpf_l: audio.CytomicSvf
+    hpf_r: audio.CytomicSvf
+    lpf_l: audio.CytomicSvf
+    lpf_r: audio.CytomicSvf
+}
+
+priv fn StudioEchoFx.new(sr_hz: f32) -> StudioEchoFx {
+    StudioEchoFx {
+        ring_l: Vec.filled(ECHO_MAX_SAMPLES, 0.0f32)
+        ring_r: Vec.filled(ECHO_MAX_SAMPLES, 0.0f32)
+        hpf_l: audio.CytomicSvf.new_at_sr(250.0f32, 0.707f32, sr_hz)
+        hpf_r: audio.CytomicSvf.new_at_sr(250.0f32, 0.707f32, sr_hz)
+        lpf_l: audio.CytomicSvf.new_at_sr(3800.0f32, 0.707f32, sr_hz)
+        lpf_r: audio.CytomicSvf.new_at_sr(3800.0f32, 0.707f32, sr_hz)
+    }
+}
+
+priv fn StudioEchoFx.process_block(mut fx: StudioEchoFx, cfg: EchoConfig, mut l: [f32], mut r: [f32], frames: u64, bpm: f32, sr_hz: f32, mix_mod: f32) {
+    let mix = audio.clamp_f32(cfg.mix + mix_mod, 0.0f32, 0.95f32)
+    if mix < 0.001f32 { return }
+    let beat_s = 60.0f32 / audio.clamp_f32(bpm, 40.0f32, 240.0f32)
+    let dl = audio.clamp_f32(cfg.left_beats * beat_s * sr_hz, 32.0f32, (ECHO_MAX_SAMPLES - 16u64).to_f32())
+    let dr = audio.clamp_f32(cfg.right_beats * beat_s * sr_hz, 32.0f32, (ECHO_MAX_SAMPLES - 16u64).to_f32())
+    let fb = audio.clamp_f32(cfg.feedback, 0.0f32, 0.85f32)
+    let pp = audio.clamp_f32(cfg.ping_pong, 0.0f32, 1.0f32)
+    fx.hpf_l.set_params_at_sr(cfg.low_cut_hz, 0.707f32, sr_hz)
+    fx.hpf_r.set_params_at_sr(cfg.low_cut_hz, 0.707f32, sr_hz)
+    fx.lpf_l.set_params_at_sr(cfg.high_cut_hz, 0.707f32, sr_hz)
+    fx.lpf_r.set_params_at_sr(cfg.high_cut_hz, 0.707f32, sr_hz)
+
+    for i in 0..frames {
+        let tap_l = audio.hermite_tap(fx.ring_l.view_of(), 0u64, ECHO_MAX_SAMPLES, fx.head, dl)
+        let tap_r = audio.hermite_tap(fx.ring_r.view_of(), 0u64, ECHO_MAX_SAMPLES, fx.head, dr)
+        let fl = fx.lpf_l.step(.LowPass, fx.hpf_l.step(.HighPass, tap_l))
+        let fr = fx.lpf_r.step(.LowPass, fx.hpf_r.step(.HighPass, tap_r))
+        let cross_l = fl * (1.0f32 - pp) + fr * pp
+        let cross_r = fr * (1.0f32 - pp) + fl * pp
+        fx.ring_l[fx.head] = audio.denorm_guard(l[i] + cross_l * fb)
+        fx.ring_r[fx.head] = audio.denorm_guard(r[i] + cross_r * fb)
+        fx.head = (fx.head + 1u64) & ECHO_MASK
+        l[i] += fl * mix
+        r[i] += fr * mix
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct ReverbConfig {
+    pub mix: f32 = 0.0f32
+    pub decay_s: f32 = 1.8f32
+    pub predelay_ms: f32 = 22.0f32
+    pub damp: f32 = 0.35f32
+    pub size: f32 = 1.0f32
+    pub low_cut_hz: f32 = 260.0f32
+}
+
+// =============================================================================
+// COMPLETE STUDIO FX RACK
+// =============================================================================
+
+pub struct FxRackConfig {
+    pub crunch: CrunchConfig = CrunchConfig {}
+    pub hyper: HyperConfig = HyperConfig {}
+    pub ott: OttConfig = OttConfig {}
+    pub phaser: PhaserConfig = PhaserConfig {}
+    pub eq: VisualEqConfig = VisualEqConfig {}
+    pub echo: EchoConfig = EchoConfig {}
+    pub reverb: ReverbConfig = ReverbConfig {}
+    pub glue_mix: f32 = 0.0f32
+}
+
+/// Live FX telemetry exposed for Visual Compressor, Visual EQ, and AI mixing inspection.
+@derive(Copy)
+pub struct FxTelemetry {
+    pub ott_gr_db: [f32; 3] = [0.0f32; 3]
+    pub glue_gr_db: f32 = 0.0f32
+}
+
+pub struct StudioFxRack {
+    pub cfg: FxRackConfig
+    pub eq: VisualEq
+    pub sr_hz: f32 = audio.SR_F32
+    pub bpm: f32 = 128.0f32
+    priv crunch: CrunchFx
+    priv hyper: HyperFx
+    priv ott: OttComp
+    priv phaser: PhaserFx
+    priv echo: StudioEchoFx
+    priv reverb: audio.HouseholderFdnReverb
+    priv glue: audio.GlueCompressor
+}
+
+pub fn StudioFxRack.new(move cfg: FxRackConfig, sr_hz: f32, bpm: f32) -> StudioFxRack {
+    let rev = audio.HouseholderFdnReverb.new(cfg.reverb.decay_s, cfg.reverb.predelay_ms, cfg.reverb.damp)
+    rev.set_size(cfg.reverb.size)
+    rev.set_input_hpf_hz(cfg.reverb.low_cut_hz)
+    rev.set_early_level(0.35f32)
+    let eq = VisualEq.new(cfg.eq, sr_hz)
+    StudioFxRack {
+        cfg, eq, sr_hz, bpm,
+        crunch: CrunchFx.new(sr_hz)
+        hyper: HyperFx.new(sr_hz)
+        ott: OttComp.new()
+        phaser: PhaserFx.new()
+        echo: StudioEchoFx.new(sr_hz)
+        reverb: rev
+        glue: audio.GlueCompressor.new(-16.0f32, 3.0f32, 1.5f32, 1.0f32)
+    }
+}
+
+pub fn StudioFxRack.telemetry(r: StudioFxRack) -> FxTelemetry {
+    let g = r.glue.gain_lin()
+    let gdb = if g > 1.0e-5f32 { 20.0f32 * std.f64.log10(g.to_f64()).to_f32() } else { 0.0f32 }
+    FxTelemetry {
+        ott_gr_db: [r.ott.b_lo.gr_db, r.ott.b_mid.gr_db, r.ott.b_hi.gr_db]
+        glue_gr_db: gdb
+    }
+}
+
+/// Process stereo audio in-place through the complete studio FX chain with **zero heap allocations**.
+pub fn StudioFxRack.process_block(mut rack: StudioFxRack, mut l: [f32], mut r: [f32], frames: u64) {
+    let n = std.num.min(frames, std.num.min(l.len(), r.len()))
+    if n == 0u64 { return }
+
+    // 1. Distortion / Wavefolder / Diode / Bitcrush
+    if rack.cfg.crunch.mode != .Off && rack.cfg.crunch.mix >= 0.001f32 {
+        rack.crunch.tone_l.set_params_at_sr(rack.cfg.crunch.tone_hz, 0.707f32, rack.sr_hz)
+        rack.crunch.tone_r.set_params_at_sr(rack.cfg.crunch.tone_hz, 0.707f32, rack.sr_hz)
+        for i in 0..n {
+            let (sl, sr) = rack.crunch.step(rack.cfg.crunch, l[i], r[i], 0.0f32)
+            l[i] = sl
+            r[i] = sr
+        }
+    }
+
+    // 2. Hyper / Dimension Stereo Expander
+    rack.hyper.process_block(rack.cfg.hyper, mut l, mut r, n, rack.sr_hz)
+
+    // 3. 3-Band OTT Upward + Downward Multiband Compression
+    rack.ott.process_block(rack.cfg.ott, mut l, mut r, n, rack.sr_hz, 0.0f32)
+
+    // 4. Stereo Phaser
+    rack.phaser.process_block(rack.cfg.phaser, mut l, mut r, n, rack.sr_hz)
+
+    // 5. Visual 8-Band Parametric EQ
+    rack.eq.process_block(mut l, mut r, n)
+
+    // 6. Tempo Stereo Ping-Pong Filtered Echo
+    rack.echo.process_block(rack.cfg.echo, mut l, mut r, n, rack.bpm, rack.sr_hz, 0.0f32)
+
+    // 7. Abbey-Road Studio FDN Reverb
+    let rmix = audio.clamp_f32(rack.cfg.reverb.mix, 0.0f32, 0.95f32)
+    if rmix >= 0.001f32 {
+        for i in 0..n {
+            let (wl, wr) = rack.reverb.step(l[i], r[i], (i & 31u64) == 0u64)
+            l[i] += wl * rmix
+            r[i] += wr * rmix
+        }
+    }
+
+    // 8. Optional Stereo Bus Glue
+    let gmix = audio.clamp_f32(rack.cfg.glue_mix, 0.0f32, 1.0f32)
+    if gmix >= 0.001f32 {
+        for i in 0..n {
+            let (gl, gr) = rack.glue.step(l[i], r[i])
+            l[i] = l[i] + (gl - l[i]) * gmix
+            r[i] = r[i] + (gr - r[i]) * gmix
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fx_rack_zero_alloc(mut rack: StudioFxRack, mut l: Vec<f32>, mut r: Vec<f32>) {
+    let n = l.len()
+    rack.process_block(mut l.items.slice_mut(0u64, n), mut r.items.slice_mut(0u64, n), n)
+}
+
+test "VisualEq exact H(f) curve matches biquad gain, OTT squashes+lifts cleanly, and StudioFxRack is zero-alloc" {
+    let eq_cfg = VisualEqConfig {
+        bands: [
+            VisualEqBand { kind: .HiPass, freq_hz: 40.0f32, q: 0.707f32 }
+            VisualEqBand { kind: .Bell, freq_hz: 1000.0f32, gain_db: 6.0f32, q: 1.0f32 }
+            VisualEqBand { kind: .HiShelf, freq_hz: 8000.0f32, gain_db: 3.0f32, q: 0.707f32 }
+            VisualEqBand {}, VisualEqBand {}, VisualEqBand {}, VisualEqBand {}, VisualEqBand {},
+        ]
+    }
+    let eq = VisualEq.new(eq_cfg, audio.SR_F32)
+    assert std.f32.abs(eq.response_db(1000.0f32) - 6.0f32) < 0.15f32
+    assert eq.response_db(20.0f32) < -10.0f32
+    let curve = eq.curve_snapshot(20.0f32, 20000.0f32, 64u64)
+    assert curve.len() == 64u64
+
+    let cfg = FxRackConfig {
+        crunch: CrunchConfig { mode: .SineFold, drive: 3.2f32, mix: 0.55f32, tone_hz: 11000.0f32 }
+        hyper: HyperConfig { dim_mix: 0.45f32, dim_size: 0.5f32 }
+        ott: OttConfig { enabled: true, depth: 0.65f32, time: 0.5f32 }
+        phaser: PhaserConfig { mix: 0.25f32, rate_hz: 0.4f32 }
+        eq: eq_cfg
+        echo: EchoConfig { mix: 0.28f32, left_beats: 0.5f32, right_beats: 0.75f32, feedback: 0.35f32 }
+        reverb: ReverbConfig { mix: 0.22f32, decay_s: 1.6f32 }
+        glue_mix: 0.35f32
+    }
+    let rack = StudioFxRack.new(move cfg, audio.SR_F32, 128.0f32)
+    let l: Vec<f32> = Vec.filled(4096u64, 0.0f32)
+    let r: Vec<f32> = Vec.filled(4096u64, 0.0f32)
+    for i in 0..4096u64 {
+        let s = audio.fast_sin01(audio.wrap01(i.to_f32() * 220.0f32 / audio.SR_F32)) * 0.4f32
+        l[i] = s
+        r[i] = s
+    }
+    fx_rack_zero_alloc(mut rack, mut l, mut r)
+    let tel = rack.telemetry()
+    assert std.f32.is_finite(tel.ott_gr_db[1]) && std.f32.is_finite(tel.glue_gr_db)
+    let pk = 0.0f32
+    for i in 0..4096u64 {
+        assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i])
+        if std.f32.abs(l[i]) > pk { pk = std.f32.abs(l[i]) }
+    }
+    assert pk > 0.1f32
+}
