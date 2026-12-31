@@ -44,7 +44,7 @@ done
 python3 -B scripts/check_midi_port.py
 ```
 
-The live check connects two clients, exports files and verifies [review-only permissions](MCP.md), including approval and undo from the desktop. The recording check exercises two-pass MIDI, raw take retrieval, reviewed comping, unarmed capture, Ctrl+Shift+C, a combined MIDI device and drum pad proposal, preview, rejection and undo. With the private ALSA pair it also captures a held note through source disconnect. The roll check clicks the top-left note before and after zoom, draws an envelope and checks the resulting MIDI and automation at both window sizes. The other checks exercise navigation, recording, mixer Touch, chat cancellation, crash recovery and file conflicts.
+The live check connects two clients, exports files and verifies [review-only permissions](MCP.md), including approval and undo of a 16-track game arrangement from the desktop. The recording check exercises two-pass MIDI, raw take retrieval, reviewed comping, unarmed capture, Ctrl+Shift+C, a combined MIDI device and drum pad proposal, preview, rejection and undo. With the private ALSA pair it also captures a held note through source disconnect. The roll check clicks the top-left note before and after zoom, draws an envelope and checks the resulting MIDI and automation at both window sizes. The other checks exercise navigation, recording, mixer Touch, chat cancellation, crash recovery and file conflicts.
 
 With access to the Linux ALSA sequencer, add a private virtual keyboard and test disconnects. No physical port is required.
 

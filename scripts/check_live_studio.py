@@ -296,7 +296,7 @@ def exercise(binary, work):
         with process(binary, "mcp", "--connect", endpoint) as link:
             reviewer = Client(link)
             catalog = {t["name"]: t for t in reviewer.send("tools/list", {})["tools"]}
-            assert len(catalog) == 24 and {"list_takes", "get_capture_midi", "get_midi_fx", "get_drum_rack", "get_rack", "analyze_track_spectrum", "inspect_groove", "analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
+            assert len(catalog) == 25 and {"suggest_game_music", "list_takes", "get_capture_midi", "get_midi_fx", "get_drum_rack", "get_rack", "analyze_track_spectrum", "inspect_groove", "analyze_mix", "analyze_master", "get_clips", "describe_edit", "propose_edits"} <= catalog.keys()
             assert not {"review_edits", "set_session", "load_user_sound", "save_session_json"} & catalog.keys()
             edits = catalog["propose_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]
             assert "load_user_sound" not in edits["tool"]["enum"]
@@ -403,6 +403,21 @@ def exercise(binary, work):
             until(lambda: not session()["modified"], 5)
             assert session()["bpm"] == info["bpm"] and not envelope()
             print("Verified review-only A/B, artist approval of a bus, routing, follow, tempo and curve and one-step undo.")
+            schema = catalog["suggest_game_music"]["inputSchema"]
+            assert {"field", "town", "battle", "boss", "dungeon"} <= set(schema["properties"]["style"]["enum"])
+            song = reviewer.call("suggest_game_music", style="boss", track_idx=3, bars=4,
+                                 expected_revision=session()["revision"])
+            assert len(session()["tracks"]) == bus and not session()["modified"]
+            refuse("review_edits", action="apply", id=song["id"])
+            click(798, 758)
+            until(lambda: len(session()["tracks"]) == 16, 5)
+            assert session()["loop_bars"] == 16 and session()["proposal"]["previewing"]
+            click(960, 758)
+            until(lambda: session()["modified"], 5)
+            subprocess.run(["xdotool", "key", "ctrl+z"], check=True, timeout=5)
+            until(lambda: not session()["modified"], 5)
+            assert len(session()["tracks"]) == bus
+            print("Verified review-only game arrangement, native preview, apply and undo.")
             # Retain the pending-proposal close-confirmation check.
             plan["expected_revision"] = session()["revision"]
             reviewer.call("propose_edits", **plan, edits=batch)

@@ -1,0 +1,176 @@
+/// Four-section arrangements from the same score as arrange-midi. The
+/// session is built on the control side and contains factory voices only.
+namespace tympanic.daw
+
+priv fn game_voice(score: tympanic.seed.Score, slot: u64) -> DawPresetId {
+    let style = score.style
+    let intense = style == .Battle || style == .Boss
+    match slot {
+        0 | 1 => {
+            if !score.parts[slot].original { return gm_preset(42) }
+            gm_preset(if (slot == 0) == score.first_is_lead { 0 } else { 4 })
+        }
+        2 => match style {
+            .Boss => gm_preset(30)
+            .Battle => gm_preset(61)
+            .Dungeon => gm_preset(75)
+            .Town => gm_preset(73)
+            _ => gm_preset(78)
+        }
+        3 => gm_preset(if style == .Dungeon { 42 } else { 40 })
+        4 => gm_preset(if intense { 45 } else { 24 })
+        5 => gm_preset(if style == .Boss { 19 } else if style == .Dungeon { 105 } else { 25 })
+        6 => gm_preset(46)
+        7 => gm_preset(48)
+        8 => gm_preset(if style == .Boss || style == .Dungeon { 53 } else { 94 })
+        9 => gm_preset(108)
+        10 => gm_preset(if intense { 17 } else { 23 })
+        11 => gm_preset(if style == .Boss { 36 } else { 35 })
+        12 | 13 | 14 => .Drums { kind: if intense { .NeonDrive } else { .DustRoom } }
+        _ => gm_preset(47)
+    }
+}
+
+pub fn arrange_native(file: tympanic.midi.MidiFile, opts: tympanic.seed.ArrangeOptions) -> DawSession fails { StudioError } {
+    let score = tympanic.seed.arrange_score(file, opts) catch {
+        tympanic.midi.MidiError { detail } => fail StudioError { detail }
+    }
+    let s = DawSession.from_tracks([])
+    s.conductor = Conductor.from_midi(file)?
+    s.bpm = s.conductor.tempo_at(0)
+    s.title = midi_name(score.title, "")
+    s.drums_on = false
+    s.root_pc = score.tonic_pc
+    s.mode = score.mode
+    s.set_song_bars(4 * score.section_bars)
+    for section in 0..4u64 {
+        let bar = section.to_u32() * score.section_bars
+        s.markers.push(tympanic.midi.MidiMarker { tick: s.bar_start(bar), name: score.sections[section].clone() })
+        for i in 0..score.chords.len() {
+            s.chords.push(ChordPin { bar: bar + (i / 2).to_u32(), half: (i % 2).to_u8(),
+                symbol: chord_symbol(score.chords[i].label())? })
+        }
+    }
+    let hint = tympanic.fx.analyze_sketch_fx(file)
+    let scale = opts.fx_profile.return_scale()
+    let m = MidiImport { conductor: s.conductor.clone(), ppqn: file.ppqn.to_u64() }
+    for i in 0..score.parts.len() {
+        let part = score.parts[i]
+        let ti = s.add_track(game_voice(score, i), midi_name(part.track.name, ""))?
+        s.tracks[ti].color_rgb = part.color_rgb
+        s.tracks[ti].volume = (part.vol_lin * 0.76).to_f32()
+        s.tracks[ti].pan = part.pan.to_f32()
+        s.tracks[ti].send_room = (score.hall_sends[i] * 0.48 * scale * hint.reverb_scale).to_f32()
+        s.tracks[ti].send_echo = (score.echo_sends[i] * 0.32 * scale * hint.delay_scale).to_f32()
+        import_score_part(mut m, mut s.tracks[ti], part.track.clone(), i)?
+    }
+    s.next_note_id = m.next_id
+    s.selected_track = if score.first_is_lead { 0 } else { 1 }
+    let doc = StudioSessionDoc.from_session(s)
+    let _ = doc.validate()?
+    if std.json.encode(doc).len() > STUDIO_JSON_BYTES { fail StudioError { detail: "Arrangement exceeds 16 MiB" } }
+    s
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct GameRequest {
+    style: tympanic.corpus.Style
+    expected_revision: u64
+    /// Pitched sketch track. Defaults to the selected track.
+    track_idx: Option<u64> = .None
+    /// Optional second pitched part, kept in the opening and return.
+    second_track_idx: Option<u64> = .None
+    start_bar: u32 = 0
+    /// One to eight bars. Defaults to the first eight available.
+    bars: Option<u32> = .None
+}
+
+priv fn sketch_track(doc: StudioSessionDoc, i: u64, b: TickRange) -> tympanic.midi.MidiTrack fails { StudioError } {
+    if i >= doc.tracks.len() { fail StudioError { detail: "Choose an existing sketch track" } }
+    let tr = doc.tracks[i]
+    if tr.bus || tr.daw_preset is .Some(.Drums { .. }) {
+        fail StudioError { detail: "Choose a pitched sketch track" }
+    }
+    let track = tympanic.midi.MidiTrack { name: tr.name.clone(), notes: [] }
+    for n in tr.notes {
+        let a = std.num.max(b.start, n.start_tick)
+        let z = std.num.min(b.end, n.start_tick + n.dur_tick)
+        if a < z {
+            track.notes.push(tympanic.midi.MidiNote { start_tick: a - b.start, dur_tick: z - a,
+                channel: 0, note: n.pitch, velocity: n.velocity })
+        }
+    }
+    if track.notes.is_empty() { fail StudioError { detail: "Choose bars with notes on track ${i + 1}" } }
+    for lane in tr.automation {
+        if lane.target.control is .Expression | .ModWheel | .PitchBend | .Sustain | .Pressure {
+            lane.emit_controls(mut track, b.end, b.start)
+        }
+    }
+    track
+}
+
+priv fn prepare_game(move doc: StudioSessionDoc, args: GameRequest) -> EditDraft fails { StudioError } {
+    let (mode, c) = checked_settings(doc)?
+    let source = args.track_idx ?? doc.selected_track
+    let start = args.start_bar
+    if start >= doc.loop_bars { fail StudioError { detail: "Start bar outside the song" } }
+    let bars = args.bars ?? std.num.min(8u32, doc.loop_bars - start)
+    if bars == 0 || bars > 8 || bars > doc.loop_bars - start {
+        fail StudioError { detail: "Choose 1–8 sketch bars within the song" }
+    }
+    let b = TickRange { start: c.bar_start(start), end: c.bar_start(start + bars) }
+    let meter = c.meter_at(start)
+    let bpm = c.tempo_at(b.start)
+    for t in doc.tempos {
+        if t.tick > b.start && t.tick < b.end && t.bpm != bpm { fail StudioError { detail: "Choose bars with one tempo" } }
+    }
+    for m in doc.meters {
+        if m.bar > start && m.bar < start + bars && (meter.num != m.num || meter.den != m.den) {
+            fail StudioError { detail: "Choose bars with one meter" }
+        }
+    }
+    let file = tympanic.midi.MidiFile { title: doc.title.clone(), bpm: bpm.to_f64(), time_num: meter.num,
+        time_den_pow2: if meter.den == 8 { 3 } else { 2 }, end_tick: b.end - b.start,
+        tracks: [sketch_track(doc, source, b)?] }
+    if args.second_track_idx is .Some(i) {
+        if i == source { fail StudioError { detail: "Choose two different sketch tracks" } }
+        file.tracks.push(sketch_track(doc, i, b)?)
+    }
+    let opts = tympanic.seed.ArrangeOptions { style: args.style, key_override: .Some((doc.root_pc, mode)) }
+    for pin in doc.chords {
+        if pin.bar < start || pin.bar >= start + bars { continue }
+        let .Some(ch) = tympanic.theory.parse_chord(pin.symbol) else {
+            fail StudioError { detail: "Choose a sketch without pinned rests" }
+        }
+        opts.pins.push((pin_slot(pin.bar - start, pin.half), ch))
+    }
+    let result = arrange_native(file, opts)?
+    // Never let stale note handles from A address a different event in B.
+    if result.next_note_id >= std.u64.MAX - doc.next_note_id {
+        fail StudioError { detail: "Insufficient free note IDs for an arrangement" }
+    }
+    let offset = doc.next_note_id - 1
+    for tr in mut result.tracks {
+        for n in mut tr.notes { n.id += offset }
+    }
+    result.next_note_id += offset
+    let title = "Game music  •  ${args.style.label()}"
+    let reason = "Replace the song with a ${result.song_bars}-bar arrangement from bars ${start + 1}–${start + bars}. Save As after applying."
+    let steps: Vec<str> = ["Use ${doc.tracks[source].name} as the sketch", "Replace all tracks with 16 native parts",
+        "Mark four sections and pin the harmony"]
+    let draft = assemble_draft(args.expected_revision, title, reason, steps, move doc, StudioSessionDoc.from_session(result))?
+    draft.proposal.new_song = true
+    draft
+}
+
+priv fn suggest_game(mut s: DawSession, args: GameRequest) -> ProposalInfo fails { StudioError } {
+    check_proposal(s, args.expected_revision)?
+    let draft = prepare_game(StudioSessionDoc.from_session(s), args)?
+    publish_draft(mut s, move draft)?
+}
+
+priv fn game_request(brief: ArtistBrief, style: tympanic.corpus.Style) -> GameRequest {
+    GameRequest { style, expected_revision: brief.revision, track_idx: .Some(brief.track_idx),
+        start_bar: brief.start_bar, bars: .Some(std.num.min(8u32, brief.bars)) }
+}

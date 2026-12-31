@@ -35,7 +35,11 @@ class Handler(BaseHTTPRequestHandler):
                         "automation": [{"track_idx": 3, "target": {"control": "insert", "slot": 11},
                                         "points": [{"tick": 0, "value": 0.2}, {"tick": 480, "value": 0.35}]}],
                     })}}]}
-        if json.loads(body["messages"][-2]["content"]).get("mix_analysis"):
+        context = json.loads(body["messages"][-2]["content"])
+        if "Dungeon" in context["request"]:
+            response["choices"][0]["message"]["content"] = json.dumps({
+                "reply": "Review the Dungeon arrangement.", "game_music": "dungeon"})
+        elif context.get("mix_analysis"):
             response["choices"][0]["message"]["content"] = json.dumps({
                 "reply": "Try the measured expression lanes.", "use_measured_mix": True})
         data = json.dumps(response).encode()
@@ -127,13 +131,27 @@ def exercise(binary, work):
                     assert after["bpm"] == 129 and not after.get("proposal")
                     assert not client.resource("brief").get("brief")
                     client.call("history", action="undo")
+                    key("key", "ctrl+k")
+                    time.sleep(0.25)
+                    key("key", "ctrl+a", "type", "--delay", "10", "Arrange as Dungeon music")
+                    key("key", "ctrl+Return")
+                    body, release = server.requests.get(timeout=5)
+                    assert "game_music" in body["messages"][0]["content"]
+                    assert "Dungeon" in json.loads(body["messages"][-2]["content"])["request"]
+                    release.set()
+                    song = until(lambda: client.call("session_info").get("proposal"), 5)
+                    assert "dungeon" in song["title"] and not song["previewing"]
+                    client.call("review_edits", id=song["id"], action="preview")
+                    assert len(client.call("session_info")["tracks"]) == 16
+                    client.call("review_edits", id=song["id"], action="reject")
+                    assert len(client.call("session_info")["tracks"]) == len(before["tracks"])
                     key("key", "ctrl+Return")
                     _, release = server.requests.get(timeout=5)
                     request_close(wid)
                     assert gui.wait(timeout=5) == 0
                     release.set()
                     assert not endpoint.exists()
-                    print("Verified local chat opt-in, measured mix, live context, fragmented reply, preview, "
+                    print("Verified local chat opt-in, game music, measured mix, live context, fragmented reply, preview, "
                           "reject, edit cancellation and shutdown with an in-flight request.")
         finally:
             server.shutdown()

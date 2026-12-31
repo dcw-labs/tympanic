@@ -14,6 +14,7 @@ pub enum AssistAction {
     Chord { act: ChordAction }
     Groove { act: GrooveAction }
     Range, Inspect, NextFinding, NextBars
+    Game { style: tympanic.corpus.Style }
     Part { idea: PartIdea }
     Effect { kind: MidiFxKind }
     Amount { ev: ui.DragEvent }
@@ -141,6 +142,12 @@ priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } 
         .Inspect => refresh_report(mut s)
         .NextFinding => s.co.finding += 1
         .NextBars => s.co.bar_page += 1
+        .Game { style } => {
+            let span = assist_range(s)
+            let args = GameRequest { style, expected_revision: s.session.revision(), track_idx: .Some(s.session.selected_track),
+                start_bar: span.start_bar, bars: .Some(std.num.min(8u32, span.bars ?? s.session.song_bars)) }
+            queue_offline(mut s, .Game { args }, false)?
+        }
         .Part { idea } => {
             if s.co.tab == .Chords { s.session.preview = .None }
             let span = assist_range(s)
@@ -169,7 +176,9 @@ priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } 
             s.co.change_page = 0
         }
         .Review { id, action: verdict } => {
+            let replacement = verdict == .Apply && s.session.proposal is .Some(p) && p.new_song
             s.session.review(id, verdict)?
+            if replacement { reset_song_path(mut s) }
             s.grip = .None
             s.lane.selected = .None
             s.eq_band = .None

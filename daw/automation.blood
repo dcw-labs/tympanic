@@ -215,23 +215,23 @@ priv fn to_wire_value(target: LaneId, value: f32) -> i32 {
 
 /// Resample interpolated segments at 1/32 of a beat, keeping all off-grid
 /// breakpoints. Suppress duplicate wire values and leave native-only knobs out.
-pub fn AutomationLane.emit_controls(lane: AutomationLane, mut tr: tympanic.midi.MidiTrack, end: u32) {
-    if !lane.enabled || lane.points.is_empty() { return }
+pub fn AutomationLane.emit_controls(lane: AutomationLane, mut tr: tympanic.midi.MidiTrack, end: u32, start: u32 = 0) {
+    if start > end || !lane.enabled || lane.points.is_empty() { return }
     let cc = lane.target.cc()
     let kind = lane.target.control
     if cc is .None && kind != .PitchBend && kind != .Pressure { return }
-    let tick = 0u32
+    let tick = start
     let point = 0u64
     let last = std.i32.MIN
     loop {
         let value = to_wire_value(lane.target, lane.curve_at(tick.to_f32()))
         if value != last {
             if cc is .Some(num) {
-                tr.ccs.push(tympanic.midi.MidiCc { tick, channel: tr.channel, cc: num, value: value.to_u8() })
+                tr.ccs.push(tympanic.midi.MidiCc { tick: tick - start, channel: tr.channel, cc: num, value: value.to_u8() })
             } else if kind == .PitchBend {
-                tr.pitch_bends.push(tympanic.midi.MidiPitchBend { tick, channel: tr.channel, value: value.to_i16() })
+                tr.pitch_bends.push(tympanic.midi.MidiPitchBend { tick: tick - start, channel: tr.channel, value: value.to_i16() })
             } else {
-                tr.aftertouches.push(tympanic.midi.MidiAftertouch { tick, channel: tr.channel, pressure: value.to_u8() })
+                tr.aftertouches.push(tympanic.midi.MidiAftertouch { tick: tick - start, channel: tr.channel, pressure: value.to_u8() })
             }
             last = value
         }
@@ -243,7 +243,7 @@ pub fn AutomationLane.emit_controls(lane: AutomationLane, mut tr: tympanic.midi.
             else { std.num.min(next, tick + DAW_PPQN / 32) }
     }
     if kind == .Sustain && last != 0 {
-        tr.ccs.push(tympanic.midi.MidiCc { tick: end, channel: tr.channel, cc: 64, value: 0 })
+        tr.ccs.push(tympanic.midi.MidiCc { tick: end - start, channel: tr.channel, cc: 64, value: 0 })
     }
 }
 

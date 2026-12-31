@@ -4,6 +4,7 @@
 namespace tympanic.daw
 
 priv enum OfflineAction {
+    Game { args: GameRequest }
     Edits { args: ProposalArgs, review_only: bool, bank: str }
     Model { batch: ModelBatch }
     Spectrum { args: SpectrumArgs }
@@ -43,6 +44,7 @@ priv struct OfflineQueue {
 }
 
 priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote: bool) fails { StudioError } {
+    if action is .Game { args } { check_proposal(state.session, args.expected_revision)? }
     if action is .Focus { args } { check_focus(state.session, args)? }
     if action is .Edits { args, review_only, .. } { validate_batch(state.session, args, review_only)? }
     if action is .Model { batch } {
@@ -56,7 +58,7 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
     if state.session.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
     state.offline.model_id = if action is .Model { batch } { .Some(batch.brief.id) } else { .None }
     state.session.status_msg = match action {
-        .Edits { .. } | .Model { .. } => "Preparing a proposal…"
+        .Game { .. } | .Edits { .. } | .Model { .. } => "Preparing a proposal…"
         .Spectrum { .. } => "Measuring track spectra…"
         .Analyze { .. } => "Analyzing mix…"
         .Focus { .. } => "Measuring overlap between tracks…"
@@ -77,6 +79,12 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
 // the UI and audio pump. Drafts carry editable state, never an engine.
 priv fn run_offline(move job: OfflineJob) -> OfflineResult needs { std.sys.Fs } {
     match move job.action {
+        .Game { args } => {
+            let value = prepare_game(move job.doc, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Draft { value }
+        }
         .Edits { args, bank, .. } => {
             let value = prepare_batch(move job.doc, move args, bank,job.recent) catch {
                 StudioError { detail } => return .Failed { message: detail }

@@ -6,6 +6,8 @@ pub struct ArrangeOptions {
     pub fx_profile: tympanic.fx.FxProfile = .Lush
     pub key_override: Option<(u8, tympanic.theory.Mode)> = .None
     pub chords_override: Vec<tympanic.theory.Chord> = []
+    /// Half-bar harmony pins within the sketch, applied after inference.
+    pub pins: Vec<(u64, tympanic.theory.Chord)> = []
     pub humanize: bool = true
 }
 
@@ -463,8 +465,7 @@ priv fn original(
     span: u32,
     index: u8,
     vol_lin: f64,
-    fx: tympanic.reaper.RppClapFx,
-) -> tympanic.reaper.RppTrackSpec {
+) -> ScorePart {
     let notes = src.notes.clone()
     let ccs: Vec<tympanic.midi.MidiCc> = []
     let pbs: Vec<tympanic.midi.MidiPitchBend> = []
@@ -501,12 +502,41 @@ priv fn original(
         }
     }
     let name = if src.name.is_empty() { "Sketch" } else { src.name.clone() }
-    tympanic.reaper.RppTrackSpec {
-        name: "0$index. Original — $name", color_rgb: 0xE6B559,
-        vol_lin, notes, ccs, pitch_bends: pbs, aftertouches: ats,
-        midi_channel: src.channel, preserve_channels: true,
-        fx: [fx.clone()], aux_recvs: []
+    ScorePart {
+        color_rgb: 0xE6B559, vol_lin, original: true,
+        track: tympanic.midi.MidiTrack { name: "0$index. Original — $name", channel: src.channel,
+            notes, ccs, pitch_bends: pbs, aftertouches: ats }
     }
+}
+
+/// Instrument-independent arrangement. Only the REAPER adapter needs a bank.
+pub struct ScorePart {
+    pub track: tympanic.midi.MidiTrack
+    pub color_rgb: u32
+    pub pan: f64 = 0.0
+    pub vol_lin: f64
+    pub original: bool = false
+}
+
+pub struct Score {
+    pub title: str
+    pub style: tympanic.corpus.Style
+    pub tonic_pc: u8
+    pub mode: tympanic.theory.Mode
+    pub chords: Vec<tympanic.theory.Chord>
+    pub parts: Vec<ScorePart>
+    pub sections: [str; 4]
+    pub section_bars: u32
+    pub section_ticks: u32
+    pub first_is_lead: bool
+    pub hall_sends: [f64; 16]
+    pub echo_sends: [f64; 16]
+}
+
+priv fn score_part(name: str, color_rgb: u32, pan: f64, vol_lin: f64, move part: tympanic.arrange.Part,
+    ccs: Vec<tympanic.midi.MidiCc>) -> ScorePart {
+    ScorePart { color_rgb, pan, vol_lin,
+        track: tympanic.midi.MidiTrack { name: name.clone(), channel: 0, notes: part.notes, ccs: ccs.clone() } }
 }
 
 priv fn upper_line(file: tympanic.midi.MidiFile, grid: Form) -> Vec<tympanic.midi.MidiNote> {
@@ -683,9 +713,7 @@ priv fn build_companion_midi(
     }
 }
 
-pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> ArrangeResult
-    needs { std.sys.Fs, std.sys.Env } fails { tympanic.midi.MidiError }
-{
+pub fn arrange_score(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> Score fails { tympanic.midi.MidiError } {
     let grid = form(file)?
     let span = grid.bars * grid.bar
     let bar = grid.pattern_bar
@@ -696,8 +724,11 @@ pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> Arran
     let (tonic, mode) = detect_key_mode(file, whole, notes_all.view_of(), opts)
     let style = infer_style(file.bpm, mode, opts.style)
     let chords = viterbi_chart(file, grid, tonic, mode, style, opts.chords_override.view_of())
+    for (slot, chord) in opts.pins {
+        if slot >= chords.len() { fail tympanic.midi.MidiError { detail: "Chord pin outside the sketch" } }
+        chords[slot] = chord
+    }
     let scale_pitches = tympanic.theory.scale(60u8 + tonic, mode)
-    let pal = tympanic.ps1.load_palette()
 
     let cello = tympanic.arrange.Part {}
     let lead2 = tympanic.arrange.Part {}
@@ -870,47 +901,30 @@ pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> Arran
     rescale(mut timpani, file.ppqn)
 
     // Style-specific instrument selection across all 16 slots!
-    let fx_lead2 = match style {
-        .Boss    => pal.s_lead.clone()
-        .Battle  => pal.s_brass.clone()
-        .Dungeon => pal.d_panflute.clone()
-        _        => pal.s_whistle.clone()
-    }
     let name_lead2 = match style {
         .Boss    => "03. Overdrive lead"
         .Battle  => "03. Heroic brass"
         .Dungeon => "03. Pan flute"
         _        => "03. Whistle variation"
     }
-    let fx_lead3 = match style {
-        .Dungeon => pal.s_cello.clone()
-        _        => pal.s_fiddle.clone()
-    }
     let name_lead3 = match style {
         .Dungeon => "04. Cello solo"
         _        => "04. Fiddle variation"
     }
-    let fx_r1 = if style == .Boss || style == .Battle { pal.s_spicc.clone() } else { pal.s_nylon.clone() }
     let name_r1 = if style == .Boss || style == .Battle { "05. Spiccato pulse" } else { "05. Nylon guitar" }
-    let fx_r2 = if style == .Boss { pal.d_pipeorg.clone() } else if style == .Dungeon { pal.d_nylon.clone() } else { pal.s_twelve.clone() }
     let name_r2 = if style == .Boss { "06. Pipe organ" } else if style == .Dungeon { "06. Acoustic lute" } else { "06. Twelve-string" }
-    let fx_pad = if style == .Boss || style == .Dungeon { pal.d_darkchoir.clone() } else { pal.s_glasspad.clone() }
     let name_pad = if style == .Boss || style == .Dungeon { "09. Dark choir" } else { "09. Glass pad" }
-    let fx_reeds = if style == .Boss || style == .Battle { pal.d_progorg.clone() } else { pal.s_accordion.clone() }
     let name_reeds = if style == .Boss || style == .Battle { "11. Prog organ" } else { "11. Accordion" }
-    let fx_bass = if style == .Boss { pal.d_slapbass.clone() } else { pal.s_fretless.clone() }
     let name_bass = if style == .Boss { "12. Slap bass" } else { "12. Fretless bass" }
 
     // Respect which track is actually the melody vs accompaniment in 2-track sketches!
     let first_is_lead = grid.first == grid.lead_idx
-    let first_fx = if first_is_lead { pal.d_piano.clone() } else { pal.d_rhodes.clone() }
     let first_vol = if first_is_lead { 0.72 } else { 0.36 }
     let second_spec = if grid.second is .Some(idx) {
         let second_is_lead = idx == grid.lead_idx
-        original(file.tracks[idx], span, 2, if second_is_lead { 0.72 } else { 0.36 },
-                 if second_is_lead { pal.d_piano.clone() } else { pal.d_rhodes.clone() })
+        original(file.tracks[idx], span, 2, if second_is_lead { 0.72 } else { 0.36 })
     } else {
-        tympanic.ps1.track("02. Cello counter", 0x45878C, 0.19, 0.42, move cello, dynamics, pal.s_cello)
+        score_part("02. Cello counter", 0x45878C, 0.19, 0.42, move cello, dynamics)
     }
 
     let vol_lead2 = if style == .Boss { 0.62 } else { 0.52 }
@@ -919,49 +933,30 @@ pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> Arran
     let vol_pad = if style == .Boss || style == .Dungeon { 0.38 } else { 0.28 }
     let vol_bass = if style == .Boss { 0.48 } else { 0.36 }
 
-    let hall_decay = if style == .Boss || style == .Battle { "2.0" } else if style == .Dungeon { "3.4" } else { "2.6" }
-    let plate_decay = if style == .Boss || style == .Battle { "1.4" } else if style == .Dungeon { "2.4" } else { "1.8" }
-    let fx_hint = tympanic.fx.analyze_sketch_fx(file)
-    let prof_scale = opts.fx_profile.return_scale()
-    let rev_scale = prof_scale * fx_hint.reverb_scale
-    let dly_scale = prof_scale * fx_hint.delay_scale
-
     // 4-bus studio FX sends across the 16 instrument tracks:
     //   0:Orig1, 1:Orig2/Cello, 2:Lead2, 3:Lead3, 4:Rhythm1, 5:Rhythm2, 6:Harp, 7:Strings,
     //   8:Pad, 9:Kalimba, 10:Reeds, 11:Bass, 12:Kick, 13:Snare, 14:Shaker, 15:Timpani
-    let room_sends: [f64; 16] = [0.34, 0.30, 0.30, 0.34, 0.48, 0.46, 0.34, 0.22, 0.14, 0.36, 0.34, 0.08, 0.26, 0.46, 0.42, 0.44]
     let hall_sends: [f64; 16] = [0.46, 0.40, 0.58, 0.56, 0.30, 0.34, 0.64, 0.68, 0.74, 0.42, 0.38, 0.04, 0.04, 0.18, 0.14, 0.28]
-    let plate_sends: [f64; 16] = [0.44, 0.28, 0.62, 0.60, 0.20, 0.24, 0.52, 0.32, 0.26, 0.48, 0.26, 0.00, 0.00, 0.52, 0.24, 0.20]
     let echo_sends: [f64; 16] = [0.34, 0.16, 0.50, 0.44, 0.24, 0.22, 0.54, 0.14, 0.22, 0.56, 0.18, 0.00, 0.00, 0.08, 0.06, 0.08]
 
-    let tracks: Vec<tympanic.reaper.RppTrackSpec> = [
-        original(file.tracks[grid.first], span, 1, first_vol, first_fx)
+    let parts: Vec<ScorePart> = [
+        original(file.tracks[grid.first], span, 1, first_vol)
         second_spec
-        tympanic.ps1.track(name_lead2, 0x59AD83, -0.12, vol_lead2, move lead2, dynamics, fx_lead2)
-        tympanic.ps1.track(name_lead3, 0x428893, 0.08, vol_lead3, move lead3, dynamics, fx_lead3)
-        tympanic.ps1.track(name_r1, 0xD6A246, -0.46, vol_r1, move rhythm1, no_cc, fx_r1)
-        tympanic.ps1.track(name_r2, 0xE8B93C, 0.52, 0.28, move rhythm2, no_cc, fx_r2)
-        tympanic.ps1.track("07. Harp", 0x9061AC, -0.32, 0.54, move harp, no_cc, pal.d_harp)
-        tympanic.ps1.track("08. Strings", 0x3B73B8, -0.20, 0.32, move strings, dynamics, pal.s_strings)
-        tympanic.ps1.track(name_pad, 0x9775BC, 0.22, vol_pad, move glass, dynamics, fx_pad)
-        tympanic.ps1.track("10. Kalimba", 0x4EA8DE, 0.38, 0.40, move sparkle, no_cc, pal.d_kalimba)
-        tympanic.ps1.track(name_reeds, 0xBF8326, -0.24, 0.28, move reeds, dynamics, fx_reeds)
-        tympanic.ps1.track(name_bass, 0x2B4C7E, 0.00, vol_bass, move bass, no_cc, fx_bass)
-        tympanic.ps1.track("13. Kick", 0xCC5858, 0.00, 0.48, move kick, no_cc, pal.s_kick)
-        tympanic.ps1.track("14. Snare", 0xB84646, -0.10, 0.44, move snare, no_cc, pal.s_snare)
-        tympanic.ps1.track("15. Shaker", 0x5CA88C, 0.36, 0.50, move shaker, no_cc, pal.s_shaker)
-        tympanic.ps1.track("16. Timpani", 0xA86A3A, -0.28, 0.36, move timpani, no_cc, pal.s_timpani)
-        tympanic.ps1.room_bus(room_sends, 0.72 * rev_scale)
-        tympanic.ps1.hall_bus_eq(hall_sends, 0.88 * rev_scale, hall_decay)
-        tympanic.ps1.plate_bus(plate_sends, 0.76 * rev_scale, plate_decay)
-        tympanic.ps1.echo_bus(echo_sends, 0.52 * dly_scale, file.bpm, file.time_num, grid.den, style)
+        score_part(name_lead2, 0x59AD83, -0.12, vol_lead2, move lead2, dynamics)
+        score_part(name_lead3, 0x428893, 0.08, vol_lead3, move lead3, dynamics)
+        score_part(name_r1, 0xD6A246, -0.46, vol_r1, move rhythm1, no_cc)
+        score_part(name_r2, 0xE8B93C, 0.52, 0.28, move rhythm2, no_cc)
+        score_part("07. Harp", 0x9061AC, -0.32, 0.54, move harp, no_cc)
+        score_part("08. Strings", 0x3B73B8, -0.20, 0.32, move strings, dynamics)
+        score_part(name_pad, 0x9775BC, 0.22, vol_pad, move glass, dynamics)
+        score_part("10. Kalimba", 0x4EA8DE, 0.38, 0.40, move sparkle, no_cc)
+        score_part(name_reeds, 0xBF8326, -0.24, 0.28, move reeds, dynamics)
+        score_part(name_bass, 0x2B4C7E, 0.00, vol_bass, move bass, no_cc)
+        score_part("13. Kick", 0xCC5858, 0.00, 0.48, move kick, no_cc)
+        score_part("14. Snare", 0xB84646, -0.10, 0.44, move snare, no_cc)
+        score_part("15. Shaker", 0x5CA88C, 0.36, 0.50, move shaker, no_cc)
+        score_part("16. Timpani", 0xA86A3A, -0.28, 0.36, move timpani, no_cc)
     ]
-    for tr in tracks {
-        if tr.fx[0].state_bytes.is_empty() {
-            fail tympanic.midi.MidiError { detail: "missing preset for ${tr.name}. Run blood run -- forge-ps1 first" }
-        }
-    }
-    let seconds = span.to_f64() * 60.0 / (file.ppqn.to_f64() * file.bpm)
     let m2_name = match style {
         .Boss    => "II. Overdrive lead"
         .Battle  => "II. Brass charge"
@@ -972,20 +967,86 @@ pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> Arran
         .Dungeon => "III. Cello and harp"
         _        => "III. Fiddle and harp"
     }
+    Score { title: "${file.title} — ${style.label()} arrangement", style, tonic_pc: tonic, mode, chords, parts,
+        sections: ["I. Sketch", m2_name, m3_name, "IV. Return"], section_bars: grid.bars, section_ticks: span,
+        first_is_lead, hall_sends, echo_sends }
+}
+
+pub fn arrange_with(file: tympanic.midi.MidiFile, opts: ArrangeOptions) -> ArrangeResult
+    needs { std.sys.Fs, std.sys.Env } fails { tympanic.midi.MidiError }
+{
+    let score = arrange_score(file, opts)?
+    let style = score.style
+    let first_is_lead = score.first_is_lead
+    let den = (1u32 << file.time_den_pow2.to_u32()).to_u8()
+    let pal = tympanic.ps1.load_palette()
+    let fx_lead2 = match style {
+        .Boss    => pal.s_lead.clone()
+        .Battle  => pal.s_brass.clone()
+        .Dungeon => pal.d_panflute.clone()
+        _        => pal.s_whistle.clone()
+    }
+    let fx_lead3 = match style {
+        .Dungeon => pal.s_cello.clone()
+        _        => pal.s_fiddle.clone()
+    }
+    let fx_r1 = if style == .Boss || style == .Battle { pal.s_spicc.clone() } else { pal.s_nylon.clone() }
+    let fx_r2 = if style == .Boss { pal.d_pipeorg.clone() } else if style == .Dungeon { pal.d_nylon.clone() } else { pal.s_twelve.clone() }
+    let fx_pad = if style == .Boss || style == .Dungeon { pal.d_darkchoir.clone() } else { pal.s_glasspad.clone() }
+    let fx_reeds = if style == .Boss || style == .Battle { pal.d_progorg.clone() } else { pal.s_accordion.clone() }
+    let fx_bass = if style == .Boss { pal.d_slapbass.clone() } else { pal.s_fretless.clone() }
+    let first_fx = if first_is_lead { pal.d_piano.clone() } else { pal.d_rhodes.clone() }
+    let second_fx = if !score.parts[1].original { pal.s_cello.clone() }
+        else if first_is_lead { pal.d_rhodes.clone() } else { pal.d_piano.clone() }
+    let patches: Vec<tympanic.reaper.RppClapFx> = [
+        first_fx, second_fx, fx_lead2, fx_lead3, fx_r1, fx_r2, pal.d_harp, pal.s_strings,
+        fx_pad, pal.d_kalimba, fx_reeds, fx_bass, pal.s_kick, pal.s_snare, pal.s_shaker, pal.s_timpani
+    ]
+    let tracks: Vec<tympanic.reaper.RppTrackSpec> = []
+    for i in 0..score.parts.len() {
+        let p = score.parts[i]
+        let t = p.track
+        tracks.push(tympanic.reaper.RppTrackSpec { name: t.name.clone(), color_rgb: p.color_rgb, pan: p.pan,
+            vol_lin: p.vol_lin, midi_channel: t.channel, preserve_channels: p.original, notes: t.notes.clone(),
+            ccs: t.ccs.clone(), pitch_bends: t.pitch_bends.clone(), aftertouches: t.aftertouches.clone(),
+            fx: [patches[i].clone()], aux_recvs: [] })
+    }
+    let span = score.section_ticks
+    let hall_sends = score.hall_sends
+    let echo_sends = score.echo_sends
+    let hall_decay = if style == .Boss || style == .Battle { "2.0" } else if style == .Dungeon { "3.4" } else { "2.6" }
+    let plate_decay = if style == .Boss || style == .Battle { "1.4" } else if style == .Dungeon { "2.4" } else { "1.8" }
+    let fx_hint = tympanic.fx.analyze_sketch_fx(file)
+    let prof_scale = opts.fx_profile.return_scale()
+    let rev_scale = prof_scale * fx_hint.reverb_scale
+    let dly_scale = prof_scale * fx_hint.delay_scale
+
+    let room_sends: [f64; 16] = [0.34, 0.30, 0.30, 0.34, 0.48, 0.46, 0.34, 0.22, 0.14, 0.36, 0.34, 0.08, 0.26, 0.46, 0.42, 0.44]
+    let plate_sends: [f64; 16] = [0.44, 0.28, 0.62, 0.60, 0.20, 0.24, 0.52, 0.32, 0.26, 0.48, 0.26, 0.00, 0.00, 0.52, 0.24, 0.20]
+    tracks.push(tympanic.ps1.room_bus(room_sends, 0.72 * rev_scale))
+    tracks.push(tympanic.ps1.hall_bus_eq(hall_sends, 0.88 * rev_scale, hall_decay))
+    tracks.push(tympanic.ps1.plate_bus(plate_sends, 0.76 * rev_scale, plate_decay))
+    tracks.push(tympanic.ps1.echo_bus(echo_sends, 0.52 * dly_scale, file.bpm, file.time_num, den, style))
+    for tr in tracks {
+        if tr.fx[0].state_bytes.is_empty() {
+            fail tympanic.midi.MidiError { detail: "missing preset for ${tr.name}. Run blood run -- forge-ps1 first" }
+        }
+    }
+    let seconds = span.to_f64() * 60.0 / (file.ppqn.to_f64() * file.bpm)
     let master_levels = tympanic.reaper.MasterMeLevels { input_gain_db: "2.7", ceiling_dbfs: "-2.0" }
     let project = tympanic.reaper.RppProject {
-        title: "${file.title} — ${style.label()} arrangement", ppqn: file.ppqn, bpm: file.bpm,
-        time_num: file.time_num, time_den: grid.den, sample_rate: audio.SR, total_bars: 4 * grid.bars,
+        title: score.title.clone(), ppqn: file.ppqn, bpm: file.bpm,
+        time_num: file.time_num, time_den: den, sample_rate: audio.SR, total_bars: 4 * score.section_bars,
         markers: [
-            tympanic.reaper.RppMarker { id: 1, time_sec: 0.0, name: "I. Sketch", color_rgb: 0xE6B559 }
-            tympanic.reaper.RppMarker { id: 2, time_sec: seconds, name: m2_name, color_rgb: 0x59AD83 }
-            tympanic.reaper.RppMarker { id: 3, time_sec: 2.0 * seconds, name: m3_name, color_rgb: 0x9775BC }
-            tympanic.reaper.RppMarker { id: 4, time_sec: 3.0 * seconds, name: "IV. Return", color_rgb: 0x3B73B8 }
+            tympanic.reaper.RppMarker { id: 1, time_sec: 0.0, name: score.sections[0].clone(), color_rgb: 0xE6B559 }
+            tympanic.reaper.RppMarker { id: 2, time_sec: seconds, name: score.sections[1].clone(), color_rgb: 0x59AD83 }
+            tympanic.reaper.RppMarker { id: 3, time_sec: 2.0 * seconds, name: score.sections[2].clone(), color_rgb: 0x9775BC }
+            tympanic.reaper.RppMarker { id: 4, time_sec: 3.0 * seconds, name: score.sections[3].clone(), color_rgb: 0x3B73B8 }
         ]
         tracks, master_fx: tympanic.ps1.master_chain_studio(master_levels)
     }
-    let midi = build_companion_midi(project, file.time_den_pow2, tonic, mode, hall_sends, echo_sends, prof_scale, 4u32 * span)
-    ArrangeResult { project, midi, tonic_pc: tonic, mode, style, chords }
+    let midi = build_companion_midi(project, file.time_den_pow2, score.tonic_pc, score.mode, hall_sends, echo_sends, prof_scale, 4u32 * span)
+    ArrangeResult { project, midi, tonic_pc: score.tonic_pc, mode: score.mode, style, chords: score.chords }
 }
 
 pub fn arrange(file: tympanic.midi.MidiFile) -> tympanic.reaper.RppProject

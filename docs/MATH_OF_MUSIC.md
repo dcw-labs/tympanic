@@ -10,7 +10,21 @@ This document summarizes aggregate symbolic music-theory statistics extracted by
 
 - **Develop a sketch** with `out/tympanic-studio arrange-midi sketch.mid out/field.RPP --style field --fx lush`. The input can also be a REAPER project. [The arranger](../seed.blood) preserves the sketch, develops a reply, clears space for a breakdown and brings the ensemble back. It writes an editable 20-track REAPER session and companion MIDI. Choose `field`, `town`, `battle`, `boss` or `dungeon`, or leave style on auto. Battle and Boss share the tense harmonic prior and differ in rhythm and orchestration.
 - **Work inside Studio** with Co-producer → Ideas. [Arrangement analysis](../daw/insights.blood) passes the sounding notes and meter boundaries to the same harmony decoder. [Bass line, Chord voicings, Melodic reply and Backing duo](../daw/parts.blood) use this context for editable A/B proposals. MCP exposes those choices through `suggest_part`.
-- **Current gap** — The full four-section style arranger runs through the CLI. Studio, MCP and Ask have no five-style project generator yet. The corpus holds aggregate tendencies. The section form, orchestration choices and grooves are authored rules.
+- **Generate a native song** in **Co-producer → Local ideas → Game music**. Select a pitched sketch, choose Whole song or Loop and click **Field**, **Town**, **Battle**, **Boss** or **Dungeon**. The panel shows which bars will be used. Compare A and B. Apply replaces the entire arrangement in one undo step and clears the quick-save path. Save the result under a new name. Reject restores the sketch.
+
+The [Studio generator](../daw/game_music.blood) and the REAPER exporter use the same four-section score. The corpus supplies aggregate tendencies. The section form, orchestration choices and grooves are authored rules. A strong sketch may yield the same harmony in more than one style.
+
+| Style | Native arrangement cues |
+|---|---|
+| Field | Whistle, nylon guitar and a full pulse |
+| Town | Flute, lighter percussion and acoustic backing |
+| Battle | Brass, short string attacks and a driving kit |
+| Boss | Overdriven lead, organ and slap bass |
+| Dungeon | Pan flute, solo cello, dark choir and sparse percussion |
+
+Studio takes the first eight bars at most of the chosen range, in one tempo and meter. It reads written notes before live MIDI effects, clips held notes at the boundaries, and carries expression, modulation, pedal, pitch bend and channel pressure into the opening and return. The project key and half-bar chord pins steer the score. A pinned rest needs a different range. Sketches shorter than four bars are padded. The result has 16 editable tracks, four markers, chord pins, and room and echo sends.
+
+For a self-contained project from a one- or two-track file, run `out/tympanic-studio arrange-midi sketch.mid out/field.tympanic.json --style field`. Open it with `out/tympanic-studio studio --open out/field.tympanic.json`. Each source track becomes one instrument with its channels combined at 480 PPQN. Native synthesis and effects give a different mix from REAPER. The native output needs no plug-ins, sound bank installation or running model. See [MCP](MCP.md) and [Ask](LOCAL_MODEL.md) for proposal formats.
 
 The embedded tables use 3,850 unlabelled pieces and 197 unambiguous mood examples from 204 labelled excerpts. The labelled report counts all 204 excerpts, with seven excluded from its mood tables. A separate local phrase analysis counts all 204 mood labels. Its results are not the tables currently in `corpus.blood`.
 

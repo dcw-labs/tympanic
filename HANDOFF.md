@@ -26,8 +26,9 @@ Preserve editable MIDI and human review. Keep model calls, project copies, file 
 | `daw/ui.blood`, `workspace.blood`, `finder.blood` | Native views, shortcuts and search. Normalize window-relative drag coordinates once. Pointer input is already local. Test presented hit boxes at 1024×720 and 1320×820. |
 | `daw/automation.blood`, `automation_shapes.blood`, `touch.blood`, `recording.blood` | [Up to 52 targets](docs/AUTOMATION.md), region splices, Touch and Latch, note and CC takes. Apply transient controls without modifying stored patches. |
 | `daw/insights.blood`, `chords.blood`, `parts.blood`, `groove.blood` | Analysis, [artist chord pins](docs/CHORDS.md), generated parts and [timing transfer](docs/MIDI_FX.md#groove-transfer). Protect explicit rests and note IDs. |
+| `seed.blood`, `daw/game_music.blood` | [Game music](docs/MATH_OF_MUSIC.md) shares a pure score between Studio and REAPER. Build full-song drafts on the worker. Only the REAPER adapter loads external presets. |
 | `daw/groups.blood`, `follow.blood`, `comping.blood`, `arrangement_edits.blood` | [Group routing, clip rules and MIDI comping](docs/ARRANGEMENT.md). Prepare follow destinations and pass buffers before audio starts. |
-| `daw/mcp_server.blood`, `live_mcp.blood`, `review_link.blood` | Stdio server and optional same-user Unix socket. Full mode has 81 tools. Review mode has 24 including schema lookup. Enforce permissions in Studio and check the nested edit allowlist. |
+| `daw/mcp_server.blood`, `live_mcp.blood`, `review_link.blood` | Stdio server and optional same-user Unix socket. Full mode has 82 tools. Review mode has 25 including schema lookup. Enforce permissions in Studio and check the nested edit allowlist. |
 | `daw/midi_chain.blood`, `drum_rack.blood`, `capture.blood`, `performance_edits.blood` | [Live MIDI, drum pads and Capture](docs/PERFORMANCE.md). Split the chain at the existing arp clock. Snapshot recent keys for worker proposals only. Never serialize the input buffer. |
 | `daw/racks.blood`, `rack_edits.blood`, `rack_view.blood`, `track_spectrum.blood` | [Parallel chains and variations](docs/RACKS.md). Prepare voices and inserts outside playback. Measure stems on the offline worker. |
 | `daw/model.blood`, `model_context.blood`, `model_io.blood`, `draft.blood`, `offline.blood` | Typed local proposals, revision checks and background work. Recheck the request and revision before publishing. |
@@ -85,6 +86,7 @@ To avoid generic LLM "composer gravity well" templates across projects:
 ## 5. Arrange, listen and verify
 
 ```bash
+blood run -- arrange-midi sketch.mid out/field.tympanic.json --style field
 blood run -- arrange-midi sketch.mid out/sketch.RPP [--style field|town|battle|boss|dungeon] [--fx dry|subtle|lush|dreamy] [--key "D Dorian"] [--chords "Dm|G|Am|Dsus4"]
 blood run -- rpp-to-midi out/sketch.RPP out/sketch_edited.mid
 scripts/render_rpp_clap.py out/sketch.RPP --spectral --check

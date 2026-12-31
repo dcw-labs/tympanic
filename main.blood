@@ -20,13 +20,13 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  wt-demo    [out_dir]            Render 100%-pure-Blood TympWT/FM/VA showcase & JSON presets\n")?
     std.sys.Stdio.write_out("  wt-bench                        Run zero-alloc TympWT + OTT + Visual EQ real-time throughput benchmark\n\n")?
     std.sys.Stdio.write_out("Utilities & Two-Way REAPER Workflow:\n")?
-    std.sys.Stdio.write_out("  arrange-midi <in.mid|in.RPP> <out.RPP> [options]\n")?
+    std.sys.Stdio.write_out("  arrange-midi <in.mid|in.RPP> <out.RPP|out.tympanic.json> [options]\n")?
     std.sys.Stdio.write_out("      --style auto|field|town|battle|boss|dungeon\n")?
     std.sys.Stdio.write_out("      --fx dry|subtle|lush|dreamy  wet reverb/plate/echo depth (default lush)\n")?
     std.sys.Stdio.write_out("      --key \"<Tonic> <Mode>\"      e.g. \"Eb Lydian\", \"Bb Phrygian\", \"D Dorian\"\n")?
     std.sys.Stdio.write_out("      --chords \"C|F/C|Am7|G\"      pipe-separated bar chord overrides\n")?
     std.sys.Stdio.write_out("      --no-humanize               keep quantized backing ticks\n")?
-    std.sys.Stdio.write_out("      --force                     overwrite existing .RPP and companion .mid\n")?
+    std.sys.Stdio.write_out("      --force                     overwrite existing arrangement outputs\n")?
     std.sys.Stdio.write_out("  midi-to-rpp <in.mid> <out.RPP>  Wrap any Standard MIDI file into a REAPER 7 .RPP project\n")?
     std.sys.Stdio.write_out("  rpp-to-midi <in.RPP> <out.mid>  Extract edited MIDI tracks from a REAPER 7 .RPP project\n")?
     std.sys.Stdio.write_out("  orchestra-demo [out_dir]        Render 'Crown of the Horizon' via CC0 VSCO-2 SFZ + LUFS QA\n")?
@@ -86,12 +86,13 @@ priv fn arrange_midi(args: [str])
     fails { std.sys.IoError, tympanic.midi.MidiError }
 {
     if args.len() < 3 {
-        fail tympanic.midi.MidiError { detail: "usage: arrange-midi <sketch.mid|sketch.RPP> <out.RPP> [--style S] [--key K] [--chords C] [--no-humanize] [--force]" }
+        fail tympanic.midi.MidiError { detail: "usage: arrange-midi <sketch.mid|sketch.RPP> <out.RPP|out.tympanic.json> [--style S] [--key K] [--chords C] [--no-humanize] [--force]" }
     }
     let in_path = args[1]
     let out_path = args[2]
-    if !std.text.ascii_lower_str(out_path).ends_with(".rpp") {
-        fail tympanic.midi.MidiError { detail: "output path must end with .RPP" }
+    let native = std.text.ascii_lower_str(out_path).ends_with(".tympanic.json")
+    if !native && !std.text.ascii_lower_str(out_path).ends_with(".rpp") {
+        fail tympanic.midi.MidiError { detail: "output path must end with .RPP or .tympanic.json" }
     }
     let force = false
     let opts = tympanic.seed.ArrangeOptions {}
@@ -127,12 +128,12 @@ priv fn arrange_midi(args: [str])
             fail tympanic.midi.MidiError { detail: "unknown or incomplete option '$a'" }
         }
     }
-    let mid_out = companion_midi_path(out_path)
+    let mid_out = if native { out_path.clone() } else { companion_midi_path(out_path) }
     if std.path.normalize(in_path) == std.path.normalize(out_path)
         || std.path.normalize(in_path) == std.path.normalize(mid_out)
         || (!force && (std.sys.Fs.exists(out_path)? || std.sys.Fs.exists(mid_out)?))
     {
-        fail tympanic.midi.MidiError { detail: "choose a new .RPP path or use --force to replace existing outputs" }
+        fail tympanic.midi.MidiError { detail: "choose a new output path or use --force to replace existing outputs" }
     }
 
     let in_lower = std.text.ascii_lower_str(in_path)
@@ -140,6 +141,19 @@ priv fn arrange_midi(args: [str])
         tympanic.reaper.read_rpp_as_midi(in_path)?
     } else {
         tympanic.midi.read_midi(in_path)?
+    }
+    if native {
+        let session = tympanic.daw.arrange_native(sketch, opts) catch {
+            tympanic.daw.StudioError { detail } => fail tympanic.midi.MidiError { detail }
+        }
+        let parent = std.path.parent(out_path) ?? ""
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        tympanic.daw.save_project(session, out_path) catch {
+            tympanic.daw.StudioError { detail } => fail tympanic.midi.MidiError { detail }
+            e => fail e
+        }
+        std.sys.Stdio.write_out("Wrote $out_path (${session.title}, ${session.song_bars} bars, ${session.tracks.len()} tracks)\n")?
+        return
     }
     let res = tympanic.seed.arrange_with(sketch, opts)?
     let parent = std.path.parent(out_path) ?? ""

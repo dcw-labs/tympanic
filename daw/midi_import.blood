@@ -308,3 +308,21 @@ pub fn import_studio_midi(file: tympanic.midi.MidiFile) -> DawSession fails { St
     }
     MidiImport.build(move m, file)?
 }
+
+priv fn import_score_part(mut m: MidiImport, mut dest: DawTrack, move tr: tympanic.midi.MidiTrack, i: u64) fails { StudioError } {
+    // Keep one editable strip per role, including tacet parts. A pitch
+    // selects a kit piece only on the three dedicated percussion strips.
+    m.ports.push(0)
+    let _ = m.part(i, 0, false)?
+    for n in tr.notes {
+        let note = match i { 12 => 36u8, 13 => 38u8, 14 => 70u8, _ => n.note }
+        m.note(i, tympanic.midi.MidiNote { channel: 0, note, ..n })?
+    }
+    for c in mut tr.ccs { c.channel = 0 }
+    for b in mut tr.pitch_bends { b.channel = 0 }
+    for p in mut tr.aftertouches { p.channel = 0 }
+    m.controls(i, tr)?
+    m.parts[i].notes.sort_by_key { n => n.start_tick }
+    dest.notes = std.mem.take(mut m.parts[i].notes)
+    for lane in mut m.parts[i].lanes { import_lane(mut dest, mut lane, m.ppqn)? }
+}

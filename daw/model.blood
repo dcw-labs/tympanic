@@ -152,6 +152,7 @@ priv struct ModelPlan {
     loop_start_tick: Option<u32> = .None
     loop_end_tick: Option<u32> = .None
     part: Option<PartIdea> = .None
+    game_music: Option<tympanic.corpus.Style> = .None
     fx: Option<MidiFxConfig> = .None
     groove: Option<ModelGroove> = .None
     racks: Vec<ProposedEdit> = []
@@ -172,6 +173,7 @@ priv struct ModelPlan {
 
 priv fn plan_reference() -> str {
     r#"Optional proposal fields. All edits require artist review.
+- "game_music":"field" or "town", "battle", "boss", "dungeon" stages a 16-track whole-song replacement from the selected sketch (first eight requested bars at most). Only when explicitly requested. Use alone with reply.
 - "part":"bass" or "voicings" or "answer" or "ensemble" proposes a new complementary part using our harmony engine. Use part alone with title and reply.
 - "mix":[{"track_idx":0,"volume":0.7,"pan":-0.2,"send_room":0.1,"send_echo":0.0}] uses absolute linear values. All knobs optional. Pan -1..1, others 0..1.
 - "automation":[{"track_idx":0,"target":{"control":"pan"},"points":[{"tick":0,"value":0.5,"curve":"linear"},{"tick":960,"value":0.7}]}] merges points in order. Control volume, pan, expression, pitch_bend, mod_wheel, sustain, pressure. Include "slot" inside target for synth 0..4 (synth_knobs), macro 0..7, fx 0..3, send 0..1 or insert 0..15 (4*device slot + knob). Values 0..1, pan and bend center 0.5. Curve linear, smooth, hold, ease_in, ease_out.
@@ -347,7 +349,7 @@ priv fn model_loop(p: ModelPlan) -> bool {
 }
 
 priv fn model_edit_count(plan: ModelPlan) -> u64 {
-    (if model_loop(plan) { 1u64 } else { 0u64 }) + plan.arrangement.len() + plan.performance.len() + plan.racks.len() + plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.chords.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
+    (if plan.game_music.is_some() { 1u64 } else { 0u64 }) + (if model_loop(plan) { 1u64 } else { 0u64 }) + plan.arrangement.len() + plan.performance.len() + plan.racks.len() + plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.chords.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
         (if plan.tempos.is_empty() { 0u64 } else { 1u64 }) + (if plan.fx.is_some() { 1u64 } else { 0u64 }) +
         (if plan.groove.is_some() { 1u64 } else { 0u64 }) + (if plan.notes.is_empty() { 0u64 } else { 1u64 })
 }
@@ -396,6 +398,13 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
 priv fn prepare_model_batch(move original: StudioSessionDoc, brief: ArtistBrief, plan: ModelPlan, b: TickRange, recent: RecentPerformance)
     -> EditDraft fails { StudioError }
 {
+    if plan.game_music is .Some(style) {
+        if model_edit_count(plan) != 1 { fail StudioError { detail: "A whole-song arrangement needs its own review" } }
+        let draft = prepare_game(move original, game_request(brief, style))?
+        draft.brief_id = .Some(brief.id)
+        draft.reply = .Some(plan.reply.clone())
+        return draft
+    }
     if model_edit_count(plan) > 16 || plan.notes.len() > 64 { fail StudioError { detail: "Request a smaller model edit" } }
     check_name(plan.title)?
     for chord in plan.chords {

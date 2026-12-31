@@ -16,7 +16,7 @@ Tympanic Studio is a native MIDI workstation written in [Blood](https://github.c
 ## Composition and REAPER tools
 
 - **Math-of-Music & FX corpus analyzers (`scripts/corpus_analyze.py`, `scripts/spc_fx_analyze.py`, `corpus.blood`):** Extracts aggregate modal, harmonic-transition, register-spacing, contour, loop-turnaround, and MIDI FX controller (`CC91/93/94/74/71/10/7/11`) math from VGM MIDI corpora—plus SNES `.spc` S-DSP echo & 8-tap FIR filter frequency responses ([docs/FX_AND_MIXING_MATH.md](docs/FX_AND_MIXING_MATH.md))—and compiles smoothed harmonic priors into Blood.
-- **Corpus-driven sketch arranger (`seed.blood`, `fx.blood`)** builds a steerable, editable 20-track studio PS1 session (16 instruments + 4 FX returns, `.RPP` + companion `.mid`) from a short `.mid` or `.RPP` performance across five game-music styles (`field`, `town`, `battle`, `boss`, `dungeon`) and four wet-FX profiles (`--fx dry|subtle|lush|dreamy`).
+- **[Corpus-driven sketch arranger](docs/MATH_OF_MUSIC.md)** builds an editable 16-track Studio project (`.tympanic.json`) or a 20-track REAPER session (16 instruments + 4 FX returns, `.RPP` + companion `.mid`) from a short `.mid` or `.RPP` performance across five game-music styles (`field`, `town`, `battle`, `boss`, `dungeon`) and four wet-FX profiles (`--fx dry|subtle|lush|dreamy`).
 - **Two-way REAPER `.RPP` round-trip (`rpp-to-midi`, `arrange-midi edited.RPP`)** extracts edited inline MIDI, CCs, pitch bends, and aftertouch back out of REAPER projects.
 - **Offline CLAP preview & mix QA (`scripts/render_rpp_clap.py`)** renders a session, folder, solo track, or full pre-master stems through Flatpak or native CLAP plugins (with chained track/return FX, CLAP 1.2 BPM transport, stepped tempo maps, LSP EQ/Delay, Dragonfly Plate, and `CHOWTapeModel`) and checks integrated loudness, true peak, and six-band spectral balance.
 - **REAPER 7 `.RPP` Generator (`reaper.blood`):** Emits clean MIDI-only REAPER projects (`<SOURCE MIDI>`, `VELLANE`, section `MARKER`s, `AUXRECV` send buses, mixed-meter `<TEMPOENVEX>` maps) with exact REAPER-canonical base64 CLAP `<STATE>` injection for:
@@ -101,9 +101,15 @@ blood run -- midi-to-rpp song.mid song.RPP
 
 ## Arrange a MIDI or REAPER sketch
 
-Export one or two pitched MIDI tracks from REAPER as a `.mid` file — or feed a REAPER `.RPP` sketch straight in. Use one tempo and one meter, and keep controller data on the corresponding note track. Run `blood run -- forge-ps1` once to install the required presets.
+Export one or two pitched MIDI tracks from REAPER as a `.mid` file — or feed a REAPER `.RPP` sketch straight in. Use one tempo and one meter, and keep controller data on the corresponding note track. For a native project, choose `.tympanic.json`. The 16 instruments and the room and echo returns run inside Studio. For REAPER output, run `blood run -- forge-ps1` once to install its presets.
+
+In Studio, select a pitched sketch track and go to **Co-producer → Local ideas → Game music**. Choose **Field**, **Town**, **Battle**, **Boss** or **Dungeon**. Compare A and B before replacing the song, then save the result under a new name.
 
 ```bash
+# Native project with editable MIDI, harmony and section markers
+blood run -- arrange-midi sketch.mid out/town.tympanic.json --style town
+blood run -- studio --open out/town.tympanic.json
+
 # Auto-detect mode (all 9 modes), style, and Viterbi chord progression
 blood run -- arrange-midi sketch.mid out/sketch.RPP
 
@@ -118,7 +124,7 @@ blood run -- rpp-to-midi out/sketch.RPP out/sketch_edited.mid
 scripts/render_rpp_clap.py out/sketch.RPP --spectral --check
 ```
 
-Tympanic rounds the sketch up to a whole bar, counts trailing silence and pads anything shorter than four bars (up to eight bars). It writes both `<out.RPP>` and a companion `<out.mid>`, printing the detected key/mode, chosen style, and bar-by-bar chord chart.
+Tympanic rounds the sketch up to a whole bar, counts trailing silence and pads anything shorter than four bars (up to eight bars). For REAPER it writes both `<out.RPP>` and a companion `<out.mid>`, printing the detected key/mode, chosen style, and bar-by-bar chord chart.
 
 - **Corpus-guided harmony:** Uses a 9-mode key detector and a Viterbi chord decoder backed by smoothed VGMIDI transition priors ([corpus.blood](corpus.blood), documented in [docs/MATH_OF_MUSIC.md](docs/MATH_OF_MUSIC.md)), with meter-aware bar subdivisions (`3/4` splits `2+1`, `5/4` splits `3+2`, `7/8` splits `4+3`).
 - **Four sections with real contrast:** Opens with your exact takes (preserving notes, CCs, pitch bends, and aftertouch, automatically detecting melody vs. chords), develops through a style-matched lead + diatonic answering countermelody, opens into a percussion-free breakdown with register-clean (`>= C4`) voice-led pads and harp, and returns with full orchestration.

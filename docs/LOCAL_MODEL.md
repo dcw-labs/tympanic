@@ -24,6 +24,8 @@ The model can propose a native accompaniment, [measured expression changes](MIX_
 
 For a master proposal, choose the whole song in **Master** and **Co-producer**, then run **Analyze**. The model can request the measured chain only if the analysis is usable and still current. Studio supplies the exact settings and shares [up to three measured bars](MASTERING.md#finding-trouble-by-bar) covering peaks, average energy and mono loss. A model cannot supply its own master gain or limiter parameters.
 
+For [game music](MATH_OF_MUSIC.md), select a pitched sketch and ask “Arrange the loop as a Dungeon theme.” A plan such as `{"reply":"Try a quieter return.","game_music":"dungeon"}` requests its own A/B review. Choose `field`, `town`, `battle`, `boss` or `dungeon`. Studio uses up to eight bars of the chosen range. Apply replaces the entire song and starts a new save path.
+
 Changes are validated together. A stale or malformed plan never applies. **Withdraw** cancels a request. Editing the project also cancels it. An unsupported JSON response, service error or 90-second timeout appears in the status line.
 
 ## Conversation and reads
