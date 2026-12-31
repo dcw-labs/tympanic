@@ -2,27 +2,81 @@
 /// All buffers are created with the project. Editing and file I/O stay outside the pump.
 namespace tympanic.daw
 
-// First integer tick whose onset has not already played. Using the previous
-// sample makes even a one-frame tail after a loop wrap include the downbeat.
-priv fn next_tick(frame: u64, tpf: f64) -> u32 {
-    if frame == 0u64 { return 0u32 }
-    ((frame - 1u64).to_f64() * tpf).to_u32() + 1u32
+// One constant-tempo span. Events belong to [first, end) and sample-time
+// automation starts at the precise fractional tick of the first frame.
+@derive(Copy)
+priv struct RenderClock {
+    frame: u64
+    first: u32
+    end: u32
+    active: u32
+    origin: f64
+    tpf: f64
+    bpm: f32
 }
 
-// Phase is relative to each beat so both count-in and playback are sample
-// timed. Keep the guide in a separate buffer outside the bus and the meters.
-priv fn render_click(mut s: DawSession, offset: u64, n: u64, frame: u64) {
-    let tpf = s.ticks_per_frame()
-    for i in 0..n {
-        let beat = ((frame + i).to_f64() * tpf / 480.0).to_u64()
-        let onset = std.f64.ceil((beat * 480).to_f64() / tpf).to_u64()
-        let age = frame + i - std.num.min(frame + i, onset)
-        if age < 1440 {
-            let hz = if beat % 4 == 0 { 1760.0f64 } else { 1100.0f64 }
-            let phase = std.f64.TAU * hz * age.to_f64() / audio.SR_F64
-            let fade = 1.0f32 - age.to_f32() / 1440.0f32
-            s.click_audio[offset + i] = std.f64.sin(phase).to_f32() * fade * fade * 0.22
-        }
+priv fn render_clock(c: Conductor, frame: u64, n: u64) -> RenderClock {
+    let active = c.next_tick(frame + 1) - 1
+    RenderClock { frame, first: c.next_tick(frame), end: c.next_tick(frame + n),
+        active, origin: c.tick_at(frame), tpf: c.ticks_per_frame(active), bpm: c.tempo_at(active) }
+}
+
+// The one-bar guide uses the punch-in meter and its initial BPM. It never
+// follows tempo changes inside the music until the actual take begins.
+pub fn DawSession.count_in_frames(s: DawSession) -> u64 {
+    let len = s.bar_ticks(s.loop_start_bar)
+    let tpf = s.conductor.ticks_per_frame(s.bar_start(s.loop_start_bar))
+    std.f64.ceil(len.to_f64() / tpf).to_u64()
+}
+
+pub fn DawSession.count_beats_left(s: DawSession) -> u32 {
+    if s.take.count_left == 0 { return 0 }
+    let elapsed = s.count_in_frames() - s.take.count_left
+    let m = s.conductor.meter_at(s.loop_start_bar)
+    let tpf = s.conductor.ticks_per_frame(s.bar_start(s.loop_start_bar))
+    let tick = (elapsed.to_f64() * tpf).to_u32()
+    let count = 0u32
+    while tick < m.ticks_per_bar() {
+        tick = m.beat_bounds(tick).1
+        count += 1
+    }
+    count
+}
+
+priv fn click_pulse(mut output: [f32], offset: u64, n: u64, frame: u64, onset: u64, downbeat: bool) {
+    let begin = std.num.max(onset, frame)
+    let end = std.num.min(frame + n, onset + 1440)
+    if begin >= end { return }
+    let hz = if downbeat { 1760.0f64 } else { 1100.0f64 }
+    for at in begin..end {
+        let age = at - onset
+        let phase = std.f64.TAU * hz * age.to_f64() / audio.SR_F64
+        let fade = 1.0f32 - age.to_f32() / 1440.0f32
+        output[offset + at - frame] = std.f64.sin(phase).to_f32() * fade * fade * 0.22
+    }
+}
+
+priv fn count_guide(mut s: DawSession, n: u64) {
+    let elapsed = s.count_in_frames() - s.take.count_left
+    let m = s.conductor.meter_at(s.loop_start_bar)
+    let tpf = s.conductor.ticks_per_frame(s.bar_start(s.loop_start_bar))
+    let tick = m.beat_offset((elapsed.to_f64() * tpf).to_u32())
+    while tick < m.ticks_per_bar() {
+        let onset = std.f64.ceil(tick.to_f64() / tpf).to_u64()
+        if onset >= elapsed + n { break }
+        click_pulse(mut s.click_audio, 0, n, elapsed, onset, tick == 0)
+        tick = m.beat_bounds(tick).1
+    }
+}
+
+// Keep the guide outside the meters, the master chain and every stem.
+priv fn render_click(mut s: DawSession, offset: u64, n: u64, time: RenderClock) {
+    let tick = s.conductor.beat_start(time.active)
+    while tick < time.end && tick < s.song_ticks() {
+        let onset = s.frame_at(tick.to_f64())
+        let down = s.bar_start(s.bar_index(tick)) == tick
+        click_pulse(mut s.click_audio, offset, n, time.frame, onset, down)
+        tick = s.conductor.next_beat_tick(tick)
     }
 }
 
@@ -38,11 +92,10 @@ priv fn render_mix_block(mut s: DawSession, n: u64) {
     if s.playing {
         let prefix = std.num.min(n, s.take.count_left)
         if prefix > 0 {
-            let elapsed = s.frame_at(BAR_TICKS.to_f64()) - s.take.count_left
             s.playing = false
             s.mix_span(0, prefix, any_solo)
             s.playing = true
-            render_click(mut s, 0, prefix, elapsed)
+            count_guide(mut s, prefix)
             s.take.count_left -= prefix
             if s.take.count_left == 0 {
                 // Include keys held across the downbeat, never count-in taps.
@@ -53,7 +106,7 @@ priv fn render_mix_block(mut s: DawSession, n: u64) {
             }
             if prefix == n { return }
         }
-        let brace_end = s.frame_at((s.loop_end_bar * BAR_TICKS).to_f64())
+        let brace_end = s.frame_at(s.bar_start(s.loop_end_bar).to_f64())
         let end = if s.playhead_frames >= brace_end { s.frame_at(s.song_ticks().to_f64()) } else { brace_end }
         let first = std.num.min(n - prefix, end - std.num.min(s.playhead_frames, end))
         if first > 0u64 { s.mix_span(prefix, first, any_solo) }
@@ -67,7 +120,7 @@ priv fn render_mix_block(mut s: DawSession, n: u64) {
             }
             if prefix + first < n { s.mix_span(prefix + first, n - prefix - first, any_solo) }
         }
-        s.playhead_tick = (s.playhead_frames.to_f64() * s.ticks_per_frame()).to_f32()
+        s.playhead_tick = s.conductor.tick_at(s.playhead_frames).to_f32()
     } else {
         s.mix_span(0u64, n, any_solo)
     }
@@ -218,20 +271,20 @@ priv fn LiveDrums.step_sample(mut d: LiveDrums) -> (f32, f32) {
     (l, r)
 }
 
-priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: bool) {
-    let start = next_tick(frame, tpf)
-    let end = next_tick(frame + n, tpf)
+priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64, playing: bool) {
+    let start = time.first
+    let end = time.end
+    let frame = time.frame
     // 256 frames at the maximum supported 220 BPM span fewer than 11 ticks.
     let events: [bool; 12] = [false; 12]
     let sequence = playing && !tr.muted
     let expected = SequenceGates {}
     if sequence {
-        let clock = frame.to_f64() * tpf
         for note in tr.notes {
             let off = note.start_tick + note.dur_tick
             // Reconcile active pitches at every block. Moving a sounding
             // note changes its future release immediately, even mid-drag.
-            if note.start_tick < start && off.to_f64() > clock {
+            if note.start_tick < start && off > time.active {
                 let key = note.pitch.to_u64()
                 expected.held[key] = std.num.max(expected.held[key], note.velocity)
             }
@@ -252,7 +305,7 @@ priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: b
     let offset = 0u64
     let tick = start
     while offset < n {
-        let clock = (frame + offset).to_f64() * tpf
+        let clock = time.origin + offset.to_f64() * time.tpf
         let stop = if controlled { std.num.min(offset + 32, n) } else { n }
         if controlled || offset == 0 { perform_at(mut tr, clock.to_f32(), sequence) }
         if sequence && offset == 0 {
@@ -262,7 +315,7 @@ priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: b
         }
         while tick < end {
             if events[(tick - start).to_u64()] {
-                let onset = std.f64.ceil(tick.to_f64() / tpf).to_u64()
+                let onset = c.frame_at(tick.to_f64())
                 if onset > frame + offset {
                     stop = std.num.min(stop, onset - frame)
                     break
@@ -289,7 +342,7 @@ priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: b
 }
 
 priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixer,
-    frame: u64, tpf: f64, playing: bool, any_solo: bool, track: u64) {
+    origin: f64, tpf: f64, playing: bool, any_solo: bool, track: u64) {
     if tr.muted || (any_solo && !tr.soloed) {
         tr.peak_l *= 0.82f32
         tr.peak_r *= 0.82f32
@@ -304,7 +357,7 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixe
     let pk_l = 0.0f32
     let pk_r = 0.0f32
     for i in 0..l.len() {
-        let tick = ((frame + i).to_f64() * tpf).to_f32()
+        let tick = (origin + i.to_f64() * tpf).to_f32()
         let gain = tr.live.volume ?? tr.volume
         let a_send = tr.send_room
         let b_send = tr.send_echo
@@ -345,31 +398,48 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixe
     tr.peak_r = std.num.max(pk_r, tr.peak_r * 0.86f32)
 }
 
+// Split at each tempo boundary before rendering sources, inserts and wet
+// returns. A short span can end mid-buffer. tap_offset keeps stems aligned.
 priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bool) {
-    let frame = s.playhead_frames
-    let tpf = s.ticks_per_frame()
-    if s.click && s.playing { render_click(mut s, offset, n, frame) }
+    let pos = 0u64
+    while pos < n {
+        let frame = s.playhead_frames
+        let count = n - pos
+        if s.playing && !s.conductor.tempo_points().is_empty() {
+            let tick = s.conductor.next_tempo_tick(s.conductor.next_tick(frame + 1) - 1)
+            if tick < CONDUCTOR_END {
+                let boundary = s.frame_at(tick.to_f64())
+                if boundary > frame { count = std.num.min(count, boundary - frame) }
+            }
+        }
+        let time = render_clock(s.conductor, frame, count)
+        s.mix_segment(offset + pos, count, any_solo, time)
+        pos += count
+    }
+}
+
+priv fn DawSession.mix_segment(mut s: DawSession, offset: u64, n: u64, any_solo: bool, time: RenderClock) {
+    if s.click && s.playing { render_click(mut s, offset, n, time) }
+    s.sync_tempo(time.bpm)
     for ti in 0..s.tracks.len() {
         let replace = s.take.active && s.take.settings.mode == .Replace && ti == s.take.track
-        render_source(mut s.tracks[ti], frame, n, tpf, s.playing && !replace)
+        render_source(mut s.tracks[ti], s.conductor, time, n, s.playing && !replace)
     }
-    insert_pass(mut s, frame, n, tpf)
+    insert_pass(mut s, time, n)
     clear_aux(mut s.aux, n)
     s.aux.tap_offset = offset
     for ti in 0..s.tracks.len() {
         mix_track(mut s.tracks[ti], mut s.mix_l.items.slice_mut(offset, offset + n),
-            mut s.mix_r.items.slice_mut(offset, offset + n), mut s.aux, frame, tpf, s.playing, any_solo, ti)
+            mut s.mix_r.items.slice_mut(offset, offset + n), mut s.aux, time.origin, time.tpf, s.playing, any_solo, ti)
     }
     mix_returns(mut s.aux, s.returns, mut s.mix_l.items.slice_mut(offset, offset + n),
-        mut s.mix_r.items.slice_mut(offset, offset + n), s.bpm)
+        mut s.mix_r.items.slice_mut(offset, offset + n), time.bpm)
     if s.drums_on && !any_solo {
+        let onset = ((time.first + 119) / 120) * 120
+        let due = if s.playing && onset < time.end { s.frame_at(onset.to_f64()) } else { std.u64.MAX }
         for i in 0..n {
-            if s.playing {
-                let step = ((frame + i).to_f64() * tpf / 120.0).to_i64()
-                if step != s.drums.last_step {
-                    s.drums.last_step = step
-                    LiveDrums.trigger_step(mut s.drums, step.to_u64())
-                }
+            if time.frame + i == due {
+                LiveDrums.trigger_step(mut s.drums, groove_step(s.conductor, onset))
             }
             let (dl, dr) = LiveDrums.step_sample(mut s.drums)
             s.mix_l[offset + i] += dl * s.drum_vol

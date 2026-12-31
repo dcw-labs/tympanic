@@ -55,8 +55,8 @@ priv fn reuse_take(mut s: DawSession, settings: TakeSettings) fails { StudioErro
 priv fn begin_recording(mut s: DawSession, settings: TakeSettings) fails { StudioError } {
     if s.take.active { fail StudioError { detail: "Finish the active recording first" } }
     check_proposal(s, s.revision())?
-    let start = s.loop_start_bar * BAR_TICKS
-    let end = s.loop_end_bar * BAR_TICKS
+    let start = s.bar_start(s.loop_start_bar)
+    let end = s.bar_start(s.loop_end_bar)
     let ti = s.selected_track
     let solo = for tr in s.tracks { if tr.soloed { break true } } else { false }
     if s.tracks[ti].muted || (solo && !s.tracks[ti].soloed) {
@@ -65,7 +65,7 @@ priv fn begin_recording(mut s: DawSession, settings: TakeSettings) fails { Studi
     // A rolling punch starts here. Starting from stop records the loop.
     let punch = s.playing && s.playhead_tick >= start.to_f32() && s.playhead_tick < end.to_f32()
     let first = if punch { s.playhead_tick.to_u32() } else { start }
-    let count = if !punch && settings.count_in { s.frame_at(BAR_TICKS.to_f64()) } else { 0u64 }
+    let count = if !punch && settings.count_in { s.count_in_frames() } else { 0u64 }
     clear_input(mut s)
     if !punch { s.seek(first) }
     if punch && settings.mode == .Replace { reset_track_voices(mut s.tracks[ti]) }
@@ -77,7 +77,7 @@ priv fn begin_recording(mut s: DawSession, settings: TakeSettings) fails { Studi
 
 priv fn capture_tick(s: DawSession, latency: u64) -> u32 {
     let frame = s.playhead_frames - std.num.min(latency, s.playhead_frames)
-    std.num.clamp((frame.to_f64() * s.ticks_per_frame()).to_u32(), s.take.first, s.take.end)
+    std.num.clamp(s.conductor.next_tick(frame + 1) - 1, s.take.first, s.take.end)
 }
 
 priv fn capture_off(mut take: MidiTake, pitch: u8, tick: u32) {

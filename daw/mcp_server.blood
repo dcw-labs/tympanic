@@ -43,6 +43,11 @@ priv struct SessionInfo {
     priv selected_track: u64
     priv title: str
     priv bpm: f32
+    priv current_bpm: f32
+    priv current_meter: MeterPoint
+    priv tempo_points: u64
+    priv meter_points: u64
+    priv end_tick: u32
     priv root_pc: u8
     priv root: str
     priv mode: str
@@ -77,6 +82,8 @@ priv fn session_info(s: DawSession) -> str {
         loop_start_bar: s.loop_start_bar, loop_end_bar: s.loop_end_bar,
         markers: s.markers.clone(),
         title: s.title.clone(), bpm: s.bpm, root_pc: s.root_pc, root: tympanic.theory.pitch_name(s.root_pc),
+        current_bpm: s.tempo_now(), current_meter: s.conductor.meter_at(s.bar_index(s.playhead_tick.to_u32())),
+        tempo_points: s.conductor.tempo_points().len(), meter_points: s.conductor.meter_points().len(), end_tick: s.song_ticks(),
         mode: studio_mode(s.mode), scale_fold: s.scale_fold, loop_bars: s.song_bars,
         grid_ticks: s.grid_ticks, ppqn: DAW_PPQN, drums_on: s.drums_on, tracks,
     })
@@ -458,6 +465,14 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
                 presets: factory_library(), insert_kinds: tympanic.synth.insert_kinds(), midi_fx: midi_fx_kinds()
             })
         }
+        "get_conductor" => {
+            let _ = std.json.decode<NoArgs>(json)?
+            conductor_info(s)
+        }
+        "set_conductor" => {
+            s.edit_conductor(std.json.decode<ConductorEdit>(json)?)?
+            conductor_info(s)
+        }
         "edit_beats" => {
             let row: BeatRow = std.json.decode(json)?
             s.edit_beats(row)?
@@ -586,7 +601,7 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
 priv fn is_edit_command(name: str) -> bool {
     match name {
         "edit_track" | "edit_region" | "edit_beats" | "add_notes" | "delete_notes" | "clear_track" | "edit_clip" |
-        "set_session" | "set_track_mix" | "update_patch_json" | "apply_midi_fx" |
+        "set_session" | "set_conductor" | "set_track_mix" | "update_patch_json" | "apply_midi_fx" |
         "set_automation" | "set_insert" | "set_knob" | "set_returns" | "set_master" => true
         _ => false
     }
@@ -669,6 +684,8 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
     }"#)?
     let catalog = mcp.Catalog.new(resources: studio_resources(), prompts: studio_prompts(), tools: [
         studio_tool<NoArgs>("session_info", "Inspect tempo, key, loop, grid and zero-based instrument tracks.")?
+        studio_tool<NoArgs>("get_conductor", "Read the tempo and meter maps, absolute tick of every bar plus song end, current BPM and duration in frames.")?
+        studio_tool<ConductorEdit>("set_conductor", "Edit tempo at positive 480 PPQN ticks (50–220 BPM) and meter at zero-based bars (1–8 over 4, 1–16 over 8). Omitted maps stay unchanged. MIDI stays at its original ticks.")?
         studio_tool<NoArgs>("get_brief", "Read the current artist request, selection, revision and last reply. No brief means no request is pending.")?
         studio_tool<ReplyArgs>("reply_to_artist", "Answer the current artist request in Studio. Only text is shown. Use propose_edits with brief_id for changes.")?
         studio_tool<MusicRange>("inspect_arrangement", "Estimate harmony and key, count rests, check voice limits and note overlaps in the selected bars. Bar indices start at zero.")?
@@ -705,7 +722,7 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<RenderArgs>("render_preview_wav", "Write a stereo 48 kHz float WAV with measured LUFS-I and dBTP. Preview uses the project master, or -14 LUFS and -1.2 dBTP normalization when disabled.")?
         studio_tool<RenderArgs>("export_flac", "Write a new stereo 48 kHz 24-bit FLAC with loudness and true peak. Choose a new .flac filename in an existing folder. An overload fails safely.")?
         studio_tool<StemArgs>("export_stems", "Print aligned pre-master tracks with effects, separate wet returns and any starter beat as WAV or FLAC. Choose a new folder in an existing directory.")?
-        studio_tool<LoadArgs>("import_midi", "Open a Type 0 or 1 MIDI file as an unsaved project with native instruments and automation. Constant tempo, 4/4. Check status for skipped events.")?
+        studio_tool<LoadArgs>("import_midi", "Open Type 0 or 1 MIDI with native instruments, automation, tempo and bar-aligned meter changes. Check import status for skipped events.")?
         studio_tool<OutputArgs>("export_midi", "Write all tracks, enabled starter drums, GM programs and performance controls as Standard MIDI.")?
         studio_tool<OutputArgs>("save_session_json", "Save the editable session, including custom patches, as tympanic.studio.v1 JSON.")?
         studio_tool<LoadArgs>("load_session_json", "Replace this session from a tympanic.studio.v1 JSON file and return its summary.")?
@@ -797,6 +814,8 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("edit_track", ["action"], ["track_idx", "position", "name", "preset_index"])
             ("edit_region", ["action", "start_bar"], ["bars", "track_idx", "to_bar", "to_track", "automation", "label"])
             ("edit_beats", ["track_idx", "bar", "pitch", "hits"], ["step_ticks", "swing", "replace"])
+            ("get_conductor", [], [])
+            ("set_conductor", [], ["bpm", "tempos", "meters", "merge"])
             ("apply_midi_fx", ["track_idx", "config"], ["ids"])
             ("get_automation", ["track_idx"], [])
             ("set_automation", ["track_idx", "target", "points"], ["enabled", "merge"])

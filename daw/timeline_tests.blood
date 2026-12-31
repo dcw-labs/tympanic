@@ -92,7 +92,7 @@ test "Arrange refuses an invalid range and overflow including hidden notes and a
     provide { std.sys.MemFs } {
         let studio = McpStudio { session: DawSession.new_project() }
         studio.session.set_song_bars(64)
-        let id = studio.session.add_note(0, TIMELINE_END - 120, 120, 72, 116)
+        let id = studio.session.add_note(0, studio.session.bar_start(STUDIO_MAX_BARS) - 120, 120, 72, 116)
         studio.session.set_song_bars(4)
         let before = std.json.encode(StudioSessionDoc.from_session(studio.session))
         for json in [
@@ -110,9 +110,9 @@ test "Arrange refuses an invalid range and overflow including hidden notes and a
         }
         assert studio.session.delete_note_id(0, id)
         studio.session.tracks[0].replace_lane(AutomationLane { target: LaneId { control: .Pan },
-            points: [ControlPoint { tick: TIMELINE_END, value: 0.1 }] })?
+            points: [ControlPoint { tick: studio.session.bar_start(STUDIO_MAX_BARS), value: 0.1 }] })?
         assert handle_mcp_tool(mut studio, "edit_region", r#"{"action":"insert_time","start_bar":1}"#) is .Err(_)
-        assert studio.session.song_bars == 4 && studio.session.tracks[0].automation[0].points[0].tick == TIMELINE_END
+        assert studio.session.song_bars == 4 && studio.session.tracks[0].automation[0].points[0].tick == studio.session.bar_start(STUDIO_MAX_BARS)
     }
 }
 

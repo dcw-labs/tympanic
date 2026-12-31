@@ -70,8 +70,8 @@ priv fn place_notes(mut s: DawSession, clip: NoteClipboard, at: u32) fails { Stu
     room_for_notes(s, clip.notes.len())?
     let end = at
     for n in clip.notes { end = std.num.max(end, at + n.start_tick + n.dur_tick) }
-    if end > TIMELINE_END { fail StudioError { detail: "Paste would exceed 64 bars" } }
-    if end > s.song_ticks() { s.set_song_bars((end + BAR_TICKS - 1) / BAR_TICKS) }
+    if end > s.bar_start(STUDIO_MAX_BARS) { fail StudioError { detail: "Paste would exceed 64 bars" } }
+    if end > s.song_ticks() { s.set_song_bars(s.bar_index(end - 1) + 1) }
     let i = s.selected_track
     s.tracks[i].push_undo()
     s.select_only(i, 0)
@@ -80,7 +80,7 @@ priv fn place_notes(mut s: DawSession, clip: NoteClipboard, at: u32) fails { Stu
             pitch: n.pitch, velocity: n.velocity, selected: true })
         s.next_note_id += 1
     }
-    s.status_msg = "Pasted ${clip.notes.len()} at bar ${at / BAR_TICKS + 1}"
+    s.status_msg = "Pasted ${clip.notes.len()} at bar ${s.bar_index(at) + 1}"
 }
 
 priv fn reveal_notes(mut s: StudioState, at: u32, span: u32) {

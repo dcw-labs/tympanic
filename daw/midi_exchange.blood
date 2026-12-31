@@ -80,7 +80,7 @@ pub fn DawSession.to_midi_file(s: DawSession) -> tympanic.midi.MidiFile {
     }
     if s.drums_on {
         let id = 1u64
-        let notes = wire_notes(starter_beats(s.song_bars, mut id), 9, end)
+        let notes = wire_notes(starter_beats(s.conductor, s.song_bars, mut id), 9, end)
         let value = to_wire_value(LaneId { control: .Volume }, s.drum_vol / 1.25f32).to_u8()
         tracks.push(tympanic.midi.MidiTrack { name: "Starter drums", channel: 9, port: kits, notes,
             ccs: [tympanic.midi.MidiCc { tick: 0, channel: 9, cc: 7, value }] })
@@ -90,8 +90,10 @@ pub fn DawSession.to_midi_file(s: DawSession) -> tympanic.midi.MidiFile {
     for cue in s.markers {
         if cue.tick <= end { markers.push(cue.clone()) }
     }
-    tympanic.midi.MidiFile { title: s.title.clone(), ppqn: DAW_PPQN.to_u16(), bpm: s.bpm.to_f64(),
-        time_num: 4, time_den_pow2: 2, key_sharps, is_minor, end_tick: end, tracks, markers }
+    let file = tympanic.midi.MidiFile { title: s.title.clone(), ppqn: DAW_PPQN.to_u16(), bpm: s.bpm.to_f64(),
+        key_sharps, is_minor, end_tick: end, tracks, markers }
+    s.conductor.write_midi(mut file, end)
+    file
 }
 
 priv fn write_studio_midi(s: DawSession, path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {

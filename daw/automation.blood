@@ -75,7 +75,13 @@ pub struct AutomationLane {
 }
 
 pub fn ControlPoint.valid(p: ControlPoint) -> bool {
-    p.tick <= STUDIO_MAX_BARS * BAR_TICKS && std.f32.is_finite(p.value) && p.value >= 0.0 && p.value <= 1.0
+    p.tick <= CONDUCTOR_END && std.f32.is_finite(p.value) && p.value >= 0.0 && p.value <= 1.0
+}
+
+priv fn check_lane_end(lane: AutomationLane, limit: u32) fails { StudioError } {
+    for pt in lane.points {
+        if pt.tick > limit { fail StudioError { detail: "Automation exceeds 64 bars at the current meter" } }
+    }
 }
 
 pub fn AutomationLane.valid(lane: AutomationLane) -> bool {
@@ -254,7 +260,7 @@ test "Automation is ordered, replaceable, chaseable, editable and bounded" {
     lane.enabled = false
     assert lane.value_at(70.0, 0.4) == 0.4
     assert !lane.put(ControlPoint { tick: 10, value: std.f32.NAN })
-    assert !lane.put(ControlPoint { tick: 122881, value: 0.0 })
+    assert !lane.put(ControlPoint { tick: CONDUCTOR_END + 1, value: 0.0 })
     assert lane.erase(20) && !lane.erase(20) && lane.points.len() == 1
     assert !(LaneId { control: .Insert, slot: 16 }).valid()
 }

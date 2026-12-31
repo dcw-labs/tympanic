@@ -127,7 +127,7 @@ pub fn DawTrack.insert_reduction(tr: DawTrack, slot: u64) -> f32 {
 }
 
 priv fn process_inserts(mut tr: DawTrack, side_l: [f32], side_r: [f32],
-    frame: u64, n: u64, tpf: f64, bpm: f32, playing: bool) {
+    origin: f64, n: u64, tpf: f64, bpm: f32, playing: bool) {
     let automated = playing && for lane in tr.automation {
         if lane.target.control == .Insert && lane.enabled && !lane.points.is_empty() { break true }
     } else { false }
@@ -139,7 +139,7 @@ priv fn process_inserts(mut tr: DawTrack, side_l: [f32], side_r: [f32],
     let offset = 0u64
     while offset < n {
         let stop = std.num.min(n, offset + 32)
-        let tick = ((frame + offset).to_f64() * tpf).to_f32()
+        let tick = (origin + offset.to_f64() * tpf).to_f32()
         let slots = tr.inserts
         for lane in tr.automation {
             if lane.target.control != .Insert || !lane.enabled || lane.points.is_empty() { continue }
@@ -156,7 +156,7 @@ priv fn process_inserts(mut tr: DawTrack, side_l: [f32], side_r: [f32],
 
 /// Capture every requested key before applying any user's inserts. This also
 /// supports two tracks keying each other without a circular audio dependency.
-priv fn insert_pass(mut s: DawSession, frame: u64, n: u64, tpf: f64) {
+priv fn insert_pass(mut s: DawSession, time: RenderClock, n: u64) {
     for ti in 0..s.tracks.len() {
         let .Some(key) = s.tracks[ti].sidechain else { continue }
         if key >= s.tracks.len() || key >= STUDIO_MAX_TRACKS { continue }
@@ -171,7 +171,7 @@ priv fn insert_pass(mut s: DawSession, frame: u64, n: u64, tpf: f64) {
         let external = key < s.tracks.len() && key < STUDIO_MAX_TRACKS
         let start = if external { key * DAW_BLOCK } else { 0u64 }
         let stop = if external { start + n } else { 0u64 }
-        process_inserts(mut s.tracks[ti], s.keys_l[start..stop], s.keys_r[start..stop], frame, n, tpf, s.bpm, s.playing)
+        process_inserts(mut s.tracks[ti], s.keys_l[start..stop], s.keys_r[start..stop], time.origin, n, time.tpf, time.bpm, s.playing)
     }
 }
 
@@ -219,12 +219,12 @@ test "Mixer taps a compressor key before inserts independent of processing order
         s.tracks[1].source_l[i] = 0.01
         s.tracks[1].source_r[i] = 0.01
     }
-    insert_pass(mut s, 0, DAW_BLOCK, 0.02)
+    insert_pass(mut s, render_clock(s.conductor, 0, DAW_BLOCK), DAW_BLOCK)
     assert s.tracks[0].source_l[255].abs() < 0.0001
     assert s.tracks[1].insert_reduction(0) > 5.0 && s.tracks[1].source_l[255].abs() < 0.007
     s.tracks[1].rack.reset()
     s.tracks[0].muted = true
-    insert_pass(mut s, 0, DAW_BLOCK, 0.02)
+    insert_pass(mut s, render_clock(s.conductor, 0, DAW_BLOCK), DAW_BLOCK)
     assert s.tracks[1].insert_reduction(0) == 0.0
 }
 

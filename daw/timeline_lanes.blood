@@ -9,17 +9,17 @@ priv fn lane_anchor(mut lane: AutomationLane, tick: u32, value: f32, curve: Curv
     lane.points.push(ControlPoint { tick, value, curve })
 }
 
-priv fn copy_lane_piece(mut out: AutomationLane, lane: AutomationLane, p: RegionPiece) fails { StudioError } {
+priv fn copy_lane_piece(mut out: AutomationLane, lane: AutomationLane, p: RegionPiece, limit: u32) fails { StudioError } {
     // The tail may include hidden material. Never trim a shifted point to fit.
     let upper = lane.points.view_of().partition_point { pt => pt.tick < p.b }
     if upper > 0 {
         let tick = lane.points[upper - 1].tick
-        if tick >= p.a && p.dst + tick - p.a > TIMELINE_END {
+        if tick >= p.a && p.dst + tick - p.a > limit {
             fail StudioError { detail: "An automation point would move beyond 64 bars" }
         }
     }
     let tick = p.a
-    let last = std.num.min(p.b - 1, p.a + TIMELINE_END - p.dst)
+    let last = std.num.min(p.b - 1, p.a + limit - p.dst)
     let i = lane.points.view_of().partition_point { pt => pt.tick <= tick }
     while tick <= last {
         let at = p.dst + tick - p.a
@@ -47,7 +47,7 @@ priv fn copy_lane_piece(mut out: AutomationLane, lane: AutomationLane, p: Region
     }
 }
 
-priv fn region_lanes(s: DawSession, track: u64, pieces: [RegionPiece]) -> Vec<AutomationLane> fails { StudioError } {
+priv fn region_lanes(s: DawSession, track: u64, pieces: [RegionPiece], limit: u32) -> Vec<AutomationLane> fails { StudioError } {
     let result: Vec<AutomationLane> = []
     let tr = s.tracks[track]
     // Preserve the destination lane order. Newly pasted lanes follow it.
@@ -73,13 +73,13 @@ priv fn region_lanes(s: DawSession, track: u64, pieces: [RegionPiece]) -> Vec<Au
             if p.dst > pos { lane_anchor(mut lane, pos, base, .Hold)? }
             let source = s.tracks[p.track]
             if source.lane_index(lane.target) is .Some(idx) && !source.automation[idx].points.is_empty() {
-                copy_lane_piece(mut lane, source.automation[idx], p)?
+                copy_lane_piece(mut lane, source.automation[idx], p, limit)?
             } else {
                 lane_anchor(mut lane, p.dst, base, .Hold)?
             }
             pos = p.dst + p.b - p.a
         }
-        if pos < TIMELINE_LIMIT && pieces.is_empty() { lane_anchor(mut lane, pos, base, .Hold)? }
+        if pieces.is_empty() { lane_anchor(mut lane, pos, base, .Hold)? }
     }
     validate_lanes(result.view_of())?
     result

@@ -40,6 +40,10 @@ pub struct StudioSessionDoc {
     pub schema: str
     pub title: str
     pub bpm: f32
+    @std.Json(omit_empty)
+    pub tempos: Vec<TempoPoint> = []
+    @std.Json(omit_empty)
+    pub meters: Vec<MeterPoint> = []
     pub loop_bars: u32
     /// Legacy projects use loop_bars as song length with the whole song looping.
     pub loop_start_bar: u32 = 0
@@ -90,6 +94,7 @@ pub fn StudioSessionDoc.from_session(s: DawSession) -> StudioSessionDoc {
     for tr in s.tracks { tracks.push(track_doc(tr)) }
     StudioSessionDoc {
         schema: "tympanic.studio.v1", title: s.title.clone(), bpm: s.bpm, loop_bars: s.song_bars,
+        tempos: s.conductor.tempo_points().to_vec(), meters: s.conductor.meter_points().to_vec(),
         loop_start_bar: s.loop_start_bar, loop_end_bar: .Some(s.loop_end_bar),
         markers: s.markers.clone(),
         drums_on: s.drums_on, drum_vol: s.drum_vol, selected_track: s.selected_track,
@@ -189,9 +194,16 @@ priv fn apply_routing(mut tr: DawTrack, d: StudioTrackDoc) {
 
 /// Validate the complete handoff before replacing any part of a live session.
 pub fn StudioSessionDoc.validate(doc: StudioSessionDoc) -> tympanic.theory.Mode fails { StudioError } {
+    let (mode, _) = checked_settings(doc)?
+    mode
+}
+
+priv fn checked_settings(doc: StudioSessionDoc) -> (tympanic.theory.Mode, Conductor) fails { StudioError } {
     if doc.schema != "tympanic.studio.v1" { fail StudioError { detail: "Expected tympanic.studio.v1" } }
     check_transport(doc.bpm, doc.loop_bars)?
-    check_markers(doc.markers.view_of())?
+    let conductor = Conductor.new(doc.bpm, doc.tempos.view_of(), doc.meters.view_of())?
+    let limit = conductor.bar_start(STUDIO_MAX_BARS)
+    check_markers(doc.markers.view_of(), limit)?
     let loop_end = doc.loop_end_bar ?? doc.loop_bars
     if loop_end > doc.loop_bars || doc.loop_start_bar >= loop_end {
         fail StudioError { detail: "Loop must be a nonempty bar range inside the song" }
@@ -202,7 +214,7 @@ pub fn StudioSessionDoc.validate(doc: StudioSessionDoc) -> tympanic.theory.Mode 
     if doc.tracks.len() > STUDIO_MAX_TRACKS || doc.selected_track >= doc.tracks.len() ||
        doc.root_pc > 11 || doc.drum_vol < 0.0 || doc.drum_vol > 1.25 ||
        doc.grid_ticks < 30 || doc.grid_ticks > 4 * DAW_PPQN ||
-       doc.default_dur_ticks == 0 || doc.default_dur_ticks > STUDIO_MAX_BARS * 4 * DAW_PPQN ||
+       doc.default_dur_ticks == 0 || doc.default_dur_ticks > CONDUCTOR_END ||
        doc.next_note_id == 0 || doc.next_note_id == std.u64.MAX {
         fail StudioError { detail: "Invalid track selection, scale, drum level, grid, duration or next note ID" }
     }
@@ -224,6 +236,7 @@ pub fn StudioSessionDoc.validate(doc: StudioSessionDoc) -> tympanic.theory.Mode 
         }
         check_mix(tr.volume, tr.pan)?
         validate_lanes(tr.automation.view_of())?
+        for lane in tr.automation { check_lane_end(lane, limit)? }
         check_patch(tr.patch)?
         if tr.max_voices == 0 || tr.max_voices > tympanic.synth.WT_MAX_VOICES || tr.notes.len() > STUDIO_MAX_NOTES {
             fail StudioError { detail: "Invalid voice count or too many notes on track" }
@@ -234,30 +247,35 @@ pub fn StudioSessionDoc.validate(doc: StudioSessionDoc) -> tympanic.theory.Mode 
             }
             // Reducing the loop in the GUI leaves later notes in the clip.
             if n.pitch < 24 || n.pitch > 108 || n.velocity == 0 || n.velocity > 127 ||
-               n.dur_tick == 0 || n.start_tick.to_u64() + n.dur_tick.to_u64() > (STUDIO_MAX_BARS * 4 * DAW_PPQN).to_u64() {
+               n.dur_tick == 0 || n.start_tick.to_u64() + n.dur_tick.to_u64() > limit.to_u64() {
                 fail StudioError { detail: "Invalid pitch, velocity or timing for note ${n.id}" }
             }
         }
     }
-    mode
+    (mode, conductor)
 }
 
 pub fn StudioSessionDoc.to_session(doc: StudioSessionDoc) -> DawSession fails { StudioError } {
-    let mode = doc.validate()?
+    let (mode, conductor) = checked_settings(doc)?
     let restored: Vec<DawTrack> = []
     for tr in doc.tracks { restored.push(restore_track(tr, doc.bpm)?) }
     let s = DawSession.from_tracks(move restored)
-    apply_settings(mut s, doc, mode)
+    apply_settings(mut s, doc, mode, move conductor)
     s
 }
 
-priv fn apply_settings(mut s: DawSession, doc: StudioSessionDoc, mode: tympanic.theory.Mode) {
+priv fn apply_settings(mut s: DawSession, doc: StudioSessionDoc, mode: tympanic.theory.Mode, move conductor: Conductor) {
     s.title = doc.title.clone()
-    if s.bpm != doc.bpm { s.set_bpm(doc.bpm) }
+    let timing = s.bpm != doc.bpm || s.conductor.tempo_points() != doc.tempos.view_of()
+    let meter = s.conductor.meter_points() != doc.meters.view_of()
+    s.conductor = move conductor
+    s.bpm = doc.bpm
+    if timing { s.playhead_frames = s.frame_at(s.playhead_tick.to_f64()) }
+    s.sync_tempo(s.tempo_now())
     s.set_song_bars(doc.loop_bars)
     s.markers = doc.markers.clone()
     let end_bar = doc.loop_end_bar ?? doc.loop_bars
-    if s.loop_start_bar != doc.loop_start_bar || s.loop_end_bar != end_bar {
+    if meter || s.loop_start_bar != doc.loop_start_bar || s.loop_end_bar != end_bar {
         s.set_loop(doc.loop_start_bar, end_bar)
     }
     s.drums_on = doc.drums_on

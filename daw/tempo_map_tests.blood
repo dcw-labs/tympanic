@@ -1,0 +1,182 @@
+namespace tympanic.daw
+
+priv fn mixed_take() -> DawSession fails { StudioError } {
+    let s = DawSession.new_project()
+    s.edit_conductor(ConductorEdit {
+        bpm: .Some(120.0),
+        meters: .Some([MeterPoint { bar: 0, num: 6, den: 8 }, MeterPoint { bar: 1, num: 7, den: 8 },
+            MeterPoint { bar: 2, num: 4, den: 4 }]),
+        tempos: .Some([TempoPoint { tick: 720, bpm: 100.0 }, TempoPoint { tick: 1440, bpm: 150.0 },
+            TempoPoint { tick: 3120, bpm: 120.0 }])
+    })?
+    s.set_song_bars(4)
+    s
+}
+
+test "Studio conductor makes graph edits atomic, keeps hidden content reachable and extends short bars" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0, 15240, 120, 65, 111)
+    s.edit_conductor(ConductorEdit { meters: .Some([MeterPoint { bar: 0, num: 3, den: 4 }]) })?
+    assert s.song_bars == 11 && s.song_ticks() == 15840 && s.loop_end_bar == 11
+    assert s.tracks[0].notes[0].start_tick == 15240
+    s.set_song_bars(2)
+    let was = StudioSessionDoc.from_session(s)
+    let compressed = ConductorEdit { meters: .Some([MeterPoint { bar: 0, num: 1, den: 8 }]) }
+    s.edit_conductor(compressed)?
+    assert s.bar_start(64) == 15360 && s.song_bars == 2
+    s.edit_conductor(ConductorEdit { meters: .Some([]) })?
+    s.set_song_bars(64)
+    let _ = s.add_note(0, 55000, 240, 66, 112)
+    s.set_song_bars(2)
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    assert (try s.edit_conductor(compressed)).is_err()
+    assert before == std.json.encode(StudioSessionDoc.from_session(s))
+    let invalid = was.clone()
+    invalid.tracks[0].automation.push(AutomationLane { target: LaneId { control: .Volume }, points: [ControlPoint { tick: 92161, value: 0.8 }] })
+    assert (try invalid.to_session()).is_err()
+    s.edit_conductor(ConductorEdit { meters: .Some([MeterPoint { bar: 0, num: 8, den: 4 }]) })?
+    s.set_song_bars(64)
+    assert s.song_ticks() == CONDUCTOR_END
+    let _ = s.add_note(0, CONDUCTOR_END - 30, 30, 78, 100)
+    s.tracks[0].replace_lane(AutomationLane { target: LaneId { control: .Volume }, points: [ControlPoint { tick: CONDUCTOR_END, value: 0.8 }] })?
+    let restored = StudioSessionDoc.from_session(s).to_session()?
+    assert restored.song_ticks() == CONDUCTOR_END && restored.tracks[0].notes == s.tracks[0].notes
+}
+
+test "Studio conductor JSON and SMF Type 0 and Type 1 preserve meter, tempo, controls and note positions" {
+    provide { std.sys.MemFs } {
+        let s = mixed_take()?
+        s.set_loop(1, 3)
+        assert s.bar_start(2) == 3120 && s.loop_ticks() == 3600 && s.playhead_tick == 1440.0
+        let _ = s.add_note(0, 1439, 1701, 59, 105)
+        s.tracks[0].replace_lane(AutomationLane { target: LaneId { control: .Expression }, points: [
+            ControlPoint { tick: 1440, value: 0.7, curve: .Hold }, ControlPoint { tick: 3120, value: 0.4 }] })?
+        s.markers.push(tympanic.midi.MidiMarker { tick: 3120, name: "Four" })
+        save_project(s, "map.json")?
+        let restored = load_project("map.json")?
+        assert std.json.encode(StudioSessionDoc.from_session(s)) == std.json.encode(StudioSessionDoc.from_session(restored))
+        assert restored.tracks[0].inst.bpm() == 150.0 && restored.playhead_frames == 79200
+        let m = s.to_midi_file()
+        assert m.time_num == 6 && m.time_den_pow2 == 3 && m.meter_changes.len() == 2
+        assert m.tempo_changes.len() == 3 && m.end_tick == s.song_ticks()
+        for bytes in [tympanic.midi.encode_smf(m), tympanic.midi.encode_smf_type0(m)] {
+            let parsed = tympanic.midi.decode_smf(bytes.view_of())?
+            let r = import_studio_midi(parsed)?
+            assert r.conductor.meter_points() == s.conductor.meter_points() && r.conductor.tempo_points() == s.conductor.tempo_points()
+            assert r.song_ticks() == 6960 && r.tracks[0].notes[0].start_tick == 1439 && r.tracks[0].notes[0].dur_tick == 1701
+            assert r.markers == s.markers
+            let .Some(lane) = r.tracks[0].lane_index(LaneId { control: .Expression }) else { assert false; return }
+            assert (r.tracks[0].automation[lane].curve_at(3120.0) - 0.4).abs() < 0.005
+        }
+    }
+}
+
+test "Studio conductor time edits carry markers, notes and curves and restore tempo across all joins" {
+    let s = mixed_take()?
+    let _ = s.add_note(0, 1440, 240, 60, 110)
+    let _ = s.add_note(0, 3160, 480, 62, 100)
+    s.tracks[0].replace_lane(AutomationLane { target: LaneId { control: .Expression }, points: [
+        ControlPoint { tick: 1440, value: 1.0 }, ControlPoint { tick: 3120, value: 0.0 }] })?
+    s.edit_region(RegionEdit { action: .Mark, start_bar: 1, label: .Some("Odd") })?
+    let original = std.json.encode(StudioSessionDoc.from_session(s))
+    assert (try s.edit_region(RegionEdit { action: .Move, start_bar: 1, to_bar: .Some(0) })).is_err()
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == original
+    s.begin_edit("repeat")
+    s.edit_region(RegionEdit { action: .DuplicateTime, start_bar: 1 })?
+    assert s.finish_edit() && s.song_bars == 5 && s.bar_start(3) == 4800
+    assert s.markers.len() == 2 && s.markers[1].tick == 3120
+    assert s.tracks[0].notes[1].start_tick == 3120 && s.tracks[0].notes[2].start_tick == 4840
+    assert s.conductor.tempo_at(4799) == 150.0 && s.conductor.tempo_at(4800) == 120.0
+    let lane = s.tracks[0].automation[0]
+    assert lane.curve_at(3120.0) == 1.0 && (lane.curve_at(3960.0) - 0.5).abs() < 0.001
+    let next = s.next_note_id
+    assert s.history_step(false) && s.next_note_id == next
+    // Undo restores all edits and reserves the issued IDs against reuse.
+    let prior: StudioSessionDoc = std.json.decode(original)?
+    prior.next_note_id = next
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == std.json.encode(prior)
+    assert s.tracks[0].notes.len() == 2 && s.bar_start(2) == 3120 && s.markers.len() == 1
+    s.edit_region(RegionEdit { action: .InsertTime, start_bar: 1 })?
+    assert s.bar_start(2) == 2880 && s.bar_start(3) == 4560 && s.markers[0].tick == 2880
+    assert s.tracks[0].notes[0].start_tick == 2880 && s.tracks[0].notes[1].start_tick == 4600
+    assert s.conductor.tempo_at(1440) == 100.0 && s.conductor.tempo_at(2880) == 150.0
+    s.edit_region(RegionEdit { action: .DeleteTime, start_bar: 0, bars: 2 })?
+    assert s.bpm == 150.0 && s.bar_start(1) == 1680 && s.tracks[0].notes[0].start_tick == 0
+    assert s.markers[0].tick == 0 && s.tracks[0].automation[0].curve_at(0.0) == 1.0
+}
+
+test "Studio conductor schedules onsets and releases in a block with multiple tick-length tempos" {
+    let s = DawSession.new_project()
+    s.edit_conductor(ConductorEdit { tempos: .Some([
+        TempoPoint { tick: 2, bpm: 200.0 }, TempoPoint { tick: 4, bpm: 60.0 },
+        TempoPoint { tick: 5, bpm: 120.0 }]) })?
+    s.tracks[0].notes = [DawNote { id: 1, start_tick: 2, dur_tick: 2, pitch: 60, velocity: 114 },
+        DawNote { id: 2, start_tick: 4, dur_tick: 1, pitch: 64, velocity: 80 }]
+    s.playing = true
+    render_mix_block(mut s, 100)
+    assert s.tracks[0].sequence[60] == 0 && s.tracks[0].inst.bpm() == 120.0
+    render_mix_block(mut s, 1)
+    assert s.tracks[0].sequence[60] == 114 && s.tracks[0].inst.bpm() == 200.0
+    render_mix_block(mut s, 59)
+    assert s.tracks[0].sequence[60] == 114 && s.tracks[0].sequence[64] == 0
+    render_mix_block(mut s, 100)
+    assert s.tracks[0].sequence[60] == 0 && s.tracks[0].sequence[64] == 80 && s.tracks[0].inst.bpm() == 60.0
+    render_mix_block(mut s, 1)
+    assert s.tracks[0].sequence[64] == 0 && s.tracks[0].inst.bpm() == 120.0
+    s.rewind()
+    let _ = playback_budget(mut s)
+    assert s.playhead_frames == 256 && s.tracks[0].sequence[64] == 80 && s.tracks[0].sequence[60] == 0
+    assert (s.playhead_tick - 4.96).abs() < 0.0001
+    assert s.tracks[0].inst.fx_bpm() == 60.0
+}
+
+test "Studio conductor local count-in, capture compensation and loop wrap use the active tempo and beat group" {
+    let s = mixed_take()?
+    s.set_loop(1, 2)
+    s.click = true
+    begin_recording(mut s, TakeSettings { count_in: true })?
+    assert s.take.count_left == 67200 && s.count_beats_left() == 3
+    s.take.count_left = 48000
+    assert s.count_beats_left() == 2
+    render_mix_block(mut s, 128)
+    assert s.click_audio[2] > 0.0 && s.playhead_frames == 79200
+    s.take.count_left = 128
+    render_mix_block(mut s, 256)
+    assert s.playhead_frames == 79328 && s.click_audio[130] > 0.0 && capture_tick(s, 48) == 1442
+    finish_recording(mut s, true)?
+    s.playing = true
+    s.seek(3118)
+    render_mix_block(mut s, 256)
+    assert s.playhead_frames == 79200 + 176 && s.tracks[0].inst.bpm() == 150.0
+    assert s.click_audio[82] > 0.0
+    s.set_loop(0, 1)
+    s.seek(719)
+    render_mix_block(mut s, 256)
+    assert s.click_audio[52] > 0.0 && s.click_audio[48] == 0.0
+}
+
+test "MCP conductor points support merge, rejection and reversible proposals with no partial mutation" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        let json = r#"{"expected_revision":0,"title":"Meter","reason":"Change the grouping","edits":[
+            {"tool":"set_conductor","arguments":{"tempos":[{"tick":160,"bpm":140}],"meters":[{"bar":0,"num":5,"den":8}]}}
+        ]}"#
+        let p: ProposalInfo = std.json.decode(call_studio(mut studio, "propose_edits", json)?)?
+        assert p.changes.len() == 2
+        assert studio.session.bar_ticks(0) == 1920
+        let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"apply"}"#)?
+        assert studio.session.bar_ticks(0) == 1200
+        let _ = call_studio(mut studio, "set_conductor", r#"{"merge":true,"tempos":[{"tick":160,"bpm":142},{"tick":350,"bpm":165}]}"#)?
+        let info: ConductorInfo = std.json.decode(call_studio(mut studio, "get_conductor", "{}")?)?
+        assert info.tempos.len() == 2 && info.tempos[0].bpm == 142.0 && info.bar_ticks[2] == 2400
+        for invalid in [r#"{"tempos":[{"tick":0,"bpm":88}]}"#, r#"{"meters":[{"bar":0,"num":0,"den":8}]}"#,
+            r#"{"meters":[],"merge":true}"#, r#"{"bpm":221}"#, r#"{"tempos":[{"tick":960,"bpm":80},{"tick":960,"bpm":98}]}"#] {
+            assert handle_mcp_tool(mut studio, "set_conductor", invalid) is .Err(_)
+        }
+        assert studio.session.revision() == 2 && studio.session.conductor.tempo_points().len() == 2
+        let _ = call_studio(mut studio, "history", r#"{"action":"undo"}"#)?
+        assert studio.session.conductor.tempo_points().len() == 1 && studio.session.conductor.tempo_at(200) == 140.0
+        let _ = call_studio(mut studio, "history", r#"{"action":"undo"}"#)?
+        assert studio.session.bar_ticks(0) == 1920 && studio.session.conductor.tempo_points().is_empty()
+    }
+}

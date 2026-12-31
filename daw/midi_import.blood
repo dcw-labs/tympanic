@@ -12,6 +12,7 @@ priv struct MidiPart {
 }
 
 priv struct MidiImport {
+    conductor: Conductor
     ppqn: u64
     ports: Vec<u8> = []
     bars: u32 = 1
@@ -47,11 +48,7 @@ priv fn MidiImport.status(m: MidiImport, file: tympanic.midi.MidiFile) -> str {
 // Compare exact source times before rounding. A sub-tick rest after a bar line
 // still needs the next bar, and a release just beyond bar 64 cannot be clipped.
 priv fn MidiImport.include_tick(mut m: MidiImport, tick: u64) fails { StudioError } {
-    let bar = m.ppqn * (BAR_TICKS / DAW_PPQN).to_u64()
-    if tick > bar * STUDIO_MAX_BARS.to_u64() {
-        fail StudioError { detail: "MIDI tick $tick at ${m.ppqn} PPQN exceeds $STUDIO_MAX_BARS bars. Trim the song and its end-of-track silence." }
-    }
-    m.bars = std.num.max(m.bars, ((tick + bar - 1) / bar).to_u32())
+    m.bars = std.num.max(m.bars, m.conductor.bars_for_source_tick(tick, m.ppqn)?)
 }
 
 priv fn studio_tick(tick: u64, ppqn: u64) -> u32 {
@@ -100,12 +97,12 @@ priv fn MidiImport.note(mut m: MidiImport, source: u64, n: tympanic.midi.MidiNot
     let start = studio_tick(n.start_tick.to_u64(), m.ppqn)
     let end = studio_tick(release, m.ppqn)
     if end == start {
-        if start >= STUDIO_MAX_BARS * BAR_TICKS {
+        if start >= m.conductor.bar_start(STUDIO_MAX_BARS) {
             fail StudioError { detail: "A note at tick ${n.start_tick} rounds to the end of bar $STUDIO_MAX_BARS. Move it earlier to fit one Studio tick." }
         }
         end += 1
         m.short_notes += 1
-        m.bars = std.num.max(m.bars, (end + BAR_TICKS - 1) / BAR_TICKS)
+        m.bars = std.num.max(m.bars, m.conductor.bar_index(end - 1) + 1)
     }
     let i = m.part(source, n.channel, false)?
     if m.parts[i].notes.len() >= STUDIO_MAX_NOTES {
@@ -233,7 +230,8 @@ priv fn MidiImport.build(move m: MidiImport, file: tympanic.midi.MidiFile) -> Da
     let s = DawSession.from_tracks([])
     s.title = midi_name(file.title, "")
     if s.title.is_empty() { s.title = "Untitled" }
-    s.bpm = std.num.min(file.bpm.to_f32(), 220.0f32)
+    s.conductor = std.mem.replace(mut m.conductor, Conductor {})
+    s.bpm = s.conductor.tempo_at(0)
     s.drums_on = false
     s.root_pc = 0
     s.mode = .Ionian
@@ -285,25 +283,11 @@ priv fn MidiImport.build(move m: MidiImport, file: tympanic.midi.MidiFile) -> Da
 /// Import an SMF decoded by tympanic.midi.decode_smf. The caller can replace a
 /// live project only after this succeeds, retaining status_msg for import notes.
 pub fn import_studio_midi(file: tympanic.midi.MidiFile) -> DawSession fails { StudioError } {
-    if file.ppqn == 0 || file.ppqn > 32767 {
-        fail StudioError { detail: "MIDI requires 1–32767 ticks per quarter note (PPQN). Convert SMPTE timecode first." }
-    }
-    if file.timing_changes {
-        fail StudioError { detail: "MIDI tempo or meter changes are unsupported. Export a constant tempo and 4/4 meter." }
-    }
-    if file.time_num != 4 || file.time_den_pow2 != 2 {
-        fail StudioError { detail: "Studio requires 4/4 meter. Export a 4/4 MIDI file." }
-    }
-    // 220 BPM rounds to 272727 microseconds per beat on the SMF wire.
-    // Accept just that encoded endpoint, still rejecting out-of-range BPM.
-    let top = 60_000_000.0f64 / 272727.0f64
-    if !std.f64.is_finite(file.bpm) || file.bpm < 50.0 || (file.bpm > 220.0 && file.bpm != top) {
-        fail StudioError { detail: "MIDI tempo must be between 50 and 220 BPM. Set the tempo before exporting." }
-    }
+    let conductor = Conductor.from_midi(file)?
     if file.has_key_signature && (file.key_sharps < -7 || file.key_sharps > 7) {
         fail StudioError { detail: "Invalid MIDI key signature. Use at most seven sharps or flats." }
     }
-    let m = MidiImport { ppqn: file.ppqn.to_u64() }
+    let m = MidiImport { conductor, ppqn: file.ppqn.to_u64() }
     for track in file.tracks { m.ports.push(track.port) }
     m.include_tick(file.end_tick.to_u64())?
     for cue in file.markers { m.include_tick(cue.tick.to_u64())? }

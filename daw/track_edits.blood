@@ -78,7 +78,7 @@ pub fn DawSession.new_project() -> DawSession {
     let tr = DawTrack.new_with_preset("Felt Piano", track_color(0), .Modal { kind: .FeltPiano }, 0.78, bpm, 12)
     let s = DawSession.from_tracks([tr])
     s.title = "Untitled"
-    s.bpm = bpm
+    s.set_bpm(bpm)
     s.root_pc = 0
     s.mode = .Ionian
     s.drums_on = false
@@ -160,16 +160,24 @@ pub fn DawSession.print_groove(mut s: DawSession) fails { StudioError } {
     if s.next_note_id >= std.u64.MAX - STUDIO_MAX_NOTES { fail StudioError { detail: "Note IDs exhausted" } }
     let i = s.add_track(.Drums { kind: .DeepCircuit }, "Circuit drums")?
     s.tracks[i].volume = s.drum_vol
-    s.tracks[i].notes = starter_beats(s.song_bars, mut s.next_note_id)
+    s.tracks[i].notes = starter_beats(s.conductor, s.song_bars, mut s.next_note_id)
     s.drums_on = false
 }
 
-priv fn starter_beats(bars: u32, mut next: u64) -> Vec<DawNote> {
+// Real-time guide and exported MIDI restart the pattern on every bar line.
+priv fn groove_step(c: Conductor, tick: u32) -> u64 {
+    let bar = c.bar_index(tick)
+    let cell = (tick - c.bar_start(bar)) / 120
+    (bar * 16 + cell).to_u64()
+}
+
+priv fn starter_beats(c: Conductor, bars: u32, mut next: u64) -> Vec<DawNote> {
     let notes: Vec<DawNote> = []
-    for step in 0..(bars * 16).to_u64() {
-        let grid = step % 16
+    for step in 0..(c.bar_start(bars) / 120).to_u64() {
         let tick = step.to_u32() * 120
-        if grid == 0 || grid == 6 || grid == 10 || (grid == 14 && (step / 16) % 2 == 1) {
+        let pattern = groove_step(c, tick)
+        let grid = pattern % 16
+        if grid == 0 || grid == 6 || grid == 10 || (grid == 14 && (pattern / 16) % 2 == 1) {
             append_hit(mut notes, mut next, tick, 36, if grid == 0 { 118 } else { 106 })
         }
         if grid == 4 || grid == 12 { append_hit(mut notes, mut next, tick, 38, 108) }
