@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 
 
 def until(predicate, timeout=15):
@@ -143,6 +144,20 @@ def exercise(binary, work):
             assert producer.call("session_info")["bpm"] == info["bpm"]
             observer.call("history", action="redo")
             assert producer.call("session_info")["title"] == "Live — Δ"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(producer.call, "analyze_master", style="Warm", bars=2)
+                assert observer.call("get_master")["config"]["enabled"] is False
+                analysis = pending.result(timeout=25)
+            assert analysis["report"]["config"]["enabled"]
+            observer.call("monitor_master", suggestion=True, gain_match=True)
+            producer.call("set_master", config=analysis["report"]["config"])
+            wav = work / "mix.wav"
+            mix = observer.call("render_preview_wav", out_path=str(wav), mode="project", bars=2)
+            assert wav.stat().st_size > 44 and mix["lufs_i"] == analysis["report"]["after"]["lufs_i"]
+            assert mix["true_peak_dbtp"] <= -1.2
+            producer.call("render_preview_wav", out_path=str(work / "missing" / "file.wav"),
+                          bars=1, expect_error=True)
+            assert observer.call("get_master")["config"]["enabled"]
             observer.call("save_session_json", out_path=str(project))
             assert json.loads(project.read_text())["bpm"] == 137
             producer.call("set_track_mix", track_idx=2, pan=0.73)
@@ -153,7 +168,9 @@ def exercise(binary, work):
             assert gui.wait(timeout=12) == 0
             assert not endpoint.exists()
             producer.call("session_info", expect_error=True)
-            print(f"Verified {len(tools)} tools, two clients, partial frames, A/B, undo, save, cleanup and disconnect.")
+            print(f"Verified {len(tools)} tools, two clients, partial frames, A/B, undo, "
+                  f"worker, master ({mix['lufs_i']:.2f} LUFS, {mix['true_peak_dbtp']:.2f} dBTP), "
+                  "save, cleanup and disconnect.")
 
 
 def main():

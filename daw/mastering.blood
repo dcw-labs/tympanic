@@ -161,6 +161,14 @@ priv fn analyze_doc(doc: StudioSessionDoc, revision: u64, args: AnalyzeArgs) -> 
 priv fn render_doc(doc: StudioSessionDoc, args: RenderArgs) -> PreviewInfo
     needs { std.sys.Fs } fails { StudioError, std.sys.IoError, audio.Error }
 {
+    let (info, wav) = render_wav(doc, args)?
+    std.sys.Fs.write_atomic(args.out_path, wav.view_of())?
+    info
+}
+
+priv fn render_wav(doc: StudioSessionDoc, args: RenderArgs) -> (PreviewInfo, Vec<u8>)
+    fails { StudioError, audio.Error }
+{
     check_path(args.out_path)?
     let bars = range_bars(doc, args.start_bar, args.bars)?
     let raw = raw_mix(doc, args.start_bar, bars, args.tail_seconds)?
@@ -170,14 +178,14 @@ priv fn render_doc(doc: StudioSessionDoc, args: RenderArgs) -> PreviewInfo
         else { move raw }
     let snap = tympanic.synth.analyze_interleaved(mastered.samples.view_of(), audio.SR)
     let wav = audio.encode_wav_f32(mastered)?
-    std.sys.Fs.write_atomic(args.out_path, wav.view_of())?
-    PreviewInfo {
+    let info = PreviewInfo {
         out_path: args.out_path.clone(), sample_rate: audio.SR, frames: mastered.frames(),
         lufs_i: snap.lufs_i, true_peak_dbtp: snap.true_peak_dbtp, rms_db: snap.rms_db,
         crest_db: snap.crest_db, correlation: snap.correlation,
         band_names: tympanic.synth.METER_BAND_NAMES[0..6].to_vec(),
         bands_db: snap.bands_db[0..6].to_vec(), spectrum_64: snap.spectrum_64,
     }
+    (info, wav)
 }
 
 test "Studio master analysis, monitoring and printing stay independent and reversible" {

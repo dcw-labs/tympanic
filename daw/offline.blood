@@ -1,0 +1,140 @@
+/// Native-window analysis and WAV bounces run on a worker. A bounded, single
+/// pending request owns a project snapshot. The GUI never lends the worker
+/// live DSP buffers. Stale measurements can be returned but cannot be applied.
+namespace tympanic.daw
+
+priv enum OfflineAction {
+    Analyze { args: AnalyzeArgs }
+    Render { args: RenderArgs }
+}
+
+priv struct OfflineJob {
+    doc: StudioSessionDoc
+    revision: u64
+    action: OfflineAction
+}
+
+priv enum OfflineResult {
+    Analysis { value: MasterAnalysis }
+    Bounce { value: PreviewInfo, wav: Vec<u8> }
+    Failed { message: str }
+}
+
+priv struct OfflineQueue {
+    pending: Option<OfflineJob> = .None
+    busy: bool = false
+    remote: bool = false
+    from_preview: bool = false
+    reply: Option<LinkReply> = .None
+    bounce: Option<PreviewInfo> = .None
+}
+
+priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote: bool) fails { StudioError } {
+    if state.offline.busy || state.offline.reply.is_some() {
+        fail StudioError { detail: "Studio is already analyzing or rendering" }
+    }
+    if state.session.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
+    state.session.status_msg = if action is .Analyze { .. } { "Analyzing mix…" } else { "Rendering WAV…" }
+    state.offline.busy = true
+    state.offline.remote = remote
+    state.offline.from_preview = state.session.auditioning()
+    state.offline.pending = .Some(OfflineJob {
+        doc: StudioSessionDoc.from_session(state.session), revision: state.session.revision(), action
+    })
+}
+
+priv fn run_offline(move job: OfflineJob) -> OfflineResult {
+    match job.action {
+        .Analyze { args } => {
+            let value = analyze_doc(job.doc, job.revision, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Analysis { value }
+        }
+        .Render { args } => {
+            let (value, wav) = render_wav(job.doc, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+                audio.Error { detail } => return .Failed { message: detail }
+            }
+            .Bounce { value, wav }
+        }
+    }
+}
+
+priv fn offline_done(mut state: StudioState, move result: OfflineResult) needs { std.sys.Fs } {
+    state.offline.busy = false
+    let remote = state.offline.remote
+    let reply = match move result {
+        .Failed { message } => {
+            state.session.status_msg = message.clone()
+            LinkReply { ok: false, text: message }
+        }
+        .Bounce { value, wav } => {
+            // The worker can only return owned data. Publish atomically through
+            // the host filesystem capability once rendering and encoding finish.
+            std.sys.Fs.write_atomic(value.out_path, wav.view_of()) catch {
+                err => {
+                    let text = "Cannot write WAV: $err"
+                    state.session.status_msg = text.clone()
+                    if remote { state.offline.reply = .Some(LinkReply { ok: false, text }) }
+                    return
+                }
+            }
+            let text = if remote { std.json.encode(value) } else { "" }
+            state.session.status_msg = "WAV  •  ${audio.fmt_fixed(value.lufs_i, 1)} LUFS   ${audio.fmt_fixed(value.true_peak_dbtp, 2)} dBTP"
+            state.offline.bounce = .Some(move value)
+            LinkReply { ok: true, text }
+        }
+        .Analysis { value } => {
+            let text = if remote { std.json.encode(value) } else { "" }
+            if state.session.revision() == value.revision && !state.offline.from_preview &&
+                !state.session.auditioning() && !state.session.in_gesture() {
+                state.session.status_msg = if value.report.usable { "Master suggestion ready" } else { "Review analysis warnings" }
+                state.session.monitor.suggestion = false
+                state.session.analysis = .Some(move value)
+            } else { state.session.status_msg = "Mix changed  •  Analyze again" }
+            LinkReply { ok: true, text }
+        }
+    }
+    if remote { state.offline.reply = .Some(move reply) }
+}
+
+priv fn pump_offline(mut state: StudioState, mut thread: Option<std.sys.Thread<OfflineResult>>)
+    needs { std.sys.Threads, std.sys.Fs }
+{
+    if thread is .Some(t) {
+        if !t.is_finished() { return }
+        let finished = std.mem.replace(mut thread, .None)
+        if move finished is .Some(task) { offline_done(mut state, task.join()) }
+    }
+    let pending = std.mem.replace(mut state.offline.pending, .None)
+    if move pending is .Some(job) {
+        let options = std.sys.Thread.Options { name: .Some("Tympanic render") }
+        match std.sys.Thread.spawn(move job, options, run_offline) {
+            .Ok(task) => {
+                let old = std.mem.replace(mut thread, .Some(move task))
+                if move old is .Some(stale) { let _ = stale.join() }
+            }
+            .Err(err) => offline_done(mut state, .Failed { message: "Cannot start render worker: ${err.error}" })
+        }
+    }
+}
+
+priv fn finish_offline(move thread: Option<std.sys.Thread<OfflineResult>>) {
+    if move thread is .Some(task) { let _ = task.join() }
+}
+
+test "Offline worker does not replace the analysis after the musician edits the arrangement" {
+    let state = StudioState.new(false)
+    queue_offline(mut state, .Analyze { args: AnalyzeArgs { bars: .Some(1) } }, true)?
+    assert (try queue_offline(mut state, .Analyze { args: AnalyzeArgs {} }, true)).is_err()
+    state.session.begin_edit("tempo")
+    state.session.set_bpm(167.0)
+    assert state.session.finish_edit()
+    let pending = std.mem.replace(mut state.offline.pending, .None)
+    let .Some(job) = move pending else { assert false; return }
+    provide { std.sys.MemFs } { offline_done(mut state, run_offline(move job)) }
+    assert !state.offline.busy && state.session.analysis.is_none()
+    assert state.offline.reply is .Some(reply) && reply.ok
+    assert state.session.bpm == 167.0 && state.session.revision() == 1
+}

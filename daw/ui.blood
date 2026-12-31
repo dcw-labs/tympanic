@@ -108,6 +108,7 @@ pub struct StudioState {
     pub session: DawSession
     pub audio_live: bool = false
     pub mcp_live: bool = false
+    priv offline: OfflineQueue = OfflineQueue {}
     pub scroll_top_midi: u8 = 84u8 // C6 top -> ~20 rows down to ~F4 / C4
     pub view_start_tick: f32 = 0.0f32
     pub view_span_ticks: f32 = 7680.0f32
@@ -1516,7 +1517,7 @@ priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
 
 /// Launch the interactive Vulkan/Metal/D3D12 `Tympanic Studio` desktop window with live PipeWire audio.
 pub fn run_studio_app(socket_path: str = "") -> u8
-    needs { ui.WindowHost, LiveAudio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock }
+    needs { ui.WindowHost, LiveAudio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads }
     fails { std.sys.IoError }
 {
     let link = studio_link(socket_path)?
@@ -1525,6 +1526,8 @@ pub fn run_studio_app(socket_path: str = "") -> u8
     defer { if audio_live { LiveAudio.close() } }
 
     let state = StudioState.new(audio_live)
+    let worker: Option<std.sys.Thread<OfflineResult>> = .None
+    defer finish_offline(move worker)
     state.mcp_live = !socket_path.is_empty()
     let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
     defer r.close()
@@ -1541,6 +1544,7 @@ pub fn run_studio_app(socket_path: str = "") -> u8
         |mut s, move msg, mut cmds| update_studio(mut s, move msg, mut cmds),
     ) {
         if state.mcp_live { pump_link(mut link, mut state) }
+        if state.offline.busy { pump_offline(mut state, mut worker) }
     }
     0u8
 }
