@@ -1,0 +1,115 @@
+/// Off-line bar splices. Read every range from the original map, including
+/// overlapping copies. Recompile once before handing the new map to Studio.
+namespace tympanic.daw
+
+priv struct ConductorSplice {
+    bar: u32 = 0
+    tick: u32 = 0
+    bpm: f32
+    tempos: Vec<TempoPoint> = []
+    meters: Vec<MeterPoint> = []
+}
+
+priv fn ConductorSplice.enter_meter(mut dst: ConductorSplice, src: Conductor, first: u32) {
+    let m = src.meter_at(first)
+    let prior = if dst.meters.is_empty() { MeterPoint { bar: 0, num: 4, den: 4 } } else { dst.meters[dst.meters.len() - 1] }
+    let points = src.meter_points()
+    let explicit = if first > 0 { m.bar == first } else {
+        dst.bar == 0 && !points.is_empty() && points[0].bar == 0
+    }
+    if explicit || m.num != prior.num || m.den != prior.den {
+        dst.meters.push(MeterPoint { bar: dst.bar, num: m.num, den: m.den })
+    }
+}
+
+// A cut can remove the point that established the incoming tempo or meter.
+// Restore that state at the join, without adding anchors to constant maps.
+priv fn ConductorSplice.append_bars(mut dst: ConductorSplice, src: Conductor, first: u32, stop: u32) {
+    if first >= stop { return }
+    let start = src.bar_start(first)
+    let end = src.bar_start(stop)
+    dst.enter_meter(src, first)
+    for m in src.meter_points() {
+        if m.bar <= first { continue }
+        if m.bar >= stop { break }
+        dst.meters.push(MeterPoint { bar: dst.bar + (m.bar - first), num: m.num, den: m.den })
+    }
+    let incoming = src.tempo_at(start)
+    let points = src.tempo_points()
+    let i = points.partition_point { p => p.tick < start }
+    if dst.tick == 0 {
+        dst.bpm = incoming
+    } else {
+        let prior = if dst.tempos.is_empty() { dst.bpm } else { dst.tempos[dst.tempos.len() - 1].bpm }
+        if prior != incoming || (i < points.len() && points[i].tick == start) {
+            dst.tempos.push(TempoPoint { tick: dst.tick, bpm: incoming })
+        }
+    }
+    for j in i..points.len() {
+        let p = points[j]
+        if p.tick == start { continue }
+        if p.tick >= end { break }
+        dst.tempos.push(TempoPoint { tick: dst.tick + (p.tick - start), bpm: p.bpm })
+    }
+    dst.bar += stop - first
+    dst.tick += end - start
+}
+
+priv fn ConductorSplice.compile(dst: ConductorSplice) -> Conductor fails { StudioError } {
+    Conductor.new(dst.bpm, dst.tempos.view_of(), dst.meters.view_of())?
+}
+
+priv fn check_conductor_range(first: u32, bars: u32) fails { StudioError } {
+    if bars == 0 || bars > STUDIO_MAX_BARS || first > STUDIO_MAX_BARS - bars {
+        fail StudioError { detail: "Select a nonempty conductor range inside 64 bars" }
+    }
+}
+
+/// Translate the selected half-open range to bar zero. The final effective
+/// tempo and meter hold beyond the extracted range. The caller owns length.
+pub fn Conductor.slice_bars(c: Conductor, start_bar: u32, bars: u32) -> Conductor fails { StudioError } {
+    check_conductor_range(start_bar, bars)?
+    let dst = ConductorSplice { bpm: c.base_bpm }
+    dst.append_bars(c, start_bar, start_bar + bars)
+    dst.compile()?
+}
+
+/// Song-level time edits carry the conductor. Content-only edits do not.
+/// The session validates the visible range. Here we guard the hidden tail too.
+pub fn Conductor.edit_time(c: Conductor, e: RegionEdit) -> Conductor fails { StudioError } {
+    if e.action != .InsertTime && e.action != .DeleteTime && e.action != .DuplicateTime { return c.clone() }
+    check_conductor_range(e.start_bar, e.bars)?
+    let a = e.start_bar
+    let b = a + e.bars
+    let keep = STUDIO_MAX_BARS - e.bars
+    if keep == 0 { fail StudioError { detail: "Keep at least one existing bar inside 64 bars" } }
+    let dst = ConductorSplice { bpm: c.base_bpm }
+    if e.action == .DeleteTime {
+        dst.append_bars(c, 0, a)
+        dst.append_bars(c, b, STUDIO_MAX_BARS)
+        return dst.compile()?
+    }
+    if e.action == .DuplicateTime && b > keep {
+        fail StudioError { detail: "Duplicating this range would exceed 64 bars" }
+    }
+    let cutoff = c.bar_start(keep)
+    if (!c.tempos.is_empty() && c.tempos[c.tempos.len() - 1].tick >= cutoff) ||
+        (!c.meters.is_empty() && c.meters[c.meters.len() - 1].bar >= keep) {
+        fail StudioError { detail: "Moving later tempo or meter changes would exceed 64 bars. Check hidden changes too." }
+    }
+    if e.action == .DuplicateTime {
+        dst.append_bars(c, 0, b)
+        dst.append_bars(c, a, b)
+        dst.append_bars(c, b, keep)
+    } else {
+        // Insert before any changes exactly at a. Bar zero has no predecessor,
+        // so the initial values supply the empty lead-in.
+        dst.append_bars(c, 0, a)
+        if a == 0 { dst.enter_meter(c, 0) }
+        let previous = if a == 0 { 0u32 } else { a - 1 }
+        dst.bar += e.bars
+        dst.tick += e.bars * c.ticks_per_bar(previous)
+        dst.append_bars(c, a, keep)
+    }
+    dst.compile()?
+}

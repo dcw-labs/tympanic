@@ -1,0 +1,130 @@
+namespace tympanic.daw
+
+test "Conductor MIDI rescales tempo ties including tick zero and finds changes on the evolving bar grid" {
+    let file = tympanic.midi.MidiFile {
+        tracks: [], ppqn: 1920, time_num: 3, end_tick: 24961,
+        tempo_changes: [
+            tympanic.midi.MidiTempo { tick: 121, bpm: 125.0 },
+            tympanic.midi.MidiTempo { tick: 2, bpm: 100.0 },
+            tympanic.midi.MidiTempo { tick: 120, bpm: 110.0 },
+            tympanic.midi.MidiTempo { tick: 1, bpm: 150.0 },
+            tympanic.midi.MidiTempo { tick: 121, bpm: 140.0 }
+        ]
+        meter_changes: [
+            tympanic.midi.MidiMeter { tick: 19200, time_num: 6, time_den_pow2: 3 },
+            tympanic.midi.MidiMeter { tick: 5760, time_num: 4, time_den_pow2: 2 },
+            tympanic.midi.MidiMeter { tick: 5760, time_num: 7, time_den_pow2: 3 }
+        ]
+    }
+    let c = Conductor.from_midi(file)?
+    assert c.tempo_at(0) == 150.0 && c.tempo_at(1) == 100.0 && c.tempo_at(29) == 100.0
+    assert c.tempo_points().len() == 2 && c.tempo_at(30) == 140.0
+    assert c.bar_start(1) == 1440 && c.bar_start(2) == 3120 && c.bar_start(3) == 4800
+    assert c.meter_at(2) == MeterPoint { bar: 1, num: 7, den: 8 }
+    assert c.meter_at(3) == MeterPoint { bar: 3, num: 6, den: 8 }
+    assert c.bars_for_source_tick(0, 1920)? == 1 && c.bars_for_source_tick(5760, 1920)? == 1
+    assert c.bars_for_source_tick(5761, 1920)? == 2 && c.bars_for_source_tick(19200, 1920)? == 3
+    assert c.bars_for_source_tick(24960, 1920)? == 4 && c.bars_for_source_tick(24961, 1920)? == 5
+    // One source tick either side rounds to the same Studio downbeat.
+    for bad in [5759u32, 5761, 5762, 6720] {
+        file.meter_changes = [tympanic.midi.MidiMeter { tick: bad, time_num: 6, time_den_pow2: 3 }]
+        assert (try Conductor.from_midi(file)).is_err()
+    }
+}
+
+test "Conductor MIDI respects odd source divisions and rejects fractional overflow before narrowing" {
+    let file = tympanic.midi.MidiFile { tracks: [], ppqn: 3, time_num: 7, time_den_pow2: 3,
+        meter_changes: [tympanic.midi.MidiMeter { tick: 21, time_num: 3, time_den_pow2: 2 }] }
+    let c = Conductor.from_midi(file)?
+    assert c.bars_for_source_tick(10, 3)? == 1 && c.bars_for_source_tick(11, 3)? == 2
+    assert c.bars_for_source_tick(21, 3)? == 2 && c.bars_for_source_tick(22, 3)? == 3
+    assert c.bar_start(2) == 3360 && c.bar_start(3) == 4800
+    let limit = (7 + 62 * 3) * 32767u64
+    assert c.bars_for_source_tick(limit, 32767)? == 64
+    for tick in [limit + 1, std.u64.MAX] { assert (try c.bars_for_source_tick(tick, 32767)).is_err() }
+    for ppqn in [0u64, 32768, std.u64.MAX] { assert (try c.bars_for_source_tick(0, ppqn)).is_err() }
+    file.meter_changes[0].tick = 11
+    assert (try Conductor.from_midi(file)).is_err()
+}
+
+test "Conductor MIDI clips hidden events and round trips upper endpoint and compound clicks in both formats" {
+    let source = Conductor.new(220.0, [
+        TempoPoint { tick: 1, bpm: 50.0 }, TempoPoint { tick: 137, bpm: 137.5 },
+        TempoPoint { tick: 1440, bpm: 120.0 }, TempoPoint { tick: 3120, bpm: 220.0 }
+    ], [
+        MeterPoint { bar: 0, num: 6, den: 8 }, MeterPoint { bar: 1, num: 7, den: 8 },
+        MeterPoint { bar: 2, num: 5, den: 4 }
+    ])?
+    let file = tympanic.midi.MidiFile { title: "Guide", tracks: [], ppqn: 1920,
+        markers: [tympanic.midi.MidiMarker { tick: 137, name: "mark" }] }
+    source.write_midi(mut file, source.bar_start(2))
+    assert file.timing_changes && file.ppqn == 480 && file.bpm == 220.0 && file.end_tick == 3120
+    assert file.time_num == 6 && file.time_den_pow2 == 3 && file.clocks_per_click == 36
+    assert file.tempo_changes.len() == 3 && file.tempo_changes[2].tick == 1440
+    assert file.meter_changes == [tympanic.midi.MidiMeter { tick: 1440, time_num: 7, time_den_pow2: 3 }]
+    source.write_midi(mut file, source.bar_start(3))
+    for single in [true, false] {
+        let bytes = if single { tympanic.midi.encode_smf_type0(file) } else { tympanic.midi.encode_smf(file) }
+        let decoded = tympanic.midi.decode_smf(bytes)?
+        assert decoded.title == "Guide" && decoded.markers == file.markers
+        assert decoded.tempo_changes.len() == 4 && decoded.meter_changes.len() == 2
+        let loaded = Conductor.from_midi(decoded)?
+        assert loaded.tempo_at(0) == 220.0 && loaded.tempo_at(3120) == 220.0
+        assert std.f32.abs(loaded.tempo_at(137) - 137.5) < 0.001
+        assert loaded.meter_points().to_vec() == source.meter_points().to_vec()
+        assert loaded.bars_for_source_tick(decoded.end_tick.to_u64(), 480)? == 3
+        let again = decoded.clone()
+        loaded.write_midi(mut again, loaded.bar_start(3))
+        let replay = if single { tympanic.midi.encode_smf_type0(again) } else { tympanic.midi.encode_smf(again) }
+        assert replay == bytes
+    }
+    let plain = Conductor {}
+    plain.write_midi(mut file, 1920)
+    assert !file.timing_changes && file.tempo_changes.is_empty() && file.meter_changes.is_empty()
+    assert file.time_num == 4 && file.time_den_pow2 == 2 && file.clocks_per_click == 24 && file.bpm == 126.0
+}
+
+test "Conductor MIDI rejects invalid timing metadata and unresolved changes without touching the source" {
+    let file = tympanic.midi.MidiFile { tracks: [], timing_changes: true }
+    assert (try Conductor.from_midi(file)).is_err()
+    file.timing_changes = false
+    for ppqn in [0u16, 32768, std.u16.MAX] {
+        file.ppqn = ppqn
+        assert (try Conductor.from_midi(file)).is_err()
+    }
+    file.ppqn = 480
+    for bpm in [std.f64.NAN, std.f64.INFINITY, 49.9999999, 220.0000001, 220.1] {
+        file.bpm = bpm
+        assert (try Conductor.from_midi(file)).is_err()
+        file.bpm = 120.0
+        file.tempo_changes = [tympanic.midi.MidiTempo { tick: 7, bpm }]
+        assert (try Conductor.from_midi(file)).is_err()
+        file.tempo_changes.clear()
+    }
+    for meter in [
+        tympanic.midi.MidiMeter { tick: 1920, time_num: 0, time_den_pow2: 2 },
+        tympanic.midi.MidiMeter { tick: 1920, time_num: 4, time_den_pow2: 255 },
+        tympanic.midi.MidiMeter { tick: 1920, time_num: 9, time_den_pow2: 2 },
+        tympanic.midi.MidiMeter { tick: 122880, time_num: 6, time_den_pow2: 3 },
+        tympanic.midi.MidiMeter { tick: std.u32.MAX, time_num: 5, time_den_pow2: 2 }
+    ] {
+        file.meter_changes = [meter]
+        assert (try Conductor.from_midi(file)).is_err()
+    }
+    file.meter_changes.clear()
+    file.end_tick = 122881
+    assert (try Conductor.from_midi(file)).is_err()
+    file.end_tick = 0
+    for tick in [122880u32, std.u32.MAX] {
+        file.tempo_changes = [tympanic.midi.MidiTempo { tick, bpm: 150.0 }]
+        assert (try Conductor.from_midi(file)).is_err()
+    }
+    file.tempo_changes.clear()
+    for i in 1..=MAX_TEMPO_POINTS + 1 {
+        file.tempo_changes.push(tympanic.midi.MidiTempo { tick: i.to_u32(), bpm: 120.0 + (i % 2).to_f64() })
+    }
+    assert (try Conductor.from_midi(file)).is_err()
+    file.ppqn = 960
+    assert Conductor.from_midi(file)?.tempo_points().len() == 2049
+    assert file.tempo_changes.len() == MAX_TEMPO_POINTS + 1
+}

@@ -70,13 +70,36 @@ pub struct MidiMarker {
     pub name: str
 }
 
+/// Stepped quarter-note tempo at an absolute source tick (FF 51).
+@derive(Copy, Eq, Show)
+pub struct MidiTempo {
+    pub tick: u32
+    pub bpm: f64
+}
+
+/// FF 58 uses a base-two exponent for the denominator. Keep both auxiliary
+/// bytes, including dotted-quarter click spacing in compound meters.
+@derive(Copy, Eq, Show)
+pub struct MidiMeter {
+    pub tick: u32
+    pub time_num: u8
+    pub time_den_pow2: u8
+    pub clocks_per_click: u8 = 24
+    pub notated_32nds: u8 = 8
+}
+
 @derive(Eq, Show)
 pub struct MidiFile {
     pub title: str = "Untitled"
     pub ppqn: u16 = 480u16
+    // Tick-zero values. Decoded changes are strictly increasing, positive ticks.
     pub bpm: f64 = 120.0
     pub time_num: u8 = 4u8
     pub time_den_pow2: u8 = 2u8
+    pub clocks_per_click: u8 = 24
+    pub notated_32nds: u8 = 8
+    pub tempo_changes: Vec<MidiTempo> = []
+    pub meter_changes: Vec<MidiMeter> = []
     // Authored scores default to C major. A sketch without a key stays unspecified.
     pub has_key_signature: bool = true
     pub key_sharps: i8 = 0i8
@@ -89,6 +112,35 @@ pub struct MidiFile {
     pub conductor_programs: Vec<MidiProgram> = []
     pub sysex_count: u64 = 0
     pub key_changes: u64 = 0
+}
+
+// Stable sort plus first-wins dedup on reversed input gives the last event
+// at each tick. Track order breaks cross-track ties, even for a late MTrk
+// carrying the initial values. Keep explicit anchors that repeat a value.
+priv fn order_timing<T>(mut points: Vec<T>, tick: |T| -> u32) {
+    if points.len() < 2 { return }
+    points.reverse()
+    points.sort_by_key { p => tick(p) }
+    points.dedup_by { a, b => tick(a) == tick(b) }
+}
+
+/// Canonical tempo lane including tick zero, also for unsorted authored data.
+pub fn MidiFile.tempos_by_time(file: MidiFile) -> Vec<MidiTempo> {
+    let points = Vec.with_capacity<MidiTempo>(file.tempo_changes.len() + 1)
+    points.push(MidiTempo { tick: 0, bpm: file.bpm })
+    for p in file.tempo_changes { points.push(p) }
+    order_timing(mut points) { p => p.tick }
+    points
+}
+
+/// Canonical meter lane including tick zero, in native PPQN.
+pub fn MidiFile.meters_by_time(file: MidiFile) -> Vec<MidiMeter> {
+    let points = Vec.with_capacity<MidiMeter>(file.meter_changes.len() + 1)
+    points.push(MidiMeter { tick: 0, time_num: file.time_num, time_den_pow2: file.time_den_pow2,
+        clocks_per_click: file.clocks_per_click, notated_32nds: file.notated_32nds })
+    for p in file.meter_changes { points.push(p) }
+    order_timing(mut points) { p => p.tick }
+    points
 }
 
 @derive(Copy)
@@ -139,8 +191,20 @@ priv fn push_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8]) {
     out.push_bytes(payload)
 }
 
+// Merging conductor events into a different track can create gaps larger
+// than the four-byte VLQ limit. Bridge them with empty sequencer events.
+priv fn push_delta(mut trk: std.bytes.Bytes, delta: u32) {
+    let left = delta
+    while left > 0x0FFF_FFFF {
+        push_vlq(mut trk, 0x0FFF_FFFF)
+        trk.push_bytes([0xFF, 0x7F, 0])
+        left -= 0x0FFF_FFFF
+    }
+    push_vlq(mut trk, left)
+}
+
 priv fn push_meta_str(mut trk: std.bytes.Bytes, delta: u32, meta_type: u8, text: str) {
-    push_vlq(mut trk, delta)
+    push_delta(mut trk, delta)
     trk.push_byte(0xFFu8)
     trk.push_byte(meta_type)
     let raw = std.bytes.of_str(text)
@@ -148,21 +212,36 @@ priv fn push_meta_str(mut trk: std.bytes.Bytes, delta: u32, meta_type: u8, text:
     trk.push_bytes(raw.view_of())
 }
 
-priv fn encode_conductor_track(file: MidiFile) -> Vec<u8> {
-    let trk = std.bytes.Bytes.new()
-    if !file.title.is_empty() {
-        push_meta_str(mut trk, 0u32, 0x03u8, file.title)
-    }
+priv fn push_meter(mut trk: std.bytes.Bytes, delta: u32, m: MidiMeter) {
+    push_delta(mut trk, delta)
+    trk.push_bytes([0xFF, 0x58, 4, m.time_num, m.time_den_pow2, m.clocks_per_click, m.notated_32nds])
+}
 
-    // Time Signature: FF 58 04 nn dd cc bb
-    push_vlq(mut trk, 0u32)
-    trk.push_byte(0xFFu8)
-    trk.push_byte(0x58u8)
-    trk.push_byte(0x04u8)
-    trk.push_byte(file.time_num)
-    trk.push_byte(file.time_den_pow2)
-    trk.push_byte(24u8)
-    trk.push_byte(8u8)
+priv fn push_tempo(mut trk: std.bytes.Bytes, delta: u32, bpm: f64) {
+    // Preserve the entire legal 24-bit wire range on a decode/encode pass.
+    let us = if std.f64.is_finite(bpm) && bpm > 0.0 {
+        std.f64.round(std.f64.clamp(60_000_000.0 / bpm, 1.0, 16_777_215.0)).to_u32()
+    } else { 500_000u32 }
+    push_delta(mut trk, delta)
+    trk.push_bytes([0xFF, 0x51, 3])
+    trk.push_u24_be(us)
+}
+
+priv fn push_channel(mut trk: std.bytes.Bytes, delta: u32, ev: RawEvent) {
+    push_delta(mut trk, delta)
+    trk.push_byte(ev.status)
+    trk.push_byte(ev.data1)
+    if ev.len >= 3 { trk.push_byte(ev.data2) }
+}
+
+// Format 1 has no channel events here. Format 0 merges all four sorted
+// streams, always emitting the conductor before same-tick channel data.
+priv fn encode_conductor_track(file: MidiFile, events: [RawEvent]) -> Vec<u8> {
+    let trk = std.bytes.Bytes.new()
+    if !file.title.is_empty() { push_meta_str(mut trk, 0, 0x03, file.title) }
+    let tempos = file.tempos_by_time()
+    let meters = file.meters_by_time()
+    push_meter(mut trk, 0, meters[0])
 
     // Key Signature: FF 59 02 sf mi
     if file.has_key_signature {
@@ -179,24 +258,38 @@ priv fn encode_conductor_track(file: MidiFile) -> Vec<u8> {
         trk.push_byte(if file.is_minor { 1u8 } else { 0u8 })
     }
 
-    // Set Tempo: FF 51 03 tt tt tt (microseconds per quarter note)
-    let safe_bpm = if file.bpm < 20.0 { 20.0 } else if file.bpm > 400.0 { 400.0 } else { file.bpm }
-    let us_per_q = std.f64.round(60_000_000.0 / safe_bpm).to_u32()
-    push_vlq(mut trk, 0u32)
-    trk.push_byte(0xFFu8)
-    trk.push_byte(0x51u8)
-    trk.push_byte(0x03u8)
-    trk.push_u24_be(us_per_q)
+    push_tempo(mut trk, 0, tempos[0].bpm)
 
     let markers = file.markers.clone()
     markers.sort_by_key { m => m.tick }
+    let meter = 1u64
+    let tempo = 1u64
+    let cue = 0u64
+    let channel = 0u64
     let last = 0u32
-    for marker in markers {
-        push_meta_str(mut trk, marker.tick - last, 0x06, marker.name)
-        last = marker.tick
+    while meter < meters.len() || tempo < tempos.len() || cue < markers.len() || channel < events.len() {
+        let tick = std.u32.MAX
+        if meter < meters.len() { tick = meters[meter].tick }
+        if tempo < tempos.len() { tick = std.num.min(tick, tempos[tempo].tick) }
+        if cue < markers.len() { tick = std.num.min(tick, markers[cue].tick) }
+        if channel < events.len() { tick = std.num.min(tick, events[channel].tick) }
+        if meter < meters.len() && meters[meter].tick == tick {
+            push_meter(mut trk, tick - last, meters[meter])
+            meter += 1
+        } else if tempo < tempos.len() && tempos[tempo].tick == tick {
+            push_tempo(mut trk, tick - last, tempos[tempo].bpm)
+            tempo += 1
+        } else if cue < markers.len() && markers[cue].tick == tick {
+            push_meta_str(mut trk, tick - last, 0x06, markers[cue].name)
+            cue += 1
+        } else {
+            push_channel(mut trk, tick - last, events[channel])
+            channel += 1
+        }
+        last = tick
     }
     // The conductor can carry a sketch's final rest past the last note-off.
-    push_vlq(mut trk, std.num.max(last, file.end_tick) - last)
+    push_delta(mut trk, std.num.max(last, file.end_tick) - last)
     trk.push_byte(0xFFu8)
     trk.push_byte(0x2Fu8)
     trk.push_byte(0x00u8)
@@ -208,6 +301,7 @@ priv fn cmp_raw_event(a: RawEvent, b: RawEvent) -> Ordering {
     if a.tick > b.tick { return .Greater }
     if a.order < b.order { return .Less }
     if a.order > b.order { return .Greater }
+    if a.order == 0 { return .Equal } // Same-tick programs retain wire order.
     if a.data1 < b.data1 { return .Less }
     if a.data1 > b.data1 { return .Greater }
     .Equal
@@ -232,13 +326,25 @@ priv fn encode_note_track_with_cc(track: MidiTrack, ccs: [MidiCc]) -> Vec<u8> {
     let events: Vec<RawEvent> = Vec.with_capacity(
         track.notes.len() * 2 + ccs.len() + track.pitch_bends.len() + track.aftertouches.len()
     )
+    append_channel_events(mut events, track, ccs)
+    events.sort_by { a, b => cmp_raw_event(a, b) }
+    let prev_tick = 0u32
+    for ev in events {
+        push_channel(mut trk, ev.tick - prev_tick, ev)
+        prev_tick = ev.tick
+    }
+    trk.push_bytes([0, 0xFF, 0x2F, 0])
+    std.bytes.Bytes.into_vec(move trk)
+}
+
+priv fn append_channel_events(mut events: Vec<RawEvent>, track: MidiTrack, ccs: [MidiCc]) {
     for i in 0..ccs.len() {
         let c = ccs[i]
         let ch = c.channel & 0x0Fu8
         let val = if c.value > 127u8 { 127u8 } else { c.value }
         events.push(RawEvent {
             tick: c.tick
-            order: 0u8
+            order: 1u8
             status: 0xB0u8 | ch
             data1: c.cc & 0x7Fu8
             data2: val
@@ -250,7 +356,7 @@ priv fn encode_note_track_with_cc(track: MidiTrack, ccs: [MidiCc]) -> Vec<u8> {
         let raw = std.num.clamp(pb.value.to_i32() + 8192i32, 0i32, 16383i32)
         events.push(RawEvent {
             tick: pb.tick
-            order: 0u8
+            order: 1u8
             status: 0xE0u8 | ch
             data1: (raw & 0x7Fi32).to_u8()
             data2: ((raw >> 7i32) & 0x7Fi32).to_u8()
@@ -263,7 +369,7 @@ priv fn encode_note_track_with_cc(track: MidiTrack, ccs: [MidiCc]) -> Vec<u8> {
         if at.note is .Some(pitch) {
             events.push(RawEvent {
                 tick: at.tick
-                order: 3u8
+                order: 4u8
                 status: 0xA0u8 | ch
                 data1: pitch & 0x7Fu8
                 data2: p
@@ -271,7 +377,7 @@ priv fn encode_note_track_with_cc(track: MidiTrack, ccs: [MidiCc]) -> Vec<u8> {
         } else {
             events.push(RawEvent {
                 tick: at.tick
-                order: 3u8
+                order: 4u8
                 len: 2u8
                 status: 0xD0u8 | ch
                 data1: p
@@ -287,55 +393,62 @@ priv fn encode_note_track_with_cc(track: MidiTrack, ccs: [MidiCc]) -> Vec<u8> {
         let dur = if n.dur_tick == 0u32 { 1u32 } else { n.dur_tick }
         events.push(RawEvent {
             tick: n.start_tick
-            order: 2u8
+            order: 3u8
             status: 0x90u8 | ch
             data1: pitch
             data2: vel
         })
         events.push(RawEvent {
             tick: n.start_tick + dur
-            order: 1u8
+            order: 2u8
             status: 0x80u8 | ch
             data1: pitch
             data2: 0u8
         })
     }
+}
 
-    events.sort_by { a, b => cmp_raw_event(a, b) }
+priv fn push_header(mut out: std.bytes.Bytes, format: u16, ntrks: u16, ppqn: u16) {
+    out.push_str("MThd")
+    out.push_u32_be(6)
+    out.push_u16_be(format)
+    out.push_u16_be(ntrks)
+    out.push_u16_be(if ppqn == 0 { 480u16 } else { ppqn })
+}
 
-    let prev_tick: u32 = 0u32
-    for i in 0..events.len() {
-        let ev = events[i]
-        let delta = ev.tick - prev_tick
-        prev_tick = ev.tick
-        push_vlq(mut trk, delta)
-        trk.push_byte(ev.status)
-        trk.push_byte(ev.data1)
-        if ev.len >= 3u8 {
-            trk.push_byte(ev.data2)
+priv fn program_event(p: MidiProgram) -> RawEvent {
+    RawEvent { tick: p.tick, order: 0, len: 2, status: 0xC0 | (p.channel & 15), data1: p.program & 127, data2: 0 }
+}
+
+/// Single SMF track. Channel numbers survive merging, independent track names
+/// and port routing require Format 1.
+pub fn encode_smf_type0(file: MidiFile) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, 0, 1, file.ppqn)
+    let events: Vec<RawEvent> = []
+    for p in file.conductor_programs { events.push(program_event(p)) }
+    for track in file.tracks {
+        if track.program_changes.is_empty() {
+            if track.program is .Some(program) {
+                events.push(program_event(MidiProgram { tick: 0, channel: track.channel, program }))
+            }
+        } else {
+            for p in track.program_changes { events.push(program_event(p)) }
         }
+        append_channel_events(mut events, track, track.ccs.view_of())
     }
-
-    push_vlq(mut trk, 0u32)
-    trk.push_byte(0xFFu8)
-    trk.push_byte(0x2Fu8)
-    trk.push_byte(0x00u8)
-    std.bytes.Bytes.into_vec(move trk)
+    events.sort_by { a, b => cmp_raw_event(a, b) }
+    let trk = encode_conductor_track(file, events.view_of())
+    push_chunk(mut out, "MTrk", trk.view_of())
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Encodes a `MidiFile` with optional per-track CC automation (CC1 Modwheel, CC11 Expression)
 /// for expressive orchestral playback inside REAPER and modern VST3/CLAP orchestral libraries!
 pub fn encode_smf_with_cc(file: MidiFile, track_ccs: [Vec<MidiCc>]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
-    let hdr = std.bytes.Bytes.with_capacity(6)
-    let ntrks = (1 + file.tracks.len()).to_u16()
-    hdr.push_u16_be(1u16)
-    hdr.push_u16_be(ntrks)
-    hdr.push_u16_be(if file.ppqn == 0u16 { 480u16 } else { file.ppqn })
-    let hdr_vec = std.bytes.Bytes.into_vec(move hdr)
-    push_chunk(mut out, "MThd", hdr_vec.view_of())
-
-    let cond = encode_conductor_track(file)
+    push_header(mut out, 1, (1 + file.tracks.len()).to_u16(), file.ppqn)
+    let cond = encode_conductor_track(file, [])
     push_chunk(mut out, "MTrk", cond.view_of())
 
     for i in 0..file.tracks.len() {
@@ -454,8 +567,6 @@ priv fn parse_smf(data: [u8], strict: bool) -> MidiFile fails { MidiError } {
 
     let pos: u64 = 8 + hdr_len
     let parsed_tracks: u16 = 0u16
-    let late_tempo = false
-    let late_meter = false
     // Each channel/key has a FIFO of indices into the current track's notes.
     // A dense run of overlapping strikes must not require quadratic searches or shifts.
     let pending = Vec.filled(16 * 128, std.VecDeque.new<u64>())
@@ -546,18 +657,22 @@ priv fn parse_smf(data: [u8], strict: bool) -> MidiFile fails { MidiError } {
                         data[cur + 2].to_u32()
                     if us > 0 {
                         let bpm = 60_000_000.0 / us.to_f64()
-                        // Tracks are read in chunks, not global chronological order.
-                        if (abs_tick > 0 || late_tempo) && bpm != file.bpm { file.timing_changes = true }
-                        if strict && abs_tick > 0 { late_tempo = true }
-                        file.bpm = bpm
+                        if abs_tick == 0 { file.bpm = bpm }
+                        else { file.tempo_changes.push(MidiTempo { tick: abs_tick, bpm }) }
                     } else if strict { fail MidiError { detail: "invalid zero MIDI tempo at tick $abs_tick" } }
                 } else if meta_type == 0x58u8 && mlen >= 2 {
-                    if (abs_tick > 0 || late_meter) && (data[cur] != file.time_num || data[cur + 1] != file.time_den_pow2) {
-                        file.timing_changes = true
+                    if strict && data[cur] == 0 { fail MidiError { detail: "invalid zero MIDI meter at tick $abs_tick" } }
+                    let clocks = if mlen >= 3 { data[cur + 2] } else { 24u8 }
+                    let units = if mlen >= 4 { data[cur + 3] } else { 8u8 }
+                    if abs_tick == 0 {
+                        file.time_num = data[cur]
+                        file.time_den_pow2 = data[cur + 1]
+                        file.clocks_per_click = clocks
+                        file.notated_32nds = units
+                    } else {
+                        file.meter_changes.push(MidiMeter { tick: abs_tick, time_num: data[cur], time_den_pow2: data[cur + 1],
+                            clocks_per_click: clocks, notated_32nds: units })
                     }
-                    if strict && abs_tick > 0 { late_meter = true }
-                    file.time_num = data[cur]
-                    file.time_den_pow2 = data[cur + 1]
                 } else if meta_type == 0x59u8 && mlen >= 2 {
                     let sf_raw = data[cur].to_i32()
                     let sf_signed = if sf_raw >= 128i32 { sf_raw - 256i32 } else { sf_raw }
@@ -662,13 +777,14 @@ priv fn parse_smf(data: [u8], strict: bool) -> MidiFile fails { MidiError } {
         }
 
         file.end_tick = std.num.max(file.end_tick, abs_tick)
+        if strict && parsed_tracks == 1 && format == 0 { file.title = trk_name.clone() }
         if notes.is_empty() && ccs.is_empty() && pitch_bends.is_empty() && aftertouches.is_empty() && parsed_tracks == 1u16 && format == 1u16 {
             file.conductor_programs = move programs
             if !trk_name.is_empty() {
                 file.title = trk_name
             }
         } else if !notes.is_empty() || !ccs.is_empty() || !pitch_bends.is_empty() || !aftertouches.is_empty() || trk_program.is_some() {
-            if strict && parsed_tracks == 1 && (format == 0 || notes.is_empty()) {
+            if strict && parsed_tracks == 1 && format == 1 && notes.is_empty() {
                 file.title = trk_name.clone()
             }
             if programs.len() == 1 && programs[0].tick == 0 && programs[0].channel == trk_channel {
@@ -697,6 +813,16 @@ priv fn parse_smf(data: [u8], strict: bool) -> MidiFile fails { MidiError } {
         file.title = "Untitled"
     }
     file.markers.sort_by_key { m => m.tick }
+    order_timing(mut file.tempo_changes) { p => p.tick }
+    order_timing(mut file.meter_changes) { p => p.tick }
+    // Once every MTrk has been read the initial values and tie winners are
+    // known. Redundant anchors alone do not make a constant take variable.
+    for p in file.tempo_changes {
+        if p.bpm != file.bpm { file.timing_changes = true; break }
+    }
+    for m in file.meter_changes {
+        if m.time_num != file.time_num || m.time_den_pow2 != file.time_den_pow2 { file.timing_changes = true; break }
+    }
     file
 }
 
@@ -794,7 +920,123 @@ test "SMF import flags a change in tempo after the first beat" {
         0x83, 0x60, 0xFF, 0x51, 3, 9, 39, 192,
         0, 0xFF, 0x2F, 0
     ]
-    assert decode_smf(raw)?.timing_changes
+    let file = decode_smf(raw)?
+    assert file.timing_changes && file.bpm == 120.0
+    assert file.tempo_changes == [MidiTempo { tick: 480, bpm: 100.0 }]
+}
+
+test "SMF conductor merges Type 1 tracks in timeline order and resolves both tick-zero and later ties" {
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, 1, 3, 960)
+    push_chunk(mut out, "MTrk", [
+        0, 0xFF, 0x51, 3, 7, 161, 32,
+        0x87, 0x40, 0xFF, 0x51, 3, 9, 39, 192,
+        0, 0xFF, 0x58, 4, 3, 2, 24, 8,
+        1, 0xFF, 0x51, 3, 7, 83, 0,
+        0, 0xFF, 0x2F, 0
+    ])
+    push_chunk(mut out, "MTrk", [
+        0, 0xFF, 0x58, 4, 5, 2, 24, 8,
+        1, 0xFF, 0x51, 3, 15, 66, 64,
+        0x87, 0x3F, 0xFF, 0x51, 3, 6, 26, 128,
+        0, 0xFF, 0x51, 3, 7, 161, 32,
+        0, 0xFF, 0x58, 4, 6, 3, 36, 9,
+        0, 0xFF, 0x2F, 0
+    ])
+    push_chunk(mut out, "MTrk", [
+        0, 0xFF, 0x51, 3, 6, 26, 128,
+        0, 0xFF, 0x58, 4, 9, 3, 36, 8,
+        0, 0xFF, 0x2F, 0
+    ])
+    let file = decode_smf(out.view_of())?
+    assert file.timing_changes && file.bpm == 150.0 && file.end_tick == 961
+    assert file.time_num == 9 && file.time_den_pow2 == 3 && file.clocks_per_click == 36
+    assert file.tempo_changes == [
+        MidiTempo { tick: 1, bpm: 60.0 }, MidiTempo { tick: 960, bpm: 120.0 }, MidiTempo { tick: 961, bpm: 125.0 }
+    ]
+    assert file.meter_changes == [MidiMeter { tick: 960, time_num: 6, time_den_pow2: 3, clocks_per_click: 36, notated_32nds: 9 }]
+    assert decode_smf(encode_smf(file))? == file
+}
+
+test "SMF conductor round trips unsorted tempo, meter, cues and channel data through both formats" {
+    let file = MidiFile {
+        title: "Cue test", ppqn: 960, end_tick: 24000
+        tempo_changes: [
+            MidiTempo { tick: 17000, bpm: 100.0 }, MidiTempo { tick: 1, bpm: 120.0 },
+            MidiTempo { tick: 2880, bpm: 150.0 }, MidiTempo { tick: 0, bpm: 125.0 },
+            MidiTempo { tick: 1, bpm: 60.0 }
+        ]
+        meter_changes: [
+            MidiMeter { tick: 2880, time_num: 7, time_den_pow2: 3 },
+            MidiMeter { tick: 0, time_num: 3, time_den_pow2: 2 },
+            MidiMeter { tick: 2880, time_num: 6, time_den_pow2: 3, clocks_per_click: 36 }
+        ]
+        markers: [MidiMarker { tick: 2880, name: "A" }, MidiMarker { tick: 0, name: "start" }, MidiMarker { tick: 2880, name: "B" }]
+        tracks: [
+            MidiTrack { name: "First", channel: 1, program: .Some(17),
+                notes: [MidiNote { start_tick: 1, dur_tick: 2879, channel: 1, note: 60 }],
+                ccs: [MidiCc { tick: 2880, channel: 1, cc: 11, value: 54 }] }
+            MidiTrack { name: "Second", channel: 2, program: .Some(45),
+                notes: [MidiNote { start_tick: 2880, dur_tick: 240, channel: 2, note: 52 }] }
+        ]
+    }
+    for single in [true, false] {
+        let raw = if single { encode_smf_type0(file) } else { encode_smf(file) }
+        assert raw[9] == (if single { 0u8 } else { 1u8 }) && raw[11] == (if single { 1u8 } else { 3u8 })
+        let decoded = decode_smf(raw)?
+        assert decoded.timing_changes && decoded.bpm == 125.0 && decoded.time_num == 3 && decoded.time_den_pow2 == 2
+        assert decoded.tempo_changes == [
+            MidiTempo { tick: 1, bpm: 60.0 }, MidiTempo { tick: 2880, bpm: 150.0 }, MidiTempo { tick: 17000, bpm: 100.0 }
+        ]
+        assert decoded.meter_changes == [file.meter_changes[2]]
+        assert decoded.end_tick == file.end_tick && decoded.notes_by_time() == file.notes_by_time()
+        assert decoded.markers.len() == 3 && decoded.markers[0] == file.markers[1]
+        assert decoded.markers[1] == file.markers[0] && decoded.markers[2] == file.markers[2]
+        assert decoded.tracks[0].ccs == file.tracks[0].ccs
+        if single { assert decoded.tracks.len() == 1 && decoded.tracks[0].program_changes.len() == 2 }
+        else { assert decoded.tracks == file.tracks }
+        assert (if single { encode_smf_type0(decoded) } else { encode_smf(decoded) }) == raw
+    }
+}
+
+test "SMF conductor retains redundant anchors without flagging changes and keeps the tolerant reader" {
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, 1, 2, 480)
+    push_chunk(mut out, "MTrk", [
+        1, 0xFF, 0x51, 3, 7, 161, 32,
+        0, 0xFF, 0x51, 3, 9, 39, 192,
+        0, 0xFF, 0x58, 4, 3, 2, 24, 8,
+        0, 0xFF, 0x2F, 0
+    ])
+    push_chunk(mut out, "MTrk", [
+        0, 0xFF, 0x51, 3, 9, 39, 192,
+        0, 0xFF, 0x58, 4, 3, 2, 24, 8,
+        0, 0xFF, 0x2F, 0
+    ])
+    let same = decode_smf(out.view_of())?
+    assert !same.timing_changes && same.tempo_changes.len() == 1 && same.meter_changes.len() == 1
+    let legacy = std.bytes.Bytes.new()
+    push_header(mut legacy, 0, 1, 480)
+    push_chunk(mut legacy, "MTrk", [
+        0, 0x90, 60, 91, 0, 0xFF, 0x58, 2, 3, 2,
+        1, 0xFF, 0x51, 3, 0, 0, 0, 1, 0xFF, 0x51, 3, 9, 39, 192, 1, 60, 0
+    ])
+    assert (try decode_smf(legacy.view_of())).is_err()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("irregular.mid", std.bytes.Bytes.into_vec(move legacy))?
+        let take = read_midi("irregular.mid")?
+        assert take.bpm == 120.0 && take.time_num == 3 && take.time_den_pow2 == 2
+        assert take.timing_changes && take.tempo_changes == [MidiTempo { tick: 2, bpm: 100.0 }]
+        assert take.tracks[0].notes[0].dur_tick == 3
+    }
+}
+
+test "SMF conductor preserves 24-bit tempo endpoints and bridges gaps beyond four-byte VLQs" {
+    let file = MidiFile { tracks: [], bpm: 60_000_000.0,
+        tempo_changes: [MidiTempo { tick: 0x2000_0001, bpm: 60_000_000.0 / 16_777_215.0 }],
+        end_tick: 0x4000_0002 }
+    let copy = decode_smf(encode_smf(file))?
+    assert copy.bpm == file.bpm && copy.tempo_changes == file.tempo_changes && copy.end_tick == file.end_tick
 }
 
 test "ticks_to_ns and ns_to_ticks agree" {

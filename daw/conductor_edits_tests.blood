@@ -1,0 +1,112 @@
+namespace tympanic.daw
+
+priv fn splice_fixture() -> Conductor fails { StudioError } {
+    // Bar starts are 0, 1440, 3120, 4800, 6240, 8640, ...
+    Conductor.new(120.0, [
+        TempoPoint { tick: 480, bpm: 130.0 }, TempoPoint { tick: 1440, bpm: 150.0 },
+        TempoPoint { tick: 1701, bpm: 90.0 }, TempoPoint { tick: 3200, bpm: 180.0 },
+        TempoPoint { tick: 5040, bpm: 100.0 }, TempoPoint { tick: 6240, bpm: 107.0 },
+        TempoPoint { tick: 8500, bpm: 88.0 }
+    ], [
+        MeterPoint { bar: 0, num: 3, den: 4 }, MeterPoint { bar: 1, num: 7, den: 8 },
+        MeterPoint { bar: 3, num: 6, den: 8 }, MeterPoint { bar: 4, num: 5, den: 4 }
+    ])?
+}
+
+priv fn same_conductor(a: Conductor, b: Conductor) {
+    assert a.tempo_at(0) == b.tempo_at(0)
+    assert a.tempo_points().to_vec() == b.tempo_points().to_vec()
+    assert a.meter_points().to_vec() == b.meter_points().to_vec()
+}
+
+// Compare both the states and every intra-bar offset, in either direction.
+priv fn same_clock_bar(before: Conductor, first: u32, after: Conductor, dest: u32) {
+    let a = before.bar_start(first)
+    let b = after.bar_start(dest)
+    let length = before.ticks_per_bar(first)
+    assert after.ticks_per_bar(dest) == length
+    assert before.meter_at(first).num == after.meter_at(dest).num
+    assert before.meter_at(first).den == after.meter_at(dest).den
+    let offset = 0u32
+    while offset < length {
+        assert before.tempo_at(a + offset) == after.tempo_at(b + offset)
+        let x = std.num.min(length, before.next_tempo_tick(a + offset) - a)
+        let y = std.num.min(length, after.next_tempo_tick(b + offset) - b)
+        assert x == y && x > offset
+        offset = x
+    }
+}
+
+test "Conductor edits insert empty bars before changes and preserve every later anchor" {
+    let c = splice_fixture()?
+    let extended = c.edit_time(RegionEdit { action: .InsertTime, start_bar: 1, bars: 2 })?
+    assert extended.bar_start(3) == 4320
+    assert extended.tempo_at(1440) == 130.0 && extended.tempo_at(4319) == 130.0
+    assert extended.next_tempo_tick(1440) == 4320 && extended.tempo_at(4320) == 150.0
+    assert extended.meter_at(2).num == 3 && extended.meter_at(3).num == 7
+    same_clock_bar(c, 0, extended, 0)
+    for i in 1..62u64 { same_clock_bar(c, i.to_u32(), extended, i.to_u32() + 2) }
+    same_conductor(c, extended.edit_time(RegionEdit { action: .DeleteTime, start_bar: 1, bars: 2 })?)
+    let lead = c.edit_time(RegionEdit { action: .InsertTime, start_bar: 0, bars: 1 })?
+    assert lead.bar_start(1) == 1440 && lead.tempo_at(1439) == 120.0 && lead.next_tempo_tick(0) == 1920
+    same_clock_bar(c, 0, lead, 1)
+    same_conductor(c, lead.edit_time(RegionEdit { action: .DeleteTime, start_bar: 0 })?)
+}
+
+test "Conductor edits restore incoming state after cutting the point that established it" {
+    let c = splice_fixture()?
+    let cut = c.edit_time(RegionEdit { action: .DeleteTime, start_bar: 1, bars: 2 })?
+    assert cut.tempo_at(1439) == 130.0 && cut.tempo_at(1440) == 180.0
+    assert cut.meter_at(1) == MeterPoint { bar: 1, num: 6, den: 8 }
+    assert cut.next_tempo_tick(1440) == 1680 && cut.tempo_at(1680) == 100.0
+    for i in 3..64u64 { same_clock_bar(c, i.to_u32(), cut, i.to_u32() - 2) }
+    let trimmed = c.edit_time(RegionEdit { action: .DeleteTime, start_bar: 0, bars: 2 })?
+    assert trimmed.tempo_at(0) == 90.0 && trimmed.tempo_points()[0].tick == 80
+    assert trimmed.meter_at(0) == MeterPoint { bar: 0, num: 7, den: 8 }
+    let explicit = c.edit_time(RegionEdit { action: .DeleteTime, start_bar: 1, bars: 3 })?
+    assert explicit.tempo_at(1440) == 107.0 && explicit.next_tempo_tick(1440) == 3700
+    same_clock_bar(c, 4, explicit, 1)
+}
+
+test "Conductor edits duplicate a mixed range with inherited start values and an explicit end boundary" {
+    let c = splice_fixture()?
+    let copy = c.edit_time(RegionEdit { action: .DuplicateTime, start_bar: 2, bars: 2 })?
+    assert copy.bar_start(4) == 6240 && copy.bar_start(6) == 9360
+    assert copy.tempo_at(6240) == 90.0 && copy.next_tempo_tick(6240) == 6320
+    assert copy.tempo_at(9359) == 100.0 && copy.tempo_at(9360) == 107.0
+    for bar in 0..4u64 { same_clock_bar(c, bar.to_u32(), copy, bar.to_u32()) }
+    same_clock_bar(c, 2, copy, 4)
+    same_clock_bar(c, 3, copy, 5)
+    for bar in 4..62u64 { same_clock_bar(c, bar.to_u32(), copy, bar.to_u32() + 2) }
+    same_conductor(c, copy.edit_time(RegionEdit { action: .DeleteTime, start_bar: 4, bars: 2 })?)
+    let excerpt = c.slice_bars(2, 2)?
+    same_clock_bar(c, 2, excerpt, 0)
+    same_clock_bar(c, 3, excerpt, 1)
+    assert excerpt.tempo_points().len() == 2 && excerpt.meter_points().len() == 2
+    assert excerpt.next_tempo_tick(1920) == CONDUCTOR_END && excerpt.meter_at(2).num == 6
+    same_conductor(c, c.slice_bars(0, 64)?)
+}
+
+test "Conductor edits reject overflow and hidden point loss without changing the old map" {
+    let c = splice_fixture()?
+    for bad in [RegionEdit { action: .InsertTime, start_bar: 63, bars: 2 },
+        RegionEdit { action: .DuplicateTime, start_bar: 61, bars: 2 },
+        RegionEdit { action: .DeleteTime, start_bar: 0, bars: 64 },
+        RegionEdit { action: .DeleteTime, start_bar: std.u32.MAX },
+        RegionEdit { action: .InsertTime, start_bar: 1, bars: std.u32.MAX }] {
+        assert (try c.edit_time(bad)).is_err()
+    }
+    assert (try c.slice_bars(0, 0)).is_err() && (try c.slice_bars(63, 2)).is_err()
+    let t = Conductor.new(120.0, [TempoPoint { tick: 122879, bpm: 180.0 }], [])?
+    let m = Conductor.new(120.0, [], [MeterPoint { bar: 63, num: 3, den: 4 }])?
+    for action in [RegionAction.InsertTime, .DuplicateTime] {
+        let e = RegionEdit { action, start_bar: 1 }
+        assert (try t.edit_time(e)).is_err() && (try m.edit_time(e)).is_err()
+    }
+    assert t.tempo_at(122879) == 180.0 && m.meter_at(63).num == 3
+    same_conductor(c, c.edit_time(RegionEdit { action: .Clear, start_bar: 1 })?)
+    let plain = Conductor {}
+    for action in [RegionAction.InsertTime, .DeleteTime, .DuplicateTime] {
+        same_conductor(plain, plain.edit_time(RegionEdit { action, start_bar: 0, bars: 2 })?)
+    }
+}

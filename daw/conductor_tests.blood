@@ -1,0 +1,170 @@
+namespace tympanic.daw
+
+test "Conductor preserves legacy frame rounding and exact next-onset ownership at constant tempo" {
+    let initial = Conductor {}
+    assert initial.tempo_at(0) == 126.0 && initial.bar_start(64) == 122880
+    assert initial.bar_start(5) == 9600 && initial.bar_index(9599) == 4
+    assert initial.next_tempo_tick(0) == CONDUCTOR_END && initial.next_tick(0) == 0
+    assert initial.frame_at(-1.0) == 0 && initial.frame_at(std.f64.NAN) == 0
+    for bpm in [50.0f32, 73.0, 99.9, 117.0, 120.0, 126.0, 137.5, 180.0, 220.0] {
+        let c = Conductor.new(bpm, [TempoPoint { tick: 61, bpm }], [])?
+        let tpf = (bpm.to_f64() / 60.0) * 480.0 / 48000.0
+        assert c.ticks_per_frame(0) == tpf
+        for i in 0..2049u64 {
+            let tick = if i < 512 { i } else { i * 60 }
+            let frame = std.f64.ceil(tick.to_f64() / tpf).to_u64()
+            assert c.frame_at(tick.to_f64()) == frame
+            assert c.frame_at(tick.to_f64() + 0.25) == std.f64.ceil((tick.to_f64() + 0.25) / tpf).to_u64()
+            assert c.tick_at(frame) == frame.to_f64() * tpf
+            assert c.next_tick(frame) == tick.to_u32()
+            assert c.next_tick(frame + 1) == tick.to_u32() + 1
+            if frame > 0 { assert c.next_tick(frame - 1) == tick.to_u32() }
+        }
+    }
+}
+
+test "Conductor carries fractional phase through off-grid changes and never drops a one-frame interval" {
+    let c = Conductor.new(137.5, [
+        TempoPoint { tick: 1, bpm: 180.0 }, TempoPoint { tick: 2, bpm: 120.0 },
+        TempoPoint { tick: 481, bpm: 50.0 }, TempoPoint { tick: 482, bpm: 220.0 }
+    ], [])?
+    // One tick at 137.5 (43.636...) plus one at 180 (33.333...) is 77
+    // frames after a single ceil, versus 78 when rounding each length.
+    assert c.frame_at(1.0) == 44 && c.frame_at(2.0) == 77 && c.frame_at(2.5) == 102
+    assert c.frame_at(481.0) == 24027 && c.frame_at(482.0) == 24147
+    assert c.tempo_at(0) == 137.5 && c.tempo_at(1) == 180.0 && c.tempo_at(2) == 120.0
+    assert c.next_tempo_tick(0) == 1 && c.next_tempo_tick(1) == 2
+    assert c.next_tempo_tick(2) == 481 && c.next_tempo_tick(482) == CONDUCTOR_END
+    assert c.tempo_at(481) == 50.0 && c.tempo_at(482) == 220.0 && c.tempo_at(10000) == 220.0
+    let phase = 6000.0f64 / 137.5 + 6000.0f64 / 180.0
+    assert std.f64.abs(c.tick_at(77) - (2.0 + (77.0 - phase) / 50.0)) < 1.0e-12
+    for i in 1..1001u64 {
+        let onset = c.frame_at(i.to_f64())
+        assert c.next_tick(onset - 1) == i.to_u32() && c.next_tick(onset) == i.to_u32()
+        assert c.next_tick(onset + 1) == i.to_u32() + 1
+        assert c.tick_at(onset - 1) < i.to_f64() && c.tick_at(onset) >= i.to_f64()
+    }
+}
+
+test "Conductor rounds exact whole-frame joins once, including after long non-binary segments" {
+    // 1*6000/90 + 10*6000/180 is exactly 400. Summing uncorrected f64
+    // reciprocals instead gives 400.00000000000006, an extra sample on ceil.
+    let c = Conductor.new(90.0, [TempoPoint { tick: 1, bpm: 180.0 }, TempoPoint { tick: 11, bpm: 108.0 }], [])?
+    assert c.frame_at(11.0) == 400
+    assert c.next_tick(400) == 11 && c.next_tick(401) == 12
+    assert c.tick_at(400) == 11.0
+    assert c.frame_at(20.0) == 900
+    let late = Conductor.new(50.0, [TempoPoint { tick: 120001, bpm: 137.5 }], [])?
+    assert late.frame_at(120045.0) == 120001 * 120 + 1920
+}
+
+test "Conductor locates half-open bars and groups simple compound and asymmetric meters" {
+    let c = Conductor.new(120.0, [], [
+        MeterPoint { bar: 1, num: 2, den: 4 }, MeterPoint { bar: 2, num: 3, den: 4 },
+        MeterPoint { bar: 3, num: 5, den: 4 }, MeterPoint { bar: 4, num: 6, den: 8 },
+        MeterPoint { bar: 5, num: 7, den: 8 }, MeterPoint { bar: 6, num: 9, den: 8 },
+        MeterPoint { bar: 7, num: 12, den: 8 }, MeterPoint { bar: 8, num: 5, den: 8 }
+    ])?
+    let length = [1920u32, 960, 1440, 2400, 1440, 1680, 2160, 2880, 1200]
+    let pulses = [4u32, 2, 3, 5, 2, 3, 3, 4, 2]
+    let expected = 0u32
+    for i in 0..64u64 {
+        let b = i.to_u32()
+        let k = std.num.min(i, 8u64)
+        assert c.bar_start(b) == expected && c.ticks_per_bar(b) == length[k]
+        assert c.bar_index(expected) == b && c.bar_index(expected + length[k] - 1) == b
+        let tick = expected
+        for _ in 0..pulses[k].to_u64() {
+            let end = c.next_beat_tick(tick)
+            assert end > tick && c.beat_start(tick) == tick && c.beat_start(end - 1) == tick
+            assert c.next_beat_tick(end - 1) == end
+            assert c.meter_at(b).beat_offset(end - expected - 1) == tick - expected
+            tick = end
+        }
+        expected += length[k]
+        assert tick == expected
+    }
+    let odd = c.bar_start(5)
+    assert c.next_beat_tick(odd) == odd + 480 && c.next_beat_tick(odd + 480) == odd + 960
+    assert c.next_beat_tick(odd + 960) == odd + 1680
+    assert c.bar_start(64) == expected && c.bar_index(expected) == 64
+    assert c.bar_index(std.u32.MAX) == 64 && c.bar_start(std.u32.MAX) == expected
+    assert c.beat_start(expected) == expected && c.next_beat_tick(expected) == expected
+}
+
+test "Conductor validates authored maps before building caches and respects the longest legal bar" {
+    for bpm in [0.0f32, 49.9, 220.1, std.f32.INFINITY, std.f32.NAN] {
+        assert (try Conductor.new(bpm, [], [])).is_err()
+        assert (try Conductor.new(120.0, [TempoPoint { tick: 10, bpm }], [])).is_err()
+    }
+    for bad in [
+        MeterPoint { bar: 0, num: 0, den: 4 }, MeterPoint { bar: 0, num: 9, den: 4 },
+        MeterPoint { bar: 0, num: 17, den: 8 }, MeterPoint { bar: 0, num: 6, den: 0 },
+        MeterPoint { bar: 0, num: 4, den: 3 }, MeterPoint { bar: 64, num: 4, den: 4 }
+    ] {
+        assert (try Conductor.new(120.0, [], [bad])).is_err()
+    }
+    for tick in [0u32, 122880, std.u32.MAX] {
+        assert (try Conductor.new(120.0, [TempoPoint { tick, bpm: 100.0 }], [])).is_err()
+    }
+    for index in [1u32, 2u32] {
+        assert (try Conductor.new(120.0, [TempoPoint { tick: 2, bpm: 100.0 }, TempoPoint { tick: index, bpm: 110.0 }], [])).is_err()
+        assert (try Conductor.new(120.0, [], [MeterPoint { bar: 2, num: 3, den: 4 }, MeterPoint { bar: index, num: 5, den: 4 }])).is_err()
+    }
+    let c = Conductor.new(50.0, [TempoPoint { tick: CONDUCTOR_END - 1, bpm: 220.0 }], [
+        MeterPoint { bar: 0, num: 16, den: 8 }, MeterPoint { bar: 63, num: 8, den: 4 }
+    ])?
+    assert c.bar_start(64) == 245760 && c.bar_index(245759) == 63 && c.tempo_at(245759) == 220.0
+    assert c.frame_at(245760.0) == 245759 * 120 + 28
+    assert c.next_tick(c.frame_at(245760.0)) == CONDUCTOR_END
+    assert c.next_tick(std.u64.MAX) == CONDUCTOR_END + 1
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn conductor_rebase_budget(mut c: Conductor, bpm: f32) {
+    c.set_base_bpm(bpm)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 50000)
+priv fn conductor_query_budget(c: Conductor, tick: u32) -> u64 {
+    let frame = c.frame_at(tick.to_f64())
+    let bar = c.bar_index(tick)
+    assert c.next_tick(frame) == tick && c.next_tick(frame + 1) == tick + 1
+    assert std.f64.abs(c.tick_at(frame) - tick.to_f64()) < 0.04
+    assert c.bar_start(bar) <= tick && tick < c.bar_start(bar) + c.ticks_per_bar(bar)
+    assert c.beat_start(tick) <= tick && tick < c.next_beat_tick(tick)
+    assert c.next_tempo_tick(tick) > tick && c.tempo_at(tick) >= 50.0 && c.ticks_per_frame(tick) > 0.0
+    assert c.tempo_points().len() == MAX_TEMPO_POINTS && c.meter_points().len() == 64
+    frame
+}
+
+test "Conductor bounded dense map accumulates fractional segments without allocating or copying during playback" {
+    let tempos: Vec<TempoPoint> = []
+    let meters: Vec<MeterPoint> = []
+    for i in 1..=MAX_TEMPO_POINTS {
+        tempos.push(TempoPoint { tick: i.to_u32(), bpm: if i % 2 == 1 { 180.0f32 } else { 120.0f32 } })
+    }
+    for bar in 0..64u64 {
+        meters.push(MeterPoint { bar: bar.to_u32(), num: if bar % 2 == 0 { 7u8 } else { 6u8 }, den: 8 })
+    }
+    let original = Conductor.new(180.0, tempos.view_of(), meters.view_of())?
+    let c = original.clone()
+    conductor_rebase_budget(mut c, 120.0)
+    assert c.tempo_at(0) == 120.0 && original.tempo_at(0) == 180.0
+    for tick in 1..=MAX_TEMPO_POINTS {
+        // Sum in exact thirds of a frame, independently of the runtime math.
+        let third_frames = ((tick + 1) / 2) * 150 + (tick / 2) * 100
+        assert c.frame_at(tick.to_f64()) == (third_frames + 2) / 3
+    }
+    for tick in [0u32, 1, 239, 4095, 4096, 4097, 99839] {
+        assert conductor_query_budget(c, tick) == c.frame_at(tick.to_f64())
+    }
+    conductor_rebase_budget(mut c, 221.0)
+    assert c.tempo_at(0) == 220.0
+    conductor_rebase_budget(mut c, std.f32.NAN)
+    assert c.tempo_at(0) == 220.0
+    conductor_rebase_budget(mut c, 40.0)
+    assert c.tempo_at(0) == 50.0
+    tempos.push(TempoPoint { tick: 4097, bpm: 100.0 })
+    assert (try Conductor.new(120.0, tempos.view_of(), [])).is_err()
+}
