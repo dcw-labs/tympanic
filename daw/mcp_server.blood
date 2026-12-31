@@ -401,8 +401,13 @@ priv fn update_patch(mut s: DawSession, args: PatchArgs) -> str fails { StudioEr
     require_patch_fields(std.json.Cursor.new(raw))?
     let doc: tympanic.synth.WtPresetDoc = std.json.decode(raw)?
     check_patch(doc)?
-    s.tracks[i].inst = studio_instrument(doc, .Wt { kind: s.tracks[i].preset_kind }, voices, s.bpm)
-    s.tracks[i].preset = .Wt { kind: s.tracks[i].preset_kind }
+    // A legacy WT document has no explicit preset key. Resolve named factory
+    // patches exactly, keeping the current WT bank for custom edits.
+    let base = DawPresetId.Wt { kind: s.tracks[i].preset_kind }
+    let preset = legacy_preset(base, .Wavetable, doc.name)
+    s.tracks[i].inst = studio_instrument(doc, preset, voices, s.bpm)
+    s.tracks[i].preset = preset
+    if preset is .Wt { kind } { s.tracks[i].preset_kind = kind }
     reset_track_voices(mut s.tracks[i])
     std.json.encode(track_info(s.tracks[i], i))
 }
@@ -631,6 +636,8 @@ priv fn studio_tool<T: std.JsonSchema>(move name: str, move description: str) ->
 priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
     // These two schemas describe an external enum and a JSON object or its
     // serialized text. All other schemas derive directly from the input types.
+    let wt_keys: Vec<tympanic.synth.WtFactoryPatch> = []
+    for kind in wt_factory_list() { wt_keys.push(kind) }
     let mix = mcp.Schema.parse(r#"{
         "type":"object","additionalProperties":false,"required":["track_idx"],
         "properties":{
@@ -641,12 +648,10 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
             "send_room":{"type":"number","minimum":0,"maximum":1},
             "send_echo":{"type":"number","minimum":0,"maximum":1},
             "sidechain":{"type":"integer","minimum":-1,"maximum":15,"description":"Pre-insert compressor key by track index, or -1 to use the track itself."},
-            "preset":{"type":"string","enum":["NeuroGrowlBass","HyperSupersawLead",
-                "CyberCombPluck","CelestialChoirPad","AcidReeseDrive","CrystalJrpgLead",
-                "SubPunch808","QuantumArpBell"]},
+            "preset":{"type":"string","enum":WT_KEYS},
             "daw_preset":{"type":"object","description":"Copy a preset object from list_library. Supports Wt, Fm, Va, Dx7, Modal and Drums."}
         }
-    }"#)?
+    }"#.replace("WT_KEYS", std.json.encode(wt_keys)))?
     let patch = mcp.Schema.parse(r#"{
         "type":"object","additionalProperties":false,"required":["track_idx","patch_json"],
         "properties":{
@@ -663,7 +668,7 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<PartRequest>("suggest_part", "Stage an editable bass line, chord voicings, melodic answer or backing duo based on the sounding parts. Review with review_edits.")?
         propose_tool()?
         studio_tool<ReviewArgs>("review_edits", "Preview or return to the original. Apply the pending proposal as one undo step or reject it.")?
-        studio_tool<NoArgs>("list_library", "List the 104 synthesized presets with identifiers, insert kinds and MIDI effects.")?
+        studio_tool<NoArgs>("list_library", "List every synthesized preset with its identifier, plus insert kinds and MIDI effects.")?
         studio_tool<TrackEditArgs>("edit_track", "Add, select, duplicate, move, rename or remove a track. print_groove converts the starter beat to drum MIDI.")?
         studio_tool<RegionEdit>("edit_region", "Edit zero-based bars. Copy/move replace the destination. Omit track_idx for all. Time edits ripple notes, markers and automation. Mark sets a label at the bar.")?
         studio_tool<MidiFxArgs>("apply_midi_fx", "Transform selected note IDs or an entire track with a deterministic MIDI effect. One undo restores the source.")?
@@ -837,9 +842,11 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             }
             if name == "set_track_mix" {
                 let presets = props.get("preset")?.get("enum")?
-                assert presets.len() == 8
+                let registered = wt_factory_list()
+                assert presets.len() == registered.len()
                 let kinds: Vec<tympanic.synth.WtFactoryPatch> = std.json.decode(presets.encode())?
                 for i in 0..kinds.len() {
+                    assert kinds[i] == registered[i]
                     for j in 0..i { assert kinds[i] != kinds[j] }
                 }
             }
@@ -1091,5 +1098,27 @@ test "MCP switches tracks across TympFM, 64-voice DX7 JRPG, and TympVA with JSON
         assert studio.session.tracks[2].inst.bank_label() == "TYMPVA"
         let prev: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav", r#"{"out_path":"trio.wav","bars":1}"#)?)?
         assert std.f32.abs(prev.lufs_i + 14.0) < 0.8 && prev.true_peak_dbtp <= -1.19
+    }
+}
+
+test "MCP factory patch updates recover WT identity across engine swaps, renames, project recall and undo" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        let original = studio.session.tracks[0].preset
+        for kind in wt_factory_list() {
+            let doc = tympanic.synth.factory_patch(kind).to_doc()
+            let print = std.json.encode(doc)
+            let result: TrackInfo = std.json.decode(call_studio(mut studio, "update_patch_json",
+                "{\"track_idx\":0,\"patch_json\":$print}")?)?
+            assert result.daw_preset == .Wt { kind } && result.preset == kind
+            assert studio.session.tracks[0].inst.preset == result.daw_preset
+            doc.name = "Artist custom voice"
+            let custom = std.json.encode(doc)
+            let _ = call_studio(mut studio, "update_patch_json", "{\"track_idx\":0,\"patch_json\":$custom}")?
+            let restored = StudioSessionDoc.from_session(studio.session).to_session()?
+            assert restored.tracks[0].preset == .Wt { kind } && restored.tracks[0].inst.patch_name() == "Artist custom voice"
+            assert studio.session.history_step(false) && studio.session.history_step(false)
+            assert studio.session.tracks[0].preset == original
+        }
     }
 }
