@@ -1,0 +1,353 @@
+/// Sample-timed note events, control-rate synthesis and per-sample mix envelopes.
+/// All buffers are created with the project. Editing and file I/O stay outside the pump.
+namespace tympanic.daw
+
+// First integer tick whose onset has not already played. Using the previous
+// sample makes even a one-frame tail after a loop wrap include the downbeat.
+priv fn next_tick(frame: u64, tpf: f64) -> u32 {
+    if frame == 0u64 { return 0u32 }
+    ((frame - 1u64).to_f64() * tpf).to_u32() + 1u32
+}
+
+/// Render one `DAW_BLOCK`-frame stereo interleaved audio block from all active instruments and
+/// live drums, advancing the sequencer playhead and updating live track/master/scope meters.
+pub fn DawSession.render_block_interleaved(mut s: DawSession) -> [f32] {
+    let n = DAW_BLOCK
+    for i in 0..n { s.mix_l[i] = 0.0f32; s.mix_r[i] = 0.0f32 }
+
+    let any_solo = for tr in s.tracks { if tr.soloed { break true } } else { false }
+
+    // Split a boundary block instead of discarding its overshoot or triggering the
+    // loop's first notes twice. Seeking beyond the brace plays the outro once.
+    if s.playing {
+        let brace_end = s.frame_at((s.loop_end_bar * BAR_TICKS).to_f64())
+        let end = if s.playhead_frames >= brace_end { s.frame_at(s.song_ticks().to_f64()) } else { brace_end }
+        let first = std.num.min(n, end - std.num.min(s.playhead_frames, end))
+        if first > 0u64 { s.mix_span(0u64, first, any_solo) }
+        if s.playhead_frames >= end {
+            s.rewind()
+            if first < n { s.mix_span(first, n - first, any_solo) }
+        }
+        s.playhead_tick = (s.playhead_frames.to_f64() * s.ticks_per_frame()).to_f32()
+    } else {
+        s.mix_span(0u64, n, any_solo)
+    }
+
+    // Soft master safety saturation + live master peak + oscilloscope capture.
+    let mpk_l = 0.0f32
+    let mpk_r = 0.0f32
+    for i in 0..n {
+        let l = audio.tanh7(s.mix_l[i] * 0.85f32) * 0.96f32
+        let r = audio.tanh7(s.mix_r[i] * 0.85f32) * 0.96f32
+        s.out_lr[i * 2u64] = l
+        s.out_lr[i * 2u64 + 1u64] = r
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        if al > mpk_l { mpk_l = al }
+        if ar > mpk_r { mpk_r = ar }
+        if (i & 3u64) == 0u64 && s.scope.len() == 128u64 {
+            s.scope[s.scope_pos] = 0.5f32 * (l + r)
+            s.scope_pos = (s.scope_pos + 1u64) & 127u64
+        }
+    }
+    s.master_peak_l = std.num.max(mpk_l, s.master_peak_l * 0.88f32)
+    s.master_peak_r = std.num.max(mpk_r, s.master_peak_r * 0.88f32)
+    s.out_lr.view_of()
+}
+
+
+@derive(Copy)
+priv struct Performance {
+    bend: f32 = 0.0
+    wheel: f32 = 0.0
+    pressure: f32 = 0.0
+    sustain: bool = false
+}
+
+priv fn set_performance(mut d: DawInstrument, p: Performance) {
+    if !d.wt.is_empty() {
+        d.wt[0].synth.pitch_bend = p.bend
+        d.wt[0].synth.mod_wheel = p.wheel
+        d.wt[0].synth.aftertouch = p.pressure
+        if d.wt[0].synth.sustain_pedal != p.sustain { d.wt[0].synth.set_sustain(p.sustain) }
+    } else if !d.fm.is_empty() {
+        d.fm[0].synth.set_pitch_bend(p.bend)
+        d.fm[0].synth.set_mod_wheel(p.wheel)
+        d.fm[0].synth.aftertouch = p.pressure
+        if d.fm[0].synth.sustain_pedal != p.sustain { d.fm[0].synth.set_sustain(p.sustain) }
+    } else if !d.va.is_empty() {
+        d.va[0].synth.set_pitch_bend(p.bend)
+        d.va[0].synth.set_mod_wheel(p.wheel)
+        d.va[0].synth.aftertouch = p.pressure
+        if d.va[0].synth.sustain_pedal != p.sustain { d.va[0].synth.set_sustain(p.sustain) }
+    }
+}
+
+priv fn perform_at(mut tr: DawTrack, tick: f32, playing: bool) {
+    let p = Performance {}
+    if playing {
+        for lane in tr.automation {
+            if !lane.enabled || lane.points.is_empty() { continue }
+            match lane.target.control {
+                .PitchBend => p.bend = lane.curve_at(tick) * 2.0f32 - 1.0f32
+                .ModWheel => p.wheel = lane.curve_at(tick)
+                .Pressure => p.pressure = lane.curve_at(tick)
+                .Sustain => p.sustain = lane.curve_at(tick) >= 0.5
+                _ => ()
+            }
+        }
+    }
+    set_performance(mut tr.inst, p)
+}
+
+// Notes sharing a boundary release before re-attack. Scanning only exact event
+// ticks avoids moving a short note's release ahead of its own attack.
+priv fn play_tick(mut tr: DawTrack, tick: u32) {
+    for note in tr.notes {
+        if note.start_tick + note.dur_tick == tick { tr.inst.note_off(note.pitch) }
+    }
+    for note in tr.notes {
+        if note.start_tick == tick { tr.inst.note_on(note.pitch, note.velocity.to_f32() / 127.0f32) }
+    }
+}
+
+priv fn LiveDrums.trigger_step(mut d: LiveDrums, step_in_loop: u64) {
+    let s = step_in_loop % 16u64
+    let bar = step_in_loop / 16u64
+    if s == 0u64 || s == 6u64 || s == 10u64 || (s == 14u64 && (bar & 1u64) == 1u64) {
+        d.kick_rem = 11520u64
+        d.kick_ph = 0.0f32
+        d.kick_t = 0.0f32
+    }
+    if s == 4u64 || s == 12u64 {
+        d.snare_rem = 9600u64
+        d.snare_ph = 0.0f32
+        d.snare_t = 0.0f32
+    }
+    d.hat_rem = 2400u64
+    d.hat_t = 0.0f32
+    d.hat_amp = if (s & 3u64) == 2u64 { 0.16f32 } else if (s & 1u64) == 0u64 { 0.10f32 } else { 0.06f32 }
+    d.hat_pan = if (s & 1u64) == 0u64 { 0.18f32 } else { -0.18f32 }
+}
+
+priv fn LiveDrums.step_sample(mut d: LiveDrums) -> (f32, f32) {
+    let l = 0.0f32
+    let r = 0.0f32
+    let dt = 1.0f32 / audio.SR_F32
+    if d.kick_rem > 0u64 {
+        let hz = 46.0f32 + 135.0f32 * audio.fast_exp(-d.kick_t * 42.0f32)
+        d.kick_ph = audio.wrap01(d.kick_ph + hz * dt)
+        let env = audio.fast_exp(-d.kick_t * 11.5f32)
+        let click = if d.kick_t < 0.0025f32 { (1.0f32 - d.kick_t / 0.0025f32) * 0.45f32 } else { 0.0f32 }
+        let body = audio.tanh7((audio.fast_sin01(d.kick_ph) * env + click) * 1.4f32) * 0.46f32
+        l += body; r += body
+        d.kick_t += dt
+        d.kick_rem -= 1u64
+    }
+    if d.snare_rem > 0u64 {
+        let hz = 185.0f32 + 120.0f32 * audio.fast_exp(-d.snare_t * 55.0f32)
+        d.snare_ph = audio.wrap01(d.snare_ph + hz * dt)
+        let body = audio.fast_sin01(d.snare_ph) * audio.fast_exp(-d.snare_t * 24.0f32) * 0.38f32
+        let nz = d.snare_hp.step(.HighPass, audio.rng_bipolar(mut d.rng)) * audio.fast_exp(-d.snare_t * 16.0f32) * 0.36f32
+        let sn = audio.tanh7((body + nz) * 1.35f32) * 0.42f32
+        l += sn * 0.96f32; r += sn * 1.04f32
+        d.snare_t += dt
+        d.snare_rem -= 1u64
+    }
+    if d.hat_rem > 0u64 {
+        let env = audio.fast_exp(-d.hat_t * 58.0f32)
+        let h = d.hat_hp.step(.HighPass, audio.rng_bipolar(mut d.rng)) * env * d.hat_amp
+        l += h * (1.0f32 - d.hat_pan)
+        r += h * (1.0f32 + d.hat_pan)
+        d.hat_t += dt
+        d.hat_rem -= 1u64
+    }
+    (l, r)
+}
+
+priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: bool) {
+    let start = next_tick(frame, tpf)
+    let end = next_tick(frame + n, tpf)
+    // 256 frames at the maximum supported 220 BPM span fewer than 11 ticks.
+    let events: [bool; 12] = [false; 12]
+    let sequence = playing && !tr.muted
+    if sequence {
+        for note in tr.notes {
+            let off = note.start_tick + note.dur_tick
+            if note.start_tick >= start && note.start_tick < end { events[(note.start_tick - start).to_u64()] = true }
+            if off >= start && off < end { events[(off - start).to_u64()] = true }
+        }
+    }
+    if tr.muted && !tr.chase {
+        tr.inst.all_notes_off()
+        tr.chase = true
+    }
+    let controlled = sequence && for lane in tr.automation {
+        if !lane.enabled || lane.points.is_empty() { continue }
+        match lane.target.control {
+            .ModWheel | .PitchBend | .Sustain | .Pressure | .Synth | .Fx => break true
+            _ => ()
+        }
+    } else { false }
+
+    let offset = 0u64
+    let tick = start
+    while offset < n {
+        let clock = (frame + offset).to_f64() * tpf
+        let stop = if controlled { std.num.min(offset + 32, n) } else { n }
+        if controlled || offset == 0 { perform_at(mut tr, clock.to_f32(), sequence) }
+        if sequence && tr.chase {
+            // Chase only held notes, never a release or an exact retrigger.
+            for note in tr.notes {
+                if note.start_tick < start && (note.start_tick + note.dur_tick).to_f64() > clock {
+                    tr.inst.note_on(note.pitch, note.velocity.to_f32() / 127.0f32)
+                }
+            }
+            tr.chase = false
+        }
+        while tick < end {
+            if events[(tick - start).to_u64()] {
+                let onset = std.f64.ceil(tick.to_f64() / tpf).to_u64()
+                if onset > frame + offset {
+                    stop = std.num.min(stop, onset - frame)
+                    break
+                }
+                play_tick(mut tr, tick)
+            }
+            tick += 1
+        }
+        if tr.preview_rem_frames > 0 {
+            stop = std.num.min(stop, offset + tr.preview_rem_frames)
+        }
+        let count = stop - offset
+        tr.inst.render_block(mut tr.source_l.slice_mut(offset, stop), mut tr.source_r.slice_mut(offset, stop), count)
+        if tr.preview_rem_frames > 0 {
+            tr.preview_rem_frames -= count
+            if tr.preview_rem_frames == 0 {
+                if tr.preview_pitch is .Some(pitch) { tr.inst.note_off(pitch) }
+                tr.preview_pitch = .None
+            }
+        }
+        offset = stop
+    }
+}
+
+priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], frame: u64, tpf: f64, playing: bool, any_solo: bool) {
+    if tr.muted || (any_solo && !tr.soloed) {
+        tr.peak_l *= 0.82f32
+        tr.peak_r *= 0.82f32
+        return
+    }
+    let volume = tr.lane_index(LaneId { control: .Volume })
+    let pan = tr.lane_index(LaneId { control: .Pan })
+    let expression = tr.lane_index(LaneId { control: .Expression })
+    let (pl, pr) = audio.equal_power_pan(tr.pan)
+    let pk_l = 0.0f32
+    let pk_r = 0.0f32
+    for i in 0..l.len() {
+        let tick = ((frame + i).to_f64() * tpf).to_f32()
+        let gain = tr.volume
+        let gl = pl
+        let gr = pr
+        if playing {
+            if volume is .Some(j) { gain = tr.automation[j].value_at(tick, tr.volume / 1.25f32) * 1.25f32 }
+            if expression is .Some(j) { gain *= tr.automation[j].value_at(tick, 1.0) }
+            if pan is .Some(j) {
+                let p = tr.automation[j].value_at(tick, (tr.pan + 1.0f32) * 0.5f32)
+                let (a, b) = audio.equal_power_pan(p * 2.0f32 - 1.0f32)
+                gl = a
+                gr = b
+            }
+        }
+        let xl = tr.source_l[i] * gain * gl
+        let xr = tr.source_r[i] * gain * gr
+        l[i] += xl
+        r[i] += xr
+        pk_l = std.num.max(std.f32.abs(xl), pk_l)
+        pk_r = std.num.max(std.f32.abs(xr), pk_r)
+    }
+    tr.peak_l = std.num.max(pk_l, tr.peak_l * 0.86f32)
+    tr.peak_r = std.num.max(pk_r, tr.peak_r * 0.86f32)
+}
+
+priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bool) {
+    let frame = s.playhead_frames
+    let tpf = s.ticks_per_frame()
+    for ti in 0..s.tracks.len() {
+        render_source(mut s.tracks[ti], frame, n, tpf, s.playing)
+    }
+    for ti in 0..s.tracks.len() {
+        mix_track(mut s.tracks[ti], mut s.mix_l.items.slice_mut(offset, offset + n),
+            mut s.mix_r.items.slice_mut(offset, offset + n), frame, tpf, s.playing, any_solo)
+    }
+    if s.drums_on && !any_solo {
+        for i in 0..n {
+            if s.playing {
+                let step = ((frame + i).to_f64() * tpf / 120.0).to_i64()
+                if step != s.drums.last_step {
+                    s.drums.last_step = step
+                    LiveDrums.trigger_step(mut s.drums, step.to_u64())
+                }
+            }
+            let (dl, dr) = LiveDrums.step_sample(mut s.drums)
+            s.mix_l[offset + i] += dl * s.drum_vol
+            s.mix_r[offset + i] += dr * s.drum_vol
+        }
+    }
+    if s.playing { s.playhead_frames += n }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn playback_budget(mut s: DawSession) -> f32 {
+    let block = s.render_block_interleaved()
+    let energy = 0.0f32
+    for sample in block { energy += sample * sample }
+    energy
+}
+
+test "Automation chases held notes, affects playback and never changes fader or preset" {
+    let s = starter_session()
+    s.set_bpm(120.0)
+    s.tracks[3].soloed = true
+    let old = s.tracks[3].volume
+    let patch = s.tracks[3].inst.to_compact_preset_json()
+    s.tracks[3].replace_lane(AutomationLane {
+        target: LaneId { control: .Volume }
+        points: [ControlPoint { tick: 0, value: 0.0, curve: .Hold }, ControlPoint { tick: 480, value: 0.8 }]
+    })?
+    s.tracks[3].replace_lane(AutomationLane {
+        target: LaneId { control: .Pan }
+        points: [ControlPoint { tick: 0, value: 0.0 }]
+    })?
+    s.seek(479)
+    s.playing = true
+    let data = s.render_block_interleaved()
+    let energy = 0.0f32
+    for i in 0..DAW_BLOCK {
+        if i < 50 { assert data[i * 2] == 0.0 }
+        assert std.f32.abs(data[i * 2 + 1]) < 0.0001
+        energy += data[i * 2] * data[i * 2]
+    }
+    assert energy > 0.0
+    s.seek(360)
+    assert playback_budget(mut s) == 0.0
+    s.tracks[3].automation[0].enabled = false
+    assert playback_budget(mut s) > 0.0
+    assert s.tracks[3].volume == old && s.tracks[3].inst.to_compact_preset_json() == patch
+}
+
+test "DawSession schedules an off-grid one-tick note entirely inside a block" {
+    let s = starter_session()
+    s.tracks[4].soloed = true
+    s.set_bpm(120.0)
+    s.tracks[4].notes.push(DawNote { id: 900, start_tick: 2, dur_tick: 1, pitch: 60 })
+    s.playing = true
+    let data = s.render_block_interleaved()
+    // The synth filters inject an inaudible denormal guard.
+    for i in 0..200u64 { assert std.f32.abs(data[i]) < 1.0e-12 }
+    let peak = 0.0f32
+    for i in 200u64..300u64 { peak = std.num.max(peak, std.f32.abs(data[i])) }
+    assert peak > 1.0e-6
+    for _ in 0..300u64 { let _ = playback_budget(mut s) }
+    assert s.tracks[4].inst.active_voices() == 0
+}
