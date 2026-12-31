@@ -58,6 +58,7 @@ priv struct NoteGrip {
 @derive(Eq)
 pub enum StudioMsg {
     Page { page: StudioPage }
+    Browse { action: BrowseAction }
     Track { action: TrackAction }
     File { action: FileAction }
     Input { field: StudioField, value: str }
@@ -111,6 +112,7 @@ pub struct StudioState {
     pub session: DawSession
     pub page: StudioPage = .Roll
     priv files: ProjectForm = ProjectForm {}
+    priv browser: InstrumentBrowser = instrument_browser()
     pub audio_live: bool = false
     pub mcp_live: bool = false
     priv offline: OfflineQueue = OfflineQueue {}
@@ -860,7 +862,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'n' }, mods, .File { action: .New })
         v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
     }
-    if s.page == .Project {
+    if s.page == .Project || s.page == .Library {
         if s.files.confirm.is_some() { v.key(.Escape, plain, .File { action: .Cancel }) }
         else { v.key(.Escape, plain, .Page { page: .Roll }) }
         return
@@ -995,6 +997,10 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
             draw_project(mut v, s, vw)
             return
         }
+        if s.page == .Library {
+            draw_library(mut v, s, vw)
+            return
+        }
         // 2. TRACKS AND PIANO ROLL
         // ---------------------------------------------------------------------
         v.row("center", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, pad: ui.Insets.all(8.0f32) }) { mut v =>
@@ -1097,17 +1103,21 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         let is_fm = sel_tr.preset is .Fm { .. }
         let is_va = sel_tr.preset is .Va { .. }
         let is_dx = sel_tr.preset is .Dx7 { .. }
+        let is_modal = sel_tr.preset is .Modal { .. }
+        let is_kit = sel_tr.preset is .Drums { .. }
 
         v.row("rack", ui.Box { w: .Fill, h: ui.Sizing.fixed(198.0f32), gap: 8.0f32, pad: ui.Insets { left: 8.0f32, top: 0.0f32, right: 8.0f32, bottom: 8.0f32 } }) { mut v =>
             // PANEL A: UNIFIED 3-SYNTH (TympWT / TympFM / TympVA) + 64-VOICE JRPG DX7 RACK
             v.col("rack_wt", ui.Box { w: .Fill, h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
                 v.row("wt_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("wt_t", if rack_inner < 440.0f32 { sel_tr.inst.bank_label() } else { sel_tr.inst.header_label() }, st_sec)
+                    v.text("wt_t", if rack_inner < 540.0f32 { sel_tr.inst.bank_label() } else { short_text(sel_tr.inst.header_label(), 29) }, st_sec)
                     v.row("presets", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
                         pill_btn(mut v, "e_wt", "WT", is_wt, sel_tr.color_rgb, .SwitchEngine { engine: .Wavetable })
                         pill_btn(mut v, "e_fm", "FM", is_fm, sel_tr.color_rgb, .SwitchEngine { engine: .Fm })
                         pill_btn(mut v, "e_va", "VA", is_va, sel_tr.color_rgb, .SwitchEngine { engine: .Analog })
                         pill_btn(mut v, "e_dx", "DX7", is_dx, ACCENT_GOLD, .ToggleDx7Bank)
+                        pill_btn(mut v, "e_model", "MDL", is_modal, ACCENT_PLAY, .SwitchEngine { engine: .Modal })
+                        pill_btn(mut v, "e_kit", "KIT", is_kit, ACCENT_MUTE, .SwitchEngine { engine: .Drums })
                         pill_btn(mut v, "p_prev", "<", false, BORDER_HI, .StepPreset { delta: -1i64 })
                         pill_btn(mut v, "p_next", ">", false, BORDER_HI, .StepPreset { delta: 1i64 })
                     }
@@ -1210,6 +1220,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 
 priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
     match msg {
+        .Browse { action: .Load } | .Browse { action: .Add } => ("load instrument", .None)
         .Track { .. } => ("track", .None)
         .File { action: .Rename } => ("project name", .None)
         .Lane { action } => lane_identity(action)
@@ -1382,6 +1393,9 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         }
         .SelectTrack { idx } => select_track(mut s, idx)
         .Page { page } => open_page(mut s, page)
+        .Browse { action } => {
+            browse(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
+        }
         .Input { field, value } => edit_field(mut s, field, move value)
         .Track { action } => {
             s.files.error = ""
@@ -1579,6 +1593,14 @@ impl ui.App<StudioMsg> for StudioState {
 pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool needs { ui.WindowHost } {
     let state = StudioState.new(true)
     if page == "project" { open_page(mut state, .Project) }
+    if page == "library" || page == "kits" {
+        open_page(mut state, .Library)
+        if page == "kits" {
+            state.browser.bank = 5
+            filter_library(mut state.browser)
+            start_audition(mut state.session, .Drums { kind: .DeepCircuit }, 36)
+        }
+    }
     if page == "automation" || page == "lanes" {
         let target = LaneId { control: .Expression }
         choose_lane(mut state, .Some(target))

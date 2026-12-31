@@ -133,7 +133,8 @@ pub fn DawTrack.redo_last(mut tr: DawTrack) -> bool {
 pub fn DawTrack.swap_daw_preset(mut tr: DawTrack, preset: DawPresetId, bpm: f32) {
     tr.preset = preset
     if preset is .Wt { kind } { tr.preset_kind = kind }
-    let voices = std.num.max(tr.inst.max_voices(), 4u64)
+    let floor = if preset is .Drums { .. } { 16u64 } else if preset is .Modal { .. } { 12u64 } else { 4u64 }
+    let voices = std.num.max(tr.inst.max_voices(), floor)
     tr.inst = DawInstrument.from_preset(preset, bpm, voices)
     tr.chase = true
     tr.name = match preset {
@@ -175,6 +176,7 @@ pub struct DawSession {
     priv history: EditHistory = EditHistory {}
     priv proposal_seq: u64 = 0
     priv proposal: Option<StudioProposal> = .None
+    priv preview: Option<PreviewVoice> = .None
 
     // Playback transport & live meter telemetry (read by 60 FPS GPU UI!)
     pub playhead_tick: f32 = 0.0f32
@@ -182,7 +184,7 @@ pub struct DawSession {
     pub master_peak_l: f32 = 0.0f32
     pub master_peak_r: f32 = 0.0f32
     pub scope: Vec<f32> = []
-    pub status_msg: str = "Space play  •  Right-click delete"
+    pub status_msg: str = "Space  •  Play / stop"
 
     priv drums: LiveDrums
     priv keys_l: Vec<f32>
