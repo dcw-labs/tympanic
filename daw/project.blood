@@ -22,6 +22,12 @@ pub struct StudioTrackDoc {
     pub notes: Vec<DawNote>
     @std.Json(omit_empty)
     pub automation: Vec<AutomationLane> = []
+    @std.Json(omit_empty)
+    pub inserts: Vec<tympanic.synth.InsertConfig> = []
+    @std.Json(omit_empty)
+    pub sidechain: Option<u64> = .None
+    pub send_room: f32 = 0.0
+    pub send_echo: f32 = 0.0
     pub patch: tympanic.synth.WtPresetDoc
     @std.Json(omit_empty)
     pub daw_preset: Option<DawPresetId> = .None
@@ -41,6 +47,7 @@ pub struct StudioSessionDoc {
     pub loop_end_bar: Option<u32> = .None
     pub drums_on: bool
     pub drum_vol: f32
+    pub returns: ReturnSettings = ReturnSettings {}
     pub selected_track: u64
     pub root_pc: u8
     pub mode: str
@@ -70,6 +77,8 @@ pub fn StudioSessionDoc.from_session(s: DawSession) -> StudioSessionDoc {
             max_voices: tr.inst.max_voices(), volume: tr.volume, pan: tr.pan,
             muted: tr.muted, soloed: tr.soloed, notes: tr.notes.clone(), patch: track_patch(tr),
             automation: tr.automation.clone(),
+            inserts: tr.inserts[0..4].to_vec(), sidechain: tr.sidechain,
+            send_room: tr.send_room, send_echo: tr.send_echo,
             daw_preset: if is_wt { .None } else { .Some(tr.preset) },
             custom_patch_json: if is_wt { .None } else { .Some(tr.inst.to_compact_preset_json()) },
         })
@@ -78,6 +87,7 @@ pub fn StudioSessionDoc.from_session(s: DawSession) -> StudioSessionDoc {
         schema: "tympanic.studio.v1", title: s.title.clone(), bpm: s.bpm, loop_bars: s.song_bars,
         loop_start_bar: s.loop_start_bar, loop_end_bar: .Some(s.loop_end_bar),
         drums_on: s.drums_on, drum_vol: s.drum_vol, selected_track: s.selected_track,
+        returns: s.returns,
         root_pc: s.root_pc, mode: studio_mode(s.mode), scale_fold: s.scale_fold,
         grid_ticks: s.grid_ticks, default_dur_ticks: s.default_dur_ticks,
         next_note_id: s.next_note_id, tracks,
@@ -147,11 +157,21 @@ priv fn restore_track(tr: StudioTrackDoc, bpm: f32) -> DawTrack fails { StudioEr
     } else {
         studio_instrument(tr.patch, preset, tr.max_voices, bpm)
     }
-    DawTrack {
+    let built = DawTrack {
         name: tr.name.clone(), color_rgb: tr.color_rgb, preset_kind: tr.preset, preset,
         volume: tr.volume, pan: tr.pan, muted: tr.muted, soloed: tr.soloed,
         notes: tr.notes.clone(), automation: tr.automation.clone(), inst,
     }
+    apply_routing(mut built, tr)
+    built
+}
+
+priv fn apply_routing(mut tr: DawTrack, d: StudioTrackDoc) {
+    tr.inserts = [tympanic.synth.InsertConfig {}; 4]
+    for j in 0..d.inserts.len() { tr.inserts[j] = d.inserts[j] }
+    tr.send_room = d.send_room
+    tr.send_echo = d.send_echo
+    tr.sidechain = d.sidechain
 }
 
 /// Validate the complete handoff before replacing any part of a live session.
@@ -172,8 +192,20 @@ pub fn StudioSessionDoc.validate(doc: StudioSessionDoc) -> tympanic.theory.Mode 
        doc.next_note_id == 0 || doc.next_note_id == std.u64.MAX {
         fail StudioError { detail: "Invalid track selection, scale, drum level, grid, duration or next note ID" }
     }
+    if !doc.returns.valid() { fail StudioError { detail: "Invalid effects return settings" } }
     let seen: Set<u64> = Set.new()
-    for tr in doc.tracks {
+    for i in 0..doc.tracks.len() {
+        let tr = doc.tracks[i]
+        if tr.sidechain is .Some(key) && (key >= doc.tracks.len() || key == i) {
+            fail StudioError { detail: "Compressor key must be another track" }
+        }
+        if (!tr.inserts.is_empty() && tr.inserts.len() != 4) ||
+           !(tr.send_room >= 0.0 && tr.send_room <= 1.0 && tr.send_echo >= 0.0 && tr.send_echo <= 1.0) {
+            fail StudioError { detail: "Expected four inserts and send levels in [0, 1]" }
+        }
+        for slot in tr.inserts {
+            if !slot.valid() { fail StudioError { detail: "Invalid insert knob" } }
+        }
         check_mix(tr.volume, tr.pan)?
         validate_lanes(tr.automation.view_of())?
         check_patch(tr.patch)?
@@ -210,6 +242,7 @@ priv fn apply_settings(mut s: DawSession, doc: StudioSessionDoc, mode: tympanic.
     s.set_loop(doc.loop_start_bar, doc.loop_end_bar ?? doc.loop_bars)
     s.drums_on = doc.drums_on
     s.drum_vol = doc.drum_vol
+    s.returns = doc.returns
     s.selected_track = doc.selected_track
     s.root_pc = doc.root_pc
     s.mode = mode

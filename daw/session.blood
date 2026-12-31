@@ -45,7 +45,7 @@ priv fn LiveDrums.new() -> LiveDrums {
     }
 }
 
-/// One live instrument track inside `DawSession` backed by the unified 3-synth `DawInstrument` rack.
+/// One live instrument with serial inserts and post-fader sends.
 pub struct DawTrack {
     pub name: str
     pub color_rgb: u32
@@ -57,6 +57,11 @@ pub struct DawTrack {
     pub soloed: bool = false
     pub notes: Vec<DawNote> = []
     pub automation: Vec<AutomationLane> = []
+    pub inserts: [tympanic.synth.InsertConfig; 4] = [tympanic.synth.InsertConfig {}; 4]
+    pub sidechain: Option<u64> = .None
+    pub send_room: f32 = 0.0
+    pub send_echo: f32 = 0.0
+    priv rack: tympanic.synth.InsertRack = tympanic.synth.InsertRack.new(audio.SR_F32)
     pub inst: DawInstrument
     pub peak_l: f32 = 0.0f32
     pub peak_r: f32 = 0.0f32
@@ -152,6 +157,8 @@ pub struct DawSession {
     pub playing: bool = false
     pub drums_on: bool = true
     pub drum_vol: f32 = 0.72f32
+    pub returns: ReturnSettings = ReturnSettings {}
+    priv aux: AuxMixer = new_aux_mixer()
     pub selected_track: u64 = 0u64
     pub root_pc: u8 = 6u8 // F#
     pub mode: tympanic.theory.Mode = .Dorian
@@ -171,8 +178,8 @@ pub struct DawSession {
     pub status_msg: str = "Space play  •  Right-click delete"
 
     priv drums: LiveDrums
-    priv tmp_l: Vec<f32>
-    priv tmp_r: Vec<f32>
+    priv keys_l: Vec<f32>
+    priv keys_r: Vec<f32>
     priv mix_l: Vec<f32>
     priv mix_r: Vec<f32>
     priv out_lr: Vec<f32>
@@ -536,8 +543,8 @@ pub fn DawSession.from_tracks(move tracks: Vec<DawTrack>) -> DawSession {
         tracks
         scope: Vec.filled(128u64, 0.0f32)
         drums: LiveDrums.new()
-        tmp_l: Vec.filled(DAW_BLOCK, 0.0f32)
-        tmp_r: Vec.filled(DAW_BLOCK, 0.0f32)
+        keys_l: Vec.filled(STUDIO_MAX_TRACKS * DAW_BLOCK, 0.0f32)
+        keys_r: Vec.filled(STUDIO_MAX_TRACKS * DAW_BLOCK, 0.0f32)
         mix_l: Vec.filled(DAW_BLOCK, 0.0f32)
         mix_r: Vec.filled(DAW_BLOCK, 0.0f32)
         out_lr: Vec.filled(DAW_BLOCK * 2u64, 0.0f32)

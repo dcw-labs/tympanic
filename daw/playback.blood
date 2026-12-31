@@ -232,7 +232,8 @@ priv fn render_source(mut tr: DawTrack, frame: u64, n: u64, tpf: f64, playing: b
     }
 }
 
-priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], frame: u64, tpf: f64, playing: bool, any_solo: bool) {
+priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixer,
+    frame: u64, tpf: f64, playing: bool, any_solo: bool) {
     if tr.muted || (any_solo && !tr.soloed) {
         tr.peak_l *= 0.82f32
         tr.peak_r *= 0.82f32
@@ -241,17 +242,23 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], frame: u64, tpf:
     let volume = tr.lane_index(LaneId { control: .Volume })
     let pan = tr.lane_index(LaneId { control: .Pan })
     let expression = tr.lane_index(LaneId { control: .Expression })
+    let room = tr.lane_index(LaneId { control: .Send })
+    let echo = tr.lane_index(LaneId { control: .Send, slot: 1 })
     let (pl, pr) = audio.equal_power_pan(tr.pan)
     let pk_l = 0.0f32
     let pk_r = 0.0f32
     for i in 0..l.len() {
         let tick = ((frame + i).to_f64() * tpf).to_f32()
         let gain = tr.volume
+        let a_send = tr.send_room
+        let b_send = tr.send_echo
         let gl = pl
         let gr = pr
         if playing {
             if volume is .Some(j) { gain = tr.automation[j].value_at(tick, tr.volume / 1.25f32) * 1.25f32 }
             if expression is .Some(j) { gain *= tr.automation[j].value_at(tick, 1.0) }
+            if room is .Some(j) { a_send = tr.automation[j].value_at(tick, tr.send_room) }
+            if echo is .Some(j) { b_send = tr.automation[j].value_at(tick, tr.send_echo) }
             if pan is .Some(j) {
                 let p = tr.automation[j].value_at(tick, (tr.pan + 1.0f32) * 0.5f32)
                 let (a, b) = audio.equal_power_pan(p * 2.0f32 - 1.0f32)
@@ -263,6 +270,16 @@ priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], frame: u64, tpf:
         let xr = tr.source_r[i] * gain * gr
         l[i] += xl
         r[i] += xr
+        if a_send > 0.0 {
+            aux.room_l[i] += xl * a_send
+            aux.room_r[i] += xr * a_send
+            aux.room_tail = 20 * audio.SR.to_u64()
+        }
+        if b_send > 0.0 {
+            aux.echo_l[i] += xl * b_send
+            aux.echo_r[i] += xr * b_send
+            aux.echo_tail = 90 * audio.SR.to_u64()
+        }
         pk_l = std.num.max(std.f32.abs(xl), pk_l)
         pk_r = std.num.max(std.f32.abs(xr), pk_r)
     }
@@ -276,10 +293,14 @@ priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bo
     for ti in 0..s.tracks.len() {
         render_source(mut s.tracks[ti], frame, n, tpf, s.playing)
     }
+    insert_pass(mut s, frame, n, tpf)
+    clear_aux(mut s.aux, n)
     for ti in 0..s.tracks.len() {
         mix_track(mut s.tracks[ti], mut s.mix_l.items.slice_mut(offset, offset + n),
-            mut s.mix_r.items.slice_mut(offset, offset + n), frame, tpf, s.playing, any_solo)
+            mut s.mix_r.items.slice_mut(offset, offset + n), mut s.aux, frame, tpf, s.playing, any_solo)
     }
+    mix_returns(mut s.aux, s.returns, mut s.mix_l.items.slice_mut(offset, offset + n),
+        mut s.mix_r.items.slice_mut(offset, offset + n), s.bpm)
     if s.drums_on && !any_solo {
         for i in 0..n {
             if s.playing {
