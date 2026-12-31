@@ -325,14 +325,62 @@ priv fn check_path(path: str) fails { StudioError } {
     }
 }
 
-pub fn save_project(s: DawSession, path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+priv struct ProjectOrigin {
+    path: str
+    stamp: std.sys.Stat
+}
+
+priv fn project_stamp(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
     check_path(path)?
+    let stamp = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => ?
+    }
+    if stamp.kind != .File { fail StudioError { detail: "Choose a regular project file" } }
+    .Some(stamp)
+}
+
+priv fn save_conflict(s: DawSession, path: str, stamp: Option<std.sys.Stat>) -> bool {
+    if s.origin is .Some(origin) && origin.path == path { return stamp != .Some(origin.stamp) }
+    stamp.is_some()
+}
+
+priv fn write_project(s: DawSession, path: str, expected: Option<std.sys.Stat>) -> std.sys.Stat
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
     if is_midi_path(path) { fail StudioError { detail: "Choose a Studio project path. Use Export MIDI for .mid files" } }
     let doc = StudioSessionDoc.from_session(s)
     let _ = doc.validate()?
     let text = std.json.encode(doc)
     if text.len() > STUDIO_JSON_BYTES { fail StudioError { detail: "Session exceeds 16 MiB" } }
-    std.sys.Fs.write_atomic(path, text)?
+    let parent = std.path.parent(path) ?? ""
+    let dir = std.sys.Fs.open(if parent.is_empty() { "." } else { parent }, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let mode = if expected is .Some(old) && old.mode != 0 { old.mode.to_u32() & 0o666 } else { 0o600u32 }
+    let file = std.sys.AtomicFile.create(path, mode)?
+    file.write_all(text) catch { e => { file.abort(); fail e } }
+    // Serialize the check/rename pair across cooperating Studio windows. A
+    // lock on the destination inode itself would disappear on replacement.
+    try {
+        if std.os.linux() && std.sys.Fs.native_fd(dir).is_some() { std.sys.Fs.lock(dir, .ExclusiveNonBlocking)? }
+        if project_stamp(path)? != expected {
+            fail StudioError { detail: "Project changed on disk. Check the file and save again." }
+        }
+    } catch { e => { file.abort(); fail e } }
+    file.commit_durable(.Ordered)?
+    std.sys.Fs.stat(path)?
+}
+
+pub fn save_project(s: DawSession, path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    let _ = write_project(s, path, project_stamp(path)?)?
+}
+
+priv fn save_open_project(mut s: DawSession, path: str, expected: Option<std.sys.Stat>)
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    let stamp = write_project(s, path, expected)?
+    s.origin = .Some(ProjectOrigin { path: path.clone(), stamp })
+    s.mark_saved()
 }
 
 priv fn replace_studio_session(mut s: DawSession, move loaded: DawSession) {
@@ -344,10 +392,13 @@ priv fn replace_studio_session(mut s: DawSession, move loaded: DawSession) {
 }
 
 pub fn load_project(path: str) -> DawSession needs { std.sys.Fs } fails { StudioError, std.sys.IoError, std.json.Bad } {
-    check_path(path)?
+    let .Some(stamp) = project_stamp(path)? else { fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
     let bytes = std.sys.Fs.read_regular_bounded(path, STUDIO_JSON_BYTES)?
+    if project_stamp(path)? != .Some(stamp) { fail StudioError { detail: "Project changed while opening. Open it again." } }
     let doc = StudioSessionDoc.decode_json(bytes.view_of())?
-    doc.to_session()?
+    let loaded = doc.to_session()?
+    loaded.origin = .Some(ProjectOrigin { path: path.clone(), stamp })
+    loaded
 }
 
 

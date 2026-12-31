@@ -27,6 +27,7 @@ priv struct ProjectForm {
     render_mode: RenderMode = .Project
     tail_seconds: f32 = 0.0
     confirm: Option<FileAction> = .None
+    destination: Option<std.sys.Stat> = .None
     revision: u64 = 0
     error: str = ""
 }
@@ -73,7 +74,7 @@ priv fn project_opened(mut s: StudioState, path: str, imported: bool = false) ne
     if !path.is_empty() {
         s.files.saved_path = path.clone()
         s.files.path = path.clone()
-    }
+    } else { s.session.origin = .None }
     s.lane = LaneEditor {}
     s.brush = ShapeEditor {}
     s.arrange = ArrangePanel {}
@@ -117,7 +118,7 @@ priv fn needs_confirm(s: StudioState, action: FileAction) -> bool needs { std.sy
     match action {
         .DeleteRecovery => true
         .New | .Example | .Open | .ImportMidi | .Recover | .Quit => s.session.modified() || s.session.proposal.is_some()
-        .Save => s.files.path != s.files.saved_path && std.sys.Fs.exists(s.files.path)?
+        .Save => save_conflict(s.session, s.files.path, s.files.destination)
         .ExportMidi => std.sys.Fs.exists(s.files.midi)?
         .Render => !s.files.stems && s.files.format == .Wav && std.sys.Fs.exists(s.files.wav)?
         _ => false
@@ -172,6 +173,7 @@ priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds
         s.files.path = s.files.saved_path.clone()
         action = .Save
     }
+    if action == .Save { s.files.destination = project_stamp(s.files.path)? }
     if action == .Confirm {
         let .Some(original) = pending else { return }
         if s.files.revision != s.session.revision() { fail StudioError { detail: "Project changed. Check the action again" } }
@@ -213,8 +215,7 @@ priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds
         .Save => {
             if s.session.auditioning() || s.session.in_gesture() { fail StudioError { detail: "Finish editing or auditioning before saving" } }
             output_parent(s.files.path)?
-            save_project(s.session, s.files.path)?
-            s.session.mark_saved()
+            save_open_project(mut s.session, s.files.path, s.files.destination)?
             s.files.saved_path = s.files.path.clone()
             s.session.status_msg = "Saved ${s.files.path}"
         }
@@ -262,7 +263,8 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     v.col("project", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), gap: 12.0 }) { mut v =>
         if s.files.confirm is .Some(action) {
             v.row("confirm", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: confirm }) { mut v =>
-                v.text("message", confirm_text(action), warn)
+                let changed = action == .Save && s.files.saved_path == s.files.path
+                v.text("message", if changed { "Project changed on disk. Replace it with this version?" } else { confirm_text(action) }, warn)
                 v.row("answers", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
                     pill_btn(mut v, "cancel", "Cancel", false, BORDER_DIM, .File { action: .Cancel })
                     pill_btn(mut v, "confirm", "Confirm", true, ACCENT_MUTE, .File { action: .Confirm })
@@ -496,5 +498,38 @@ test "Studio loop exports use captured paths and never overwrite existing FLAC o
         let _ = scene.step(p.state, mut shell, ui.OutlineText {})
         let .Some(done) = scene.rect_of(root.child("result")) else { assert false; return }
         assert done.y + done.h < 680.0
+    }
+}
+
+test "Studio quick-save confirms disk changes, rejects a second race and preserves undo" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let first = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut first, .File { action: .New }, mut cmds)
+        first.files.path = "contest.json"
+        update_studio(mut first, .File { action: .Save }, mut cmds)
+        let other = load_project("contest.json")?
+        other.title = "Newer session"
+        update_studio(mut first, .Track { action: .Duplicate }, mut cmds)
+        save_project(other, "contest.json")?
+        update_studio(mut first, .File { action: .QuickSave }, mut cmds)
+        assert first.page == .Project && first.files.confirm == .Some(.Save) && first.session.modified()
+        other.title = "Another update"
+        save_project(other, "contest.json")?
+        update_studio(mut first, .File { action: .Confirm }, mut cmds)
+        assert first.files.error.contains("changed on disk") && first.session.modified()
+        assert load_project("contest.json")?.title == other.title
+        update_studio(mut first, .File { action: .QuickSave }, mut cmds)
+        update_studio(mut first, .File { action: .Confirm }, mut cmds)
+        assert !first.session.modified() && load_project("contest.json")?.tracks.len() == 2
+        assert first.session.history_step(false)
+        update_studio(mut first, .File { action: .QuickSave }, mut cmds)
+        assert first.files.confirm.is_none() && load_project("contest.json")?.tracks.len() == 1
+        std.sys.Fs.remove("contest.json")?
+        update_studio(mut first, .File { action: .QuickSave }, mut cmds)
+        assert first.files.confirm == .Some(.Save) && !std.sys.Fs.exists("contest.json")?
+        update_studio(mut first, .Input { field: .Path, value: "copy.json" }, mut cmds)
+        update_studio(mut first, .File { action: .Confirm }, mut cmds)
+        assert !std.sys.Fs.exists("copy.json")?
     }
 }

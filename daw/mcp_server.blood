@@ -428,6 +428,13 @@ priv struct OutputArgs {
 
 @derive(std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
+priv struct SaveArgs {
+    priv out_path: str
+    priv overwrite: bool = false
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
 priv struct LoadArgs {
     priv in_path: str
 }
@@ -591,15 +598,19 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
         "render_preview_wav" => std.json.encode(render_doc(StudioSessionDoc.from_session(s), std.json.decode<RenderArgs>(json)?)?)
         "export_flac" => std.json.encode(render_flac_doc(StudioSessionDoc.from_session(s), std.json.decode<RenderArgs>(json)?)?)
         "export_stems" => std.json.encode(export_stems(StudioSessionDoc.from_session(s), std.json.decode<StemArgs>(json)?)?)
-        "export_midi" | "save_session_json" => {
+        "export_midi" => {
             let args: OutputArgs = std.json.decode(json)?
             check_path(args.out_path)?
-            if name == "export_midi" {
-                write_studio_midi(s, args.out_path)?
-            } else {
-                save_project(s, args.out_path)?
-                s.mark_saved()
+            write_studio_midi(s, args.out_path)?
+            std.json.encode(args)
+        }
+        "save_session_json" => {
+            let args: SaveArgs = std.json.decode(json)?
+            let stamp = project_stamp(args.out_path)?
+            if !args.overwrite && save_conflict(s, args.out_path, stamp) {
+                fail StudioError { detail: "Project exists or changed on disk. Choose a new path or confirm overwrite." }
             }
+            save_open_project(mut s, args.out_path, stamp)?
             std.json.encode(args)
         }
         "load_session_json" | "import_midi" => {
@@ -753,7 +764,7 @@ priv fn studio_protocol() -> mcp.Session fails { mcp.Error } {
         studio_tool<StemArgs>("export_stems", "Print aligned pre-master tracks with effects, separate wet returns and any starter beat as WAV or FLAC. Choose a new folder in an existing directory.")?
         studio_tool<LoadArgs>("import_midi", "Open Type 0 or 1 MIDI with native instruments, automation, tempo and bar-aligned meter changes. Check import status for skipped events.")?
         studio_tool<OutputArgs>("export_midi", "Write all tracks, enabled starter drums, GM programs and performance controls as Standard MIDI.")?
-        studio_tool<OutputArgs>("save_session_json", "Save the editable session, including custom patches, as tympanic.studio.v1 JSON.")?
+        studio_tool<SaveArgs>("save_session_json", "Save the editable Studio JSON project with custom patches. Require explicit user approval for overwrite of another or externally changed file.")?
         studio_tool<LoadArgs>("load_session_json", "Replace this session from a tympanic.studio.v1 JSON file and return its summary.")?
     ])?
     mcp.Session.new(mcp.Session.Config.new("tympanic", "0.1.0"), move catalog)?
@@ -881,7 +892,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("export_stems", ["out_dir"], ["bars", "start_bar", "tail_seconds", "format"])
             ("export_midi", ["out_path"], [])
             ("import_midi", ["in_path"], [])
-            ("save_session_json", ["out_path"], [])
+            ("save_session_json", ["out_path"], ["overwrite"])
             ("load_session_json", ["in_path"], [])
         ]
         assert tools.len() == expected.len()

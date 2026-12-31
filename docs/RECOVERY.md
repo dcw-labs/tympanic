@@ -2,6 +2,10 @@
 
 **Ctrl+S** saves the current project. **Ctrl+Shift+S** opens the project path for Save As. Choose a different path to keep the original. Studio asks before replacing an existing destination. MIDI imports and recovered sessions begin with no project path.
 
+Studio checks the last file it opened or saved before replacing it. If another window changed or removed that version, choose a new name or confirm the replacement. Another change while the prompt is open cancels that save. MCP clients must set `overwrite: true` to confirm a conflict or replace an unrelated existing file. New project files are owner-only.
+
+On Linux the final check and atomic rename share a short directory lock between Studio writers. Other applications can ignore advisory locks. Keep separate copies when editing in another program.
+
 ## Crash recovery
 
 Studio starts a private recovery copy after two seconds without edits. During continuous editing it checks for a checkpoint every 15 seconds. This runs between completed gestures. Recording, auditioning an unapproved edit and unfinished drags defer the next checkpoint. Use **Space** to keep a take before saving.

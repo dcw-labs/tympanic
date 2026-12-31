@@ -106,7 +106,24 @@ def exercise(binary, work):
         client.call("history", action="undo")
         request_close(wid)
         assert gui.wait(timeout=8) == 0
-    print("Verified isolated 0600 checkpoints, concurrent windows, preview exclusion, crash restore, Save As and opt-out.")
+    with window(binary, work, "editor", "--no-recovery", "--open", original) as (first, wid, editor), \
+            window(binary, work, "collaborator", "--no-recovery", "--open", original) as (second, other, remote):
+        editor.call("set_session", title="First edit")
+        editor.call("save_session_json", out_path=str(original))
+        remote.call("set_session", title="Second edit")
+        blocked = remote.call("save_session_json", out_path=str(original), expect_error=True)
+        assert "changed on disk" in blocked and remote.call("session_info")["modified"]
+        assert json.loads(original.read_bytes())["title"] == "First edit"
+        remote.call("save_session_json", out_path=str(original), overwrite=True)
+        remote.call("set_session", title="Follow-up")
+        remote.call("save_session_json", out_path=str(original))
+        assert json.loads(original.read_bytes())["title"] == "Follow-up"
+        assert stat.S_IMODE(original.stat().st_mode) == 0o600
+        request_close(other)
+        assert second.wait(timeout=8) == 0
+        request_close(wid)
+        assert first.wait(timeout=8) == 0
+    print("Verified private checkpoints, isolated previews, crash restore, Save As, opt-out and concurrent save conflicts.")
 
 
 if __name__ == "__main__":
