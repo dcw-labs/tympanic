@@ -65,18 +65,28 @@ test "Device inline Rename, Store to User Bank and Init work cleanly with undo a
         update_studio(mut s, .Undo, mut cmds)
         assert s.session.tracks[ti].inst.patch_name() == orig_name
 
-        // Store saves directly into the User Bank and updating the same name overwrites cleanly.
+        // A new sound saves immediately. Same-name replacement is a separate decision.
         s.session.tracks[ti].inst.set_synth_knob(2, 0.44)
         update_studio(mut s, .Patch { op: .OpenSave }, mut cmds)
         update_studio(mut s, .Input { field: .PatchName, value: "Midnight Lead" }, mut cmds)
         update_studio(mut s, .Patch { op: .Store }, mut cmds)
         assert !s.device.saving && s.browser.user.sounds.len() == 1 && s.browser.user.sounds[0].name == "Midnight Lead"
 
+        let old_patch = s.browser.user.sounds[0].patch_json.clone()
         s.session.tracks[ti].inst.set_synth_knob(2, 0.77)
         update_studio(mut s, .Patch { op: .OpenSave }, mut cmds)
         update_studio(mut s, .Input { field: .PatchName, value: "Midnight Lead" }, mut cmds)
         update_studio(mut s, .Patch { op: .Store }, mut cmds)
-        assert s.browser.user.sounds.len() == 1
+        assert s.popup.kind == .Replace && s.device.saving
+        assert read_sounds(s.session.sounds_path)?.sounds[0].patch_json == old_patch
+        update_studio(mut s, .Panel { action: .Cancel }, mut cmds)
+        assert s.device.saving && s.popup.kind == .Closed
+        update_studio(mut s, .Patch { op: .Store }, mut cmds)
+        let _ = change_bank(s.session.sounds_path, .Favorite { preset: s.session.tracks[ti].preset, user: .Some("Midnight Lead") })?
+        update_studio(mut s, .Panel { action: .Confirm }, mut cmds)
+        assert s.browser.user.sounds[0].favorite
+        assert !s.device.saving && s.browser.user.sounds.len() == 1
+        assert read_sounds(s.session.sounds_path)?.sounds[0].patch_json != old_patch
 
         // Init resets cleanly to an Init patch for every engine and is undoable.
         update_studio(mut s, .Patch { op: .Init }, mut cmds)

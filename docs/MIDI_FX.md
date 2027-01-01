@@ -8,7 +8,7 @@ Open **Compose → Piano Roll** and choose **Transform** or **Generate** in the 
 
 - **Transform** acts on selected notes. With no selection it uses notes that start inside the loop brace. Press Esc to clear the selection. The sidebar shows which scope will be used.
 - **Generate** adds notes within the brace, even when looping is switched off. Set the pitch, step, gate and velocity. The small strip above Steps shows one Euclidean cycle. Existing notes win if a new note would overlap the same key.
-- **Preview** opens B on the roll. Press Space to listen, switch between **A Original** and **B Preview**, then **Apply** to keep one undoable edit or **Cancel** to return to the settings. A pending assistant proposal must be resolved first.
+- **Preview** opens B on the roll. Press Space to listen, switch between **A Original** and **B Preview**, then **Apply changes** to keep one undoable edit or **Cancel** to return to the settings. A pending assistant proposal must be resolved first.
 
 | Tool | Result |
 | --- | --- |

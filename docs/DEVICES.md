@@ -1,6 +1,6 @@
 # Studio Device editor
 
-**Piano Roll → Edit** opens the track instrument. Choose **Focus** to expand one module and keep the five automatable voice controls and audition keys visible. **Voice**, **Modulation** and **Effects** each remember the last module you selected. Use **Overview** for the four-panel layout. Rack keeps its own chain view.
+Choose **Edit Synth** in the Piano Roll (**Synth** in narrow windows) to open the track instrument. Choose **Focus** to expand one module and keep the five automatable voice controls and audition keys visible. **Voice**, **Modulation** and **Effects** each remember the last module you selected. Use **Overview** for the four-panel layout. Rack keeps its own chain view.
 
 - In **Voice**, select an oscillator, filter or envelope. In FM you can change operators from the envelope and matrix pages.
 - In **Modulation**, select **LFO editor**, **Routing** or **Patch macros**. Select a route to adjust its depth.
@@ -96,10 +96,14 @@ Other capture pages are `device-fm`, `device-dx`, `device-va`, `device-model`, `
 
 ## Personal sounds
 
-Open **Sounds**, name the current track instrument and choose **Save copy**. This captures the patch, voice count, macros and its built-in effects. **User** lists these sounds. Star a factory or personal sound to pin it in **Favorites**. Search works within each bank. **Refresh** reads changes made by another Studio or MCP session.
+In **Sound → Device**, use **Save** beside the patch name. Choose **Rename in project** or press **Enter** to rename just the patch and track in this project. **Save as new sound** also writes a copy to the User Bank.
+
+If the name already exists, the button changes to **Replace in User Bank…**. Check the name and choose **Replace sound**, or cancel and enter a different name to keep both. Studio checks for changes by another window before replacing a sound and preserves its favorite setting. **Project Undo can reverse the rename, but cannot recover a replaced sound.**
+
+In **Sound → Instruments**, name the current track instrument and choose **Save copy**. This captures the patch, voice count, macros and its built-in effects. **User** lists these sounds. Star a factory or personal sound to pin it in **Favorites**. Search works within each bank. **Refresh** reads changes made by another Studio or MCP session.
 
 **Preview** uses a separate voice. **Load on track** changes the instrument and track name while keeping the existing MIDI, automation, insert rack and sends. **+ New track** keeps the original track intact. Undo works for both. Projects embed a complete copy of the loaded instrument.
 
-Studio keeps up to 256 unique names in `$XDG_DATA_HOME/tympanic/sounds.json`, falling back to `~/.local/share/tympanic/sounds.json`. Bank writes use a lock and atomic replacement. Saving a duplicate name fails. Favorites and saves leave project history alone. Back up this file to move your library.
+Studio keeps up to 256 unique names in `$XDG_DATA_HOME/tympanic/sounds.json`, falling back to `~/.local/share/tympanic/sounds.json`. Bank writes use a lock and atomic replacement. **Save copy** and MCP saves require a new name. Favorites and bank writes are separate from project history. Back up this file to move your library.
 
 MCP exposes `list_user_sounds`, `save_user_sound` and `load_user_sound`. Save and load take `track_idx` and `name`. A proposed load keeps a copy of the patch for review. Saving to the library is a separate explicit call.

@@ -1,0 +1,145 @@
+namespace tympanic.daw
+
+test "UX5 history jumps preserve labels, saved state, redo and revision" {
+    let s = starter_session()
+    let t = s.selected_track
+    let gain = s.tracks[t].volume
+    s.begin_edit("pan")
+    s.tracks[t].pan = 0.44
+    assert s.finish_edit()
+    s.mark_saved()
+    s.begin_edit("volume")
+    s.tracks[t].volume = 0.7
+    assert s.finish_edit()
+    s.begin_edit("mute")
+    s.tracks[t].muted = true
+    assert s.finish_edit()
+    let revision = s.revision()
+    assert !history_jump(mut s, false, 4) && !history_jump(mut s, false, 0)
+    assert history_jump(mut s, false, 2)
+    assert !s.modified() && s.tracks[t].volume == gain && s.tracks[t].pan == 0.44 && !s.tracks[t].muted
+    assert s.revision() == revision + 1
+    assert s.history.redo[0].label == "mute" && s.history.redo[1].label == "volume"
+    assert s.history_step(true) && s.tracks[t].volume == 0.7 && !s.tracks[t].muted
+    assert s.history_step(false) && !s.modified()
+    assert history_jump(mut s, true, 2) && s.tracks[t].muted
+    assert s.history.undo[1].label == "volume" && s.history.undo[2].label == "mute"
+    assert history_jump(mut s, false, 3) && !s.can_undo()
+    s.begin_edit("new branch")
+    s.tracks[t].pan = 0.85
+    assert s.finish_edit() && !s.can_redo()
+}
+
+test "UX5 clear dialog cancels and history restores all track notes from the actual buttons" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let t = p.state.session.selected_track
+            let original = p.state.session.tracks[t].notes.clone()
+            assert !original.is_empty()
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            let clear = root.child("center").child("sidebar").child("act2").child("clr")
+            let overlay = ui.Id.root().child("overlay")
+            let actions = overlay.child("confirm").child("center").child("middle").child("panel").child("actions")
+            let history = root.child("nav").child("identity").child("history")
+            let panel = overlay.child("history").child("frame").child("middle").child("panel")
+            click_studio_control(mut scene, mut p, clear, size)
+            assert !p.state.session.can_undo() && p.state.popup.kind == .Clear
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            click_studio_control(mut scene, mut p, actions.child("cancel"), size)
+            assert p.state.session.tracks[t].notes == original && !p.state.session.modified()
+            click_studio_control(mut scene, mut p, clear, size)
+            click_studio_control(mut scene, mut p, actions.child("confirm"), size)
+            assert p.state.session.tracks[t].notes.is_empty() && p.state.session.can_undo()
+            click_studio_control(mut scene, mut p, history, size)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            click_studio_control(mut scene, mut p, panel.child("step1"), size)
+            assert p.state.session.tracks[t].notes == original && !p.state.session.modified()
+            click_studio_control(mut scene, mut p, history, size)
+            click_studio_control(mut scene, mut p, panel.child("tabs").child("redo"), size)
+            click_studio_control(mut scene, mut p, panel.child("step1"), size)
+            assert p.state.session.tracks[t].notes.is_empty()
+        }
+    }
+}
+
+test "UX5 stale confirmation and conflicting bank writes leave current work intact" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmd = ui.Cmds.new<StudioMsg>()
+        let ti = s.session.selected_track
+        let original = s.session.tracks[ti].notes.clone()
+        update_studio(mut s, .Panel { action: .Clear }, mut cmd)
+        s.session.begin_edit("remote edit")
+        s.session.tracks[ti].pan = -0.88
+        assert s.session.finish_edit()
+        update_studio(mut s, .Panel { action: .Confirm }, mut cmd)
+        assert s.session.tracks[ti].notes == original && s.popup.kind == .Closed
+        open_page(mut s, .Device)
+        s.session.sounds_path = "conflict/sounds.json"
+        let path = s.session.sounds_path.clone()
+        let title = s.session.tracks[ti].name.clone()
+        let patch = s.session.tracks[ti].inst.patch_name()
+        let initial = capture_sound(s.session.tracks[0], "Glass")?
+        let _ = change_bank(path, .Save { item: initial.clone() })?
+        update_studio(mut s, .Patch { op: .OpenSave }, mut cmd)
+        update_studio(mut s, .Input { field: .PatchName, value: " glass " }, mut cmd)
+        update_studio(mut s, .Patch { op: .Store }, mut cmd)
+        assert s.popup.kind == .Replace
+        let changed = capture_sound(s.session.tracks[1], "Glass")?
+        let _ = change_bank(path, .Replace { item: changed.clone(), expected: move initial })?
+        update_studio(mut s, .Panel { action: .Confirm }, mut cmd)
+        assert s.device.saving && s.session.status_msg.contains("changed")
+        assert read_sounds(path)?.sounds[0].patch_json == changed.patch_json
+        assert s.session.tracks[ti].name == title && s.session.tracks[ti].inst.patch_name() == patch
+        assert s.session.history.undo.len() == 1
+    }
+}
+
+test "UX5 history names the final fader value and jumps through a second page" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        let cmd = ui.Cmds.new<StudioMsg>()
+        let before = p.state.session.tracks[0].volume
+        update_studio(mut p.state, .TrackVolume { idx: 0, vol: 0.72, phase: .Start }, mut cmd)
+        update_studio(mut p.state, .TrackVolume { idx: 0, vol: 0.58, phase: .Move }, mut cmd)
+        update_studio(mut p.state, .TrackVolume { idx: 0, vol: 0.5, phase: .End }, mut cmd)
+        assert p.state.session.history.undo.len() == 1
+        let label = p.state.session.history.undo[0].label.clone()
+        assert label.contains("Volume") && label.contains("-6.0 dB") && label.contains(p.state.session.tracks[0].name)
+        for _ in 0..8u64 { update_studio(mut p.state, .ToggleMute { idx: 0 }, mut cmd) }
+        let size = ui.Size.new(1024.0, 720.0)
+        let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let shell = ui.FakeShell {}
+        let panel = ui.Id.root().child("overlay").child("history").child("frame").child("middle").child("panel")
+        update_studio(mut p.state, .Panel { action: .History {} }, mut cmd)
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+        click_studio_control(mut scene, mut p, panel.child("tabs").child("next"), size)
+        click_studio_control(mut scene, mut p, panel.child("step9"), size)
+        assert p.state.session.tracks[0].volume == before && !p.state.session.modified()
+        assert p.state.session.history.redo.len() == 9 && p.state.session.history.redo[8].label == label
+    }
+}
+
+test "UX5 remove track requires confirmation and undo restores the project" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmd = ui.Cmds.new<StudioMsg>()
+        let n = s.session.tracks.len()
+        let original = std.json.encode(StudioSessionDoc.from_session(s.session))
+        update_studio(mut s, .Panel { action: .Remove }, mut cmd)
+        update_studio(mut s, .DeleteSel, mut cmd)
+        update_studio(mut s, .Panel { action: .Cancel }, mut cmd)
+        assert !s.session.can_undo() && std.json.encode(StudioSessionDoc.from_session(s.session)) == original
+        update_studio(mut s, .Panel { action: .Remove }, mut cmd)
+        update_studio(mut s, .Panel { action: .Confirm }, mut cmd)
+        assert s.session.tracks.len() == n - 1 && s.session.history.undo[0].label.contains("Remove track")
+        update_studio(mut s, .Undo, mut cmd)
+        assert std.json.encode(StudioSessionDoc.from_session(s.session)) == original
+    }
+}

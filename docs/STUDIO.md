@@ -40,21 +40,35 @@ Use **A** to switch between velocity and [automation](AUTOMATION.md). With an au
 | **Arrange** · Ctrl+G | Select bars and right-click a destination. Ctrl+L sets the loop. Try [Clips](CLIPS.md) with Ctrl+Shift+G. Print a scene to keep it. |
 | **Tempo** · Ctrl+T | Draw a [tempo map](CONDUCTOR.md), ramp or change meter at a bar line. Home returns to loop start. |
 
-**Ctrl+Z** undoes and **Ctrl+Shift+Z** redoes. Use the transport bar count for song length. The loop is a separate playback range.
+## Review and undo edits
+
+Open **History** in the top row of workspaces to see up to 32 project edits. **Undo 3** reverses the three most recent edits, including the one named on that row. **Redo** works in the other direction. Use **Ctrl+Z** or **Ctrl+Shift+Z** for one step. A new edit clears Redo. Moving through history dismisses the current Co-producer request and proposal.
+
+**Delete** in the Piano Roll removes selected notes. **Clear all…** asks before removing every note on the track, even beyond the current song end. Automation stays. **Project → Remove track…** also removes the track’s automation and effects. Esc cancels either dialog. One Undo restores a confirmed edit. [User Bank saves](DEVICES.md#personal-sounds) stay on disk.
+
+| Control | What it changes |
+| --- | --- |
+| **Song length** (**Song** in narrow windows) | How many bars the song spans. The adjacent −4 and +4 buttons change it by four bars. MCP calls this setting `loop_bars`. |
+| **Loop** | Whether playback repeats the range marked by the loop brace. |
+| **Fold to scale** (**Scale only** in narrow windows) | Which pitch rows appear in the Piano Roll. Press **F** to switch. |
+| **Co-producer → Ask** | Send a request to the local model or choose **Send to MCP** for a linked client. |
+| **Co-producer → Generate** | Preview a built-in idea. Change **Seed** to try another variation of a generated part. |
+| **A Original / B Preview** | Compare the current song with a proposal. **Apply changes** accepts it as one edit. **Replace song** accepts a whole arrangement. |
+| **Keep** and **Print** | Keep a recorded take or write a performance such as a clip scene into the arrangement. |
 
 ## Balance tracks while arranging
 
 **Rows − / +** sizes all tracks together. The stereo meters next to Mute and Solo stay visible at every height. Turn on **Track mix** to adjust volume and pan. Right-click either slider on an instrument to edit that lane in the dock. Group automation opens in the full roll. These controls share the same mix and automation data as Mixer, MCP and Co-producer. Layout changes leave the song and undo history alone.
 
-In **Mix → Mixer**, switch **Inserts** off for longer faders and a peak reading on each strip. The scale beside each stereo meter runs from 0 to −54 dBFS. The white tick beside the fader marks unity gain. Click a meter to select its strip without moving the fader. **FX** reopens the selected strip’s insert controls. For recorded fader moves, use [Touch or Latch](AUTOMATION.md) in Mixer.
+In **Mix → Mixer**, switch **Inserts** off for longer faders and a peak reading on each strip. Gain is in dB. Track, Room return, Echo return and master peaks are in dBFS. The scale beside each stereo meter runs from 0 to −54 dBFS. The white tick beside the fader marks unity gain. Click a meter to select its strip without moving the fader. **FX** reopens the selected strip’s insert controls. **Read** plays saved automation. For recorded fader moves, use [Touch or Latch](AUTOMATION.md) in Mixer.
 
 ## Develop the arrangement
 
-- Select a melody and open **Co-producer → Local ideas → Game music**. Choose [Field, Town, Battle, Boss or Dungeon](MATH_OF_MUSIC.md). Studio uses up to eight bars from the song or loop. **B Preview** plays the new 16-track arrangement. **Apply** replaces the whole song in one undo step. Save it under a new name.
+- Select a melody and open **Co-producer → Generate → Game music**. Choose [Field, Town, Battle, Boss or Dungeon](MATH_OF_MUSIC.md). Studio uses up to eight bars from the song or loop. **B Preview** plays the new 16-track arrangement. Choose **Replace song** to accept the whole song in one undo step. Save it under a new name.
 
-- **Ctrl+H** opens [Chords](CHORDS.md). Pin harmony or rests. Stage a bass or keyboard part and compare it to the original before applying. **Ctrl+Shift+H** opens [Groove](MIDI_FX.md#groove-transfer) to borrow another track’s timing and accents.
+- **Ctrl+H** opens [Chords](CHORDS.md). Pin harmony or rests. Generate a bass or keyboard part and compare it to the original before applying. **Ctrl+Shift+H** opens [Groove](MIDI_FX.md#groove-transfer) to borrow another track’s timing and accents.
 - Try a [sound](SOUND_BANK.md), adjust its [device](DEVICES.md), then save it to your personal bank. Open **Perform → MIDI FX** to [chain live devices](PERFORMANCE.md) around the [arpeggiator](MIDI_FX.md#live-arpeggiator).
-- **Ctrl+K** opens Ask. From Quick Find it copies the query into an empty draft. The first visit can query the local model list. Choose **Ask** for the local model or **Post to MCP** for a connected assistant. The [listener count](MCP.md#live-updates) shows how many clients have subscribed to updates. Clients can also read briefs on demand. See [local setup](LOCAL_MODEL.md) and [review-only MCP](MCP.md). Built-in suggestions need neither service.
+- **Ctrl+K** opens Ask. From Quick Find it copies the query into an empty draft. The first visit can query the local model list. Choose **Ask** for the local model or **Send to MCP** for a connected assistant. The [listener count](MCP.md#live-updates) shows how many clients have subscribed to updates. Clients can also read briefs on demand. See [local setup](LOCAL_MODEL.md) and [review-only MCP](MCP.md). Built-in suggestions need neither service.
 
 ## Finish the mix
 

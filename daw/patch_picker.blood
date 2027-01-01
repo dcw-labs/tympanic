@@ -17,6 +17,7 @@ pub enum PatchOp {
     Init
     Rename
     Store
+    Replace
     ToggleKeys
 }
 
@@ -63,7 +64,7 @@ priv fn patch_identity(op: PatchOp) -> (str, Option<ui.DragKind>) {
         .Pick { .. } => ("load patch", .None)
         .Init => ("init patch", .None)
         .Rename => ("rename patch", .None)
-        .Store => ("store patch", .None)
+        .Store | .Replace => ("rename patch", .None)
         _ => ("", .None)
     }
 }
@@ -94,6 +95,7 @@ priv fn patch_action(mut s: StudioState, op: PatchOp, mut cmds: ui.Cmds<StudioMs
         .CloseDrawer => s.device.drawer = false
         .OpenSave => {
             if s.session.auditioning() { fail StudioError { detail: "Finish previewing the proposal first" } }
+            refresh_bank(mut s)
             s.device.drawer = false
             s.device.saving = true
             s.device.patch_draft = s.session.tracks[ti].inst.patch_name()
@@ -159,22 +161,35 @@ priv fn patch_action(mut s: StudioState, op: PatchOp, mut cmds: ui.Cmds<StudioMs
             s.device.saving = false
             s.session.status_msg = "Renamed patch to $clean"
         }
-        .Store => {
+        .Store | .Replace => {
             if s.session.auditioning() { fail StudioError { detail: "Finish previewing the proposal first" } }
             let clean = s.device.patch_draft.trim()
             check_name(clean)?
+            if op == .Store && sound_index(s.browser.user, clean) is .Some(i) {
+                s.popup = edit_popup(s, .Replace)
+                s.popup.expected = .Some(s.browser.user.sounds[i].clone())
+                return
+            }
+            let previous = s.session.tracks[ti].inst.patch_name()
             s.session.tracks[ti].inst.set_patch_name(clean)
-            s.session.tracks[ti].name = clean.clone()
-            s.files.track = clean.clone()
+            errdefer { s.session.tracks[ti].inst.set_patch_name(previous) }
             let item = capture_sound(s.session.tracks[ti], clean)?
-            let bank = change_bank(s.session.sounds_path, .Store { item: move item }) catch {
+            let change = if op == .Replace {
+                let .Some(expected) = std.mem.replace(mut s.popup.expected, .None) else {
+                    fail StudioError { detail: "Confirm replacement first" }
+                }
+                BankChange.Replace { item: move item, expected: move expected }
+            } else { BankChange.Save { item: move item } }
+            let bank = change_bank(s.session.sounds_path, move change) catch {
                 std.sys.IoError { kind: .WouldBlock, .. } => fail StudioError { detail: "Library busy. Try saving again" }
                 std.sys.IoError { .. } => fail StudioError { detail: "Cannot write the user sound bank" }
                 _ => ?
             }
             install_bank(mut s.browser, move bank)
+            s.session.tracks[ti].name = clean.clone()
+            s.files.track = clean.clone()
             s.device.saving = false
-            s.session.status_msg = "Stored '$clean' in User bank"
+            s.session.status_msg = if op == .Replace { "Replaced '$clean' in User Bank" } else { "Saved '$clean' to User Bank" }
         }
         .Favorite => {
             let tr = s.session.tracks[ti]
@@ -204,8 +219,10 @@ priv fn draw_patch_save_bar(mut v: ui.View<StudioMsg>, s: StudioState) {
     v.row("savebar", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
         v.text("label", "Patch name", title)
         v.field("patch_name", "Name this patch…", s.device.patch_draft, spec) { move text => .Input { field: .PatchName, value: move text } }
-        patch_btn(mut v, "rename", "Rename", true, ACCENT_CYAN, .Rename)
-        patch_btn(mut v, "store", "Save to User Bank", true, ACCENT_PLAY, .Store, true)
+        patch_btn(mut v, "rename", "Rename in project", true, ACCENT_CYAN, .Rename)
+        let exists = sound_index(s.browser.user, s.device.patch_draft).is_some()
+        patch_btn(mut v, "store", if exists { "Replace in User Bank…" } else { "Save as new sound" },
+            true, if exists { ACCENT_GOLD } else { ACCENT_PLAY }, .Store, true)
         patch_btn(mut v, "fav", if fav { "★ Fav" } else { "☆ Fav" }, fav, ACCENT_GOLD, .Favorite)
         patch_btn(mut v, "cancel", "Cancel", false, BORDER_HI, .CloseSave)
     }

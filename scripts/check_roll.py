@@ -93,6 +93,27 @@ def exercise(binary, work):
                 key("b")
                 key("a")
                 print(f"Verified {width}x{height} roll preview, hit, zoom, redo, pencil and gesture undo.")
+            # Compact window, with MCP Full access. Confirm the popup blocks
+            # ordinary edit keys and restores the exact sequence in one jump.
+            def click(x, y):
+                send("mousemove", "--window", wid, x, y, "click", 1)
+                time.sleep(0.18)
+
+            key("ctrl+a")
+            before = notes()
+            click(162, 416)  # Clear all…
+            key("Delete")    # Must not reach the selected notes behind the dialog
+            key("Escape")
+            assert notes() == before and not changed()
+            click(162, 416)
+            click(655, 425)  # Clear all notes, including any outside the song
+            until(lambda: not notes(), 3)
+            assert changed()
+            click(898, 64)   # History
+            click(761, 126)  # Undo one
+            until(lambda: not changed(), 3)
+            assert notes() == before
+            print("Verified Clear all, Escape, confirmation and Edit history against live MIDI.")
             request_close(wid)
             assert gui.wait(timeout=8) == 0
 

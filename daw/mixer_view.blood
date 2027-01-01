@@ -188,7 +188,7 @@ priv fn draw_strip(mut v: ui.View<StudioMsg>, s: StudioState, index: u64, first:
                         v.text("gain", gain, mono)
                     } else {
                         v.text("label", "Peak", cap)
-                        v.text("level", if peak < 0.001 { "–" } else { "${audio.fmt_fixed(audio.lin_to_db(peak.to_f64()), 1)} dB" }, peak_style)
+                        v.text("level", if peak < 0.001 { "–" } else { "${audio.fmt_fixed(audio.lin_to_db(peak.to_f64()), 1)} dBFS" }, peak_style)
                     }
                 }
             }
@@ -216,7 +216,8 @@ priv fn draw_returns(mut v: ui.View<StudioMsg>, s: StudioState, strip_h: f32) {
                 v.col_ix(j, ui.Box { w: ui.Sizing.fixed(118.0), gap: 6.0 }) { mut v =>
                     let pk = if j == 0 { s.session.aux.room_peak } else { s.session.aux.echo_peak }
                     let db = if pk > 0.001 { audio.fmt_fixed(audio.lin_to_db(pk.to_f64()), 1) } else { "–" }
-                    v.text("name", if j == 0 { "A   Room   $db" } else { "B   Echo   $db" }, label)
+                    v.text("name", if j == 0 { "Room return" } else { "Echo return" }, label)
+                    v.text("peak", "Peak  $db dBFS", small)
                     for k in 0..4u64 {
                         let i = j * 4 + k
                         let slot = i.to_u8()
@@ -225,11 +226,11 @@ priv fn draw_returns(mut v: ui.View<StudioMsg>, s: StudioState, strip_h: f32) {
                 }
             }
         }
-        let height = std.num.max(76.0f32, strip_h - 262.0)
+        let height = std.num.max(76.0f32, strip_h - 283.0)
         v.row("out", ui.Box { w: .Fill, gap: 16.0, align: .Center }) { mut v =>
             scaled_meter(mut v, height, s.session.master_peak_l, s.session.master_peak_r)
             v.col("stats", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
-                v.text("destination", if s.session.master.enabled { "Master  ·  Active" } else { "Master  ·  Bypass" }, small)
+                v.text("destination", if s.session.master.enabled { "Master chain active" } else { "Master chain bypassed" }, small)
                 v.text("loudness", "${audio.fmt_fixed(s.session.loudness.momentary, 1)} LUFS-M", meter)
                 if !s.show_inserts {
                     let peak = std.num.max(s.session.master_peak_l, s.session.master_peak_r)
@@ -240,7 +241,12 @@ priv fn draw_returns(mut v: ui.View<StudioMsg>, s: StudioState, strip_h: f32) {
                 v.text("reduction", "Limiter   ${audio.fmt_fixed(s.session.master_chain.reduction_db(), 2)} dB", small)
             }
         }
-        v.text("hint", "Right-click a strip control to automate.", small)
+        let hint = match s.ride.mode {
+            .Read => "Read plays lanes. Right-click to edit."
+            .Touch => "Touch writes while dragging in playback."
+            .Latch => "Latch writes until Finish, stop or loop."
+        }
+        v.text("hint", hint, small)
     }
 }
 
@@ -366,11 +372,11 @@ priv fn draw_mixer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
                 mix_button(mut v,"route","Out  /  $out",tr.group.is_some(),ACCENT_VIOLET,.Route)
             }
             if w >= 1360.0 { v.text("source",short_text(tr.name, 12),label) }
-            pill_btn(mut v, "ride", "Automation   /   ${ride_label(s.ride)}", s.ride.mode != .Read,
+            pill_btn(mut v, "ride", if s.ride.active { "Finish automation" } else { "Automation mode · ${ride_label(s.ride)}" }, s.ride.mode != .Read,
                 if s.ride.active { ACCENT_MUTE } else { ACCENT_GOLD }, .RideMode)
             if w >= 1180.0 { v.text("status", short_text(s.session.status_msg, 26), caption) }
             v.row("bank", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                mix_button(mut v, "inserts", "Inserts", s.show_inserts, palette(s.theme).accent, .Inserts)
+                mix_button(mut v, "inserts", switch_text("Inserts", s.show_inserts), s.show_inserts, palette(s.theme).accent, .Inserts)
                 pill_btn(mut v, "focus", "Make space", false, ACCENT_VIOLET, .Page { page: .Focus })
                 mix_button(mut v, "reset", "Reset strip", false, BORDER_HI, .ResetMix)
                 if count > page {

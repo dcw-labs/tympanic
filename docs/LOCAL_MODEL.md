@@ -6,7 +6,7 @@ See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio con
 
 Start a trusted local service with a model you already have. Studio supports the [Chat Completions interface](https://docs.ollama.com/api/openai-compatibility) with JSON object responses. The Linux client needs `/usr/bin/curl`.
 
-Open **Co-producer → Ask** with **Ctrl+K**. On the first visit without a configured model, Studio checks the local model list on port 11434. To use another port, type it and click **Scan**. Studio selects the first eligible model. Use **Next model** to cycle through the list. Choose **Advice only** for a question. In this mode Studio discards proposed edits even if the model returns them.
+Open **Co-producer → Ask** with **Ctrl+K**. On the first visit without a configured model, Studio checks the local model list on port 11434. To use another port, type it and click **Scan**. Studio selects the first eligible model. Use **Next model** to cycle through the list. Switch **Mode** from **Proposals** to **Answer only** for a question. In this mode Studio discards proposed edits even if the model returns them.
 
 You can also specify a model at launch.
 
@@ -18,7 +18,7 @@ tympanic studio --model YOUR_LOCAL_MODEL --port 8080 --mcp-review "$XDG_RUNTIME_
 1. Select a source track and optionally select notes.
 2. Press **Ctrl+K** to open **Co-producer → Ask**. Choose the whole song or the current loop.
 3. Write a request and press **Ctrl+Enter**. Try “Give the selected phrase a lighter touch and move the bass slightly left.” For mastering advice, run **Analyze** in **Master** first.
-4. Compare **A** and **B**. Choose **Apply** for one undo step or **Reject** to discard the proposal. Use **Clear chat** to start over.
+4. Compare **A** and **B**. Choose **Apply changes** for one undo step or **Reject** to discard the proposal. Use **Clear chat** to start over.
 
 You can keep playing while Studio prepares a batch on a copy of the project. If an export is running, the batch waits for it. Editing, withdrawing the request or receiving an answer from another client prevents an old result from taking over.
 
@@ -30,17 +30,17 @@ Ask uses a focused example when it recognizes a single named Piano Roll operatio
 
 For a master proposal, choose the whole song in **Master** and **Co-producer**, then run **Analyze**. The model can request the measured chain only if the analysis is usable and still current. Studio supplies the exact settings and shares [up to three measured bars](MASTERING.md#finding-trouble-by-bar) covering peaks, average energy and mono loss. A model cannot supply its own master gain or limiter parameters.
 
-For [game music](MATH_OF_MUSIC.md), select a pitched sketch and ask “Arrange the loop as a Dungeon theme.” A plan such as `{"reply":"Try a quieter return.","game_music":"dungeon"}` requests its own A/B review. Choose `field`, `town`, `battle`, `boss` or `dungeon`. Studio uses up to eight bars of the chosen range. Apply replaces the entire song and starts a new save path.
+For [game music](MATH_OF_MUSIC.md), select a pitched sketch and ask “Arrange the loop as a Dungeon theme.” A plan such as `{"reply":"Try a quieter return.","game_music":"dungeon"}` requests its own A/B review. Choose `field`, `town`, `battle`, `boss` or `dungeon`. Studio uses up to eight bars of the chosen range. Choosing **Replace song** replaces the entire song and clears the quick-save path.
 
 Changes are validated together. A stale or malformed plan never applies. **Withdraw** cancels a request. Editing the project also cancels it. An unsupported JSON response, service error or 90-second timeout appears in the status line.
 
-When MCP is enabled, a linked client can read the current brief, including local Ask turns. Studio marks those turns with `local_model` and refuses MCP replies or proposals addressed to that brief ID. Choose **Post to MCP** to invite a connected assistant to answer instead. The [listener count](MCP.md#live-updates) shows subscriptions and does not guarantee a reply.
+When MCP is enabled, a linked client can read the current brief, including local Ask turns. Studio marks those turns with `local_model` and refuses MCP replies or proposals addressed to that brief ID. Choose **Send to MCP** to invite a connected assistant to answer instead. The [listener count](MCP.md#live-updates) shows subscriptions and does not guarantee a reply.
 
 ## Conversation and reads
 
 Studio sends up to three previous question and answer pairs with a fresh summary. Rejected suggestions can remain in that conversation. The summary includes the current project revision and the most recent explicit `last_review` decision, with its proposal ID, title, action and revision. A later undo can change the result. The current project determines what is actually committed. Changing the model, scanning again or opening another project clears the conversation.
 
-Small local models can describe a different change from the one they emit. For arrangement requests, Studio supplies examples specific to the latest question. When the request and reply both name an arrangement command, Studio rejects an edit batch that omits it. Always check the actual routing, clip rule or notes during B. Use Advice only for questions that should never create a proposal.
+Small local models can describe a different change from the one they emit. For arrangement requests, Studio supplies examples specific to the latest question. When the request and reply both name an arrangement command, Studio rejects an edit batch that omits it. Always check the actual routing, clip rule or notes during B. Use Answer only for questions that should never create a proposal.
 
 See [live performance edits](PERFORMANCE.md) for Capture MIDI, drum pads and live MIDI chains. The model sees counts of recent keys, custom pads and MIDI devices. Try “Read my MIDI chain. Keep the current devices and add Note Length after Arp at 120 ticks with a 75% gate, then set CC Control to expression 96.” Review the device order and values before applying.
 
@@ -52,5 +52,5 @@ On a rack with a mapped pan or effect knob, try “Read get_rack on track_idx 3.
 
 - Discovery uses `GET /v1/models` on 127.0.0.1. It sends no project context. **Ask model** sends requests to `/v1/chat/completions` on the selected loopback port. Studio uses no shell, proxy settings, redirects, model downloads or API key. Check that your service runs locally. A proxy or cloud-backed model could forward requests.
 - The request includes your text, track and patch names, mixer and insert settings, synth knob labels, timing, harmony, findings and current measurements. Studio excludes audio, project paths, undo history and file contents. Avoid putting private information into the brief or track names.
-- Requests and replies live in memory. Any attached MCP client can read the current brief. Use [review access](MCP.md) to keep file operations and approval in Studio. **Post to MCP** publishes a brief without asking the configured model.
+- Requests and replies live in memory. Any attached MCP client can read the current brief. Use [review access](MCP.md) to keep file operations and approval in Studio. **Send to MCP** publishes a brief without asking the configured model.
 - Run `python3 -B scripts/check_local_model.py out/tympanic-studio` to exercise the window with an isolated stub service. This checks integration independently of model quality.

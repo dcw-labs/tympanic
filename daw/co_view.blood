@@ -157,7 +157,7 @@ priv fn co_ideas(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
         }
     }
     v.row("choices", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
-        co_button(mut v, "seed", "Variation    ${s.co.fx.seed}", false, ACCENT_VIOLET, .Variation)
+        co_button(mut v, "seed", "Seed    ${s.co.fx.seed}", false, ACCENT_VIOLET, .Variation)
         v.text("hint", "Each idea opens for review.", note)
     }
     let span = assist_range(s)
@@ -240,7 +240,7 @@ priv fn co_midi_fx(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 co_button(mut v, "up", "+", false, ACCENT_CYAN, .Degree { up: true })
             }
             if kind == .Humanize || kind == .ArpRandom {
-                co_button(mut v, "seed", "Variation    ${fx.seed}", false, ACCENT_VIOLET, .Variation)
+                co_button(mut v, "seed", "Seed    ${fx.seed}", false, ACCENT_VIOLET, .Variation)
             }
         }
     }
@@ -258,19 +258,19 @@ priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     let body = studio_text(mut v, .Body, INK_TEXT)
     let model = !s.model.name.is_empty()
     v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-        v.text("title", "Artist brief", title)
+        v.text("title", "Ask", title)
         let label = if model { short_text(s.model.name, 26) } else { "MCP" }
         v.text("link", if model && s.mcp_live { "$label  +  MCP" } else if model || s.mcp_live { label } else { "OFFLINE" }, command)
     }
     v.col("request", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
-        v.text("scope", "Track ${s.session.selected_track + 1}    /    ${if s.co.loop_only { "Loop" } else { "Whole song" }}    /    Selected note IDs", note)
+        v.text("scope", "Track ${s.session.selected_track + 1}    /    ${if s.co.loop_only { "Loop" } else { "Whole song" }}    /    Selected notes", note)
         project_field(mut v, "brief", "What would you like to change?", s.co.request, .Request)
         v.row("controls", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
             if model && !s.model.busy {
                 pill_btn(mut v, "model", "Ask    Ctrl ↵", true, ACCENT_VIOLET, .Assist { action: .AskModel }, true)
-                co_button(mut v, "advice", "Advice only", s.model.advice, ACCENT_CYAN, .Advice)
+                co_button(mut v, "advice", if s.model.advice { "Mode · Answer only" } else { "Mode · Proposals" }, s.model.advice, ACCENT_CYAN, .Advice)
             }
-            if s.mcp_live && !s.model.busy { co_button(mut v, "post", "Post to MCP", !model, ACCENT_CYAN, .Post) }
+            if s.mcp_live && !s.model.busy { co_button(mut v, "post", "Send to MCP", !model, ACCENT_CYAN, .Post) }
             if s.session.brief.is_some() { co_button(mut v, "withdraw", "Withdraw", false, ACCENT_MUTE, .Withdraw) }
         }
     }
@@ -285,7 +285,7 @@ priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 let first = reply.floor_char_boundary(page * per_page)
                 let end = reply.floor_char_boundary(std.num.min(reply.len(), (page + 1) * per_page))
                 v.row("reply", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-                    v.text("label", "Assistant", command)
+                    v.text("label", "Reply", command)
                     if pages > 1 { co_button(mut v, "next", "Next    ${page + 1} / $pages", false, BORDER_HI, .NextReply) }
                 }
                 studio_lines(mut v, "line", reply[first..end], body, w, 6)
@@ -349,7 +349,8 @@ priv fn co_review(mut v: ui.View<StudioMsg>, s: StudioState, p: StudioProposal, 
     let col = (w - 14.0f32) / 3.0
     let cap = (col / 7.0).to_u64()
     v.col("summary", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
-        v.text("label", "Proposal  $id  ·  Revision ${info.base_revision}", caption)
+        v.text("label", if p.new_song { "Replaces the whole song · Undo restores the music" }
+            else { "Proposal  ·  One undo step" }, if p.new_song { after } else { caption })
         v.text("title", short_text(info.title, (w / 9.0).to_u64()), title)
         studio_lines(mut v, "reason", info.reason, text, w, 3)
     }
@@ -389,7 +390,7 @@ priv fn co_review(mut v: ui.View<StudioMsg>, s: StudioState, p: StudioProposal, 
         co_button(mut v, "preview", "B    Preview", info.previewing, ACCENT_GOLD, .Review { id, action: .Preview })
         pill_btn(mut v, "play", if s.session.playing { "Stop" } else { "Play" }, s.session.playing, ACCENT_PLAY, .TogglePlay, true)
         co_button(mut v, "reject", "Reject", false, ACCENT_MUTE, .Review { id, action: .Reject })
-        pill_btn(mut v, "apply", "Apply", true, ACCENT_PLAY, .Assist { action: .Review { id, action: .Apply } }, true)
+        pill_btn(mut v, "apply", if p.new_song { "Replace song" } else { "Apply changes" }, true, if p.new_song { ACCENT_GOLD } else { ACCENT_PLAY }, .Assist { action: .Review { id, action: .Apply } }, true)
     }
 }
 
@@ -403,7 +404,7 @@ priv fn draw_assistant(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32
         v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), align: .Center, justify: .SpaceBetween }) { mut v =>
             track_buttons(mut v, s)
             v.row("tabs", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
-                co_button(mut v, "ideas", "Local ideas", tab == .Ideas, ACCENT_VIOLET, .Tab { tab: .Ideas })
+                co_button(mut v, "ideas", "Generate", tab == .Ideas, ACCENT_VIOLET, .Tab { tab: .Ideas })
                 co_button(mut v, "chords", "Chords", tab == .Chords, ACCENT_GOLD, .Tab { tab: .Chords })
                 co_button(mut v, "groove", "Groove", tab == .Groove, ACCENT_CYAN, .Tab { tab: .Groove })
                 co_button(mut v, "midi", "MIDI FX", tab == .MidiFx, ACCENT_VIOLET, .Tab { tab: .MidiFx })

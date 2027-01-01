@@ -58,7 +58,7 @@ priv fn push_frame(mut stack: Vec<EditFrame>, move item: EditFrame) {
     stack.push(move item)
 }
 
-pub fn DawSession.finish_edit(mut s: DawSession) -> bool {
+pub fn DawSession.finish_edit(mut s: DawSession, caption: str = "") -> bool {
     if s.in_gesture() && !valid_bus_inputs(s) {
         s.cancel_edit()
         s.status_msg = "Choose an instrument track for MIDI and instrument layers"
@@ -67,6 +67,7 @@ pub fn DawSession.finish_edit(mut s: DawSession) -> bool {
     let pending = std.mem.replace(mut s.history.pending, .None)
     let .Some(before) = move pending else { return false }
     if !content_changed(before.doc, StudioSessionDoc.from_session(s)) { return false }
+    if !caption.is_empty() { before.label = caption.clone() }
     record_edit(mut s, move before)
     true
 }
@@ -135,33 +136,44 @@ pub fn DawSession.cancel_edit(mut s: DawSession) {
 }
 
 pub fn DawSession.history_step(mut s: DawSession, redo: bool) -> bool {
-    if s.auditioning() || s.take.active { return false }
+    history_jump(mut s, redo, 1)
+}
+
+// Restore only the destination. Intermediate frames move to the opposite
+// stack with the same labels as consecutive single steps, without rebuilding
+// each intermediate set of instruments. A failed recall leaves both stacks intact.
+priv fn history_jump(mut s: DawSession, redo: bool, steps: u64) -> bool {
+    if s.auditioning() || s.take.active || steps == 0 { return false }
     if s.in_gesture() { let _ = s.finish_edit() }
-    let item = if redo {
-        s.history.redo.pop() catch { NotFound { .. } => return false }
-    } else {
-        s.history.undo.pop() catch { NotFound { .. } => return false }
+    let n = if redo { s.history.redo.len() } else { s.history.undo.len() }
+    if steps > n {
+        s.status_msg = if redo { "Nothing to redo" } else { "Nothing to undo" }
+        return false
     }
-    let current = capture_edit(s, item.label)
-    recall_edit(mut s, item.doc) catch {
+    let source = if redo { std.mem.replace(mut s.history.redo, []) } else { std.mem.replace(mut s.history.undo, []) }
+    let current = capture_edit(s, "")
+    recall_edit(mut s, source[n - steps].doc) catch {
         StudioError { detail } => {
-            if redo { s.history.redo.push(move item) } else { s.history.undo.push(move item) }
+            if redo { s.history.redo = move source } else { s.history.undo = move source }
             s.status_msg = detail
             return false
         }
     }
+    let verb = if redo { "Redid" } else { "Undid" }
+    s.status_msg = if steps == 1 { "$verb ${source[n - 1].label}" } else { "$verb $steps edits" }
+    for _ in 0..steps {
+        let frame = source.pop() catch { NotFound { .. } => break }
+        current.label = frame.label.clone()
+        if redo { push_frame(mut s.history.undo, move current) }
+        else { push_frame(mut s.history.redo, move current) }
+        current = move frame
+    }
+    if redo { s.history.redo = move source } else { s.history.undo = move source }
     s.proposal = .None
     s.brief = .None
     return_to_project_master(mut s)
-    s.history.version = item.version
+    s.history.version = current.version
     s.history.revision += 1
-    if redo {
-        s.status_msg = "Redid ${item.label}"
-        push_frame(mut s.history.undo, move current)
-    } else {
-        s.status_msg = "Undid ${item.label}"
-        push_frame(mut s.history.redo, move current)
-    }
     true
 }
 

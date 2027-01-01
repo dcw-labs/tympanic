@@ -108,7 +108,7 @@ blood run -- midi-to-rpp song.mid song.RPP
 
 Export one or two pitched MIDI tracks from REAPER as a `.mid` file — or feed a REAPER `.RPP` sketch straight in. Use one tempo and one meter, and keep controller data on the corresponding note track. For a native project, choose `.tympanic.json`. The 16 instruments and the room and echo returns run inside Studio. For REAPER output, run `blood run -- forge-ps1` once to install its presets.
 
-In Studio, select a pitched sketch track and go to **Co-producer → Local ideas → Game music**. Choose **Field**, **Town**, **Battle**, **Boss** or **Dungeon**. Compare A and B before replacing the song, then save the result under a new name.
+In Studio, select a pitched sketch track and go to **Co-producer → Generate → Game music**. Choose **Field**, **Town**, **Battle**, **Boss** or **Dungeon**. Compare A and B before replacing the song, then save the result under a new name.
 
 ```bash
 # Native project with editable MIDI, harmony and section markers

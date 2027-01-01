@@ -54,6 +54,7 @@ priv struct BraceDrag {
 
 @derive(Eq)
 pub enum StudioMsg {
+    Panel { action: PanelAction }
     Theme { theme: StudioTheme }
     Page { page: StudioPage }
     Find { action: FindAction }
@@ -129,6 +130,7 @@ pub enum StudioMsg {
 }
 
 pub struct StudioState {
+    priv popup: EditPopup = EditPopup {}
     theme: StudioTheme = .Slate
     theme_path: str = ""
     pub session: DawSession
@@ -260,7 +262,7 @@ priv fn set_length(mut s: StudioState, bars: u32) {
     let span = if fit || s.view_start_tick >= s.session.song_ticks().to_f32() { s.session.song_ticks().to_f32() } else { s.view_span_ticks }
     let start = s.view_start_tick
     set_view(mut s, start, span)
-    s.session.status_msg = "${s.session.song_bars} bars"
+    s.session.status_msg = "Song length · ${s.session.song_bars} bars"
 }
 
 priv fn y_to_pitch(y: f32, h: f32, pitches: [u8]) -> u8 {
@@ -1018,6 +1020,12 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     let plain = ui.Mods {}
     let shift = ui.Mods { shift: true }
     v.key(.F { n: 12 }, plain, .Perform { action: .Panic })
+    if s.popup.kind != .Closed {
+        for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+            v.key(.Char { ch: '.' }, mods, .Perform { action: .Panic })
+        }
+        return
+    }
     if s.page == .Device && (s.device.entry.is_some() || s.device.pick) {
         v.key(.Escape, plain, .Value { action: .Cancel })
         if s.device.entry.is_some() { v.key(.Enter, plain, .Value { action: .Set }) }
@@ -1190,6 +1198,18 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
 }
 
 pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
+    studio_keys(mut v, s)
+    if s.popup.kind == .Closed {
+        studio_workspace(s, mut v)
+        return
+    }
+    v.stack("overlay", ui.Box.fill()) { mut v =>
+        studio_workspace(s, mut v)
+        draw_edit_popup(mut v, s)
+    }
+}
+
+priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
     let vp = v.vp()
     let vw = if vp.w > 200.0f32 { vp.w } else { 1320.0f32 }
     let vh = if vp.h > 200.0f32 { vp.h } else { 820.0f32 }
@@ -1215,9 +1235,6 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         color: .Some(ui.Color.from_rgb(if s.audio_live { ACCENT_PLAY } else { INK_MUTED }, 1.0f32)),
         font: f_sec,
     })
-
-    // No open container means window-wide bindings, including after clicking a control.
-    studio_keys(mut v, s)
 
     if s.finder.visible {
         v.col("root", ui.Box { w: .Fill, h: .Fill, style: st_root, align: .Center }) { mut v =>
@@ -1251,16 +1268,18 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                 v.text("bpm", "${std.f32.round(s.session.tempo_now()).to_u32()} BPM", st_mono)
                 pill_btn(mut v, "bpm_p", "+", false, BORDER_HI, .BpmDelta { delta: 2i32 })
                 pill_btn(mut v, "shorter", "-4", false, BORDER_HI, .LengthDelta { bars: -4i32 })
-                pill_btn(mut v, "bars", "${s.session.song_bars} bars", false, ACCENT_CYAN, .CycleLoopBars)
+                let length = if vw < 1170.0 { "Song" } else { "Song length" }
+                let unit = if s.session.song_bars == 1 { "bar" } else { "bars" }
+                pill_btn(mut v, "bars", "$length  ${s.session.song_bars} $unit", false, ACCENT_CYAN, .CycleLoopBars)
                 pill_btn(mut v, "longer", "+4", false, BORDER_HI, .LengthDelta { bars: 4i32 })
-                pill_btn(mut v, "loop_on", "Loop", s.session.loop_enabled, ACCENT_GOLD, .ToggleLoop)
+                pill_btn(mut v, "loop_on", switch_text("Loop", s.session.loop_enabled), s.session.loop_enabled, ACCENT_GOLD, .ToggleLoop)
             }
 
             v.row("scale_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
                 pill_btn(mut v, "root_pc", tympanic.theory.pitch_name(s.session.root_pc), false, ACCENT_CYAN, .CycleRoot)
                 pill_btn(mut v, "mode", s.session.mode.label(), false, ACCENT_CYAN, .CycleMode)
-                pill_btn(mut v, "fold", "Fold  F", s.session.scale_fold, ACCENT_CYAN, .ToggleScaleFold)
-                pill_btn(mut v, "grid", grid_label(s.session.grid_ticks), false, ACCENT_GOLD, .CycleGrid)
+                pill_btn(mut v, "fold", switch_text(if vw < 1170.0 { "Scale only" } else { "Fold to scale" }, s.session.scale_fold), s.session.scale_fold, ACCENT_CYAN, .ToggleScaleFold)
+                pill_btn(mut v, "grid", "Grid ${grid_label(s.session.grid_ticks)}", false, ACCENT_GOLD, .CycleGrid)
                 pill_btn(mut v, "undo", "Undo", false, BORDER_HI, .Undo)
                 pill_btn(mut v, "redo", "Redo", false, BORDER_HI, .Redo)
                 pill_btn(mut v, "exp", "Export", false, ACCENT_GOLD, .Page { page: .Project })
@@ -1378,13 +1397,13 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                     pill_btn(mut v, "leg", "Legato", false, ACCENT_CYAN, .LegatoSel)
                     pill_btn(mut v, "qnt", "Quantize", false, ACCENT_CYAN, .QuantizeSel)
                     pill_btn(mut v, "dup", "Dup", false, ACCENT_GOLD, .DuplicateSel)
-                    pill_btn(mut v, "snap", "Snap", s.roll.snap, ACCENT_CYAN, .Roll { action: .Snap })
+                    pill_btn(mut v, "snap", switch_text("Snap", s.roll.snap), s.roll.snap, ACCENT_CYAN, .Roll { action: .Snap })
                 }
                 v.row("act2", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
                     pill_btn(mut v, "oct_d", "-12", false, BORDER_HI, .TransposeSel { semis: -12i32 })
                     pill_btn(mut v, "oct_u", "+12", false, BORDER_HI, .TransposeSel { semis: 12i32 })
                     pill_btn(mut v, "del", "Delete", false, ACCENT_MUTE, .DeleteSel)
-                    pill_btn(mut v, "clr", "Clear", false, ACCENT_MUTE, .ClearTrack)
+                    pill_btn(mut v, "clr", "Clear all…", false, ACCENT_MUTE, .Panel { action: .Clear })
                     pill_btn(mut v, "family", grid_family(s.session.grid_ticks), false, ACCENT_VIOLET, .Roll { action: .Family })
                 }
                 roll_clip_panel(mut v, s, st_sec)
@@ -1596,7 +1615,8 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .SwapPreset { .. } | .SwapDawPreset { .. } | .StepPreset { .. } |
         .SwitchEngine { .. } | .ToggleDx7Bank => ("instrument", .None)
         .DisableBand { .. } => ("EQ", .None)
-        .RollPointerDown { delete: true, .. } | .DeleteSel | .ClearTrack => ("remove notes", .None)
+        .RollPointerDown { delete: true, .. } | .DeleteSel => ("delete notes", .None)
+        .ClearTrack => ("clear all notes", .None)
         .NudgeSel { .. } | .TransposeSel { .. } | .DuplicateSel | .QuantizeSel | .LegatoSel => ("note edit", .None)
         _ => ("", .None)
     }
@@ -1605,6 +1625,16 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
 pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>)
     needs { LiveAudio, std.sys.Fs }
 {
+    if msg is .Panel { action } {
+        let .Some(command) = panel_action(mut s, action) else { return }
+        msg = move command
+    } else if s.popup.kind != .Closed {
+        match msg {
+            .AudioTick | .Perform { action: .Panic } | .Perform { action: .Blur } => ()
+            .File { action: .Quit } => s.popup = EditPopup {}
+            _ => return
+        }
+    }
     if s.session.take.active {
         match msg {
             .AudioTick | .Perform { .. } | .Page { page: .Perform } | .Page { page: .Roll } => ()
@@ -1629,7 +1659,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
         s.session.status_msg = "Apply or dismiss the preview before editing"
         return
     }
-    if !label.is_empty() && (phase is .None || phase == .Some(.Start)) { s.session.begin_edit(label) }
+    if !label.is_empty() && (phase is .None || phase == .Some(.Start)) { s.session.begin_edit(edit_caption(s, msg, label)) }
     if phase == .Some(.Cancel) {
         s.session.cancel_edit()
         end_roll_gesture(mut s)
@@ -1645,10 +1675,12 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
         return
     }
     if phase.is_some() && !s.session.in_gesture() { return }
+    let param = if phase == .Some(.End) { final_parameter(msg, s.session.selected_track) } else { Option<StudioParam>.None }
     apply_studio_message(mut s, move msg, mut cmds)
     if s.ride.active && s.session.ride_monitor.is_none() { finish_ride(mut s, false, true) }
     if !label.is_empty() && (phase is .None || phase == .Some(.End)) {
-        if s.session.finish_edit() && s.page == .Assistant && s.co.tab == .Chords { refresh_report(mut s) }
+        let caption = if param is .Some(id) { parameter_caption(s, id) } else { "" }
+        if s.session.finish_edit(caption) && s.page == .Assistant && s.co.tab == .Chords { refresh_report(mut s) }
     }
 }
 
@@ -1657,6 +1689,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
 {
     let ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
     match move msg {
+        .Panel { .. } => ()
         .AudioTick => {
             if s.audio_live && LiveAudio.is_open() != 0i32 {
                 let target = if s.session.take.active || s.keys.want_port || s.page == .Perform || s.page == .Clips || (s.page == .Mixer && s.ride.mode != .Read) { 512u32 }
@@ -1797,7 +1830,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         }
         .ToggleScaleFold => {
             s.session.scale_fold = !s.session.scale_fold
-            s.session.status_msg = if s.session.scale_fold { "Scale fold on" } else { "Chromatic rows" }
+            s.session.status_msg = if s.session.scale_fold { "Fold to scale · Scale notes only" } else { "Fold off · All pitches" }
         }
         .CycleGrid => {
             s.session.grid_ticks = next_grid(s.session.grid_ticks)
@@ -2003,11 +2036,8 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
     }
 }
 
-priv fn step_history(mut s: StudioState, redo: bool) needs { LiveAudio } {
-    if !s.session.history_step(redo) {
-        s.session.status_msg = if redo { "Nothing to redo" } else { "Nothing to undo" }
-        return
-    }
+priv fn step_history(mut s: StudioState, redo: bool, steps: u64 = 1) needs { LiveAudio } {
+    if !history_jump(mut s.session, redo, steps) { return }
     end_roll_gesture(mut s)
     if s.page == .Assistant { refresh_report(mut s) }
     s.eq_band = .None
@@ -2314,6 +2344,18 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
             state.session.status_msg = "Drag across the lane to draw a shape"
         }
     }
+    if page == "history" {
+        for control in [Control.Volume, .Pan, .Send] {
+            let target = LaneId { control }
+            state.session.begin_edit("mix")
+            let i = state.session.selected_track
+            apply_control(mut state.session, SetKnobArgs { track_idx: i, target, value: 0.65 }) catch { StudioError { .. } => return false }
+            let caption = parameter_caption(state, .Strip { index: i, target })
+            let _ = state.session.finish_edit(caption)
+        }
+        state.popup = edit_popup(state, .History)
+    }
+    if page == "clear-notes" { state.popup = edit_popup(state, .Clear) }
     // Simulate a few live playback blocks so oscilloscope, peak meters, & playhead show real live energy!
     state.session.playing = true
     for _ in 0..140u64 { let _ = state.session.render_block_interleaved() }

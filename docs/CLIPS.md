@@ -6,7 +6,7 @@ Open **Arrange → Clips** or press **Ctrl+Shift+G**. Choose a loop in Arrange f
 - The first launch starts at the loop brace. While playing, **Now**, **Beat**, **1/4**, **Bar**, **2 bars** and **Loop** choose when changes land. Green marks active clips. Gold marks the queued change. Select more cells before the boundary to launch them together. **Cancel** keeps the current mix.
 - **Song** follows the original arrangement on that row. **Stop clip** silences the sequenced notes there. The starter drum track is normal MIDI, so it follows the song like every other row.
 - **Notes + lanes** follows the clip's automation. **Notes only** leaves the destination envelopes in place. The first lane is drawn over the notes. Instruments, inserts, MIDI effects and mixer settings stay on their tracks.
-- **A** auditions the original arrangement. **B** returns to the active clips. **Backspace** resets every row. **Esc** returns to Arrange.
+- **Song** (A) auditions the original arrangement. **Clips** (B) returns to the active clips. **Backspace** resets every row. **Esc** returns to Arrange.
 
 By default, playback stays aligned to the loop start. A scene change halfway through a two-bar phrase enters the second bar. Clip durations follow the source meter in ticks. A 7/8 clip can repeat against a 4/4 clip under the destination tempo map. A partial last cell wraps at song end. Notes crossing an edge are clipped to the cell. The song loop cuts off any partial final repeat.
 

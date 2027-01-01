@@ -1,11 +1,11 @@
 # Make space for a part
 
-Choose **Mixer → Make space** or **Ctrl+Shift+M**. Pick the track that should stay clear, then select **Whole song** or **Loop**. Start with the default 3 dB maximum cut. **Analyze mix** measures an isolated render while Studio stays usable.
+Choose **Mix → Make space** or **Ctrl+Shift+M**. Pick the track that should stay clear, then select **Whole song** or **Loop**. Start with the default 3 dB maximum cut. **Analyze mix** measures an isolated render while Studio stays usable.
 
-- **RMS** and **PK** are the strip's average level and sample peak in dBFS. **Overlap** estimates how much energy occupies the same frequencies at the same time as the focus part, separately for each stereo channel. Doubling a melody on purpose can score high. Use your ears before applying a change.
+- **RMS** and **Peak** are the strip's average level and sample peak in dBFS. **Overlap** estimates how much energy occupies the same frequencies at the same time as the focus part, separately for each stereo channel. Doubling a melody on purpose can score high. Use your ears before applying a change.
 - Colored dips show proposed expression cuts. Other rows show notes. Click the graph to seek to a bar. The **Cut** column is the largest suggested reduction.
 - Up to three eligible tracks are included initially. Click **Included** to leave one out or **Include** to add one. You can choose up to four. Existing expression lanes, even bypassed ones, and MIDI Learn assignments to expression are protected.
-- **Review** stages the combined edit in Co-producer. Compare **A Original** and **B Preview**. Apply as one undo step, or reject. To refine the result, open the track's **Expression** lane in the piano roll. Mastering should follow any mix changes.
+- **Review** stages the combined edit in Co-producer. Compare **A Original** and **B Preview**. Choose **Apply changes** for one undo step or **Reject** to leave the mix alone. To refine the result, open the track's **Expression** lane in the piano roll. Mastering should follow any mix changes.
 
 ## What Studio measures
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check numeric Device entry against live Studio values in an isolated native window."""
+"""Check numeric entry and User Bank replacement in an isolated native window."""
 from __future__ import annotations
 
 import subprocess
@@ -49,9 +49,33 @@ def exercise(binary, work):
             until(lambda: abs(position() - 0.6125) < 1e-5, 3)
             send("key", "ctrl+z")
             until(unchanged, 3)
+
+            # The isolated XDG data folder starts empty. Store the current
+            # preset by name, then replace it with an audibly different patch.
+            bank = work / "data/tympanic/sounds.json"
+            click(588, 128)  # Device Save
+            click(492, 128)  # Save as new sound
+            until(bank.is_file, 3)
+            old = bank.read_bytes()
+            assert len(client.call("list_user_sounds")["sounds"]) == 1
+            client.call("set_knob", track_idx=3, target={"control": "synth", "slot": 0}, value=0.6125)
+            until(lambda: abs(position() - 0.6125) < 1e-5, 3)
+            click(588, 128)
+            click(492, 128)  # Replace in User Bank…
+            send("key", "Escape")
+            assert bank.read_bytes() == old
+            click(492, 128)
+            click(646, 424)  # Replace sound
+            until(lambda: bank.read_bytes() != old, 3)
+            assert len(client.call("list_user_sounds")["sounds"]) == 1
+            saved = bank.read_bytes()
+            send("key", "ctrl+z")
+            until(unchanged, 3)
+            assert bank.read_bytes() == saved
             request_close(wid)
             assert gui.wait(timeout=8) == 0
             print("Verified Device selection, invalid entry, Escape, Ctrl-click, exact value and undo.")
+            print("Verified new sound, cancel, confirmed replacement and separate project Undo.")
 
 
 if __name__ == "__main__":

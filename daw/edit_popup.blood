@@ -1,0 +1,178 @@
+/// A decision is scoped to the project revision that the musician saw.
+/// The desktop may receive a linked edit while a dialog is open.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum PanelAction {
+    Clear, Remove, Cancel, Confirm
+    History { redo: bool = false, page: u64 = 0 }
+    Jump { steps: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum PopupKind { Closed, Clear, Remove, Replace, History }
+
+priv struct EditPopup {
+    kind: PopupKind = .Closed
+    revision: u64 = 0
+    track: u64 = 0
+    expected: Option<SavedSound> = .None
+    redo: bool = false
+    page: u64 = 0
+}
+
+priv fn edit_popup(s: StudioState, kind: PopupKind) -> EditPopup {
+    EditPopup { kind, revision: s.session.revision(), track: s.session.selected_track }
+}
+
+priv fn popup_current(s: StudioState) -> bool {
+    s.popup.revision == s.session.revision() && s.popup.track == s.session.selected_track &&
+        !s.session.auditioning() && !s.session.take.active && !s.session.in_gesture() && !s.ride.active
+}
+
+priv fn panel_action(mut s: StudioState, action: PanelAction) -> Option<StudioMsg> needs { LiveAudio } {
+    if action == .Cancel {
+        s.popup = EditPopup {}
+        return .None
+    }
+    if s.popup.kind != .Closed && !popup_current(s) {
+        s.popup = EditPopup {}
+        s.session.status_msg = "Project changed. Check the current track and try again."
+        return .None
+    }
+    if s.session.auditioning() || s.session.take.active || s.session.in_gesture() || s.ride.active {
+        s.session.status_msg = "Finish the current edit, recording or preview first"
+        return .None
+    }
+    match action {
+        .Clear => {
+            if s.session.tracks[s.session.selected_track].notes.is_empty() {
+                s.session.status_msg = "No notes to clear"
+            } else { s.popup = edit_popup(s, .Clear) }
+        }
+        .Remove => s.popup = edit_popup(s, .Remove)
+        .Cancel => ()
+        .Confirm => {
+            let kind = s.popup.kind
+            s.popup.kind = .Closed
+            if kind == .Clear { return .Some(.ClearTrack) }
+            if kind == .Remove { return .Some(.Track { action: .Delete }) }
+            if kind == .Replace { return .Some(.Patch { op: .Replace }) }
+        }
+        .History { redo, page } => {
+            s.popup = edit_popup(s, .History)
+            s.popup.redo = redo
+            s.popup.page = page
+        }
+        .Jump { steps } => {
+            if s.popup.kind != .History { return .None }
+            let redo = s.popup.redo
+            s.popup = EditPopup {}
+            s.keys.learn = .None
+            step_history(mut s, redo, steps)
+        }
+    }
+    .None
+}
+
+// Keep long names distinguishable when only their last characters differ.
+priv fn confirm_name(mut v: ui.View<StudioMsg>, name: str) {
+    let style = studio_text(mut v, .Body, INK_TEXT, true)
+    let start = 0u64
+    while start < name.len() {
+        let end = name.floor_char_boundary(std.num.min(start + 48, name.len()))
+        v.text("name$start", name[start..end], style)
+        start = end
+    }
+}
+
+priv fn draw_edit_popup(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let cancel = StudioMsg.Panel { action: .Cancel }
+    let text = studio_text(mut v, .Body, INK_TEXT)
+    let warn = studio_text(mut v, .Body, ACCENT_GOLD)
+    if !popup_current(s) {
+        ui.kit.dialog(mut v, "changed", true, "Project changed", .Dark, cancel.clone()) { mut v =>
+            v.text("reason", "Check the current track and try again.", text)
+            pill_btn(mut v, "close", "Close", true, ACCENT_CYAN, cancel.clone())
+        }
+        return
+    }
+    if s.popup.kind == .History {
+        draw_history(mut v, s)
+        return
+    }
+    let tr = s.session.tracks[s.popup.track]
+    let replace = s.popup.kind == .Replace
+    let clear = s.popup.kind == .Clear
+    let title = if replace { "Replace saved sound?" } else if clear { "Clear all notes?" } else { "Remove track?" }
+    let button = if replace { "Replace sound" } else if clear { "Clear all notes" } else { "Remove track" }
+    ui.kit.dialog(mut v, "confirm", true, title, .Dark, cancel.clone()) { mut v =>
+        if s.popup.expected is .Some(item) {
+            confirm_name(mut v, "User Bank  /  ${item.name}")
+            v.text("warning", "Project Undo cannot restore the saved sound.", warn)
+            v.text("copy", "To keep both sounds, cancel and enter a new name.", text)
+        } else {
+            confirm_name(mut v, "Track ${s.popup.track + 1}  /  ${tr.name}")
+            if clear {
+                let count = if tr.notes.len() == 1 { "1 note" } else { "all ${tr.notes.len()} notes" }
+                v.text("scope", "Removes $count, including notes beyond the song end.", warn)
+                v.text("undo", "Automation stays. Undo restores the notes.", text)
+            } else {
+                v.text("scope", "Removes the track, its notes, automation and effects.", warn)
+                v.text("undo", "Undo restores the track.", text)
+            }
+        }
+        v.row("actions", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+            pill_btn(mut v, "cancel", "Cancel", false, BORDER_HI, cancel.clone())
+            pill_btn(mut v, "confirm", button, true, ACCENT_MUTE, .Panel { action: .Confirm }, true)
+        }
+    }
+}
+
+priv const HISTORY_PAGE: u64 = 8
+
+priv fn draw_history(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let h = s.session.history
+    let redo = s.popup.redo
+    let n = if redo { h.redo.len() } else { h.undo.len() }
+    let pages = std.num.max(1u64, (n + HISTORY_PAGE - 1) / HISTORY_PAGE)
+    let page = std.num.min(pages - 1, s.popup.page)
+    let verb = if redo { "Redo" } else { "Undo" }
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let muted = studio_text(mut v, .Caption, INK_MUTED)
+    let accent = if redo { ACCENT_GOLD } else { ACCENT_CYAN }
+    let cfg = ui.kit.PopoverConfig { side: .Top, align: .End, width: 464.0, max_height: 560.0, pad: 16.0 }
+    ui.kit.popover(mut v, "history", true, .Dark, cfg, StudioMsg.Panel { action: .Cancel }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("title", "Edit history", title)
+            pill_btn(mut v, "close", "Close", false, BORDER_HI, .Panel { action: .Cancel })
+        }
+        v.row("tabs", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            pill_btn(mut v, "undo", "Undo  ${h.undo.len()}", !redo, ACCENT_CYAN, .Panel { action: .History {} })
+            pill_btn(mut v, "redo", "Redo  ${h.redo.len()}", redo, ACCENT_GOLD, .Panel { action: .History { redo: true } })
+            if pages > 1 {
+                v.spacer("gap", .Fill, .Hug)
+                pill_btn(mut v, "prev", "<", false, BORDER_HI, .Panel { action: .History { redo, page: (page + pages - 1) % pages } })
+                v.text("page", "${page + 1} / $pages", muted)
+                pill_btn(mut v, "next", ">", false, BORDER_HI, .Panel { action: .History { redo, page: (page + 1) % pages } })
+            }
+        }
+        v.text("hint", if n == 0 { "Nothing to ${if redo { "redo" } else { "undo" }}." }
+            else { "Each row includes all the steps above it." }, muted)
+        let row = control_style(false, accent)
+        row.font = studio_font(.Body)
+        row.pad = ui.Insets.xy(10.0, 4.0)
+        let st = v.style(row)
+        for i in page * HISTORY_PAGE..std.num.min(n, (page + 1) * HISTORY_PAGE) {
+            let ix = n - 1 - i
+            let item = if redo { h.redo[ix].label } else { h.undo[ix].label }
+            let count = i + 1
+            v.button_box("step$count", "$verb $count     ${short_text(item, 49)}", .Fill, ui.Sizing.fixed(32.0),
+                st, .Panel { action: .Jump { steps: count } })
+        }
+        if s.session.proposal.is_some() || s.session.brief.is_some() {
+            v.text("pending", "Changing history dismisses the current request and proposal.", studio_text(mut v, .Caption, ACCENT_GOLD))
+        }
+        v.text("scope", "Project edits only. User Bank saves stay on disk.", muted)
+    }
+}

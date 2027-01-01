@@ -4,7 +4,7 @@ Track entries in `session_info` report `color`. Use `set_track_mix` with `track_
 
 See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio controls, MCP arguments and Ask proposals.
 
-Open **Co-producer → Ask** with **Ctrl+K**. Click **Review**, then **Copy config** and paste the JSON into your MCP host. The panel shows the socket path, subscribed listeners and any active requests. One listener represents one linked client with at least one subscription. Clients that only make requests can still connect when the count is zero. **Off** closes the listener. **Full** requires confirmation and allows direct editing and file access. Copy the config again after changing modes.
+Open **Co-producer → Ask** with **Ctrl+K**. Click **Review**, then **Copy config** and paste the JSON into your MCP host. The panel shows the socket path, subscribed listeners and any active requests. One listener represents one linked client with at least one subscription. Clients that only make requests can still connect when the count is zero. The workspace bar shows **MCP · Can suggest** for Review and **MCP · Full access** for Full. These labels describe permissions even when no client is connected. **Off** closes the listener. **Full** requires confirmation and allows direct editing and file access. Copy the config again after changing modes.
 
 For a custom socket path, launch Studio with a socket in your private runtime directory. Leave it open.
 
@@ -30,9 +30,9 @@ Run `out/tympanic-studio mcp` by itself for a separate, in-memory session with t
 
 ## Review a request
 
-1. Select a track and optionally select some notes. Press **Ctrl+K**, choose loop or whole song, write the brief and choose **Post to MCP**.
+1. Select a track and optionally select some notes. Press **Ctrl+K**, choose loop or whole song, write the brief and choose **Send to MCP**.
 2. Ask your client to run the **co-produce** prompt. **arrangement-check**, [**mix-check**](MIX_ASSIST.md) and **master-check** work without a posted brief.
-3. Read the changes in **Co-producer**. Compare **A Original** and **B Preview**, then **Apply** as a single undo step or **Reject**. Unapproved changes stay out of automatic recovery.
+3. Read the changes in **Co-producer**. Compare **A Original** and **B Preview**, then **Apply changes** as a single undo step or **Reject**. Unapproved changes stay out of automatic recovery.
 
 Use `tools/list` for current argument schemas. The four read-only resources are `tympanic://studio/session`, `/arrangement`, `/master` and `/brief` under the same prefix. Tool results include JSON in both structured and text form.
 
