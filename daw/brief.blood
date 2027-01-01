@@ -11,6 +11,8 @@ pub struct ArtistBrief {
     pub track_idx: u64
     pub start_bar: u32
     pub bars: u32
+    pub note_start_tick: u32
+    pub note_end_tick: u32
     pub selected_ids: Vec<u64>
     pub reply: Option<str> = .None
 }
@@ -33,9 +35,12 @@ priv fn brief_status(s: DawSession) -> str {
     std.json.encode(BriefStatus { revision: s.revision(), brief: s.brief.clone() })
 }
 
-priv fn post_brief(mut s: DawSession, request: str, span: MusicRange, local_model: bool = false) fails { StudioError } {
+priv fn post_brief(mut s: DawSession, request: str, span: MusicRange, local_model: bool = false, loop_only: bool = false) fails { StudioError } {
     check_proposal(s, s.revision())?
     let b = music_bounds(s, span)?
+    // A brace can cut through a bar. Preserve exact attack bounds for
+    // note operations alongside the enclosing bars used by the arranger.
+    if loop_only { b.start = s.loop_begin_tick(); b.end = s.loop_finish_tick() }
     let text = request.trim()
     if text.is_empty() || text.len() > 1024 || text.contains("\0") {
         fail StudioError { detail: "Write a request of 1–1024 bytes" }
@@ -47,7 +52,7 @@ priv fn post_brief(mut s: DawSession, request: str, span: MusicRange, local_mode
     s.brief_seq += 1
     s.brief = .Some(ArtistBrief {
         id: s.brief_seq, local_model, revision: s.revision(), request: text.clone(), track_idx: s.selected_track,
-        start_bar: span.start_bar, bars: span.bars ?? (s.song_bars - span.start_bar), selected_ids
+        note_start_tick: b.start, note_end_tick: b.end, start_bar: span.start_bar, bars: span.bars ?? (s.song_bars - span.start_bar), selected_ids
     })
     s.status_msg = "Request available to the connected MCP client"
 }

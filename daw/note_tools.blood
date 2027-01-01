@@ -1,0 +1,238 @@
+/// Offline Piano Roll operations. Stable IDs belong to original attacks.
+/// A failed operation never changes the source, selection or ID counter.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum NoteTool { StrumUp, StrumDown, Ornament, Span, TimeWarp, Euclidean, Seed, Stacks }
+
+priv fn generates(kind: NoteTool) -> bool {
+    kind == .Euclidean || kind == .Seed || kind == .Stacks
+}
+
+priv fn note_tool_name(kind: NoteTool) -> str {
+    match kind {
+        .StrumUp => "Strum up"
+        .StrumDown => "Strum down"
+        .Ornament => "Ornament"
+        .Span => "Span"
+        .TimeWarp => "Time warp"
+        .Euclidean => "Euclidean"
+        .Seed => "Seed"
+        .Stacks => "Stacks"
+    }
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct NoteToolConfig {
+    pub kind: NoteTool
+    /// Percent 1..100. Spread, grace length, articulation (100 legato),
+    /// warp (50 straight), or Seed density.
+    pub amount: u32 = 65
+    /// Grid in ticks at 480 PPQN, 1..1920.
+    pub step_ticks: u32 = 120
+    /// Generator anchor 24..108. Euclidean plays this exact key.
+    pub pitch: u8 = 60
+    pub velocity: u8 = 96
+    /// Generator duration as a percentage of one step, 1..100.
+    pub gate: u32 = 80
+    /// Euclidean cycle 1..32, pulses 1..steps, rotation 0..steps-1.
+    pub steps: u32 = 8
+    pub pulses: u32 = 3
+    pub rotation: u32 = 0
+    /// Stacks voices 2..5, in diatonic thirds.
+    pub voices: u32 = 3
+    pub seed: u32 = 1
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct NoteToolArgs {
+    track_idx: u64
+    /// Inclusive attack position.
+    start_tick: u32
+    /// Exclusive range end, at most the song end.
+    end_tick: u32
+    /// Only for transforms. Omit for all attacks in range.
+    ids: Option<Vec<u64>> = .None
+    config: NoteToolConfig
+}
+
+priv fn pulse_at(c: NoteToolConfig, index: u32) -> bool {
+    ((index + c.steps - c.rotation) * c.pulses) % c.steps < c.pulses
+}
+
+// Index existing releases by key and attack, retaining the longest tail
+// even when a later, shorter same-key note is nested inside it.
+priv fn occupied_keys(notes: [DawNote]) -> Vec<Vec<(u32,u32)>> {
+    let keys: Vec<Vec<(u32,u32)>> = Vec.filled(128, [])
+    for n in notes {
+        let p = n.pitch.to_u64()
+        let last = keys[p].len()
+        let tail = if last == 0 { 0u32 } else { keys[p][last-1].1 }
+        keys[p].push((n.start_tick, std.num.max(tail, n.start_tick + n.dur_tick)))
+    }
+    keys
+}
+
+priv fn overlaps_key(events: [(u32,u32)], start: u32, end: u32) -> bool {
+    let i = events.partition_point { event => event.0 < end }
+    i > 0 && events[i-1].1 > start
+}
+
+priv fn generate_steps(mut out: Vec<DawNote>, a: NoteToolArgs, scale: [u8]) fails { StudioError } {
+    let c = a.config
+    let keys = occupied_keys(out.view_of())
+    let anchor = scale.partition_point { p => p < c.pitch }
+    if anchor == scale.len() || (anchor > 0 && c.pitch - scale[anchor-1] <= scale[anchor] - c.pitch) { anchor -= 1 }
+    let rng = std.rand.seeded(c.seed.to_u64())
+    let count = (a.end_tick - a.start_tick - 1) / c.step_ticks + 1
+    if count > STUDIO_MAX_NOTES.to_u32() { fail StudioError { detail: "Shorten the range or increase the step" } }
+    let length = std.num.max(1u32, c.step_ticks * c.gate / 100)
+    let voices = if c.kind == .Stacks { c.voices } else { 1u32 }
+    for i in 0u32..count {
+        if c.kind == .Euclidean && !pulse_at(c,i) { continue }
+        if c.kind == .Seed && rng.range_i32(0,100) >= c.amount.to_i32() { continue }
+        let start = a.start_tick + i * c.step_ticks
+        let dur = std.num.min(length, a.end_tick - start)
+        let offset = if c.kind == .Euclidean || i == 0 { 0i32 } else { rng.range_i32(-3,4) }
+        let root = std.num.clamp(anchor.to_i32() + offset, 0, scale.len().to_i32() - 1 - 2 * (voices.to_i32()-1))
+        for j in 0u32..voices {
+            let pitch = if c.kind == .Euclidean { c.pitch } else { scale[root.to_u64()+2*j.to_u64()] }
+            if overlaps_key(keys[pitch.to_u64()],start,start+dur) { continue }
+            emit_fx_note(mut out, DawNote { id: 0, start_tick: start, dur_tick: dur, pitch, velocity: c.velocity, selected: true })?
+        }
+    }
+}
+
+// Both ends of every note use the same monotone curve. Equal attacks and
+// joined releases stay together. The phrase endpoints are anchors.
+priv fn warp_point(t: u32, first: u32, last: u32, amount: u32) -> u32 {
+    let x = (t - first).to_i64()
+    let span = (last - first).to_i64()
+    (t.to_i64() + (amount.to_i64() - 50) * x * (span-x) / (50*span)).to_u32()
+}
+
+priv fn transform_attacks(mut source: Vec<DawNote>, all: [DawNote], a: NoteToolArgs, scale: [u8]) fails { StudioError } {
+    let c = a.config
+    let count = source.len()
+    match c.kind {
+        .StrumUp | .StrumDown => {
+            let kind: MidiFxKind = if c.kind == .StrumUp { .StrumUp } else { .StrumDown }
+            let original = source.clone()
+            for n in mut source { n.dur_tick = std.num.min(n.dur_tick, a.end_tick-n.start_tick) }
+            strum(mut source, MidiFxConfig { kind, amount: c.amount.to_f32()/100.0, step_ticks: c.step_ticks })
+            for i in 0..count { source[i].dur_tick = original[i].dur_tick - (source[i].start_tick-original[i].start_tick) }
+        }
+        .Span => {
+            let keys = occupied_keys(all)
+            let i = 0u64
+            while i < count {
+                let j = after_attack(source.view_of(), i)
+                let start = source[i].start_tick
+                let end = if j < count { source[j].start_tick } else { std.num.min(a.end_tick,start+c.step_ticks) }
+                for k in i..j {
+                    let events = keys[source[k].pitch.to_u64()].view_of()
+                    let next = events.partition_point { e => e.0 <= start }
+                    let limit = if next < events.len() { std.num.min(end,events[next].0) } else { end }
+                    source[k].dur_tick = std.num.max(1u32, (limit-start)*c.amount/100)
+                }
+                i = j
+            }
+        }
+        .Ornament => {
+            let keys = occupied_keys(all)
+            let busy: [u32;128] = [0;128]
+            for i in 0..count {
+                let n = source[i]
+                if n.dur_tick < 2 { continue }
+                let pitch = harmony_pitch(scale,n.pitch,-1)
+                let p = pitch.to_u64()
+                let dur = std.num.min(a.end_tick-1-n.start_tick, std.num.max(1u32,std.num.min(n.dur_tick/2,c.step_ticks*c.amount/100)))
+                if dur == 0 || busy[p] > n.start_tick || overlaps_key(keys[p],n.start_tick,n.start_tick+dur) { continue }
+                busy[p] = n.start_tick+dur
+                source[i].start_tick += dur
+                source[i].dur_tick -= dur
+                emit_fx_note(mut source, DawNote { id: 0, pitch, start_tick: n.start_tick, dur_tick: dur,
+                    velocity: fx_velocity(n.velocity.to_f32()*0.7), selected: true })?
+            }
+        }
+        .TimeWarp => {
+            let first = source[0].start_tick
+            let last = first
+            for n in source { last = std.num.max(last,n.start_tick+n.dur_tick) }
+            last = std.num.min(last, a.end_tick)
+            for n in mut source {
+                let release = n.start_tick+n.dur_tick
+                let end = if release >= last { release } else { warp_point(release,first,last,c.amount) }
+                n.start_tick = std.num.min(last-1,warp_point(n.start_tick,first,last,c.amount))
+                n.dur_tick = std.num.max(1u32,end-n.start_tick)
+            }
+        }
+        _ => fail StudioError { detail: "Choose a transform" }
+    }
+}
+
+priv fn apply_note_tool(mut s: DawSession, a: NoteToolArgs) fails { StudioError } {
+    let ti = checked_track(s,a.track_idx)?
+    let c = a.config
+    if s.tracks[ti].bus || a.start_tick >= a.end_tick || a.end_tick > s.song_ticks() {
+        fail StudioError { detail: "Choose a note track and an in-song range" }
+    }
+    if c.amount < 1 || c.amount > 100 || c.gate < 1 || c.gate > 100 || c.step_ticks < 1 || c.step_ticks > BAR_TICKS ||
+        c.pitch < 24 || c.pitch > 108 || c.velocity < 1 || c.velocity > 127 || c.voices < 2 || c.voices > 5 ||
+        c.steps < 1 || c.steps > 32 || c.pulses < 1 || c.pulses > c.steps || c.rotation >= c.steps {
+        fail StudioError { detail: "Invalid note tool parameters" }
+    }
+    let scale = fx_scale(s.root_pc,s.mode)
+    let all = s.tracks[ti].notes.clone()
+    sort_fx_notes(mut all)
+    let result: Vec<DawNote> = []
+    if generates(c.kind) {
+        if a.ids.is_some() { fail StudioError { detail: "Generators take a range without IDs" } }
+        generate_steps(mut all,a,scale)?
+        if all.len() == s.tracks[ti].notes.len() { fail StudioError { detail: "No free hits in this range" } }
+        result = move all
+    } else {
+        let wanted: Set<u64> = Set.new()
+        if a.ids is .Some(ids) {
+            if ids.is_empty() { fail StudioError { detail: "Empty note selection" } }
+            for id in ids { if !wanted.insert(id) { fail StudioError { detail: "Duplicate note ID" } } }
+        }
+        let source: Vec<DawNote> = []
+        for n in all {
+            if n.start_tick >= a.start_tick && n.start_tick < a.end_tick && (a.ids.is_none() || wanted.remove(n.id)) {
+                source.push(n)
+            } else { result.push(n) }
+        }
+        if source.is_empty() || !wanted.is_empty() { fail StudioError { detail: "No matching notes or ID outside range" } }
+        let before = source.clone()
+        transform_attacks(mut source,all,a,scale)?
+        if source == before { fail StudioError { detail: "No change. Try another selection" } }
+        if c.kind == .TimeWarp {
+            let fixed = occupied_keys(result.view_of())
+            let busy: [u32;128] = [0;128]
+            for n in source {
+                let key = n.pitch.to_u64()
+                if busy[key] > n.start_tick || overlaps_key(fixed[key],n.start_tick,n.start_tick+n.dur_tick) {
+                    fail StudioError { detail: "Warp overlaps a held key. Reduce the amount or change selection" }
+                }
+                busy[key] = n.start_tick+n.dur_tick
+            }
+        }
+        for n in source { result.push(n) }
+    }
+    if result.len() > STUDIO_MAX_NOTES { fail StudioError { detail: "Too many notes on track" } }
+    let next = s.next_note_id
+    for n in mut result {
+        if n.id != 0 { continue }
+        if next >= std.u64.MAX-1 { fail StudioError { detail: "Note IDs exhausted" } }
+        n.id = next
+        next += 1
+    }
+    sort_fx_notes(mut result)
+    s.tracks[ti].notes = move result
+    s.next_note_id = next
+    reset_track_voices(mut s.tracks[ti])
+}

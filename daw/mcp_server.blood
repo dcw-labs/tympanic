@@ -561,6 +561,11 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             s.print_arpeggiator(args.track_idx)?
             std.json.encode(track_info(s.tracks[args.track_idx], args.track_idx))
         }
+        "apply_note_tool" => {
+            let args: NoteToolArgs = std.json.decode(json)?
+            apply_note_tool(mut s,args)?
+            std.json.encode(NoteList { track_idx: args.track_idx, notes: s.tracks[args.track_idx].notes.clone() })
+        }
         "apply_midi_fx" => {
             let args: MidiFxArgs = std.json.decode(json)?
             s.apply_midi_fx(args.track_idx, args.config, args.ids)?
@@ -695,14 +700,14 @@ pub fn handle_mcp_tool(mut studio: McpStudio, name: str, args_json: str) -> Resu
     handle_session_tool(mut studio.session, name, args_json)
 }
 
-priv const EDIT_COMMANDS: [str; 45] = [
+priv const EDIT_COMMANDS: [str; 46] = [
     "set_group_fold",
     "create_group_track", "set_track_group", "set_clip_follow_action", "comp_takes", "delete_take",
     "set_midi_fx", "print_midi_fx", "set_drum_pad", "capture_midi",
     "set_rack", "add_rack_chain", "set_chain_zones", "map_macro", "set_macro", "save_macro_variation", "recall_macro_variation", "morph_variations",
     "set_macro_randomization", "randomize_macros",
     "edit_track", "edit_region", "edit_beats", "edit_chords", "set_arpeggiator", "print_arpeggiator", "add_notes", "delete_notes", "clear_track",
-    "edit_clip", "set_session", "set_conductor", "set_track_mix", "update_patch_json", "load_user_sound", "apply_midi_fx", "apply_groove",
+    "edit_clip", "set_session", "set_conductor", "set_track_mix", "update_patch_json", "load_user_sound", "apply_midi_fx", "apply_note_tool", "apply_groove",
     "set_automation", "draw_automation", "set_midi_mapping", "set_insert", "set_knob", "set_returns", "set_master", "print_clips"
 ]
 
@@ -835,6 +840,7 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<CaptureArgs>("capture_midi", "Append the last 1..30 seconds of unrecorded live keys to this track. Optional start_tick relocates them. Estimate tempo only in an empty stopped project.")?
         studio_tool<ArpArgs>("set_arpeggiator", "Set the non-destructive track arpeggiator. Existing settings are in session_info. Use enabled true to process chords and live input.")?
         studio_tool<TrackArgs>("print_arpeggiator", "Print the full MIDI chain including the enabled arpeggiator, then clear the chain. Rejects hidden material and empty patterns. Undo restores the chords.")?
+        studio_tool<NoteToolArgs>("apply_note_tool", "Transform selected IDs or attacks in [start_tick,end_tick), or add Euclidean rhythm, Seed or Stacks in that range. Generators take no IDs and skip occupied keys. One undo.")?
         studio_tool<MidiFxArgs>("apply_midi_fx", "Transform selected note IDs or an entire track with a deterministic MIDI effect. One undo restores the source.")?
         studio_tool<TrackArgs>("get_automation", "List supported lane targets, base and current values, and authored control points.")?
         studio_tool<DrawEnvelope>("draw_automation", "Draw a ramp or 1–64 waveform cycles inside a half-open tick range. Restores the prior envelope outside the range.")?
@@ -1020,6 +1026,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("capture_midi", ["track_idx"], ["start_tick","seconds","detect_tempo"])
             ("set_arpeggiator", ["track_idx", "config"], [])
             ("print_arpeggiator", ["track_idx"], [])
+            ("apply_note_tool", ["track_idx", "start_tick", "end_tick", "config"], ["ids"])
             ("apply_midi_fx", ["track_idx", "config"], ["ids"])
             ("get_automation", ["track_idx"], [])
             ("set_automation", ["track_idx", "target", "points"], ["enabled", "merge"])

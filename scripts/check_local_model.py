@@ -45,6 +45,10 @@ class Handler(BaseHTTPRequestHandler):
         context = json.loads(body["messages"][-2]["content"])
         if context.get("read") == "get_rack":
             pass  # The edit proposal above follows this completed rack read.
+        elif "Euclidean" in context["request"]:
+            response["choices"][0]["message"]["content"] = json.dumps({
+                "reply": "Try three pulses.", "note_tool": {"kind": "euclidean", "pitch": 60,
+                                                             "step_ticks": 120, "steps": 8, "pulses": 3}})
         elif "Dungeon" in context["request"]:
             response["choices"][0]["message"]["content"] = json.dumps({
                 "reply": "Review the Dungeon arrangement.", "game_music": "dungeon"})
@@ -179,13 +183,27 @@ def exercise(binary, work):
                     assert len(client.call("session_info")["tracks"]) == 16
                     client.call("review_edits", id=song["id"], action="reject")
                     assert len(client.call("session_info")["tracks"]) == len(before["tracks"])
+                    source = client.call("list_notes", track_idx=3)
+                    key("key", "ctrl+a", "type", "--delay", "10", "Add a Euclidean rhythm")
+                    key("key", "ctrl+Return")
+                    body, release = server.requests.get(timeout=5)
+                    context = json.loads(body["messages"][-2]["content"])
+                    assert (context["source"], context["note_start_tick"], context["note_end_tick"]) == (3, 0, 7680)
+                    assert "euclidean" in body["messages"][-1]["content"]
+                    release.set()
+                    rhythm = until(lambda: client.call("session_info").get("proposal"), 5)
+                    assert not rhythm["previewing"] and client.call("list_notes", track_idx=3) == source
+                    client.call("review_edits", id=rhythm["id"], action="preview")
+                    assert len(client.call("list_notes", track_idx=3)["notes"]) == len(source["notes"]) + 24
+                    client.call("review_edits", id=rhythm["id"], action="reject")
+                    assert client.call("list_notes", track_idx=3) == source
                     key("key", "ctrl+Return")
                     _, release = server.requests.get(timeout=5)
                     request_close(wid)
                     assert gui.wait(timeout=5) == 0
                     release.set()
                     assert not endpoint.exists()
-                    print("Verified local chat opt-in, seeded variation, game music, measured mix, live context, fragmented reply, preview, "
+                    print("Verified local chat opt-in, note tools, seeded variation, game music, measured mix, live context, fragmented reply, preview, "
                           "reject, edit cancellation and shutdown with an in-flight request.")
         finally:
             server.shutdown()

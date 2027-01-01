@@ -301,7 +301,7 @@ def exercise(binary, work):
             edits = catalog["propose_edits"]["inputSchema"]["properties"]["edits"]["items"]["properties"]
             assert "load_user_sound" not in edits["tool"]["enum"]
             assert {"bpm", "loop_enabled", "loop_start_tick", "loop_end_tick"} <= reviewer.call("describe_edit", tool="set_session")["properties"].keys()
-            for tool, field in (("capture_midi", "seconds"), ("set_midi_fx", "devices"),
+            for tool, field in (("apply_note_tool", "config"), ("capture_midi", "seconds"), ("set_midi_fx", "devices"),
                                 ("print_midi_fx", "track_idx"), ("set_drum_pad", "pad"),
                                 ("create_group_track", "members"), ("set_track_group", "group_idx"),
                                 ("set_group_fold", "folded"), ("set_macro_randomization", "mode"),
@@ -309,6 +309,9 @@ def exercise(binary, work):
                                 ("set_clip_follow_action", "rule"), ("comp_takes", "take_idx"), ("delete_take", "take_idx")):
                 assert tool in edits["tool"]["enum"] and tool not in catalog
                 assert field in reviewer.call("describe_edit", tool=tool)["properties"]
+            note_schema = reviewer.call("describe_edit", tool="apply_note_tool")["properties"]["config"]
+            assert set(note_schema["properties"]["kind"]["enum"]) == {
+                "strum_up", "strum_down", "ornament", "span", "time_warp", "euclidean", "seed", "stacks"}
             stage = reviewer.call("describe_edit", tool="set_midi_fx")["properties"]["devices"]["items"]["properties"]
             assert {"cc_control", "note_length"} <= set(stage["kind"]["enum"])
             assert {"gate", "controller"} <= stage.keys()
@@ -338,6 +341,7 @@ def exercise(binary, work):
                     assert not reply["ok"] and "Review access" in reply["text"]
 
             refuse("set_session", bpm=205)
+            refuse("apply_note_tool", track_idx=0, start_tick=0, end_tick=960, config={"kind": "seed"})
             assert reviewer.call("list_takes", track_idx=3)["takes"] == []
             refuse("create_group_track", name="Keys", members=[1])
             refuse("set_clip_follow_action", track_idx=3, rule={"start_bar": 0, "action": "next"})
@@ -364,7 +368,11 @@ def exercise(binary, work):
                          "end_tick": 960, "form": "smooth", "from_value": 0.55, "to_value": 1.0}}]
             bus = len(info["tracks"])
             original_rack = reviewer.call("get_rack", track_idx=3)
+            source = reviewer.call("list_notes", track_idx=3)
             batch.extend([
+                {"tool": "apply_note_tool", "arguments": {
+                    "track_idx": 3, "start_tick": 75, "end_tick": 1035,
+                    "config": {"kind": "euclidean", "pitch": 60, "steps": 8, "pulses": 3}}},
                 {"tool": "set_rack", "arguments": {"track_idx": 3, "rack": {
                     "chains": [{"name": "Dry"}], "mappings": [{"macro_idx": 0, "chain": 0, "target": "pan"}]}}},
                 {"tool": "set_macro_randomization", "arguments": {"track_idx": 3, "macro_idx": 0, "mode": "include"}},
@@ -401,6 +409,8 @@ def exercise(binary, work):
             click(798, 758)  # B
             until(lambda: session()["bpm"] == 137, 5)
             assert session()["proposal"]["previewing"] and envelope()
+            audition = reviewer.call("list_notes", track_idx=3)
+            assert len(audition["notes"]) == len(source["notes"]) + 3
             rolled = reviewer.call("get_rack", track_idx=3)
             assert rolled["randomization"][0] == "include" and 0 < rolled["macros"][0] <= 0.25
             assert rolled["variations"] == [{"name": "Orbit", "values": rolled["macros"]}]
@@ -412,15 +422,18 @@ def exercise(binary, work):
             until(lambda: session()["bpm"] == info["bpm"], 5)
             assert not envelope() and not session()["modified"] and len(session()["tracks"]) == bus
             assert reviewer.call("get_rack", track_idx=3) == original_rack
+            assert reviewer.call("list_notes", track_idx=3) == source
             click(960, 758)  # Apply from the original
             until(lambda: session()["modified"], 5)
             assert session()["bpm"] == 137 and not session().get("proposal") and envelope()
             assert reviewer.call("get_rack", track_idx=3) == rolled
+            assert reviewer.call("list_notes", track_idx=3) == audition
             subprocess.run(["xdotool", "key", "ctrl+z"], check=True, timeout=5)
             until(lambda: not session()["modified"], 5)
             assert session()["bpm"] == info["bpm"] and not envelope()
             assert reviewer.call("get_rack", track_idx=3) == original_rack
-            print("Verified review-only A/B, approval of a seeded variation, bus, routing, follow, tempo and curve, and one-step undo.")
+            assert reviewer.call("list_notes", track_idx=3) == source
+            print("Verified review-only A/B, approval of Euclidean notes, a seeded variation, bus, routing, follow, tempo and curve, and one-step undo.")
             schema = catalog["suggest_game_music"]["inputSchema"]
             assert {"field", "town", "battle", "boss", "dungeon"} <= set(schema["properties"]["style"]["enum"])
             song = reviewer.call("suggest_game_music", style="boss", track_idx=3, bars=4,

@@ -8,6 +8,12 @@
 
 Slices 1 and 2 plus per-track telemetry are implemented on top of `51ed759`. See [Ask](LOCAL_MODEL.md), [MCP](MCP.md) and [Racks](RACKS.md). Commit `bf2983c` records the first two slices. [Slice 3](PERFORMANCE.md) adds custom drum pads, live Scale, Chord, Arp, Velocity, Pitch and Random devices, and Capture MIDI. Commit `be2739a` records Slice 3. [Slice 4](ARRANGEMENT.md) adds one-level groups, bus analysis, clip launch modes, Follow Actions and MIDI take comping. Commit `47748f8` records Slice 4. Commit `9dc00e1` records the [five-style generator](MATH_OF_MUSIC.md) for native Studio projects and reviewable full-song proposals. [Note Length and CC Control](PERFORMANCE.md#shape-note-length-and-controllers) extend the live chain, MIDI export, Review and Ask. [Macro randomization](RACKS.md#randomize-mapped-macros) adds per-knob exclusions, gain protection and seeded variations in Device, MCP and Ask. Commit `f886f6e` records Macro randomization. [Linked notifications](MCP.md#live-updates) now cover briefs, project changes and review decisions. Ask receives the last decision in its next turn.
 
+Commit `045f155` records linked notifications. [Piano Roll tools](MIDI_FX.md#piano-roll-tools) cover the Phase B transformations and generators below. `apply_note_tool`, Review and `ModelPlan.note_tool` share one implementation. The native inspector uses the proposal worker and preserves the roll geometry.
+
+### Editor references
+
+Live 12 manual pages 300–302 show the Transform and Generate panels beside the note editor. Pages 313–335 cover individual operations. Tympanic keeps the selection or loop scope, parameter controls and preview in the existing left sidebar. The [Logic Piano Roll](https://support.apple.com/guide/logicpro/overview-lgcpa9111b0d/10.7/mac/11.0) and [Bitwig Inspector](https://www.bitwig.com/userguide/latest/operators/) also keep selected-note controls beside the editor. The [Pro Tools MIDI editor toolbar](https://apps.avid.com/ProToolsHelp/versioncurrent/enu/Content/Pro%20Tools%20Reference%20Guide/Part6_MIDI/MIDI_Editor_Window_Toolbar.htm) informed the decision to preserve direct drawing and navigation controls above the grid. Tympanic uses its existing A/B proposal model for audition and undo. These are native interpretations of the tools, with the available parameters documented in the MIDI guide.
+
 ## 1. Original baseline (historical)
 
 - **Branch:** `feat/studio-automation-assistant` @ `a1e70ed` (clean working tree, zero leftover worktrees, nothing pushed yet).

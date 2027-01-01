@@ -53,17 +53,19 @@ python3 -B scripts/check_midi_port.py --loopback
 TYMPANIC_TEST_MIDI=1 python3 -B scripts/check_recording.py out/tympanic-studio
 ```
 
-For layout checks, capture the same view at both window sizes. Try `roll`, `automation`, `shapes`, `mixer`, `device-motion`, `device-rack`, `midi-chain`, `drum-rack`, `brief`, `review` or `master-bars`. Check labels and hit targets at each size.
+For layout checks, capture the same view at both window sizes. Try `roll`, `transform`, `generate`, `automation`, `shapes`, `mixer`, `device-motion`, `device-rack`, `midi-chain`, `drum-rack`, `brief`, `review` or `master-bars`. Check labels and hit targets at each size.
 
 ```sh
 out/tympanic-studio studio-shot out/automation.png automation
 out/tympanic-studio studio-shot out/automation-compact.png automation compact
-for page in group-mixer groups clips takes
+for page in group-mixer groups clips takes transform generate
 do
     out/tympanic-studio studio-shot "out/$page.png" "$page"
     out/tympanic-studio studio-shot "out/$page-compact.png" "$page" compact
 done
 ```
+
+For [Piano Roll tools](MIDI_FX.md#piano-roll-tools), check that all four compact track rows still fit. Select one note and preview Ornament, compare A and B, then cancel. Set a partial-bar loop and preview Euclidean. The first pulse at rotation zero starts on the brace and the final release stays inside it. Apply and undo once. Check that a Review client can describe and propose the operation while direct calls remain blocked.
 
 ### Studio control styles
 
@@ -78,6 +80,8 @@ Run `blood test -k "Studio shared"` to check the shared text contrast floor of 4
 Use a fresh starter session. Open Sound → Device → Rack and add an instrument. Check for Dry plus the new layer. Map M1 to gain, save a named variation, move M1 and save another variation. Check recall, undo and the right-click Morph lane during playback.
 
 Map M2 to pan. Under **Vary**, M2 should be highlighted and M1 should stay fixed. Set Amount to 25% and click **Randomize + save** with a fresh name. Check that only M2 moves and undo restores both the values and the snapshot list. Try an existing name and check that neither changes. Enable M1, then use **Defaults** to restore gain protection.
+
+For an opt-in two-turn check, run `python3 -B scripts/check_ollama_notes.py out/tympanic-studio` with a locally served model. Defaults are `TYMPANIC_TEST_MODEL=qwen2.5:3b` and `TYMPANIC_TEST_PORT=11434`. The script opens the starter project in an isolated window, selects a lead note and checks 24 Euclidean hits followed by one short ornament. It rejects both proposals and checks the original notes. It fails on extra edits, including an unrelated loop change. This tests a particular model's responses and stays separate from the deterministic suite.
 
 For a real model check, run a trusted Ollama service with a local model such as `qwen2.5:3b`. Open Studio without flags and press Ctrl+K. Scan the service port and select the model. Enable MCP Review and check the copied client config against the running socket.
 

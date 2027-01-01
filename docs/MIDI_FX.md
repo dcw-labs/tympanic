@@ -2,6 +2,46 @@
 
 These effects turn a selection into editable piano-roll notes. They use the song's 480 ticks per quarter note. No audio engine or playback state is involved.
 
+## Piano Roll tools
+
+Open **Compose → Piano Roll** and choose **Transform** or **Generate** in the left sidebar. **Ctrl+P** also finds individual tools by name. Use **Tracks** to switch the active track.
+
+- **Transform** acts on selected notes. With no selection it uses notes that start inside the loop brace. Press Esc to clear the selection. The sidebar shows which scope will be used.
+- **Generate** adds notes within the brace, even when looping is switched off. Set the pitch, step, gate and velocity. The small strip above Steps shows one Euclidean cycle. Existing notes win if a new note would overlap the same key.
+- **Preview** opens B on the roll. Press Space to listen, switch between **A Original** and **B Preview**, then **Apply** to keep one undoable edit or **Cancel** to return to the settings. A pending assistant proposal must be resolved first.
+
+| Tool | Result |
+| --- | --- |
+| Strum up / down | Space simultaneous notes from low to high or high to low. Spread is a percentage of the step. Releases stay fixed. |
+| Ornament | Take time from the beginning of a note for a softer neighboring scale tone. Grace is a percentage of the step, capped at half the note. Held keys and very short notes can leave no room for a grace note. |
+| Span | Set duration as a percentage of the distance to the next attack. At 100% notes connect. Step supplies the length for the last attack. |
+| Time warp | Move internal attacks and releases together. Below 50% plays earlier and above 50% plays later. The endpoints stay fixed. A collision with a held key stops the edit. |
+| Euclidean | Spread pulses across a cycle of steps. Rotation shifts the pattern later. The pitch is exact so drum pads keep their assignments. |
+| Seed | Choose density and a repeatable seed for single notes near a scale anchor. |
+| Stacks | Build two to five voices in scale thirds per step. The seed varies the chord roots. |
+
+### Shared note tool arguments
+
+MCP `apply_note_tool` requires a track, inclusive start, exclusive end and `config`. To transform particular notes, add a nonempty `ids` list of distinct note IDs in the range. Generators take no IDs. In Review mode, pass the following edit inside `propose_edits.edits`.
+
+```json
+{"tool":"apply_note_tool","arguments":{"track_idx":3,"start_tick":240,"end_tick":1200,"config":{"kind":"euclidean","steps":8,"pulses":3,"pitch":60}}}
+```
+
+The configuration requires `kind`. Use `strum_up`, `strum_down`, `ornament`, `span`, `time_warp`, `euclidean`, `seed` or `stacks`. The native inspector starts Span at 100%, Ornament at 25% and Stacks at a quarter note. Send these values explicitly to match those presets.
+
+| Optional field | Wire default | Accepted range |
+| --- | --- | --- |
+| `amount` | 65 | 1–100 percent for transforms or Seed density |
+| `step_ticks` | 120 | 1–1920 |
+| `pitch` / `velocity` | 60 / 96 | 24–108 / 1–127 |
+| `gate` | 80 | 1–100 percent |
+| `steps` / `pulses` / `rotation` | 8 / 3 / 0 | 1–32 steps, 1–steps pulses, rotation from 0 through steps minus one |
+| `voices` | 3 | 2–5 |
+| `seed` | 1 | Unsigned 32-bit integer |
+
+The worker rejects invalid configurations, more than 4,096 grid positions or more than 4,096 notes on the resulting track. A no-op leaves the session and its undo history untouched.
+
 ## Controls
 
 Only `kind` is required in a `MidiFxConfig`. For a descending harmony a diatonic third below the melody at half its velocity, use

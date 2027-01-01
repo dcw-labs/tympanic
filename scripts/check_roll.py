@@ -44,6 +44,17 @@ def exercise(binary, work):
             for width, height, top, bottom in [(1320, 820, 486, 583), (1024, 720, 400, 483)]:
                 send("windowsize", wid, width, height)
                 time.sleep(0.35)
+                # The native inspector should use the same worker as MCP,
+                # auto-audition only this local action and keep undo clean.
+                send("mousemove", "--window", wid, 210, 132, "click", 1)
+                time.sleep(0.18)
+                send("mousemove", "--window", wid, 39, 445, "click", 1)
+                proposal = until(lambda: client.call("session_info").get("proposal"), 5)
+                assert proposal["previewing"] and proposal["title"] == "Euclidean"
+                assert len(notes()) > len(initial) and not changed()
+                client.call("review_edits", id=proposal["id"], action="reject")
+                assert notes() == initial
+                send("mousemove", "--window", wid, 50, 132, "click", 1)
                 for zoom, expected_tick in [("0", 0), ("ctrl+equal", 1920)]:
                     key(zoom)
                     # Transport + two navigation rows + panel insets + tools
@@ -82,7 +93,7 @@ def exercise(binary, work):
                 assert not lanes()
                 key("b")
                 key("a")
-                print(f"Verified {width}x{height} roll hit, zoom, redo, pencil and gesture undo.")
+                print(f"Verified {width}x{height} roll preview, hit, zoom, redo, pencil and gesture undo.")
             request_close(wid)
             assert gui.wait(timeout=8) == 0
 

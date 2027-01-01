@@ -12,6 +12,7 @@ priv enum Destination {
     Page { page: StudioPage }
     Assist { tab: AssistTab }
     Midi { kind: MidiFxKind }
+    Notes { kind: NoteTool }
     Track { index: u64 }
     Sound { index: u64 }
     Lane { target: LaneId }
@@ -99,6 +100,10 @@ priv fn search_studio(mut s: StudioState, query: str) {
         let what = if present { "Edit automation" } else { "Open automation" }
         find_add(mut hits, q, "Lane", .Lane { target: id }, track.lane_label(id), "$what   /   ${short_text(track.name, 24)}")
     }
+    for kind in [NoteTool.StrumUp, .StrumDown, .Ornament, .Span, .TimeWarp, .Euclidean, .Seed, .Stacks] {
+        let hint = if generates(kind) { "Generate notes in the loop" } else if kind == .Span { "Transform note lengths and legato" } else { "Transform selected notes or loop" }
+        find_add(mut hits, q, "Piano Roll", .Notes { kind }, note_tool_name(kind), hint)
+    }
     for kind in midi_fx_kinds() {
         find_add(mut hits, q, "MIDI FX", .Midi { kind }, kind.label(), fx_hint(kind))
     }
@@ -154,6 +159,11 @@ priv fn show_find_result(mut s: StudioState, dest: Destination, mut cmds: ui.Cmd
                 filter_library(mut s.browser)
                 browse(mut s, .Select { index })?
             }
+        }
+        .Notes { kind } => {
+            open_page(mut s, .Roll)
+            let config = roll_defaults(s, kind)
+            roll_action(mut s, .Inspector { config: .Some(config) })?
         }
         .Midi { kind } => {
             open_page(mut s, .Assistant)

@@ -8,6 +8,8 @@ pub enum RollTool { Draw, Box, Slice, Erase }
 @derive(Copy, Eq)
 pub enum RollAction {
     Tool { tool: RollTool }
+    Inspector { config: Option<NoteToolConfig> }
+    TryNotes
     Snap
     Family
     Expand
@@ -30,6 +32,7 @@ priv struct NoteClipboard {
 }
 
 priv struct RollPanel {
+    inspector: Option<NoteToolConfig> = .None
     tool: RollTool = .Draw
     snap: bool = true
     expanded: bool = false
@@ -174,6 +177,10 @@ priv fn roll_action(mut s: StudioState, action: RollAction) fails { StudioError 
                 .Erase => "Erase   •   drag to remove"
             }
         }
+        .Inspector { config } => {
+            if !s.offline.roll_preview && !(s.session.proposal is .Some(p) && p.from_roll) { s.roll.inspector = config }
+        }
+        .TryNotes => preview_notes(mut s)?
         .Snap => s.roll.snap = !s.roll.snap
         .Family => s.session.grid_ticks = other_grid_family(s.session.grid_ticks)
         .Expand => s.roll.expanded = !s.roll.expanded

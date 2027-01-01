@@ -37,6 +37,7 @@ priv struct OfflineQueue {
     busy: bool = false
     remote: bool = false
     from_preview: bool = false
+    roll_preview: bool = false
     model_id: Option<u64> = .None
     reply: Option<LinkReply> = .None
     bounce: Option<PreviewInfo> = .None
@@ -145,6 +146,7 @@ priv fn run_offline(move job: OfflineJob) -> OfflineResult needs { std.sys.Fs } 
 }
 
 priv fn offline_done(mut state: StudioState, move result: OfflineResult) {
+    let roll = std.mem.replace(mut state.offline.roll_preview, false)
     state.offline.busy = false
     let remote = state.offline.remote
     let local = std.mem.replace(mut state.offline.model_id, .None)
@@ -158,7 +160,16 @@ priv fn offline_done(mut state: StudioState, move result: OfflineResult) {
     let measuring = std.mem.replace(mut state.model.measuring, .None)
     if measuring.is_some() { state.model.busy = false }
     let reply = match move result {
-        .Draft { value } => draft_ready(mut state, move value, remote)
+        .Draft { value } => {
+            value.proposal.from_roll = roll
+            let published = draft_ready(mut state, move value, remote)
+            if roll && published.ok && state.page == .Roll {
+                state.session.review(state.session.proposal_seq, .Preview) catch {
+                    StudioError { detail } => state.session.status_msg = detail
+                }
+            }
+            published
+        }
         .Failed { message } => {
             state.session.status_msg = message.clone()
             LinkReply { ok: false, text: message }
@@ -212,12 +223,16 @@ priv fn offline_done(mut state: StudioState, move result: OfflineResult) {
 }
 
 priv fn pump_offline(mut state: StudioState, mut thread: Option<std.sys.Thread<OfflineResult>>)
-    needs { std.sys.Threads, std.sys.Fs }
+    needs { std.sys.Threads, std.sys.Fs, LiveAudio }
 {
     if thread is .Some(t) {
         if !t.is_finished() { return }
         let finished = std.mem.replace(mut thread, .None)
-        if move finished is .Some(task) { offline_done(mut state, task.join()) }
+        if move finished is .Some(task) {
+            let roll = state.offline.roll_preview
+            offline_done(mut state, task.join())
+            if roll && state.audio_live && state.session.auditioning() { LiveAudio.clear() }
+        }
     }
     let pending = std.mem.replace(mut state.offline.pending, .None)
     if move pending is .Some(job) {

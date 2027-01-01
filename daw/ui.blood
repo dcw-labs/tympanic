@@ -1220,7 +1220,12 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
         // ---------------------------------------------------------------------
         v.row("center", ui.Box { w: .Fill, h: .Fill, gap: PANEL_GAP, pad: ui.Insets.all(PANEL_GAP) }) { mut v =>
             // LEFT SIDEBAR: TRACK MIXER & CLIP TOOLS
-            v.col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: 5.0f32, style: st_panel }) { mut v =>
+            v.col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: CONTROL_GAP, style: st_panel }) { mut v =>
+                note_tool_tabs(mut v, s)
+                if s.roll.inspector is .Some(config) {
+                    note_inspector(mut v, s, config)
+                    return
+                }
                 let rack_h = if s.roll.expanded { 0.0f32 } else { 198.0f32 }
                 let inner_h = std.num.max(vh - 48.0f32 - NAV_H - rack_h - 32.0f32, 180.0f32)
                 let fixed_h = if s.roll.expanded { 146.0f32 } else { 150.0f32 }
@@ -1264,7 +1269,6 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
                     v.on_click(.SelectTrack { idx: ti })
                 }
 
-                v.text("clip_hdr", "Clip actions", st_sec)
                 v.row("act1", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
                     pill_btn(mut v, "leg", "Legato", false, ACCENT_CYAN, .LegatoSel)
                     pill_btn(mut v, "qnt", "Quantize", false, ACCENT_CYAN, .QuantizeSel)
@@ -2054,6 +2058,10 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     if page == "clips" { clip_fixture_view(mut state) catch { StudioError { .. } => return false } }
     if page == "arrange" { arrangement_fixture(mut state) catch { StudioError { .. } => return false } }
     if page == "find" { search_studio(mut state, "automation") }
+    if page == "transform" || page == "generate" {
+        let config = roll_defaults(state,if page == "transform" { .Ornament } else { .Euclidean })
+        state.roll.inspector = .Some(config)
+    }
     if page == "groove" {
         for i in 0..6u64 {
             state.session.tracks[1].notes[i].start_tick = [0u32, 387u32, 700u32, 965u32, 1340u32, 1666u32][i]
