@@ -191,11 +191,16 @@ def exercise(binary, work):
         reader.update("session")
         assert artist.resource("session")["proposal"]["previewing"]
         key("mousemove", "--window", str(wid), "1128", "25", "click", "1")  # Grid in B
+        reader.quiet()  # Opening the menu is not a project edit.
+        assert artist.resource("session")["grid_ticks"] == 120
+        key("mousemove", "--window", str(wid), "1009", "288", "click", "1")  # Straight 1/32
         reader.update("session")
         reader.update("brief")
+        changed = artist.resource("session")
+        assert changed["grid_ticks"] == 60 and changed["proposal"]["previewing"]
         kept = artist.resource("brief")["brief"]
         assert kept["revision"] == 1 and kept["id"] == brief["id"] and kept["reply"] == "Try a faster tempo"
-        assert artist.resource("session")["proposal"]["base_revision"] == 1
+        assert changed["proposal"]["base_revision"] == 1
         artist.call("reply_to_artist", id=brief["id"], expected_revision=0, message="Stale", expect_error=True)
         key("mousemove", "--window", str(wid), "960", "758", "click", "1")
         reader.update("session")

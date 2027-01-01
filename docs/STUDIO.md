@@ -22,6 +22,14 @@ If a result says **Refresh**, choosing it updates the list without running the c
 
 **Ctrl+1** through **Ctrl+9** select tracks by number without changing pages. **Ctrl+Page Up** and **Ctrl+Page Down** step through all 16 possible tracks and wrap at either end. Selecting a track keeps any pending proposal. Missing track numbers do nothing. Leave the text field before using track shortcuts. On Mac, use Cmd in place of Ctrl.
 
+## Key, mode, grid and tempo
+
+Click a value in the top bar, or use **F6** for key, **F7** for mode, **F8** for grid and **F9** for tempo. A dot marks the current choice. Click a new value or move with the arrow keys and press Enter. Esc or a click outside closes the menu. Each change takes one Undo step.
+
+**Grid** offers straight, dotted and triplet divisions. Projects with a custom grid show its tick count. You can change the grid on either side of an A/B preview. Return to A before changing key, mode or tempo. Those changes withdraw a pending proposal.
+
+Click **BPM** and type a number from 50 to 220, including decimals such as `126.5`. Enter sets the tempo and Esc cancels. On a song with [tempo changes](CONDUCTOR.md), the field shows the initial tempo or the bar and tick of the active change. That point stays selected while you type, even if playback moves on.
+
 ## Play and record
 
 **Play** starts playback. **Stop** leaves the playhead in place. `|<` returns to the loop start if Loop is on, or to the song start if it’s off. **Space** switches between play and stop. When you type in a text field, Space and R enter text. The − and + buttons beside BPM change tempo by two beats per minute. The separate −4 and +4 buttons change song length in bars.
@@ -74,9 +82,9 @@ With no automation point selected, **Delete** in the Piano Roll removes selected
 
 | Control | What it changes |
 | --- | --- |
-| **Song length** (**Song** in narrow windows) | How many bars the song spans. The adjacent −4 and +4 buttons change it by four bars. MCP calls this setting `loop_bars`. |
+| **Song length** (**Song** when space is tight) | How many bars the song spans. The adjacent −4 and +4 buttons change it by four bars. MCP calls this setting `loop_bars`. |
 | **Loop** | Whether playback repeats the range marked by the loop brace. |
-| **Fold to scale** (**Scale only** in narrow windows) | Which pitch rows appear in the Piano Roll. Press **F** to switch. |
+| **Fold to scale** (**Scale only** when space is tight) | Which pitch rows appear in the Piano Roll. Press **F** to switch. |
 | **Co-producer → Ask** | Send a request to the local model or choose **Send to MCP** for a linked client. |
 | **Co-producer → Generate** | Preview a built-in idea. Change **Seed** to try another variation of a generated part. |
 | **A Original / B Preview** | Compare the current song with a proposal. **Apply changes** accepts it as one edit. **Replace song** accepts a whole arrangement. |

@@ -98,8 +98,10 @@ pub enum StudioMsg {
     ToggleLoop
     LoopSelection
     ResetLoop
-    CycleRoot
-    CycleMode
+    SetScale { root: u8, mode: tympanic.theory.Mode }
+    SetGrid { ticks: u32 }
+    SetTempo { point: TempoPoint }
+    TempoDraft { text: str }
     ToggleScaleFold
     CycleGrid
     SelectTrack { idx: u64 }
@@ -857,20 +859,6 @@ priv fn paint_eq(mut c: ui.canvas.Ctx, w: f32, cfg: tympanic.synth.VisualEqConfi
     }
 }
 
-priv fn next_mode(m: tympanic.theory.Mode) -> tympanic.theory.Mode {
-    match m {
-        .Dorian        => .Lydian
-        .Lydian        => .Aeolian
-        .Aeolian       => .Phrygian
-        .Phrygian      => .Mixolydian
-        .Mixolydian    => .Ionian
-        .Ionian        => .HarmonicMinor
-        .HarmonicMinor    => .PhrygianDominant
-        .PhrygianDominant => .Locrian
-        .Locrian          => .Dorian
-    }
-}
-
 priv fn pct_str(v: f32) -> str {
     "${audio.clamp_f32(v * 100.0f32, 0.0f32, 100.0f32).to_u32()}%"
 }
@@ -1079,6 +1067,9 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'p' }, mods, .Find { action: .Toggle })
     }
     if s.finder.visible { find_keys(mut v); return }
+    for (field, key) in [(MusicField.Key, 6u8), (.Mode, 7), (.Grid, 8), (.Tempo, 9)] {
+        v.key(.F { n: key }, plain, music_msg(.Open { field }))
+    }
     v.key(.F { n: 4 }, plain, .Page { page: .Perform })
     for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
         v.key(.Char { ch: 'm' }, mods, .Page { page: .Perform })
@@ -1283,17 +1274,22 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
             if s.session.take.active {
                 take_readout(mut v, s.session)
             } else {
-                v.row("timeline", ui.Box { w: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
-                    timeline_controls(mut v, s.session, vw)
+                // Budget for the full brand, audio badge and fractional BPM up
+                // front so widening the window only expands the controls once.
+                let mode_name = s.session.mode.label()
+                let compact = vw < 1280.0f32 + v.measure_text(mode_name, studio_font(.Caption))
+                let inset = if compact { 3.0f32 } else { 6.0f32 }
+                v.row("timeline", ui.Box { w: .Fill, align: .Center, justify: .Center, gap: if compact { 4.0 } else { 8.0 } }) { mut v =>
+                    timeline_controls(mut v, s.session, compact)
                 }
-                v.row("scale_grp", ui.Box { w: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
-                    pill_btn(mut v, "root_pc", tympanic.theory.pitch_name(s.session.root_pc), false, ACCENT_CYAN, .CycleRoot)
-                    pill_btn(mut v, "mode", s.session.mode.label(), false, ACCENT_CYAN, .CycleMode)
-                    pill_btn(mut v, "fold", switch_text(if vw < 1170.0 { "Scale only" } else { "Fold to scale" }, s.session.scale_fold), s.session.scale_fold, ACCENT_CYAN, .ToggleScaleFold)
-                    pill_btn(mut v, "grid", "Grid ${grid_label(s.session.grid_ticks)}", false, ACCENT_GOLD, .CycleGrid)
-                    edit_button(mut v, "undo", "Undo", history_enabled(s, false), .Undo, 6.0)
-                    edit_button(mut v, "redo", "Redo", history_enabled(s, true), .Redo, 6.0)
-                    pill_btn(mut v, "exp", "Export", false, ACCENT_GOLD, .Page { page: .Project })
+                v.row("scale_grp", ui.Box { w: .Hug, align: .Center, gap: if compact { 3.0 } else { 5.0 } }) { mut v =>
+                    music_button(mut v, "root_pc", tympanic.theory.pitch_name(s.session.root_pc), .Key)
+                    music_button(mut v, "mode", mode_name, .Mode)
+                    pill_btn(mut v, "fold", switch_text(if compact { "Scale only" } else { "Fold to scale" }, s.session.scale_fold), s.session.scale_fold, ACCENT_CYAN, .ToggleScaleFold, false, inset)
+                    music_button(mut v, "grid", "Grid ${grid_label(s.session.grid_ticks)}", .Grid)
+                    edit_button(mut v, "undo", "Undo", history_enabled(s, false), .Undo, inset)
+                    edit_button(mut v, "redo", "Redo", history_enabled(s, true), .Redo, inset)
+                    pill_btn(mut v, "exp", "Export", false, ACCENT_GOLD, .Page { page: .Project }, false, inset)
                 }
             }
         }
@@ -1590,7 +1586,7 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Value { action: .Set } => ("parameter value", .None)
         .Lane { action } => lane_identity(action)
         .Roll { action } => (roll_label(action), .None)
-        .CycleGrid => ("grid", .None)
+        .SetGrid { .. } => ("grid", .None)
         .RollDrag { ev } => ("note", .Some(ev.kind))
         .VelEdit { ev } => ("velocity", .Some(ev.kind))
         .RulerDrag { ev } => ("loop", .Some(ev.kind))
@@ -1600,9 +1596,9 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .KnobDrag { ev, .. } => ("device knob", .Some(ev.kind))
         .TrackVolume { phase, .. } => ("volume", .Some(phase))
         .ToggleDrums => ("groove", .None)
-        .BpmDelta { .. } => ("tempo", .None)
+        .BpmDelta { .. } | .SetTempo { .. } => ("tempo", .None)
         .CycleLoopBars | .LengthDelta { .. } | .ResetLoop => ("song range", .None)
-        .CycleRoot | .CycleMode => ("key", .None)
+        .SetScale { .. } => ("key", .None)
         .ToggleMute { .. } | .ToggleSolo { .. } => ("mixer", .None)
         .SwapPreset { .. } | .SwapDawPreset { .. } | .StepPreset { .. } |
         .SwitchEngine { .. } | .ToggleDx7Bank => ("instrument", .None)
@@ -1618,7 +1614,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     needs { LiveAudio, std.sys.Fs }
 {
     if msg is .Panel { action } {
-        let .Some(command) = panel_action(mut s, action) else { return }
+        let .Some(command) = panel_action(mut s, action, mut cmds) else { return }
         msg = move command
     } else if s.popup.kind != .Closed && !(s.popup.kind == .Connections && setup_message(msg)) {
         match msg {
@@ -1642,6 +1638,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
             _ => { s.session.status_msg = "Keep the take with Space or discard it with Esc"; return }
         }
     }
+    if msg == .CycleGrid { msg = .SetGrid { ticks: next_grid(s.session.grid_ticks) } }
     if msg is .StepTrack { back } {
         let n = s.session.tracks.len()
         let i = s.session.selected_track
@@ -1659,7 +1656,7 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     if !label.is_empty() || msg == .Undo || msg == .Redo || msg is .Perform { action: .Record } {
         s.keys.learn = .None
     }
-    let listen = msg is .ToggleMute { .. } || msg is .ToggleSolo { .. } || msg == .ToggleLoop || msg == .CycleGrid
+    let listen = msg is .ToggleMute { .. } || msg is .ToggleSolo { .. } || msg == .ToggleLoop || msg is .SetGrid { .. }
     if s.session.auditioning() && !listen && (!label.is_empty() || msg == .Undo || msg == .Redo ||
             msg == .ToggleScaleFold) {
         s.session.status_msg = "Apply or dismiss the preview before editing"
@@ -1710,7 +1707,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
 {
     let ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
     match move msg {
-        .Panel { .. } | .SetPlaying { .. } | .StepTrack { .. } => ()
+        .Panel { .. } | .SetPlaying { .. } | .StepTrack { .. } | .CycleGrid | .TempoDraft { .. } => ()
         .AudioTick => {
             if s.audio_live && LiveAudio.is_open() != 0i32 {
                 let target = if s.session.take.active || s.keys.want_port || s.page == .Perform || s.page == .Clips || (s.page == .Mixer && s.ride.mode != .Read) { 512u32 }
@@ -1745,9 +1742,11 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             s.session.status_msg = if s.session.drums_on { "Drum groove ON" } else { "Drum groove muted" }
         }
         .BpmDelta { delta } => {
-            adjust_playing_tempo(mut s.session, delta) catch { StudioError { detail } => s.session.status_msg = detail }
-            if s.audio_live { LiveAudio.clear() }
+            let point = current_tempo_point(s.session)
+            point.bpm = audio.clamp_f32(point.bpm + delta.to_f32(), 50.0, 220.0)
+            set_transport_tempo(mut s, point)
         }
+        .SetTempo { point } => set_transport_tempo(mut s, point)
         .CycleLoopBars => {
             // The first four presets plus the stepper can reach every length up to 64.
             let n = s.session.song_bars
@@ -1841,21 +1840,20 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             s.session.tracks[ti].inst.disable_eq_band(idx)
             s.session.status_msg = "EQ ${idx + 1u64} off"
         }
-        .CycleRoot => {
-            s.session.root_pc = (s.session.root_pc + 1u8) % 12u8
-            s.session.status_msg = "Scale: ${tympanic.theory.pitch_name(s.session.root_pc)} ${s.session.mode.label()}"
-        }
-        .CycleMode => {
-            s.session.mode = next_mode(s.session.mode)
-            s.session.status_msg = "Scale: ${tympanic.theory.pitch_name(s.session.root_pc)} ${s.session.mode.label()}"
+        .SetScale { root, mode } => {
+            if root >= 12 { return }
+            s.session.root_pc = root
+            s.session.mode = mode
+            s.session.status_msg = "Scale   ${tympanic.theory.pitch_name(root)} ${mode.label()}"
         }
         .ToggleScaleFold => {
             s.session.scale_fold = !s.session.scale_fold
             s.session.status_msg = if s.session.scale_fold { "Fold to scale · Scale notes only" } else { "Fold off · All pitches" }
         }
-        .CycleGrid => {
-            s.session.grid_ticks = next_grid(s.session.grid_ticks)
-            s.session.status_msg = "Grid snap: ${grid_label(s.session.grid_ticks)}"
+        .SetGrid { ticks } => {
+            if ticks < 30 || ticks > BAR_TICKS { return }
+            s.session.grid_ticks = ticks
+            s.session.status_msg = "Grid snap   ${grid_label(ticks)}"
         }
         .Theme { theme } => set_theme(mut s, theme)
         .SelectTrack { idx } => select_track(mut s, idx)
@@ -2101,8 +2099,8 @@ priv fn studio_send(mut stage: ui.Session<StudioMsg>, mut s: StudioState, move m
 }
 
 // Blood 0.0.28 exposes MOD_REPEAT on host events but drops it from View.key.
-// Route to the focused control first. A held Enter must not run the new
-// Quick Find result after refreshing a stale target.
+// Route to the focused control first. A held Enter must not run a refreshed
+// Quick Find result or activate the page under a menu that just closed.
 priv fn studio_event(mut window: ui.Window, mut stage: ui.Session<StudioMsg>, mut s: StudioState, ev: ui.engine.HostEvent)
     needs { ui.WindowHost, LiveAudio, MidiPort, std.sys.Fs, std.sys.Clock }
 {
@@ -2114,13 +2112,17 @@ priv fn studio_event(mut window: ui.Window, mut stage: ui.Session<StudioMsg>, mu
         present_studio(mut window, mut stage, s)
     }
     let repeat = (ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT) && (ev.mods & ui.engine.MOD_REPEAT) != 0
+    let music_open = s.popup.kind == .Music
     let _ = window.route_event(ev, mut stage.scene, mut s)
     loop {
         let .Some(msg) = s.routed.pop_front() else { break }
-        if repeat && (msg == .TogglePlay || msg is .Perform { action: .Record } |
-                .Perform { action: .Keep } | .Find { action: .Open }) { continue }
+        if repeat && ((ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ENTER) ||
+                msg == .TogglePlay || msg is .Perform { action: .Record } | .Perform { action: .Keep }) { continue }
         studio_send(mut stage, mut s, move msg)
     }
+    // A menu changes the active key bindings before the next window poll.
+    // Publish its routes for a fast F6, arrow, Enter sequence in one batch.
+    if music_open != (s.popup.kind == .Music) { present_studio(mut window, mut stage, s) }
 }
 
 /// Launch the interactive Vulkan/Metal/D3D12 `Tympanic Studio` desktop window with live PipeWire audio.
@@ -2211,6 +2213,11 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
 // following App.on. Deferring the draft through routed would redraw the old
 // value and reset the field's own history before the next keystroke.
 priv fn accept_field_edit(mut s: StudioState, msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) -> bool {
+    if msg is .TempoDraft { text } && s.popup.kind == .Music && s.popup.music.field == .Tempo {
+        s.popup.music.draft = text.clone()
+        s.popup.music.invalid = false
+        return true
+    }
     if s.session.take.active || s.ride.active || (s.popup.kind != .Closed &&
             !(s.popup.kind == .Connections && setup_message(msg))) { return false }
     match msg {

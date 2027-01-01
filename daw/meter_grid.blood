@@ -46,15 +46,22 @@ priv fn paint_measures(mut c: ui.canvas.Ctx, s: StudioState, w: f32, h: f32, lan
     }
 }
 
-priv fn adjust_playing_tempo(mut s: DawSession, delta: i32) fails { StudioError } {
+// Both the steppers and typed entry target the active authored point.
+// Remember its tick while typing, even if playback crosses another point.
+priv fn current_tempo_point(s: DawSession) -> TempoPoint {
     let tick = s.playhead_tick.to_u32()
-    let points = s.conductor.tempo_points()
-    let i = points.partition_point { p => p.tick <= tick }
-    let bpm = audio.clamp_f32(s.tempo_now() + delta.to_f32(), 50.0, 220.0)
-    if i == 0 { s.set_bpm(bpm) }
+    let i = s.conductor.tempo_points().partition_point { p => p.tick <= tick }
+    if i == 0 { TempoPoint { tick: 0, bpm: s.bpm } } else { s.conductor.tempo_points()[i - 1] }
+}
+
+priv fn set_transport_tempo(mut state: StudioState, point: TempoPoint) needs { LiveAudio } {
+    if !valid_conductor_bpm(point.bpm) { return }
+    if point.tick == 0 { state.session.set_bpm(point.bpm) }
     else {
-        let p = TempoPoint { tick: points[i - 1].tick, bpm }
-        s.edit_conductor(ConductorEdit { tempos: .Some([p]), merge: true })?
+        state.session.edit_conductor(ConductorEdit { tempos: .Some([point]), merge: true }) catch {
+            StudioError { detail } => { state.session.status_msg = detail; return }
+        }
     }
-    s.status_msg = "Tempo   ${audio.fmt_fixed(bpm, 1)} BPM"
+    if state.audio_live { LiveAudio.clear() }
+    state.session.status_msg = "Tempo   ${tempo_label(point.bpm)} BPM"
 }

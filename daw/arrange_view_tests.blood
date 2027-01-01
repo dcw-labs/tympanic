@@ -89,3 +89,43 @@ test "Arrange dense 64-bar projects stay within all canvas budgets and page to t
         assert row.h >= 48.0 && row.y + row.h <= 654.0
     }
 }
+
+test "UX9C measured track names share the row with mute and solo and the Mixer hint stays inside FX returns" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            let rows = root.child("arrange").child("rows")
+            open_page(mut p.state, .Arrange)
+            let bus = create_group(mut p.state.session, GroupArgs { name: "WWWWWWWWWWWWWWWWWWWW", members: [1, 5] })?
+            p.state.session.tracks[1].name = "名曲 · ピアノとベース · 音楽"
+            for mix in [true, false] {
+                p.state.arrange.mix = mix
+                for i in [bus, 1u64] {
+                    p.state.session.selected_track = i
+                    scene.invalidate()
+                    let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                    let head = rows.child("row$i").child("strip").child("title").child("head")
+                    let .Some(name) = scene.rect_of(head.child(if mix && i == bus { "group" } else { "name" })) else { assert false; return }
+                    let .Some(ms) = scene.rect_of(head.child("ms")) else { assert false; return }
+                    assert name.x + name.w <= ms.x && ms.w >= CONTROL_H * 2.0
+                    let muted = p.state.session.tracks[i].muted
+                    click_studio_control(mut scene, mut p, head.child("ms").child("mute"), size)
+                    assert p.state.session.tracks[i].muted != muted
+                }
+            }
+            open_page(mut p.state, .Mixer)
+            let returns = root.child("mixer").child("console").child("returns")
+            for inserts in [true, false] {
+                p.state.show_inserts = inserts
+                scene.invalidate()
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(panel) = scene.rect_of(returns) else { assert false; return }
+                let .Some(hint) = scene.rect_of(returns.child("hint")) else { assert false; return }
+                assert hint.y + hint.h <= panel.y + panel.h && hint.x + hint.w <= panel.x + panel.w
+            }
+        }
+    }
+}

@@ -5,12 +5,13 @@ namespace tympanic.daw
 @derive(Copy, Eq)
 pub enum PanelAction {
     Clear, DeleteTime, Remove, Cancel, Confirm, Connections
+    Music { action: MusicAction }
     History { redo: bool = false, page: u64 = 0 }
     Jump { steps: u64 }
 }
 
 @derive(Copy, Eq)
-priv enum PopupKind { Closed, Clear, DeleteTime, Remove, Replace, History, Connections }
+priv enum PopupKind { Closed, Clear, DeleteTime, Remove, Replace, History, Connections, Music }
 
 priv struct EditPopup {
     kind: PopupKind = .Closed
@@ -18,6 +19,7 @@ priv struct EditPopup {
     track: u64 = 0
     first: u32 = 0
     count: u32 = 0
+    music: MusicMenu = MusicMenu {}
     expected: Option<SavedSound> = .None
     redo: bool = false
     page: u64 = 0
@@ -34,13 +36,15 @@ priv fn popup_current(s: StudioState) -> bool {
         !s.session.auditioning() && !s.session.take.active && !s.session.in_gesture() && !s.ride.active
 }
 
-priv fn panel_action(mut s: StudioState, action: PanelAction) -> Option<StudioMsg> needs { LiveAudio } {
+priv fn panel_action(mut s: StudioState, action: PanelAction, mut cmds: ui.Cmds<StudioMsg>) -> Option<StudioMsg> needs { LiveAudio } {
+    if action is .Music { action: act } { return music_action(mut s, act, mut cmds) }
     if action == .Cancel {
+        if s.popup.kind == .Music && s.page == .Perform { focus_keys(mut cmds) }
         s.full_warning = false
         s.popup = EditPopup {}
         return .None
     }
-    if s.popup.kind == .Connections { return .None }
+    if s.popup.kind == .Connections || s.popup.kind == .Music { return .None }
     if s.popup.kind != .Closed && !popup_current(s) {
         s.popup = EditPopup {}
         s.session.status_msg = "Project changed. Check the current track and try again."
@@ -63,7 +67,7 @@ priv fn panel_action(mut s: StudioState, action: PanelAction) -> Option<StudioMs
         }
         .Remove => s.popup = edit_popup(s, .Remove)
         .Connections => s.popup = edit_popup(s, .Connections)
-        .Cancel => ()
+        .Cancel | .Music { .. } => ()
         .Confirm => {
             let kind = s.popup.kind
             s.popup.kind = .Closed
@@ -100,6 +104,7 @@ priv fn confirm_name(mut v: ui.View<StudioMsg>, name: str) {
 }
 
 priv fn draw_edit_popup(mut v: ui.View<StudioMsg>, s: StudioState) {
+    if s.popup.kind == .Music { draw_music_menu(mut v, s); return }
     if s.popup.kind == .Connections { draw_connections(mut v, s); return }
     let cancel = StudioMsg.Panel { action: .Cancel }
     let text = studio_text(mut v, .Body, INK_TEXT)
