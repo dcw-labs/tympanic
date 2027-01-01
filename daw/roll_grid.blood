@@ -31,7 +31,7 @@ priv fn grid_family(ticks: u32) -> str {
     match ticks {
         40 | 80 | 160 | 320 | 640 | 1280 => "Triplet"
         45 | 90 | 180 | 360 | 720 | 1440 => "Dotted"
-        30 | 60 | 120 | 240 | 480 | 960 | 1920 => "Even"
+        30 | 60 | 120 | 240 | 480 | 960 | 1920 => "Straight"
         _ => "Custom"
     }
 }
@@ -80,13 +80,13 @@ priv fn roll_keys(mut v: ui.View<StudioMsg>) {
     }
 }
 
-priv fn roll_header(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, mono: ui.StyleId) {
-    let tr = s.session.tracks[s.session.selected_track]
-    let count = 0u64
-    for n in tr.notes { if n.selected && n.start_tick < s.session.song_ticks() { count += 1 } }
-    let name = short_text(tr.name, if midi_docked(s) { 25u64 } else if width < 880.0 { 12u64 } else { 21u64 })
-    let summary = if count == 0 { "${tr.notes.len()} notes" } else { "$count sel" }
-    v.text("pr_title", "$name · $summary", mono)
+priv fn roll_header(mut v: ui.View<StudioMsg>, s: StudioState, scope: NoteScope, width: f32, mono: ui.StyleId) {
+    let ti = s.session.selected_track
+    let compact = !midi_docked(s) && width < 1000.0
+    let name = if compact { "Track ${ti + 1}" } else { short_text(s.session.tracks[ti].name, 18) }
+    let summary = if compact { "${scope.selected} selected" } else { "${scope.selected} of ${scope.visible} selected" }
+    let title = if compact { studio_text(mut v, .Caption, INK_SECONDARY) } else { mono }
+    v.text("pr_title", "$name · $summary", title)
     v.row("tools", ui.Box { w: .Hug, align: .Center, gap: CONTROL_GAP }) { mut v =>
         for tool in [RollTool.Draw, .Box, .Slice, .Erase] {
             let label = match tool { .Draw => "Draw", .Box => "Box", .Slice => "Split", .Erase => "Erase" }
@@ -98,19 +98,65 @@ priv fn roll_header(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, mono:
     }
 }
 
-priv fn roll_clip_panel(mut v: ui.View<StudioMsg>, s: StudioState, caption: ui.StyleId) {
-    v.row("clipboard", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-        pill_btn(mut v, "cut", "Cut", false, BORDER_HI, .Roll { action: .Cut })
-        pill_btn(mut v, "copy", "Copy", false, BORDER_HI, .Roll { action: .Copy })
-        pill_btn(mut v, "paste", "Paste", false, BORDER_HI, .Roll { action: .Paste { at_source: false } })
-        pill_btn(mut v, "join", "Join", false, BORDER_HI, .Roll { action: .Join })
-        pill_btn(mut v, "fit", "Fit", false, BORDER_HI, .Roll { action: .Fit })
+priv fn roll_view_controls(mut v: ui.View<StudioMsg>, s: StudioState, scope: NoteScope, width: f32, caption: ui.StyleId) {
+    v.row("pr_scroll", ui.Box { w: .Hug, align: .Center, gap: CONTROL_GAP }) { mut v =>
+        // The transport always has Loop. Repeat the detailed range when there is room.
+        if width >= 860.0 {
+            pill_btn(mut v, "loop", "Loop ${loop_range_label(s.session)}", s.session.loop_enabled, ACCENT_GOLD, .ToggleLoop)
+        }
+        v.text("zoom", "Zoom", caption)
+        pill_btn(mut v, "zoom_out", "−", false, BORDER_HI, .Zoom { closer: false, anchor: 0.5 })
+        pill_btn(mut v, "zoom_in", "+", false, BORDER_HI, .Zoom { closer: true, anchor: 0.5 })
+        v.text("rows", "Rows", caption)
+        pill_btn(mut v, "rows_out", "−", false, BORDER_HI, .ZoomRows { delta: 4 })
+        pill_btn(mut v, "rows_in", "+", false, BORDER_HI, .ZoomRows { delta: -4 })
+        pill_btn(mut v, "sc_up", "↑", false, BORDER_HI, .ScrollPitch { delta_rows: -4 })
+        pill_btn(mut v, "sc_dn", "↓", false, BORDER_HI, .ScrollPitch { delta_rows: 4 })
+        note_button(mut v, s, scope, "sel_all", "Select all", .SelectAll)
     }
-    v.row("velocity", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
-        v.text("label", "Velocity", caption)
-        pill_btn(mut v, "down", "−4", false, BORDER_HI, .Roll { action: .Velocity { delta: -4 } })
-        pill_btn(mut v, "up", "+4", false, BORDER_HI, .Roll { action: .Velocity { delta: 4 } })
-        pill_btn(mut v, "split", "Split at head", false, BORDER_HI, .Roll { action: .Split })
+}
+
+priv fn note_button(mut v: ui.View<StudioMsg>, s: StudioState, scope: NoteScope, key: str, label: str, move msg: StudioMsg) {
+    let enabled = note_issue(s, scope, msg).is_empty() && !s.session.take.active &&
+        (!s.session.auditioning() || msg == .SelectAll || msg is .Roll { action: .Copy })
+    edit_button(mut v, key, label, enabled, move msg)
+}
+
+priv fn roll_actions(mut v: ui.View<StudioMsg>, s: StudioState, scope: NoteScope) {
+    let caption = studio_text(mut v, .Caption, INK_SECONDARY)
+    let group = ui.Sizing.fixed(55.0)
+    let row = ui.Box { w: .Fill, align: .Center, gap: 3.0 }
+    v.row("edit", row) { mut v =>
+        v.text_box("label", "Edit", group, .Hug, caption)
+        note_button(mut v, s, scope, "dup", "Duplicate", .DuplicateSel)
+        note_button(mut v, s, scope, "del", "Delete", .DeleteSel)
+        note_button(mut v, s, scope, "clr", "Clear all…", .Panel { action: .Clear })
     }
-    v.text("status", short_text(s.session.status_msg, 35), caption)
+    v.row("pitch", row) { mut v =>
+        v.text_box("label", "Pitch", group, .Hug, caption)
+        note_button(mut v, s, scope, "oct_d", "−12", .TransposeSel { semis: -12 })
+        note_button(mut v, s, scope, "oct_u", "+12", .TransposeSel { semis: 12 })
+        v.text("vel", "Velocity", caption)
+        note_button(mut v, s, scope, "down", "−4", .Roll { action: .Velocity { delta: -4 } })
+        note_button(mut v, s, scope, "up", "+4", .Roll { action: .Velocity { delta: 4 } })
+    }
+    v.row("timing", row) { mut v =>
+        v.text_box("label", "Timing", group, .Hug, caption)
+        note_button(mut v, s, scope, "qnt", "Quantize", .QuantizeSel)
+        note_button(mut v, s, scope, "leg", "Legato", .LegatoSel)
+        note_button(mut v, s, scope, "split", "Split", .Roll { action: .Split })
+        note_button(mut v, s, scope, "join", "Join", .Roll { action: .Join })
+    }
+    v.row("clipboard", row) { mut v =>
+        v.text_box("label", "Clipboard", group, .Hug, caption)
+        note_button(mut v, s, scope, "cut", "Cut", .Roll { action: .Cut })
+        note_button(mut v, s, scope, "copy", "Copy", .Roll { action: .Copy })
+        note_button(mut v, s, scope, "paste", "Paste", .Roll { action: .Paste { at_source: false } })
+    }
+    v.row("grid", row) { mut v =>
+        v.text_box("label", "Grid", group, .Hug, caption)
+        pill_btn(mut v, "snap", switch_text("Snap", s.roll.snap), s.roll.snap, ACCENT_CYAN, .Roll { action: .Snap })
+        pill_btn(mut v, "family", grid_family(s.session.grid_ticks), false, ACCENT_VIOLET, .Roll { action: .Family })
+        pill_btn(mut v, "fit", "Fit song", false, BORDER_HI, .Roll { action: .Fit })
+    }
 }

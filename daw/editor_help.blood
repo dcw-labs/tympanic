@@ -1,0 +1,128 @@
+/// Hover is a view dependency only. It never changes the last command result,
+/// creates an edit, captures a shortcut or sends a message to the audio pump.
+namespace tympanic.daw
+
+priv fn arrange_hint(s: StudioState, hot: ui.Id, panel: ui.Id) -> str {
+    let actions = panel.child("actions")
+    let sel = actions.child("selection")
+    let time = actions.child("time")
+    let (first, bars) = arrange_range(s)
+    let span = arrange_span(first, bars)
+    let prefix = if s.arrange.dock || s.arrange.naming { "" } else { "Del  ·  " }
+    if hot == sel.child("clear") {
+        if !clear_material(s) { return "${arrange_scope(s)}  ·  Nothing to clear in $span" }
+        if s.arrange.all { return "${prefix}Clear $span on all tracks, including markers and chords" }
+        return "$prefix${arrange_scope(s)}  ·  Clear $span and keep song length"
+    }
+    if hot == sel.child("scope") { return "Choose one track or all tracks for Clear, Copy and Move" }
+    if hot == sel.child("env") { return "Include automation in Clear, Copy and Move" }
+    if hot == sel.child("loop") { return "Loop $span without changing song length" }
+    if hot == sel.child("full") { return "Reset the loop to the entire song" }
+    if hot == sel.child("dock") { return "Toggle the MIDI editor  ·  Shortcuts follow the editor" }
+    if hot == sel.child("roll") {
+        return if s.arrange.naming { "Edit this range in the Piano Roll" } else { "Enter  ·  Edit this range in the Piano Roll" }
+    }
+    if hot == time.child("delete") {
+        if bars == s.session.song_bars { return "Keep at least one bar in the song" }
+        return "Delete $span on all tracks and shift later bars left"
+    }
+    if hot == time.child("double") || hot == time.child("insert") {
+        if s.session.song_bars + bars > STUDIO_MAX_BARS { return "This would exceed the 64-bar song limit" }
+        if hot == time.child("insert") { return "Insert ${bar_amount(bars)} on all tracks before bar ${first + 1}" }
+        let key = if s.arrange.dock || s.arrange.naming { "" } else { "Ctrl+D  ·  " }
+        return "${key}Repeat $span on all tracks"
+    }
+    let paste = panel.child("transfer").child("paste")
+    if hot == paste.child("copy") || hot == paste.child("move") {
+        if s.arrange.all { return "Replace ${arrange_span(s.arrange.dest, bars)} on all tracks, including markers and chords" }
+        return "Replace ${arrange_span(s.arrange.dest, bars)} on track ${arrange_target(s) + 1}"
+    }
+    ""
+}
+
+priv fn roll_hint(s: StudioState, hot: ui.Id, root: ui.Id) -> str {
+    let side = root.child("center").child("sidebar")
+    let header = if midi_docked(s) { root.child("arrange").child("midi").child("header") }
+        else { root.child("center").child("piano_panel").child("pr_hdr") }
+    let tools = header.child("tools")
+    let view = header.child("pr_scroll")
+    let edit = side.child("edit")
+    let pitch = side.child("pitch")
+    let timing = side.child("timing")
+    let clip = side.child("clipboard")
+    let grid = side.child("grid")
+    if hot == tools.child("Draw") { return "1  ·  Draw, drag to move or drag an edge to resize" }
+    if hot == tools.child("Box") { return "2  ·  Drag a box around the notes to select" }
+    if hot == tools.child("Split") { return "3  ·  Click inside a note to split it there" }
+    if hot == tools.child("Erase") { return "4  ·  Drag across notes to erase them" }
+    if hot == tools.child("ghosts") { return "H  ·  Show other tracks as read-only notes" }
+    if hot == tools.child("focus") { return if midi_docked(s) { "X  ·  Resize the MIDI editor" } else { "X  ·  Show or hide the device rack" } }
+    if hot == view.child("loop") || hot == root.child("topbar").child("timeline").child("loop_on") {
+        return "Toggle loop playback  ·  ${loop_range_label(s.session)}"
+    }
+    if hot == view.child("sel_all") { return "Ctrl+A  ·  Select this track’s notes within the song" }
+    if hot == view.child("zoom_out") { return "Ctrl+minus  ·  Show more time" }
+    if hot == view.child("zoom_in") { return "Ctrl+plus  ·  Zoom in on the timeline" }
+    if hot == view.child("rows_out") || hot == view.child("rows_in") { return "Change pitch row height" }
+    let scroll = header.child("scroll")
+    if hot == view.child("sc_up") || hot == view.child("sc_dn") || hot == scroll.child("up") || hot == scroll.child("down") {
+        return "Scroll the keyboard by four pitch rows"
+    }
+    if hot == edit.child("dup") { return "Ctrl+D  ·  Repeat the selected notes just after them" }
+    if hot == edit.child("del") {
+        return if s.lane.selected.is_some() { "Delete selected notes  ·  Del targets the automation point" }
+            else { "Del  ·  Delete selected notes on this track" }
+    }
+    if hot == edit.child("clr") { return "Remove all track notes, including those past the song end" }
+    if hot == pitch.child("oct_d") || hot == pitch.child("oct_u") { return "Shift+↑ / ↓  ·  Move selected notes by up to one octave" }
+    if hot == pitch.child("down") || hot == pitch.child("up") { return "Ctrl+↑ / ↓  ·  Adjust note velocity by up to 4" }
+    if hot == timing.child("qnt") { return "Ctrl+U  ·  Align selected notes to ${grid_label(s.session.grid_ticks)}" }
+    if hot == timing.child("leg") { return "End selected notes just before the next onset or song end" }
+    if hot == timing.child("split") { return "Ctrl+E  ·  Split selected notes crossing the playhead" }
+    if hot == timing.child("join") { return "Ctrl+J  ·  Join selected notes of the same pitch" }
+    if hot == clip.child("cut") { return "Ctrl+X  ·  Cut selected notes to the clipboard" }
+    if hot == clip.child("copy") { return "Ctrl+C  ·  Copy selected notes to the clipboard" }
+    if hot == clip.child("paste") { return "Ctrl+V  ·  Paste at head    Ctrl+Shift+V  ·  Original time" }
+    if hot == grid.child("snap") || hot == scroll.child("snap") { return "S  ·  Snap note edits to the grid" }
+    if hot == grid.child("family") { return "T  ·  Cycle straight, triplet and dotted grids" }
+    if hot == grid.child("fit") { return "0  ·  Fit the whole song horizontally" }
+    if hot == root.child("topbar").child("scale_grp").child("grid") { return "G  ·  Cycle grid divisions" }
+    ""
+}
+
+priv fn editor_hint(s: StudioState, hot: ui.Id) -> str {
+    let root = ui.Id.root().child("root")
+    if !hot.is_none() && s.popup.kind == .Closed {
+        if s.page == .Arrange {
+            let hint = arrange_hint(s, hot, root.child("arrange"))
+            if !hint.is_empty() { return hint }
+        }
+        if s.page == .Roll || midi_docked(s) {
+            let hint = roll_hint(s, hot, root)
+            if !hint.is_empty() { return hint }
+        }
+    }
+    if s.page == .Arrange && !s.arrange.dock {
+        if s.arrange.naming { return "Enter  ·  Set marker     Esc  ·  Cancel" }
+        if s.arrange.all { return "All tracks  ·  Clear, Copy and Move include markers and chords" }
+        return "Clear keeps song length    ·    Delete time shortens all tracks"
+    }
+    if s.session.tracks[s.session.selected_track].bus { return "Choose an instrument track to edit notes" }
+    if s.keys.learn.is_some() { return "Esc  ·  Cancel MIDI Learn" }
+    if midi_docked(s) && s.lane.picker { return "Esc  ·  Close the automation lane picker" }
+    if s.lane.selected.is_some() { return "Del  ·  Delete automation point     Arrows  ·  Edit point" }
+    if midi_docked(s) { return "Del  ·  Selected notes     Ctrl+D  ·  Duplicate notes     Esc  ·  Close" }
+    "1–4  ·  Tools     Ctrl+A  ·  Select all     Esc  ·  Deselect"
+}
+
+priv fn editor_feedback(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let hint = editor_hint(s, v.hovered())
+    let help = studio_text(mut v, .Caption, INK_MUTED)
+    let status = studio_text(mut v, .Caption, ACCENT_CYAN)
+    v.row("feedback", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if s.page == .Roll || s.arrange.dock {
+            v.text("result", short_text(s.session.status_msg, if w < 1200.0 { 44u64 } else { 72u64 }), status)
+        }
+        v.text("help", hint, help)
+    }
+}

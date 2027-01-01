@@ -28,6 +28,39 @@ def exercise(binary, work):
 
             send("windowmove", wid, 60, 30, "windowsize", wid, 1024, 720, "windowfocus", "--sync", wid)
             send("key", "ctrl+g")
+            def arrangement():
+                state = client.call("session_info")
+                data = [client.call("list_notes", track_idx=i)["notes"] for i in range(len(state["tracks"]))]
+                return state["loop_bars"], data
+
+            bars, original = arrangement()
+            assert bars == 4 and len(original[3]) == 10
+            click(300, 537)  # Empty track 5
+            revision = client.call("session_info")["revision"]
+            send("key", "Delete")
+            assert arrangement() == (bars, original) and client.call("session_info")["revision"] == revision
+            click(300, 462)  # Back to track 4, bar 1
+            send("key", "Delete")
+            length, scoped = arrangement()
+            assert length == bars and len(scoped[3]) == 7
+            assert scoped[:3] == original[:3] and scoped[4:] == original[4:]
+            send("key", "ctrl+z")
+            assert arrangement() == (bars, original)
+            click(242, 131)  # Clear selection matches Delete, including its track scope.
+            assert arrangement() == (length, scoped)
+            send("key", "ctrl+z")
+            revision = client.call("session_info")["revision"]
+            click(983, 131)  # Delete time…
+            send("key", "Delete", "Escape")
+            assert arrangement() == (bars, original) and client.call("session_info")["revision"] == revision
+            click(983, 131)
+            click(666, 425)
+            length, shortened = arrangement()
+            assert length == bars - 1 and all(len(shortened[i]) < len(original[i]) for i in (0, 1, 2, 3, 5))
+            assert client.call("session_info")["revision"] == revision + 1
+            send("key", "ctrl+z")
+            assert arrangement() == (bars, original) and not client.call("session_info")["modified"]
+            print("Verified scoped Clear, Delete time confirmation, cancellation and whole-song undo.")
             before = tracks()[0]["volume"]
             notes = client.call("list_notes", track_idx=0)
             assert not lanes()

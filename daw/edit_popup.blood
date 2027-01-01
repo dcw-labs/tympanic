@@ -4,28 +4,32 @@ namespace tympanic.daw
 
 @derive(Copy, Eq)
 pub enum PanelAction {
-    Clear, Remove, Cancel, Confirm, Connections
+    Clear, DeleteTime, Remove, Cancel, Confirm, Connections
     History { redo: bool = false, page: u64 = 0 }
     Jump { steps: u64 }
 }
 
 @derive(Copy, Eq)
-priv enum PopupKind { Closed, Clear, Remove, Replace, History, Connections }
+priv enum PopupKind { Closed, Clear, DeleteTime, Remove, Replace, History, Connections }
 
 priv struct EditPopup {
     kind: PopupKind = .Closed
     revision: u64 = 0
     track: u64 = 0
+    first: u32 = 0
+    count: u32 = 0
     expected: Option<SavedSound> = .None
     redo: bool = false
     page: u64 = 0
 }
 
 priv fn edit_popup(s: StudioState, kind: PopupKind) -> EditPopup {
-    EditPopup { kind, revision: s.session.revision(), track: s.session.selected_track }
+    let (first, count) = arrange_range(s)
+    EditPopup { kind, first, count, revision: s.session.revision(), track: s.session.selected_track }
 }
 
 priv fn popup_current(s: StudioState) -> bool {
+    (s.popup.kind != .DeleteTime || (s.page == .Arrange && (s.popup.first, s.popup.count) == arrange_range(s))) &&
     s.popup.revision == s.session.revision() && s.popup.track == s.session.selected_track &&
         !s.session.auditioning() && !s.session.take.active && !s.session.in_gesture() && !s.ride.active
 }
@@ -52,12 +56,18 @@ priv fn panel_action(mut s: StudioState, action: PanelAction) -> Option<StudioMs
                 s.session.status_msg = "No notes to clear"
             } else { s.popup = edit_popup(s, .Clear) }
         }
+        .DeleteTime => {
+            let (_, bars) = arrange_range(s)
+            if bars >= s.session.song_bars { s.session.status_msg = "Keep at least one bar" }
+            else if s.page == .Arrange { s.popup = edit_popup(s, .DeleteTime) }
+        }
         .Remove => s.popup = edit_popup(s, .Remove)
         .Connections => s.popup = edit_popup(s, .Connections)
         .Cancel => ()
         .Confirm => {
             let kind = s.popup.kind
             s.popup.kind = .Closed
+            if kind == .DeleteTime { return .Some(.Arrange { action: .Edit { kind: .DeleteTime } }) }
             if kind == .Clear { return .Some(.ClearTrack) }
             if kind == .Remove { return .Some(.Track { action: .Delete }) }
             if kind == .Replace { return .Some(.Patch { op: .Replace }) }
@@ -108,10 +118,19 @@ priv fn draw_edit_popup(mut v: ui.View<StudioMsg>, s: StudioState) {
     let tr = s.session.tracks[s.popup.track]
     let replace = s.popup.kind == .Replace
     let clear = s.popup.kind == .Clear
-    let title = if replace { "Replace saved sound?" } else if clear { "Clear all notes?" } else { "Remove track?" }
-    let button = if replace { "Replace sound" } else if clear { "Clear all notes" } else { "Remove track" }
+    let time = s.popup.kind == .DeleteTime
+    let title = if time { "Delete time on all tracks?" } else if replace { "Replace saved sound?" } else if clear { "Clear all notes?" } else { "Remove track?" }
+    let button = if time { "Delete time" } else if replace { "Replace sound" } else if clear { "Clear all notes" } else { "Remove track" }
     ui.kit.dialog(mut v, "confirm", true, title, .Dark, cancel.clone()) { mut v =>
-        if s.popup.expected is .Some(item) {
+        if time {
+            let first = s.popup.first
+            let count = s.popup.count
+            let left = s.session.song_bars - count
+            let scope = if s.session.tracks.len() == 1 { "the only track" } else { "all ${s.session.tracks.len()} tracks" }
+            v.text("scope", "Remove ${arrange_span(first, count)} from $scope, including automation.", warn)
+            v.text("effect", "Later bars shift left. Song length becomes ${bar_amount(left)}.", text)
+            v.text("undo", "Markers, chords and tempo follow the edit. Undo restores it all.", text)
+        } else if s.popup.expected is .Some(item) {
             confirm_name(mut v, "User Bank  /  ${item.name}")
             v.text("warning", "Project Undo cannot restore the saved sound.", warn)
             v.text("copy", "To keep both sounds, cancel and enter a new name.", text)

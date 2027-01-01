@@ -82,6 +82,39 @@ priv fn select_region(mut s: StudioState, start: u32, bars: u32) {
     if midi_docked(s) { fit_region(mut s) }
 }
 
+priv fn arrange_span(start: u32, count: u32) -> str {
+    if count == 1 { "bar ${start + 1}" } else { "bars ${start + 1}–${start + count}" }
+}
+
+priv fn bar_amount(count: u32) -> str {
+    if count == 1 { "1 bar" } else { "$count bars" }
+}
+
+priv fn arrange_scope(s: StudioState) -> str {
+    if s.arrange.all { "All tracks" } else { "Track ${s.session.selected_track + 1}" }
+}
+
+// Clear acts on the bar interval, including the tails of earlier notes.
+// A curve can cross the interval even if no control point lies inside it.
+priv fn clear_material(s: StudioState) -> bool {
+    let (first, count) = arrange_range(s)
+    let a = s.session.bar_start(first)
+    let b = s.session.bar_start(first + count)
+    if s.arrange.all {
+        for cue in s.session.markers { if cue.tick >= a && cue.tick < b { return true } }
+        for pin in s.session.chords { if pin.bar >= first && pin.bar < first + count { return true } }
+    }
+    for i in 0..s.session.tracks.len() {
+        if !s.arrange.all && i != s.session.selected_track { continue }
+        let tr = s.session.tracks[i]
+        if s.arrange.automation && !tr.automation.is_empty() { return true }
+        for n in tr.notes {
+            if n.start_tick < b && n.start_tick + n.dur_tick > a { return true }
+        }
+    }
+    false
+}
+
 priv fn arrange_edit(mut s: StudioState, kind: RegionAction) needs { LiveAudio } fails { StudioError } {
     let (first, bars) = arrange_range(s)
     let arg = RegionEdit { action: kind, start_bar: first, bars }
@@ -98,6 +131,10 @@ priv fn arrange_edit(mut s: StudioState, kind: RegionAction) needs { LiveAudio }
     }
     if kind == .Mark || kind == .RemoveMarker { arg.bars = 1 }
     if kind == .Mark { arg.label = .Some(s.arrange.label.trim().clone()) }
+    if transferring && first == dest && (s.arrange.all || target == s.session.selected_track) {
+        s.session.status_msg = "Choose a different destination"
+        return
+    }
     s.session.edit_region(arg)?
     if kind == .Loop { s.session.loop_enabled = true }
     if s.audio_live { LiveAudio.clear() }
@@ -118,13 +155,13 @@ priv fn arrange_edit(mut s: StudioState, kind: RegionAction) needs { LiveAudio }
     s.session.status_msg = match kind {
         .Copy => "Copied to bar ${dest + 1}"
         .Move => "Moved to bar ${dest + 1}"
-        .Clear => "Cleared the selection"
+        .Clear => "${arrange_scope(s)} · Cleared ${arrange_span(first, bars)} · Length unchanged"
         .Loop => "Loop bars ${first + 1}–${first + bars}"
         .Mark => "Marked bar ${first + 1}"
         .RemoveMarker => "Removed marker at bar ${first + 1}"
-        .DuplicateTime => "Repeated $bars bars on every track"
-        .InsertTime => "Inserted $bars bars before bar ${first + 1}"
-        .DeleteTime => "Removed $bars bars on every track"
+        .DuplicateTime => "All tracks · Duplicated ${arrange_span(first, bars)}"
+        .InsertTime => "All tracks · Inserted ${bar_amount(bars)} before bar ${first + 1}"
+        .DeleteTime => "All tracks · Deleted ${arrange_span(first, bars)} · Song ${bar_amount(s.session.song_bars)}"
     }
 }
 

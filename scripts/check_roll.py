@@ -99,13 +99,24 @@ def exercise(binary, work):
                 send("mousemove", "--window", wid, x, y, "click", 1)
                 time.sleep(0.18)
 
+            key("Escape")
+            empty = notes()
+            assert not any(note["selected"] for note in empty)
+            rev = client.call("session_info")["revision"]
+            key("ctrl+u")
+            click(97, 436)  # Unavailable Quantize
+            assert notes() == empty and client.call("session_info")["revision"] == rev
+            key("ctrl+i")
+            assert all(note["selected"] for note in notes())
+            key("ctrl+i")
+            assert notes() == empty and client.call("session_info")["revision"] == rev
             key("ctrl+a")
             before = notes()
-            click(162, 416)  # Clear all…
+            click(212, 380)  # Clear all…
             key("Delete")    # Must not reach the selected notes behind the dialog
             key("Escape")
             assert notes() == before and not changed()
-            click(162, 416)
+            click(212, 380)
             click(655, 425)  # Clear all notes, including any outside the song
             until(lambda: not notes(), 3)
             assert changed()

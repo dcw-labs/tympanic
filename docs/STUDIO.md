@@ -34,15 +34,21 @@ The buffer request is only part of the delay you hear. For a custom target, set 
 
 ## Build a phrase
 
+In **Piano Roll**, the header counts selected notes on the active track within the song. Use **Ctrl+A** to select all those notes, **Ctrl+I** to invert the selection, or **Esc** to deselect. The sidebar groups **Edit**, **Pitch** and **Velocity**, **Timing**, **Clipboard** and **Grid**. Hover over a control for help and its shortcut. Dimmed commands are unavailable. The result of the last action stays beside the workspace tabs, even with the rack hidden.
+
 **Arrange → MIDI** opens the piano roll under the arrangement. Drag across bars on an instrument track to frame them below. Drag the horizontal divider to resize the editor or press **X** to switch heights. **Full roll** opens the full editor with the Transform and Generate panels.
 
 Use **A** to switch between velocity and [automation](AUTOMATION.md). With an automation point selected, Delete removes the point and the arrow keys nudge it. Otherwise they edit notes. Ctrl+D duplicates notes and Ctrl+L loops the selected notes. **Esc** cancels MIDI Learn or closes an open lane picker first. Press it again to close the dock and return to region shortcuts.
 
+With the MIDI dock closed, **Delete** and **Backspace** do the same thing as **Clear selection**. They clear the chosen bars on the indicated track or **All tracks** and leave the song length alone. **Notes + lanes** includes automation. With **All tracks**, Clear, Copy and Move also affect markers and chord pins. Use **Lanes on/off** to include or exclude automation.
+
+The **All tracks** controls on the right edit song time. **Insert** adds space before the range. **Duplicate** (Ctrl+D with the dock closed) repeats the range. **Delete time…** shows which bars will disappear and the resulting length before you confirm. Later material shifts left, including automation, markers, chords and tempo changes. Esc cancels and one Undo restores a confirmed edit.
+
 | In Studio | Try this |
 | --- | --- |
 | **Perform** · Ctrl+M | Play the on-screen keys or [connect MIDI](MIDI_PORT.md). **R** records, Space keeps the take and Esc discards it. **Ctrl+.** releases held notes. **Ctrl+Shift+C** [captures recent playing](PERFORMANCE.md). |
-| **Roll** | Press **1–4** for Draw, Box, Slice or Erase. Drag note ends to resize. Use **S** for snap, **G** for division and **T** for straight, triplet or dotted timing. **Ctrl+U** quantizes. |
-| **Roll** | **Ctrl+plus/minus** zooms, **0** fits the song, **X** expands the editor and **H** shows other tracks. Cut, copy and paste use Ctrl+X/C/V. Ctrl+Shift+V pastes in place. Ctrl+D duplicates. Ctrl+E splits and Ctrl+J joins. |
+| **Roll** | Press **1–4** for Draw, Box, Split or Erase. Drag note ends to resize. Use **S** for snap, **G** for division and **T** for straight, triplet or dotted timing. **Ctrl+U** quantizes selected notes. Quantize and Legato report how many selected notes changed. |
+| **Roll** | **Ctrl+plus/minus** zooms, **0** fits the song, **X** expands the editor and **H** shows other tracks. Cut, copy and paste use Ctrl+X/C/V. Ctrl+Shift+V pastes in place. Ctrl+D duplicates. Ctrl+E splits selected notes at the playhead. Ctrl+J joins selected notes of the same pitch. |
 | **Roll** | [Transform or Generate](MIDI_FX.md#piano-roll-tools) in the sidebar. Try **Span** at 100% for legato or **Euclidean** for a rotating rhythm. Compare A/B in the editor before applying. |
 | **Beats** · Ctrl+B | Pick a synthesized kit and open [Drum Rack](PERFORMANCE.md) to customize a pad. Draw steps, velocity, repeats and swing. The example’s Circuit drums track is editable MIDI from the start; legacy projects with a hidden starter beat still offer **Project → Print drums to MIDI**. |
 | **Arrange** · Ctrl+G | Select bars and right-click a destination. Ctrl+L sets the loop. Try [Clips](CLIPS.md) with Ctrl+Shift+G. Print a scene to keep it. |
@@ -52,7 +58,7 @@ Use **A** to switch between velocity and [automation](AUTOMATION.md). With an au
 
 Open **History** in the top row of workspaces to see up to 32 project edits. **Undo 3** reverses the three most recent edits, including the one named on that row. **Redo** works in the other direction. Use **Ctrl+Z** or **Ctrl+Shift+Z** for one step. A new edit clears Redo. Moving through history dismisses the current Co-producer request and proposal.
 
-**Delete** in the Piano Roll removes selected notes. **Clear all…** asks before removing every note on the track, even beyond the current song end. Automation stays. **Project → Remove track…** also removes the track’s automation and effects. Esc cancels either dialog. One Undo restores a confirmed edit. [User Bank saves](DEVICES.md#personal-sounds) stay on disk.
+With no automation point selected, **Delete** in the Piano Roll removes selected notes. **Clear all…** asks before removing every note on the track, even beyond the current song end. Automation stays. **Project → Remove track…** also removes the track’s automation and effects. Esc cancels either dialog. One Undo restores a confirmed edit. [User Bank saves](DEVICES.md#personal-sounds) stay on disk.
 
 | Control | What it changes |
 | --- | --- |

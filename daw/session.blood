@@ -468,10 +468,10 @@ pub fn DawSession.set_note_velocity(mut s: DawSession, track_idx: u64, id: u64, 
     }
 }
 
-/// Snapshot once, on the first changed note. A no-op must not invalidate redo.
-pub fn DawSession.transpose_selected(mut s: DawSession, track_idx: u64, semis: i32) {
-    if track_idx >= s.tracks.len() { return }
-    let changed = false
+/// Return the actual group displacement after clamping, or zero if unchanged.
+pub fn DawSession.transpose_selected(mut s: DawSession, track_idx: u64, semis: i32) -> i32 {
+    if track_idx >= s.tracks.len() { return 0 }
+    let changed = 0u64
     let end = s.song_ticks()
     let shift = semis
     for n in s.tracks[track_idx].notes {
@@ -483,13 +483,14 @@ pub fn DawSession.transpose_selected(mut s: DawSession, track_idx: u64, semis: i
         if !note.selected || note.start_tick >= end { continue }
         let p = (note.pitch.to_i32() + shift).to_u8()
         if p == note.pitch { continue }
-        if !changed { changed = true }
+        changed += 1
         s.tracks[track_idx].notes[i].pitch = p
     }
+    if changed == 0 { 0 } else { shift }
 }
 
-pub fn DawSession.nudge_selected(mut s: DawSession, track_idx: u64, steps: i32) {
-    if track_idx >= s.tracks.len() { return }
+pub fn DawSession.nudge_selected(mut s: DawSession, track_idx: u64, steps: i32) -> i64 {
+    if track_idx >= s.tracks.len() { return 0 }
     let delta = steps.to_i64() * s.grid_ticks.to_i64()
     let end = s.song_ticks()
     // Clamp the group as a unit so chords and relative offsets survive hitting either edge.
@@ -498,51 +499,55 @@ pub fn DawSession.nudge_selected(mut s: DawSession, track_idx: u64, steps: i32) 
         let room = end.to_i64() - n.start_tick.to_i64() - n.dur_tick.to_i64()
         delta = std.num.clamp(delta, -n.start_tick.to_i64(), std.num.max(0i64, room))
     }
-    if delta == 0i64 { return }
-    let changed = false
+    if delta == 0i64 { return 0 }
+    let changed = 0u64
     for i in 0..s.tracks[track_idx].notes.len() {
         let n = s.tracks[track_idx].notes[i]
         if !n.selected || n.start_tick >= end { continue }
-        if !changed { changed = true }
+        changed += 1
         s.tracks[track_idx].notes[i].start_tick = (n.start_tick.to_i64() + delta).to_u32()
     }
+    if changed == 0 { 0 } else { delta }
 }
 
-pub fn DawSession.quantize_selected(mut s: DawSession, track_idx: u64) {
-    if track_idx >= s.tracks.len() { return }
+pub fn DawSession.quantize_selected(mut s: DawSession, track_idx: u64) -> u64 {
+    if track_idx >= s.tracks.len() { return 0 }
     let end = s.song_ticks()
     let last_cell = s.snap_tick(end - 1)
-    let changed = false
+    let changed = 0u64
     for i in 0..s.tracks[track_idx].notes.len() {
         let n = s.tracks[track_idx].notes[i]
         if !n.selected || n.start_tick >= end || n.dur_tick > end { continue }
         let st = std.num.min(s.nearest_tick(n.start_tick.to_f32()), last_cell)
         let du = std.num.min(n.dur_tick, end - st)
         if st == n.start_tick && du == n.dur_tick { continue }
-        if !changed { changed = true }
+        changed += 1
         s.tracks[track_idx].notes[i].start_tick = st
         s.tracks[track_idx].notes[i].dur_tick = du
     }
+    changed
 }
 
-pub fn DawSession.legato_selected(mut s: DawSession, track_idx: u64) {
-    if track_idx >= s.tracks.len() { return }
+pub fn DawSession.legato_selected(mut s: DawSession, track_idx: u64) -> u64 {
+    if track_idx >= s.tracks.len() { return 0 }
     let max_t = s.song_ticks()
-    let changed = false
+    let changed = 0u64
     let n = s.tracks[track_idx].notes.len()
     for i in 0..n {
         if !s.tracks[track_idx].notes[i].selected { continue }
         let st = s.tracks[track_idx].notes[i].start_tick
+        if st >= max_t { continue }
         let next_st = max_t
         for j in 0..n {
             let other = s.tracks[track_idx].notes[j].start_tick
             if other > st && other < next_st { next_st = other }
         }
         if next_st >= st + 40u32 && next_st - st - 10u32 != s.tracks[track_idx].notes[i].dur_tick {
-            if !changed { changed = true }
+            changed += 1
             s.tracks[track_idx].notes[i].dur_tick = next_st - st - 10u32
         }
     }
+    changed
 }
 
 pub fn DawSession.duplicate_selected(mut s: DawSession, track_idx: u64) {

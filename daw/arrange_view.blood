@@ -17,18 +17,20 @@ priv fn arrange_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     let (bar, count) = arrange_range(s)
     let caption = studio_text(mut v, .Caption, INK_MUTED)
     let label = studio_text(mut v, .Body, ACCENT_CYAN, true)
-    let all = s.arrange.all
+    let editable = !s.session.take.active && !s.session.auditioning()
+    let grow = editable && s.session.song_bars + count <= STUDIO_MAX_BARS
     v.row("actions", ui.Box { w: .Fill, h: ui.Sizing.fixed(35.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.row("selection", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.row("selection", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
             v.text("start", if count == 1 { "Bar  ${bar + 1}" } else { "Bars  ${bar + 1}–${bar + count}" }, label)
-            arr_btn(mut v, "scope", if all { "All tracks" } else { "Track ${s.session.selected_track + 1}" }, ACCENT_CYAN, .Scope, true)
-            arr_btn(mut v, "env", if s.arrange.automation { "Notes + lanes" } else { "Notes only" },
-                ACCENT_VIOLET, .Automation)
+            arr_btn(mut v, "scope", arrange_scope(s), ACCENT_CYAN, .Scope, true)
+            let contents = if s.arrange.all { switch_text("Lanes", s.arrange.automation) }
+                else if s.arrange.automation { "Notes + lanes" } else { "Notes only" }
+            arr_btn(mut v, "env", contents, ACCENT_VIOLET, .Automation)
+            edit_button(mut v, "clear", "Clear selection", editable && clear_material(s), .Arrange { action: .Edit { kind: .Clear } })
             arr_edit(mut v, "loop", "Loop", .Loop, ACCENT_CYAN)
             pill_btn(mut v, "full", "Full song", false, BORDER_HI, .ResetLoop)
             arr_btn(mut v, "dock", "MIDI", palette(s.theme).accent, .Dock, s.arrange.dock)
             arr_btn(mut v, "roll", "Full roll", ACCENT_CYAN, .Roll)
-            arr_edit(mut v, "clear", "Clear bars", .Clear, ACCENT_MUTE)
         }
         v.row("layout", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
             arr_btn(mut v, "mix", switch_text("Track mix", s.arrange.mix), palette(s.theme).accent, .Mix, s.arrange.mix)
@@ -37,10 +39,10 @@ priv fn arrange_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
             arr_btn(mut v, "more", "+", BORDER_HI, .Rows { larger: true })
         }
         v.row("time", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
-            if w >= 1300.0 { v.text("title", "Song time  ·  All tracks", caption) }
-            arr_edit(mut v, "insert", "Insert", .InsertTime, ACCENT_PLAY)
-            arr_edit(mut v, "double", "Duplicate", .DuplicateTime, ACCENT_CYAN)
-            arr_edit(mut v, "delete", "Delete", .DeleteTime, ACCENT_MUTE)
+            v.text("title", if w >= 1150.0 { "Song time  ·  All tracks" } else { "All tracks" }, caption)
+            edit_button(mut v, "insert", "Insert", grow, .Arrange { action: .Edit { kind: .InsertTime } })
+            edit_button(mut v, "double", "Duplicate", grow, .Arrange { action: .Edit { kind: .DuplicateTime } })
+            edit_button(mut v, "delete", "Delete time…", editable && count < s.session.song_bars, .Panel { action: .DeleteTime })
         }
     }
 }
@@ -100,7 +102,7 @@ priv fn arrange_footer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     }
     v.row("notice", ui.Box { w: .Fill, h: ui.Sizing.fixed(22.0), align: .Center, justify: .SpaceBetween }) { mut v =>
         v.text("status", short_text(s.session.status_msg, if w < 1180.0 { 68u64 } else { 100u64 }), status)
-        v.text("hint", "Ctrl+D   Duplicate time     •     Ctrl+L   Loop     •     Enter   Open roll", caption)
+        v.text("hint", "Del   Clear selection     •     Ctrl+D   Duplicate time     •     Ctrl+L   Loop", caption)
     }
 }
 
@@ -326,7 +328,7 @@ priv fn midi_editor(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
         v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center, justify: .SpaceBetween }) { mut v =>
             if tr.bus { v.text("bus","Select an instrument track to edit MIDI",label) }
             else {
-                roll_header(mut v, s, w - 200.0, mono)
+                roll_header(mut v, s, note_scope(s), w - 200.0, mono)
                 v.row("scroll", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
                     pill_btn(mut v,"snap",switch_text("Snap",s.roll.snap),s.roll.snap,ACCENT_CYAN,.Roll { action: .Snap })
                     pill_btn(mut v,"up","Up",false,BORDER_HI,.ScrollPitch { delta_rows: -4 })

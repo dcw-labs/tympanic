@@ -1338,6 +1338,7 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
         }
         // 2. TRACKS AND PIANO ROLL
         // ---------------------------------------------------------------------
+        let scope = note_scope(s)
         v.row("center", ui.Box { w: .Fill, h: .Fill, gap: PANEL_GAP, pad: ui.Insets.all(PANEL_GAP) }) { mut v =>
             // LEFT SIDEBAR: TRACK MIXER & CLIP TOOLS
             v.col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: CONTROL_GAP, style: st_panel }) { mut v =>
@@ -1348,8 +1349,9 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
                 }
                 let rack_h = if s.roll.expanded { 0.0f32 } else { 198.0f32 }
                 let inner_h = std.num.max(vh - 48.0f32 - NAV_H - rack_h - 32.0f32, 180.0f32)
-                let fixed_h = if s.roll.expanded { 146.0f32 } else { 150.0f32 }
-                let shown = std.num.clamp((std.num.max(inner_h - fixed_h, 0.0f32) / 52.0f32).to_u64(), 1u64, STUDIO_MAX_TRACKS)
+                // Two navigation rows, five edit rows, and the gap after each strip.
+                let fixed_h = 7.0f32 * CONTROL_H + 6.0f32 * CONTROL_GAP
+                let shown = std.num.clamp((std.num.max(inner_h - fixed_h, 0.0f32) / 48.0f32).to_u64(), 1u64, STUDIO_MAX_TRACKS)
                 let first = sel_ti / shown * shown
                 track_header(mut v, s, first, shown, st_sec)
                 for ti in first..std.num.min(first + shown, s.session.tracks.len()) {
@@ -1360,7 +1362,7 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
                         hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0f32))
                         border: .Some(ui.Color.from_rgb(if is_sel { tr.color_rgb } else { BORDER_DIM }, 1.0f32))
                         border_w: if is_sel { 1.5f32 } else { 1.0f32 }
-                        radius: CONTROL_RADIUS, pad: ui.Insets.xy(8.0f32, 4.0f32),
+                        radius: CONTROL_RADIUS, pad: ui.Insets.xy(8.0f32, 3.0f32),
                     })
                     let f_tr = studio_font(.Body)
                     let st_tr_name = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if is_sel { INK_TEXT } else { INK_SECONDARY }, 1.0f32)), font: f_tr })
@@ -1389,20 +1391,7 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
                     v.on_click(.SelectTrack { idx: ti })
                 }
 
-                v.row("act1", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
-                    pill_btn(mut v, "leg", "Legato", false, ACCENT_CYAN, .LegatoSel)
-                    pill_btn(mut v, "qnt", "Quantize", false, ACCENT_CYAN, .QuantizeSel)
-                    pill_btn(mut v, "dup", "Dup", false, ACCENT_GOLD, .DuplicateSel)
-                    pill_btn(mut v, "snap", switch_text("Snap", s.roll.snap), s.roll.snap, ACCENT_CYAN, .Roll { action: .Snap })
-                }
-                v.row("act2", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
-                    pill_btn(mut v, "oct_d", "-12", false, BORDER_HI, .TransposeSel { semis: -12i32 })
-                    pill_btn(mut v, "oct_u", "+12", false, BORDER_HI, .TransposeSel { semis: 12i32 })
-                    pill_btn(mut v, "del", "Delete", false, ACCENT_MUTE, .DeleteSel)
-                    pill_btn(mut v, "clr", "Clear all…", false, ACCENT_MUTE, .Panel { action: .Clear })
-                    pill_btn(mut v, "family", grid_family(s.session.grid_ticks), false, ACCENT_VIOLET, .Roll { action: .Family })
-                }
-                roll_clip_panel(mut v, s, st_sec)
+                roll_actions(mut v, s, scope)
             }
 
             let roll_w = std.num.max(400.0f32, vw - SIDEBAR_W - 40.0f32)
@@ -1414,17 +1403,8 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
             let pitches = pitch_window(s)
             v.col("piano_panel", ui.Box { w: .Fill, h: .Fill, gap: 4.0f32, style: st_panel }) { mut v =>
                 v.row("pr_hdr", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0f32), align: .Center, justify: .SpaceBetween }) { mut v =>
-                    roll_header(mut v, s, roll_w, st_mono)
-                    v.row("pr_scroll", ui.Box { w: .Hug, align: .Center, gap: 4.0f32 }) { mut v =>
-                        pill_btn(mut v, "loop", "Loop ${loop_range_label(s.session)}", s.session.loop_enabled, ACCENT_GOLD, .ToggleLoop)
-                        pill_btn(mut v, "zoom_out", "Z-", false, BORDER_HI, .Zoom { closer: false, anchor: 0.5f32 })
-                        pill_btn(mut v, "zoom_in", "Z+", false, BORDER_HI, .Zoom { closer: true, anchor: 0.5f32 })
-                        pill_btn(mut v, "rows_out", "V-", false, BORDER_HI, .ZoomRows { delta: 4i32 })
-                        pill_btn(mut v, "rows_in", "V+", false, BORDER_HI, .ZoomRows { delta: -4i32 })
-                        pill_btn(mut v, "sc_up", "Up", false, BORDER_HI, .ScrollPitch { delta_rows: -4i32 })
-                        pill_btn(mut v, "sc_dn", "Down", false, BORDER_HI, .ScrollPitch { delta_rows: 4i32 })
-                        pill_btn(mut v, "sel_all", "All", false, BORDER_HI, .SelectAll)
-                    }
+                    roll_header(mut v, s, scope, roll_w, st_mono)
+                    roll_view_controls(mut v, s, scope, roll_w, st_sec)
                 }
                 draw_timeline(mut v, s, pitches.view_of(), roll_w, roll_h, vel_h, st_sec, st_mono, sel_accent)
             }
@@ -1556,7 +1536,9 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
                         canvas_rect(mut c, mx, 87.0f32 - mh, 8.0f32, mh, ui.Color.from_rgb(mcol, 0.95f32))
                     }
                 }
-                v.text("status", short_text(s.session.status_msg, 32), st_sec)
+                let left = meter_text(audio.lin_to_db(s.session.master_peak_l.to_f64()))
+                let right = meter_text(audio.lin_to_db(s.session.master_peak_r.to_f64()))
+                v.text("peaks", "Peak   L $left    R $right   dBFS", st_sec)
             }
         }
     }
@@ -1659,6 +1641,18 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
             msg == .ToggleScaleFold || msg == .CycleGrid) {
         s.session.status_msg = "Apply or dismiss the preview before editing"
         return
+    }
+    if msg is .Arrange { action: .Edit { kind: .Clear } } && !clear_material(s) {
+        s.session.status_msg = "${arrange_scope(s)} · Nothing to clear in this range"
+        return
+    }
+    if note_command(msg) {
+        let scope = note_scope(s)
+        let reason = note_issue(s, scope, msg)
+        if !reason.is_empty() { s.session.status_msg = reason; return }
+        if msg is .TransposeSel { semis } {
+            msg = .TransposeSel { semis: std.num.clamp(semis, 24 - scope.low.to_i32(), 108 - scope.high.to_i32()) }
+        }
     }
     if !label.is_empty() && (phase is .None || phase == .Some(.Start)) { s.session.begin_edit(edit_caption(s, msg, label)) }
     if phase == .Some(.Cancel) {
@@ -2000,31 +1994,33 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             }
         }
         .NudgeSel { steps } => {
-            s.session.nudge_selected(ti, steps)
-            s.session.status_msg = "Nudged by ${s.session.grid_ticks} ticks"
+            let ticks = s.session.nudge_selected(ti, steps)
+            s.session.status_msg = if ticks == 0 { "Selection at song boundary" } else { "Nudged $ticks ticks" }
         }
         .TransposeSel { semis } => {
-            s.session.transpose_selected(ti, semis)
-            s.session.status_msg = "Transposed $semis st"
+            let shift = s.session.transpose_selected(ti, semis)
+            s.session.status_msg = if shift == 0 { "Pitch unchanged" } else { "Transposed $shift st" }
         }
         .DeleteSel => {
             let n = s.session.delete_selected(ti)
-            s.session.status_msg = "Deleted $n note(s)"
+            s.session.status_msg = "Deleted ${note_amount(n)}"
         }
         .DuplicateSel => {
             duplicate_roll_notes(mut s) catch { StudioError { detail } => s.session.status_msg = detail }
         }
         .QuantizeSel => {
-            s.session.quantize_selected(ti)
-            s.session.status_msg = "Quantized to ${grid_label(s.session.grid_ticks)}"
+            let count = s.session.quantize_selected(ti)
+            let grid = grid_label(s.session.grid_ticks)
+            s.session.status_msg = if count == 0 { "No timing changes at $grid" } else { "Quantized ${changed_notes(s, count)} to $grid" }
         }
         .LegatoSel => {
-            s.session.legato_selected(ti)
-            s.session.status_msg = "Applied Legato"
+            let count = s.session.legato_selected(ti)
+            s.session.status_msg = if count == 0 { "Legato · No length changes" } else { "Legato · Changed ${changed_notes(s, count)}" }
         }
         .SelectAll => {
             s.session.select_all(ti)
-            s.session.status_msg = "Selected all notes on track"
+            s.lane.selected = .None
+            s.session.status_msg = "Selected ${note_amount(note_scope(s).selected)} on track ${ti + 1}"
         }
         .ClearTrack => {
             if s.session.tracks[ti].notes.is_empty() { return }
@@ -2304,9 +2300,10 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         }
         fit_region(mut state)
     }
-    if page == "arrange" || page == "arrange-mix" {
+    if page == "arrange" || page == "arrange-mix" || page == "delete-time" {
         arrangement_fixture(mut state) catch { StudioError { .. } => return false }
         state.arrange.mix = page == "arrange-mix"
+        if page == "delete-time" { state.popup = edit_popup(state, .DeleteTime) }
     }
     if page == "find" { search_studio(mut state, "automation") }
     if page == "transform" || page == "generate" {
@@ -2378,8 +2375,9 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         open_page(mut state, .Library)
         if page == "user-sounds" {
             let bank = empty_sounds()
-            for i in 0..state.session.tracks.len() {
-                let item = capture_sound(state.session.tracks[i], ["Amber Current", "Blown Glass", "Vespers", "Rain on Slate", "Arc Light"][i]) catch { StudioError { .. } => return false }
+            let names = ["Amber Current", "Blown Glass", "Vespers", "Rain on Slate", "Arc Light"]
+            for i in 0..std.num.min(names.len(), state.session.tracks.len()) {
+                let item = capture_sound(state.session.tracks[i], names[i]) catch { StudioError { .. } => return false }
                 item.favorite = i == 2 || i == 3
                 bank.sounds.push(move item)
             }
@@ -2445,7 +2443,7 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     state.session.playing = true
     for _ in 0..140u64 { let _ = state.session.render_block_interleaved() }
     // Highlight one note so the Ableton-12 selection outline + resize handle are clearly visible!
-    if !state.session.tracks[3].notes.is_empty() {
+    if state.session.tracks.len() > 3 && state.session.tracks[3].notes.len() > 2 {
         state.session.tracks[3].notes[2].selected = true
     }
 

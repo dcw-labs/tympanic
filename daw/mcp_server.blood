@@ -380,9 +380,9 @@ priv fn edit_clip(mut s: DawSession, args: ClipArgs) -> str fails { StudioError 
     let before = s.tracks[i].notes.clone()
     s.select_all(i)
     match args.action {
-        .Transpose => s.transpose_selected(i, semis)
+        .Transpose => { let _ = s.transpose_selected(i, semis) }
         .Quantize => {
-            s.quantize_selected(i)
+            let _ = s.quantize_selected(i)
             let limit = s.song_ticks()
             for j in 0..before.len() {
                 // Keep hidden notes out of the last grid cell after a loop
@@ -395,7 +395,7 @@ priv fn edit_clip(mut s: DawSession, args: ClipArgs) -> str fails { StudioError 
                 }
             }
         }
-        .Legato => s.legato_selected(i)
+        .Legato => { let _ = s.legato_selected(i) }
         .Duplicate => s.duplicate_selected(i)
         .Undo => ()
     }
@@ -1222,6 +1222,14 @@ test "MCP edits entire clips and restores each batch including selection with a 
         let ids: NoteIds = std.json.decode(added)?
         studio.session.select_only(4, ids.ids[1])
         let original = studio.session.tracks[4].notes.clone()
+        // The clip and desktop paths both clamp the group, preserving the interval.
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"transpose","semitones":84}"#)?
+        assert studio.session.tracks[4].notes[0].pitch == 101 && studio.session.tracks[4].notes[1].pitch == 108
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"transpose","semitones":-84}"#)?
+        assert studio.session.tracks[4].notes[0].pitch == 24 && studio.session.tracks[4].notes[1].pitch == 31
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes == original
         let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"transpose","semitones":-2}"#)?
         assert studio.session.tracks[4].notes[0].pitch == 62 && studio.session.tracks[4].notes[1].pitch == 69
         let _ = call_studio(mut studio, "edit_clip", undo)?

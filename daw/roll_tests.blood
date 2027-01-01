@@ -170,7 +170,27 @@ test "Roll straight, dotted, triplet and custom grid labels stay exact and bound
     assert grid_label(80) == "1/16T" && grid_label(180) == "1/16." && grid_label(123) == "123t"
     assert other_grid_family(120) == 80 && other_grid_family(80) == 180 && other_grid_family(180) == 120
 }
-test "Studio grouped workspaces remember sub-views and compact roll controls stay reachable" {
+
+priv fn check_roll_row(mut scene: ui.Scene<StudioMsg>, mut p: StudioProbe, panel: ui.Rect, row: ui.Id, controls: [str])
+    needs { LiveAudio, std.sys.Fs }
+{
+    let .Some(bounds) = scene.rect_of(row) else { assert false; return }
+    assert bounds.h == CONTROL_H
+    let previous = panel.x
+    for key in controls {
+        let id = row.child(key)
+        let .Some(r) = scene.rect_of(id) else { assert false; return }
+        assert r.h == CONTROL_H && r.w > 0.0
+        assert r.x >= previous && r.right() <= panel.right()
+        assert r.y >= panel.y && r.bottom() <= panel.bottom()
+        previous = r.right()
+        // Disabled controls still need to show help when the pointer enters.
+        studio_input(mut scene, mut p, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+        assert scene.hovered() == id
+    }
+}
+
+test "UX8 Studio grouped workspaces remember sub-views and compact roll controls stay reachable" {
     provide { LiveAudio, std.sys.MemFs } {
         for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
             let p = StudioProbe { state: StudioState.new(false) }
@@ -187,15 +207,29 @@ test "Studio grouped workspaces remember sub-views and compact roll controls sta
                 top.child("compose"), top.child("sound"), top.child("mix")
                 top.child("assistant"), top.child("project"),
                 root.child("topbar").child("scale_grp").child("exp")
-                roll.child("pr_hdr").child("tools").child("ghosts")
-                sidebar.child("clipboard").child("cut"), sidebar.child("clipboard").child("copy")
-                sidebar.child("clipboard").child("paste"), sidebar.child("clipboard").child("join")
-                sidebar.child("clipboard").child("fit"), sidebar.child("velocity").child("down")
-                sidebar.child("velocity").child("up"), sidebar.child("velocity").child("split")
             ] {
                 let .Some(r) = scene.rect_of(id) else { assert false; return }
                 assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= size.w && r.y + r.h <= size.h
             }
+            let .Some(panel) = scene.rect_of(roll) else { assert false; return }
+            let .Some(side) = scene.rect_of(sidebar) else { assert false; return }
+            let header = roll.child("pr_hdr")
+            let .Some(title) = scene.rect_of(header.child("pr_title")) else { assert false; return }
+            let .Some(tools) = scene.rect_of(header.child("tools")) else { assert false; return }
+            let .Some(view) = scene.rect_of(header.child("pr_scroll")) else { assert false; return }
+            let content = panel.inset(PANEL_GAP)
+            assert title.x >= content.x && title.right() <= tools.x && tools.right() <= view.x && view.right() <= content.right()
+            check_roll_row(mut scene, mut p, content, header.child("tools"), ["Draw", "Box", "Split", "Erase", "ghosts", "focus"])
+            check_roll_row(mut scene, mut p, content, header.child("pr_scroll"), ["zoom_out", "zoom_in", "rows_out", "rows_in", "sc_up", "sc_dn", "sel_all"])
+            let inner = side.inset(PANEL_GAP)
+            let .Some(last) = scene.rect_of(sidebar.index(3)) else { assert false; return }
+            let .Some(edit) = scene.rect_of(sidebar.child("edit")) else { assert false; return }
+            assert last.bottom() <= edit.y
+            check_roll_row(mut scene, mut p, inner, sidebar.child("edit"), ["dup", "del", "clr"])
+            check_roll_row(mut scene, mut p, inner, sidebar.child("pitch"), ["oct_d", "oct_u", "down", "up"])
+            check_roll_row(mut scene, mut p, inner, sidebar.child("timing"), ["qnt", "leg", "split", "join"])
+            check_roll_row(mut scene, mut p, inner, sidebar.child("clipboard"), ["cut", "copy", "paste"])
+            check_roll_row(mut scene, mut p, inner, sidebar.child("grid"), ["snap", "family", "fit"])
             // Workspace tabs return to the last sub-view used in each group.
             studio_input(mut scene, mut p, .Activate { id: top.child("sound") })
             let _ = scene.step(p.state, mut shell, ui.OutlineText {})
