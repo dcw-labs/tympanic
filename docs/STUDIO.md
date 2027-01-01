@@ -56,6 +56,12 @@ The **All tracks** controls on the right edit song time. **Insert** adds space b
 
 ## Review and undo edits
 
+When a proposal arrives, the strip beside the page tabs shows its source and title. Switch between **A Original** and **B Preview** where you are working. **Open** shows the full comparison in Co-producer. **Dismiss** returns to A. **Apply** accepts the proposal as one edit. For a whole-song proposal this button reads **Replace song**.
+
+You can mute or solo a track, toggle the loop or change the grid on either side. For example, preview a pan change, solo the instrument and switch between A and B. Apply, then Undo once to restore the old pan while keeping the solo. Undo again to remove the solo. Listening changes on a track that exists only in B stay with that proposal. Dismissing it drops them too.
+
+Studio withdraws a proposal if you change a setting it also changes. Return to A before editing notes, key or other musical content. Those edits also withdraw the proposal. The status line explains why. You can adjust the loop brace on A when both versions share the range, meter and song length.
+
 Open **History** in the top row of workspaces to see up to 32 project edits. **Undo 3** reverses the three most recent edits, including the one named on that row. **Redo** works in the other direction. Use **Ctrl+Z** or **Ctrl+Shift+Z** for one step. A new edit clears Redo. Moving through history dismisses the current Co-producer request and proposal.
 
 With no automation point selected, **Delete** in the Piano Roll removes selected notes. **Clear all…** asks before removing every note on the track, even beyond the current song end. Automation stays. **Project → Remove track…** also removes the track’s automation and effects. Esc cancels either dialog. One Undo restores a confirmed edit. [User Bank saves](DEVICES.md#personal-sounds) stay on disk.

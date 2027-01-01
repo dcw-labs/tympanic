@@ -740,16 +740,23 @@ priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool 
         s.review(args.id, args.action)?
         return session_info(s)
     }
-    if s.auditioning() && (is_edit_command(name) || name == "history" || name == "load_session_json" || name == "import_midi" ||
+    if s.auditioning() && !preview_listening_call(name, json) && (is_edit_command(name) || name == "history" || name == "load_session_json" || name == "import_midi" ||
         name == "save_session_json" || name == "save_user_sound") {
         fail StudioError { detail: "Finish the proposal preview first" }
     }
     if !is_edit_command(name) { return dispatch_studio_tool(mut s, name, json, client)? }
+    // A conflicting B-side switch can return to a reordered original. Reply
+    // with the corresponding live strip, never the withdrawn preview values.
+    let original = if name == "set_track_mix" && s.proposal is .Some(p) && p.info.previewing {
+        let args: PreviewMix = std.json.decode(json)?
+        original_slot(p, checked_track(s, args.track_idx)?)
+    } else { Option<u64>.None }
     s.begin_edit("MCP · ${name.replace("_", " ")}")
     errdefer { s.cancel_edit() }
     let reply = dispatch_studio_tool(mut s, name, json)?
     if !valid_bus_inputs(s) { fail StudioError { detail: "Use an instrument track for MIDI and instrument layers" } }
     let _ = s.finish_edit()
+    if s.proposal.is_none() && original is .Some(i) { return std.json.encode(track_info(s.tracks[i], i)) }
     if name == "edit_track" || name == "set_session" || name == "edit_region" || name == "print_clips" { return session_info(s) }
     if name == "set_master" { return master_status(s) }
     reply
@@ -804,7 +811,7 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         }
     }"#)?
     [
-        studio_tool<NoArgs>("session_info", "Inspect revision, pending proposal, last_review decision, tempo, key, loop, grid and zero-based tracks.")?
+        studio_tool<NoArgs>("session_info", "Inspect revision, pending proposal, last_review outcome (apply, reject or superseded), tempo, key, loop, grid and zero-based tracks.")?
         studio_tool<NoArgs>("get_conductor", "Read the tempo and meter maps, absolute tick of every bar plus song end, current BPM and duration in frames.")?
         studio_tool<ConductorEdit>("set_conductor", "Edit tempo at positive 480 PPQN ticks (50–220 BPM) and meter at zero-based bars (1–8 over 4, 1–16 over 8). Omitted maps stay unchanged. MIDI stays at its original ticks.")?
         studio_tool<NoArgs>("get_brief", "Read the current artist request, selection, revision and last reply. Respond only to new MCP briefs. Skip local_model requests.")?

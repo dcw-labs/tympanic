@@ -49,10 +49,16 @@ pub struct ProposalInfo {
 
 // Session-only receipt. A missing proposal alone cannot distinguish dismissal
 // from acceptance, especially after another edit or undo.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum ReviewOutcome { Apply, Reject, Superseded }
+
 @derive(std.Json)
-priv struct ReviewDecision { id: u64, action: ReviewAction, revision: u64, title: str }
+priv struct ReviewDecision { id: u64, action: ReviewOutcome, revision: u64, title: str }
 
 priv struct StudioProposal {
+    // B -> A for batches that can reorder, duplicate or delete tracks.
+    origins: Vec<Option<u64>> = []
     controls: Vec<ControlDifference> = []
     review: ReviewMap = ReviewMap {}
     new_song: bool = false
@@ -114,6 +120,7 @@ priv fn prepare_batch(move original: StudioSessionDoc, move args: ProposalArgs, 
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     let trial = original.to_session()?
+    for i in 0..trial.tracks.len() { trial.tracks[i].review_origin = .Some(i) }
     let before = patch_snapshot(trial)
     trial.sounds_path = bank.clone()
     trial.recent = recent.clone()
@@ -128,12 +135,13 @@ priv fn prepare_batch(move original: StudioSessionDoc, move args: ProposalArgs, 
     }
     let draft = assemble_draft(args.expected_revision, move args.title, move args.reason, move steps, move original,
         StudioSessionDoc.from_session(trial), args.brief_id)?
+    for tr in trial.tracks { draft.proposal.origins.push(tr.review_origin) }
     compare_controls(mut draft.proposal, before.view_of(), trial)
     draft
 }
 
-/// During comparison the two snapshots are immutable. Keeping the original
-/// history outside the audition makes reject lossless even after repeated A/B.
+/// Compatible listening edits advance both snapshots together. The project
+/// history always records the original side, even during B playback.
 pub fn DawSession.review(mut s: DawSession, id: u64, action: ReviewAction) fails { StudioError } {
     if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
     let .Some(meta) = s.proposal_info() else { fail StudioError { detail: "No pending proposal" } }
@@ -169,7 +177,8 @@ pub fn DawSession.review(mut s: DawSession, id: u64, action: ReviewAction) fails
         }
     }
     if action == .Apply || action == .Reject {
-        s.last_review = .Some(ReviewDecision { id, action, revision: s.revision(), title: move meta.title })
+        let outcome = if action == .Apply { ReviewOutcome.Apply } else { ReviewOutcome.Reject }
+        s.last_review = .Some(ReviewDecision { id, action: outcome, revision: s.revision(), title: move meta.title })
     }
 }
 

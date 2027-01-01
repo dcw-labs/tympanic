@@ -122,6 +122,24 @@ priv fn division_text(step: u32) -> str {
     }
 }
 
+// A review can replace the playing document without changing its revision.
+// Release targets from the old document even when a B-side edit returns to A.
+priv fn review_view_changed(mut s: StudioState) needs { LiveAudio } {
+    s.grip = .None
+    s.keys.learn = .None
+    s.lane.selected = .None
+    s.eq_band = .None
+    s.files.confirm = .None
+    if s.page == .Project {
+        s.files.track = s.session.tracks[s.session.selected_track].name.clone()
+        s.files.title = s.session.title.clone()
+    }
+    let start = s.view_start_tick
+    let span = s.view_span_ticks
+    set_view(mut s, start, span)
+    if s.audio_live { LiveAudio.clear() }
+}
+
 priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } fails { StudioError } {
     match action {
         .Chord { act } => chord_action(mut s, act)?
@@ -181,14 +199,7 @@ priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } 
             let replacement = verdict == .Apply && s.session.proposal is .Some(p) && p.new_song
             s.session.review(id, verdict)?
             if replacement { reset_song_path(mut s) }
-            s.grip = .None
-            s.lane.selected = .None
-            s.eq_band = .None
-            s.files.confirm = .None
-            let start = s.view_start_tick
-            let span = s.view_span_ticks
-            set_view(mut s, start, span)
-            if s.audio_live { LiveAudio.clear() }
+            review_view_changed(mut s)
             if verdict == .Apply || verdict == .Reject { refresh_report(mut s) }
         }
         .NextChanges => s.co.change_page += 1

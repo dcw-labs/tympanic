@@ -1,0 +1,35 @@
+/// Use the space beside the page tabs. Keep the transport and editor at their
+/// normal coordinates, with every decision routed through Co-producer.
+namespace tympanic.daw
+
+priv fn review_strip(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let .Some(p) = s.session.proposal else {
+        if s.session.status_msg.starts_with("Proposal withdrawn") {
+            let notice = studio_text(mut v, .Caption, ACCENT_GOLD)
+            v.row("notice", ui.Box { w: .Fill, justify: .End, align: .Center }) { mut v =>
+                v.text("reason", s.session.status_msg, notice)
+            }
+        }
+        return
+    }
+    let id = p.info.id
+    let small = s.page == .Device && w < 1180.0
+    let compact = w < 1180.0 || s.page == .Device
+    let source = studio_text(mut v, .Caption, ACCENT_VIOLET)
+    let label = studio_text(mut v, .Caption, INK_TEXT)
+    let name = if small && !p.info.source_client.is_empty() { short_text(p.info.source_client, 10) }
+        else { short_text(source_label(p.info), if compact { 17u64 } else { 26u64 }) }
+    let title = short_text(p.info.title, if small { 12u64 } else if compact { 22u64 } else { 34u64 })
+    v.row("review", ui.Box { w: .Fill, h: ui.Sizing.fixed(SUBNAV_H), justify: .End, align: .Center, gap: CONTROL_GAP }) { mut v =>
+        v.text("source", "$name   /", source)
+        v.text("title", "$title  ", label)
+        pill_btn(mut v, "original", if small { "A" } else { "A  Original" }, !p.info.previewing,
+            ACCENT_CYAN, .Assist { action: .Review { id, action: .Original } }, true)
+        pill_btn(mut v, "preview", if small { "B" } else { "B  Preview" }, p.info.previewing,
+            ACCENT_GOLD, .Assist { action: .Review { id, action: .Preview } }, true)
+        pill_btn(mut v, "apply", if p.new_song { "Replace song" } else { "Apply" }, true,
+            if p.new_song { ACCENT_GOLD } else { ACCENT_PLAY }, .Assist { action: .Review { id, action: .Apply } }, true)
+        co_button(mut v, "dismiss", "Dismiss", false, ACCENT_MUTE, .Review { id, action: .Reject })
+        pill_btn(mut v, "open", "Open", false, ACCENT_CYAN, .Page { page: .Assistant })
+    }
+}

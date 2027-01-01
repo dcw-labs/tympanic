@@ -48,6 +48,8 @@ Studio shows the sender of each reply separately from the source of a proposal. 
 
 These fields accompany the existing proposal response and session resource. Clients continue to supply `expected_revision` and, when answering a posted request, `brief_id`. The brief includes `model_name` for local requests and `reply_client` when available. The session keeps this information out of saved projects.
 
+Compatible mute, solo, playback loop and grid changes preserve the pending proposal ID and the artist's request. Refresh the proposal's `base_revision` and the brief's `revision` before responding. An earlier `expected_revision` still fails. During B, Full clients may use `set_track_mix` with just `track_idx` and mute or solo flags, or `set_session` with only `loop_enabled` and/or `grid_ticks`. Review clients still leave these controls and approval to the musician. A track added by the proposal can be soloed in B without changing an unrelated track in A.
+
 Use `tools/list` for current argument schemas. The four read-only resources are `tympanic://studio/session`, `/arrangement`, `/master` and `/brief` under the same prefix. Tool results include JSON in both structured and text form.
 
 ## Live updates
@@ -56,7 +58,7 @@ Linked clients in Review and Full can subscribe to the four resources. Resource 
 
 | Resource under `tympanic://studio/` | When to refresh |
 | --- | --- |
-| `brief` | New request, replacement, reply, withdrawal or clearing an active brief |
+| `brief` | New request, replacement, reply, revision change or clearing an active brief |
 | `session` | Project edit, save state, transport start/stop, recording, track selection, proposal, A/B or decision |
 | `arrangement` | Project revision, A/B change or new track spectra |
 | `master` | Project revision, A/B change, monitor setting or new Studio master analysis |
@@ -72,7 +74,7 @@ Clients using the Blood library's `2026-07-28` protocol can send `subscriptions/
 
 - Treat an update as a reason to refresh. Studio combines changes within 40 ms and skips playhead and meter frames. A busy proxy can deliver updates after its current call finishes. Only the latest state is available.
 - On a brief update, use `get_brief`. Skip missing, answered or `local_model` requests. Deduplicate by brief ID and revision so your own reply cannot start another turn. Use the current `expected_revision` and include `brief_id` when staging an answer.
-- On a session update, compare `proposal.id`, `proposal.previewing` and `last_review`. The last explicit decision records proposal ID, title, `action` (`apply` or `reject`) and the revision at that decision. Undo can change the project afterward. Read the current revision before proposing more changes.
+- On a session update, compare `proposal.id`, `proposal.previewing` and `last_review`. The last outcome records proposal ID, title, `action` and revision. An explicit decision gives `apply` or `reject`. A conflicting setting, musical edit or move through history gives `superseded`. This is a result only. It cannot be sent to `review_edits`. Undo can change the project afterward. Read the current revision before proposing more changes.
 - The linked proxy reports its display name from `initialize.clientInfo.name` or the client metadata on a newer tool call. Studio tracks up to eight such proxies on separate presence sockets. Closing the proxy removes its name. Unnamed or older connections may still make requests without appearing in the list. Client identity follows the individual call through background processing.
 - Studio reserves four listener slots separately from eight active requests. A proxy shares one slot across its subscriptions. If all slots are busy, a subscription can fail while ordinary reads remain available. Switching access, closing Studio or a stalled reader can close a stream. Reconnect, subscribe and refresh after disconnect. Use a pipe for live stdio input.
 

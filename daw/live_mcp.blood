@@ -149,6 +149,7 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
     }
     let revision = state.session.revision()
     let selected = state.session.selected_track
+    let pending = state.session.proposal.is_some()
     let new_song = call.tool == "review_edits" && state.session.proposal is .Some(p) && p.new_song
     let replace_project = call.tool == "load_session_json" || call.tool == "import_midi"
     if replace_project && (state.session.modified() || state.session.proposal.is_some() || state.offline.busy) {
@@ -176,13 +177,15 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
                 state.files.path = output.out_path.clone()
                 state.files.confirm = .None
             }
-            if state.page == .Project && (revision != state.session.revision() || selected != state.session.selected_track) {
-                state.files.track = state.session.tracks[state.session.selected_track].name.clone()
-                state.files.title = state.session.title.clone()
-            }
+            let review_ended = pending && state.session.proposal.is_none()
             if selected != state.session.selected_track { clear_input(mut state.session) }
-            if revision != state.session.revision() || selected != state.session.selected_track ||
-                call.tool == "review_edits" || call.tool == "transport" {
+            if call.tool == "review_edits" || review_ended {
+                review_view_changed(mut state)
+            } else if revision != state.session.revision() || selected != state.session.selected_track || call.tool == "transport" {
+                if state.page == .Project && call.tool != "transport" {
+                    state.files.track = state.session.tracks[state.session.selected_track].name.clone()
+                    state.files.title = state.session.title.clone()
+                }
                 state.grip = .None
                 state.keys.learn = .None
                 state.lane.selected = .None
@@ -192,7 +195,7 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
                 set_view(mut state, start, span)
                 if state.audio_live { LiveAudio.clear() }
             }
-            if revision != state.session.revision() && call.tool != "review_edits" && call.tool != "import_midi" {
+            if revision != state.session.revision() && call.tool != "import_midi" && !review_ended {
                 state.session.status_msg = "MCP  •  ${call.tool}"
             }
             LinkReply { ok: true, text }

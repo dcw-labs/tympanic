@@ -38,7 +38,7 @@ When MCP is enabled, a linked client can read the current brief, including local
 
 ## Conversation and reads
 
-Studio sends up to three previous question and answer pairs with a fresh summary. Rejected suggestions can remain in that conversation. The summary includes the current project revision and the most recent explicit `last_review` decision, with its proposal ID, title, action and revision. A later undo can change the result. The current project determines what is actually committed. Changing the model, scanning again or opening another project clears the conversation.
+Studio sends up to three previous question and answer pairs with a fresh summary. Rejected suggestions can remain in that conversation. The summary includes the current project revision and the most recent `last_review` outcome, with its proposal ID, title, action and revision. A conflicting edit marks the proposal `superseded`. A later undo can change the result. The current project determines what is actually committed. Changing the model, scanning again or opening another project clears the conversation.
 
 Small local models can describe a different change from the one they emit. For arrangement requests, Studio supplies examples specific to the latest question. When the request and reply both name an arrangement command, Studio rejects an edit batch that omits it. Always check the actual routing, clip rule or notes during B. Use Answer only for questions that should never create a proposal.
 

@@ -1637,8 +1637,9 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     if !label.is_empty() || msg == .Undo || msg == .Redo || msg is .Perform { action: .Record } {
         s.keys.learn = .None
     }
-    if s.session.auditioning() && (!label.is_empty() || msg == .Undo || msg == .Redo ||
-            msg == .ToggleScaleFold || msg == .CycleGrid) {
+    let listen = msg is .ToggleMute { .. } || msg is .ToggleSolo { .. } || msg == .ToggleLoop || msg == .CycleGrid
+    if s.session.auditioning() && !listen && (!label.is_empty() || msg == .Undo || msg == .Redo ||
+            msg == .ToggleScaleFold) {
         s.session.status_msg = "Apply or dismiss the preview before editing"
         return
     }
@@ -1675,7 +1676,10 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     if s.ride.active && s.session.ride_monitor.is_none() { finish_ride(mut s, false, true) }
     if !label.is_empty() && (phase is .None || phase == .Some(.End)) {
         let caption = if param is .Some(id) { parameter_caption(s, id) } else { "" }
-        if s.session.finish_edit(caption) && s.page == .Assistant && s.co.tab == .Chords { refresh_report(mut s) }
+        let preview = s.session.auditioning()
+        let changed = s.session.finish_edit(caption)
+        if preview && !s.session.auditioning() { review_view_changed(mut s) }
+        if changed && s.page == .Assistant && s.co.tab == .Chords { refresh_report(mut s) }
     }
 }
 

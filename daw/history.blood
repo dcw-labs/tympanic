@@ -66,16 +66,32 @@ pub fn DawSession.finish_edit(mut s: DawSession, caption: str = "") -> bool {
     }
     let pending = std.mem.replace(mut s.history.pending, .None)
     let .Some(before) = move pending else { return false }
-    if !content_changed(before.doc, StudioSessionDoc.from_session(s)) { return false }
     if !caption.is_empty() { before.label = caption.clone() }
+    let after = StudioSessionDoc.from_session(s)
+    if s.proposal.is_some() || s.brief.is_some() {
+        let change = take_listening_change(before.doc, mut after)
+        if !content_changed(before.doc, move after) {
+            if (change == ListeningChange {}) { return false }
+            return record_listening(mut s, move before, change)
+        }
+        // No unapproved document may enter the project journal.
+        if s.auditioning() {
+            recall_edit(mut s, before.doc) catch { StudioError { detail } => s.status_msg = detail }
+            return false
+        }
+    } else if !content_changed(before.doc, move after) { return false }
     record_edit(mut s, move before)
     true
 }
 
 priv fn record_edit(mut s: DawSession, move before: EditFrame) {
+    let key_changed = before.doc.root_pc != s.root_pc || before.doc.mode != studio_mode(s.mode)
+    push_edit(mut s, move before)
+    supersede_review(mut s, if key_changed { "key changed" } else { "project edited" })
+}
+
+priv fn push_edit(mut s: DawSession, move before: EditFrame) {
     reset_clips(mut s)
-    s.proposal = .None
-    s.brief = .None
     return_to_project_master(mut s)
     s.history.redo.clear()
     push_frame(mut s.history.undo, move before)
@@ -169,11 +185,10 @@ priv fn history_jump(mut s: DawSession, redo: bool, steps: u64) -> bool {
         current = move frame
     }
     if redo { s.history.redo = move source } else { s.history.undo = move source }
-    s.proposal = .None
-    s.brief = .None
     return_to_project_master(mut s)
     s.history.version = current.version
     s.history.revision += 1
+    supersede_review(mut s, "history changed")
     true
 }
 
