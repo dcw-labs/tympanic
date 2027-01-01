@@ -1,0 +1,374 @@
+/// In-synth patch bar, DX7 32-slot cartridge grid, inline rename and User bank store.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum PatchOp {
+    ToggleDrawer
+    OpenDrawer
+    CloseDrawer
+    OpenSave
+    CloseSave
+    Bank { index: u64 }
+    Page { back: bool }
+    Pick { index: u64 }
+    Auto
+    ClearSearch
+    Favorite
+    Init
+    Rename
+    Store
+    ToggleKeys
+}
+
+priv const PICKER_PAGE: u64 = 18
+
+priv fn preset_bank_index(preset: DawPresetId) -> u64 {
+    match preset {
+        .Wt { .. } => 1
+        .Fm { .. } => 2
+        .Va { .. } => 3
+        .Modal { .. } => 4
+        .Drums { .. } => 5
+        .Dx7 { cart: .SnesJrpg, .. } => 6
+        .Dx7 { cart: .Ps1Jrpg, .. } => 7
+    }
+}
+
+priv fn sync_picker_to_track(mut s: StudioState) {
+    let tr = s.session.tracks[s.session.selected_track]
+    s.browser.query = ""
+    if sound_index(s.browser.user, tr.inst.patch_name()) is .Some(ui) {
+        s.browser.bank = 8
+        s.browser.selected = s.browser.factory_count + ui
+    } else {
+        s.browser.bank = preset_bank_index(tr.preset)
+        for i in 0..s.browser.factory_count {
+            if s.browser.entries[i].preset == tr.preset { s.browser.selected = i; break }
+        }
+    }
+    filter_library(mut s.browser)
+    s.device.patch_page = 0
+}
+
+priv fn is_current_favorite(s: StudioState) -> bool {
+    let tr = s.session.tracks[s.session.selected_track]
+    if sound_index(s.browser.user, tr.inst.patch_name()) is .Some(ui) {
+        return s.browser.user.sounds[ui].favorite
+    }
+    favorite_index(s.browser.user, tr.preset).is_some()
+}
+
+priv fn patch_identity(op: PatchOp) -> (str, Option<ui.DragKind>) {
+    match op {
+        .Pick { .. } => ("load patch", .None)
+        .Init => ("init patch", .None)
+        .Rename => ("rename patch", .None)
+        .Store => ("store patch", .None)
+        _ => ("", .None)
+    }
+}
+
+priv fn patch_action(mut s: StudioState, op: PatchOp, mut cmds: ui.Cmds<StudioMsg>)
+    needs { std.sys.Fs } fails { StudioError }
+{
+    let ti = s.session.selected_track
+    if ti >= s.session.tracks.len() { fail StudioError { detail: "Select an instrument track" } }
+    let save_field = ui.Id.root().child("root").child("device").child("savebar").child("patch_name")
+    match op {
+        .ToggleDrawer => {
+            if s.device.drawer { s.device.drawer = false }
+            else {
+                refresh_bank(mut s)
+                s.device.saving = false
+                s.device.drawer = true
+                sync_picker_to_track(mut s)
+            }
+        }
+        .OpenDrawer => {
+            refresh_bank(mut s)
+            if s.page != .Device { open_page(mut s, .Device) }
+            s.device.saving = false
+            s.device.drawer = true
+            sync_picker_to_track(mut s)
+        }
+        .CloseDrawer => s.device.drawer = false
+        .OpenSave => {
+            if s.session.auditioning() { fail StudioError { detail: "Finish previewing the proposal first" } }
+            s.device.drawer = false
+            s.device.saving = true
+            s.device.patch_draft = s.session.tracks[ti].inst.patch_name()
+            cmds.focus(save_field)
+        }
+        .CloseSave => s.device.saving = false
+        .ToggleKeys => s.device.show_keys = !s.device.show_keys
+        .Auto => s.browser.auto = !s.browser.auto
+        .ClearSearch => {
+            s.browser.query = ""
+            filter_library(mut s.browser)
+            s.device.patch_page = 0
+        }
+        .Bank { index } => {
+            if index > 9 { return }
+            s.browser.bank = index
+            filter_library(mut s.browser)
+            s.device.patch_page = 0
+        }
+        .Page { back } => {
+            let pages = std.num.max(1u64, (s.browser.matches.len() + PICKER_PAGE - 1) / PICKER_PAGE)
+            s.device.patch_page = if back { (s.device.patch_page + pages - 1) % pages } else { (s.device.patch_page + 1) % pages }
+        }
+        .Pick { index } => {
+            if index >= s.browser.entries.len() { return }
+            let entry = s.browser.entries[index]
+            s.eq_band = .None
+            if index >= s.browser.factory_count {
+                let ui = index - s.browser.factory_count
+                let _ = use_sound(mut s.session, ti, s.browser.user.sounds[ui], false)?
+            } else {
+                s.session.tracks[ti].swap_daw_preset(entry.preset, s.session.tempo_now())
+            }
+            s.browser.selected = index
+            s.files.track = s.session.tracks[ti].name.clone()
+            if !s.session.playing && !s.session.auditioning() && s.browser.auto {
+                s.session.preview_note(ti, default_audition(entry), 100u8)
+            }
+            s.session.status_msg = "${s.session.tracks[ti].inst.engine_display()}  ·  ${s.session.tracks[ti].inst.patch_name()}"
+        }
+        .Init => {
+            let tr = s.session.tracks[ti]
+            let built = DawInstrument.init_for_preset(tr.preset, s.session.tempo_now(), tr.inst.max_voices())
+            let label = built.patch_name()
+            s.session.tracks[ti].inst = move built
+            s.session.tracks[ti].name = label.clone()
+            build_pads(mut s.session.tracks[ti])
+            reset_track_voices(mut s.session.tracks[ti])
+            s.eq_band = .None
+            s.files.track = label.clone()
+            if !s.session.playing && !s.session.auditioning() {
+                let pitch = if s.session.tracks[ti].inst.kind == .Drums { 36u8 } else { 60u8 }
+                s.session.preview_note(ti, pitch, 100u8)
+            }
+            s.session.status_msg = "Initialized $label"
+        }
+        .Rename => {
+            let clean = s.device.patch_draft.trim()
+            check_name(clean)?
+            s.session.tracks[ti].inst.set_patch_name(clean)
+            s.session.tracks[ti].name = clean.clone()
+            s.files.track = clean.clone()
+            s.device.saving = false
+            s.session.status_msg = "Renamed patch to $clean"
+        }
+        .Store => {
+            if s.session.auditioning() { fail StudioError { detail: "Finish previewing the proposal first" } }
+            let clean = s.device.patch_draft.trim()
+            check_name(clean)?
+            s.session.tracks[ti].inst.set_patch_name(clean)
+            s.session.tracks[ti].name = clean.clone()
+            s.files.track = clean.clone()
+            let item = capture_sound(s.session.tracks[ti], clean)?
+            let bank = change_bank(s.session.sounds_path, .Store { item: move item }) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => fail StudioError { detail: "Library busy. Try saving again" }
+                std.sys.IoError { .. } => fail StudioError { detail: "Cannot write the user sound bank" }
+                _ => ?
+            }
+            install_bank(mut s.browser, move bank)
+            s.device.saving = false
+            s.session.status_msg = "Stored '$clean' in User bank"
+        }
+        .Favorite => {
+            let tr = s.session.tracks[ti]
+            let user_name: Option<str> = if sound_index(s.browser.user, tr.inst.patch_name()) is .Some(ui) {
+                Option<str>.Some(s.browser.user.sounds[ui].name.clone())
+            } else { Option<str>.None }
+            let bank = change_bank(s.session.sounds_path, .Favorite { preset: tr.preset, user: move user_name }) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => fail StudioError { detail: "Library busy. Try again" }
+                std.sys.IoError { .. } => fail StudioError { detail: "Cannot write the user sound bank" }
+                _ => ?
+            }
+            install_bank(mut s.browser, move bank)
+            s.session.status_msg = if is_current_favorite(s) { "Added to Favorites" } else { "Removed from Favorites" }
+        }
+    }
+}
+
+priv fn patch_btn(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, color: u32, op: PatchOp, solid: bool = false) {
+    pill_btn(mut v, key, label, active, color, .Patch { op }, solid)
+}
+
+priv fn draw_patch_save_bar(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let title = studio_text(mut v, .Body, INK_TEXT)
+    let fav = is_current_favorite(s)
+    let spec = text_field_style(mut v)
+    spec.w = ui.Sizing.fixed(220.0)
+    v.row("savebar", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), gap: 8.0, align: .Center }) { mut v =>
+        v.text("label", "Patch name", title)
+        v.field("patch_name", "Name this patch…", s.device.patch_draft, spec) { move text => .Input { field: .PatchName, value: move text } }
+        patch_btn(mut v, "rename", "Rename", true, ACCENT_CYAN, .Rename)
+        patch_btn(mut v, "store", "Save to User Bank", true, ACCENT_PLAY, .Store, true)
+        patch_btn(mut v, "fav", if fav { "★ Fav" } else { "☆ Fav" }, fav, ACCENT_GOLD, .Favorite)
+        patch_btn(mut v, "cancel", "Cancel", false, BORDER_HI, .CloseSave)
+    }
+}
+
+priv fn draw_patch_bar(mut v: ui.View<StudioMsg>, s: StudioState, tr: DawTrack, w: f32) {
+    let d = tr.inst
+    let is_dx = tr.preset is .Dx7 { .. }
+    let eng = if w < 1120.0 { d.short_engine_display() } else { d.engine_display() }
+    let max_name = if w < 1120.0 { 16u64 } else { 26u64 }
+    let patch_text = "$eng  ·  ${short_text(d.patch_name(), max_name)}  ▾"
+    v.row("patch", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        pill_btn(mut v, "prev_patch", "<", false, BORDER_HI, .StepPreset { delta: -1i64 })
+        patch_btn(mut v, "pick_patch", patch_text, s.device.drawer, tr.color_rgb, .ToggleDrawer)
+        pill_btn(mut v, "next_patch", ">", false, BORDER_HI, .StepPreset { delta: 1i64 })
+        if is_dx { patch_btn(mut v, "cart", "Cart", s.device.drawer, ACCENT_GOLD, .ToggleDrawer) }
+        patch_btn(mut v, "save_patch", "Save", s.device.saving, ACCENT_PLAY, .OpenSave)
+        patch_btn(mut v, "init_patch", "Init", false, BORDER_HI, .Init)
+        v.canvas_static("meter", ui.Size.new(15.0, 24.0)) { mut c =>
+            paint_meter(mut c, 0.0, 0.0, 6.0, 24.0, tr.peak_l)
+            paint_meter(mut c, 9.0, 0.0, 6.0, 24.0, tr.peak_r)
+        }
+    }
+}
+
+priv fn patch_is_loaded(tr: DawTrack, b: InstrumentBrowser, entry_idx: u64) -> bool {
+    let entry = b.entries[entry_idx]
+    if entry_idx >= b.factory_count {
+        return std.text.eq_ignore_ascii_case(tr.inst.patch_name(), entry.name) && tr.preset == entry.preset
+    }
+    tr.preset == entry.preset && std.text.eq_ignore_ascii_case(tr.inst.patch_name(), entry.name)
+}
+
+priv fn draw_dx7_cartridge_grid(mut v: ui.View<StudioMsg>, s: StudioState, tr: DawTrack, w: f32) {
+    let b = s.browser
+    let count = b.matches.len()
+    let name_max = if w < 1160.0 { 16u64 } else { 24u64 }
+    let name_st = studio_text(mut v, .Caption, INK_TEXT)
+    let num_st = studio_text(mut v, .Caption, INK_MUTED, true)
+    let gold_st = studio_text(mut v, .Caption, ACCENT_GOLD, true)
+    for row in 0..8u64 {
+        v.row("cart_row$row", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            for col in 0..4u64 {
+                let slot = col * 8 + row
+                if slot >= count {
+                    v.col("pad$col", ui.Box { w: .Fill }) { mut _v => () }
+                    continue
+                }
+                let entry_idx = b.matches[slot]
+                let entry = b.entries[entry_idx]
+                let loaded = patch_is_loaded(tr, b, entry_idx)
+                let fav = browser_favorite(b, entry_idx)
+                let accent = if b.bank == 6 { ACCENT_GOLD } else { ACCENT_CYAN }
+                let st = v.style(ui.Style {
+                    bg: .Some(if loaded { ui.Color.from_rgb(accent, 0.20) } else { ui.Color.from_rgb(BG_CARD, 1.0) }),
+                    hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
+                    border: .Some(ui.Color.from_rgb(if loaded { accent } else { BORDER_DIM }, 1.0)),
+                    border_w: if loaded { 1.5 } else { 1.0 },
+                    radius: CONTROL_RADIUS, pad: ui.Insets.xy(8.0, 4.0)
+                })
+                let num = if slot + 1 < 10 { "0${slot + 1}" } else { "${slot + 1}" }
+                v.row("slot$slot", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), gap: 6.0, style: st, align: .Center }) { mut v =>
+                    v.text("n", if fav { "★$num" } else { num }, if fav || loaded { gold_st } else { num_st })
+                    v.text("t", short_text(entry.name, name_max), name_st)
+                }
+                v.on_click(.Patch { op: .Pick { index: entry_idx } })
+            }
+        }
+    }
+}
+
+priv fn draw_patch_drawer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, panel: ui.StyleId) {
+    let tr = s.session.tracks[s.session.selected_track]
+    let b = s.browser
+    let total = b.matches.len()
+    let dx7_cart = (b.bank == 6 || b.bank == 7) && b.query.trim().is_empty() && total <= 32
+    let title = studio_text(mut v, .Body, INK_TEXT)
+    let muted = studio_text(mut v, .Caption, INK_MUTED)
+    let fav_now = is_current_favorite(s)
+    v.col("drawer", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: panel }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.text("heading", if dx7_cart {
+                if b.bank == 6 { "DX7  ·  SNES JRPG Cartridge (32)" } else { "DX7  ·  PS1 JRPG Cartridge (32)" }
+            } else { "Patch & Cartridge Browser" }, title)
+            project_field(mut v, "search", "Search patches…", b.query, .Search)
+            if !b.query.is_empty() { patch_btn(mut v, "clear", "Clear", false, BORDER_HI, .ClearSearch) }
+            patch_btn(mut v, "auto", "Auto-play", b.auto, ACCENT_CYAN, .Auto)
+            patch_btn(mut v, "fav", if fav_now { "★ Fav" } else { "☆ Fav" }, fav_now, ACCENT_GOLD, .Favorite)
+            patch_btn(mut v, "done", "Done", true, ACCENT_PLAY, .CloseDrawer, true)
+        }
+        let banks = ["All", "Wavetable", "FM", "Analog", "Acoustic", "Drums", "DX7 SNES", "DX7 PS1", "User", "★ Favs"]
+        v.row("banks", ui.Box { w: .Fill, gap: 5.0, align: .Center }) { mut v =>
+            for index in 0..banks.len() {
+                patch_btn(mut v, "bank$index", banks[index], b.bank == index, browser_color(index), .Bank { index })
+            }
+        }
+        if dx7_cart {
+            draw_dx7_cartridge_grid(mut v, s, tr, w)
+        } else {
+            let pages = std.num.max(1u64, (total + PICKER_PAGE - 1) / PICKER_PAGE)
+            let page = std.num.min(s.device.patch_page, pages - 1)
+            v.row("meta", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("count", "$total patches  ·  Click any sound to load it on ${short_text(tr.name, 26)}", muted)
+                if pages > 1 {
+                    v.row("pages", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        patch_btn(mut v, "prev", "<", false, BORDER_HI, .Page { back: true })
+                        v.text("num", "${page + 1} / $pages", muted)
+                        patch_btn(mut v, "next", ">", false, BORDER_HI, .Page { back: false })
+                    }
+                }
+            }
+            if total == 0 {
+                v.text("empty", if b.bank == 8 { "No saved User patches yet. Click Save in the top bar to store your current sound." }
+                    else { "No matching patches. Try another bank or clear the search." }, title)
+            } else {
+                let name_st = studio_text(mut v, .Body, INK_TEXT)
+                let num_st = studio_text(mut v, .Caption, INK_MUTED, true)
+                let cols = 3u64
+                let rows = 6u64
+                let name_max = if w < 1160.0 { 18u64 } else { 26u64 }
+                for r in 0..rows {
+                    let base_i = page * PICKER_PAGE + r * cols
+                    if base_i >= total { break }
+                    v.row("grid_row$r", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                        for c in 0..cols {
+                            if base_i + c >= total {
+                                v.col("pad$c", ui.Box { w: .Fill }) { mut _v => () }
+                                continue
+                            }
+                            let entry_idx = b.matches[base_i + c]
+                            let entry = b.entries[entry_idx]
+                            let color = browser_color(bank_index(entry.bank))
+                            let loaded = patch_is_loaded(tr, b, entry_idx)
+                            let fav = browser_favorite(b, entry_idx)
+                            let chip = studio_text(mut v, .Caption, color)
+                            let st = v.style(ui.Style {
+                                bg: .Some(if loaded { ui.Color.from_rgb(color, 0.18) } else { ui.Color.from_rgb(BG_CARD, 1.0) }),
+                                hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
+                                border: .Some(ui.Color.from_rgb(if loaded { color } else { BORDER_DIM }, 1.0)),
+                                border_w: if loaded { 1.5 } else { 1.0 },
+                                radius: CONTROL_RADIUS, pad: ui.Insets.xy(10.0, 6.0)
+                            })
+                            let bank_tag = match entry.bank {
+                                "WT" => "Wave"
+                                "VA" => "Analog"
+                                "Model" => "Acoust"
+                                "Kit" => "Drums"
+                                "SNES" => "DX7 SNES"
+                                "PS1" => "DX7 PS1"
+                                _ => entry.bank.clone()
+                            }
+                            v.row("item$entry_idx", ui.Box { w: .Fill, h: ui.Sizing.fixed(38.0), gap: 7.0, style: st, align: .Center }) { mut v =>
+                                v.text("n", if fav { "★" } else { "${base_i + c + 1}" }, if fav { chip } else { num_st })
+                                v.text("name", short_text(entry.name, name_max), name_st)
+                                v.col("sp", ui.Box { w: .Fill }) { mut _v => () }
+                                v.text("b", bank_tag, chip)
+                            }
+                            v.on_click(.Patch { op: .Pick { index: entry_idx } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    voice_audition(mut v, s, w - 20.0)
+}

@@ -548,6 +548,35 @@ pub fn VisualEq.curve_snapshot(eq: VisualEq, min_hz: f32, max_hz: f32, points: u
     out
 }
 
+/// Sample a single band's log-spaced frequency response in dB for Pro-Q style per-band fills.
+pub fn visual_eq_band_curve(band: VisualEqBand, min_hz: f32, max_hz: f32, points: u64, sr_hz: f32 = audio.SR_F32) -> Vec<f32> {
+    let n = std.num.clamp(points, 8u64, 512u64)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    if band.kind == .Off {
+        for _ in 0..n { out.push(0.0f32) }
+        return out
+    }
+    let c = compute_biquad(band, sr_hz)
+    let ratio = (max_hz / std.num.max(min_hz, 10.0f32)).to_f64()
+    for i in 0..n {
+        let frac = if n <= 1u64 { 0.0 } else { i.to_f64() / (n - 1u64).to_f64() }
+        let hz = audio.clamp_f32((min_hz.to_f64() * std.f64.pow(ratio, frac)).to_f32(), 10.0f32, sr_hz * 0.49f32)
+        let w = 6.283185307179586 * hz.to_f64() / sr_hz.to_f64()
+        let cw = std.f64.cos(w)
+        let sw = std.f64.sin(w)
+        let c2w = std.f64.cos(2.0 * w)
+        let s2w = std.f64.sin(2.0 * w)
+        let nr = c.b0.to_f64() + c.b1.to_f64() * cw + c.b2.to_f64() * c2w
+        let ni = -c.b1.to_f64() * sw - c.b2.to_f64() * s2w
+        let dr = 1.0 + c.a1.to_f64() * cw + c.a2.to_f64() * c2w
+        let di = -c.a1.to_f64() * sw - c.a2.to_f64() * s2w
+        let num = nr * nr + ni * ni
+        let den = std.num.max(dr * dr + di * di, 1.0e-18)
+        out.push((10.0 * std.f64.log10(std.num.max(num / den, 1.0e-12))).to_f32())
+    }
+    out
+}
+
 // =============================================================================
 // 6. TEMPO-LOCKED STEREO PING-PONG FILTERED ECHO & STUDIO FDN REVERB
 // =============================================================================

@@ -5,6 +5,11 @@ namespace tympanic.daw
 priv struct ArrangePanel {
     dock: bool = false
     tall: bool = false
+    dock_offset: f32 = 0.0
+    split_start: f32 = 0.0
+    split_previous: f32 = 0.0
+    mix: bool = false
+    row_size: u64 = 0
     start: u32 = 0
     bars: u32 = 1
     all: bool = false
@@ -28,6 +33,9 @@ pub enum ArrangeAction {
     Automation
     Roll
     Dock
+    Mix
+    Rows { larger: bool }
+    Split { ev: ui.DragEvent, lo: f32, hi: f32 }
     Name
     Cancel
     Label { value: str }
@@ -162,9 +170,27 @@ priv fn arrange_action(mut s: StudioState, move action: ArrangeAction) needs { L
         }
         .Scope => { s.arrange.all = !s.arrange.all; s.arrange.to_track = .None }
         .Automation => s.arrange.automation = !s.arrange.automation
+        .Mix => s.arrange.mix = !s.arrange.mix
+        .Rows { larger } => {
+            if larger { s.arrange.row_size = std.num.min(3u64, s.arrange.row_size + 1) }
+            else if s.arrange.row_size > 0 { s.arrange.row_size -= 1 }
+        }
+        .Split { ev, lo, hi } => {
+            // Window coordinates stay stable while the separator itself moves.
+            if ev.kind == .Start {
+                s.arrange.split_previous = s.arrange.dock_offset
+                s.arrange.split_start = audio.clamp_f32(s.arrange.dock_offset, lo, hi)
+            }
+            s.arrange.dock_offset = if ev.kind == .Cancel { s.arrange.split_previous }
+                else { audio.clamp_f32(s.arrange.split_start + ev.start_y - ev.y, lo, hi) }
+            s.arrange.tall = s.arrange.dock_offset >= 42.0
+        }
         .Dock => {
             if s.arrange.naming { return }
             s.arrange.dock = !s.arrange.dock
+            s.keys.learn = .None
+            s.lane.picker = false
+            s.lane.selected = .None
             if s.arrange.dock { fit_region(mut s) }
         }
         .Roll => {

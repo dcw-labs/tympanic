@@ -1,6 +1,6 @@
 # Drawing automation
 
-Press **A** in Roll, pick a lane or right-click a knob. **X** expands the roll. Available lanes include volume, pan, expression, bend, modulation, sustain, channel pressure, two sends, five synth controls, four device effects, eight macros and four controls per loaded insert. A [parallel rack](RACKS.md) adds R1–R8, Select for the chain selector and Morph for saved variations.
+Press **A** in Piano Roll or **Arrange → MIDI**, pick a lane or right-click a knob. **X** expands the roll. Available lanes include volume, pan, expression, bend, modulation, sustain, channel pressure, two sends, five synth controls, four device effects, eight macros and four controls per loaded insert. A [parallel rack](RACKS.md) adds R1–R8, Select for the chain selector and Morph for saved variations.
 
 - Click to add a point. Drag to adjust its time and value. Use **,** and **.** to step through points, arrows to nudge, Delete or right-click to remove. The curve button cycles the selected point’s outgoing segment through linear, hold, smooth, ease-in and ease-out.
 - **B** toggles freehand drawing. **Snap** follows the current grid inside each bar. **P** captures the current value at the playhead, including a learned [MIDI control](MIDI_PORT.md).

@@ -59,6 +59,7 @@ pub enum StudioMsg {
     Find { action: FindAction }
     FindQuery { value: str }
     Browse { action: BrowseAction }
+    Patch { op: PatchOp }
     Device { action: DeviceAction }
     Value { action: ValueAction }
     Perform { action: PerformAction }
@@ -146,6 +147,8 @@ pub struct StudioState {
     priv beats: BeatPanel = BeatPanel {}
     priv spotlight: FocusDesk = FocusDesk {}
     priv insert_slot: u64 = 0
+    priv show_inserts: bool = true
+    priv mixer_first: u64 = 0
     priv ride: MixerRide = MixerRide {}
     priv desk: MasterForm = MasterForm {}
     priv co: AssistPanel = AssistPanel {}
@@ -746,6 +749,8 @@ priv fn paint_overview(mut c: ui.canvas.Ctx, s: StudioState, w: f32) {
     stroke_line(mut c, pos, 1.0f32, pos, 11.0f32, 1.8f32, ui.Color.from_rgb(ACCENT_PLAY, 1.0f32))
 }
 
+priv const EQ_BAND_COLORS: [u32; 8] = [ACCENT_CYAN, ACCENT_VIOLET, ACCENT_PLAY, ACCENT_MUTE, ACCENT_GOLD, 0xFF9F5Au32, 0x7DA7FFu32, 0xE68CE5u32]
+
 priv fn paint_eq(mut c: ui.canvas.Ctx, w: f32, cfg: tympanic.synth.VisualEqConfig, curve: [f32], tel: tympanic.synth.FxTelemetry, active: Option<u64>, height: f32 = EQ_H) {
     let width = w - EQ_METER_W
     let mid = height * 0.5f32
@@ -769,17 +774,69 @@ priv fn paint_eq(mut c: ui.canvas.Ctx, w: f32, cfg: tympanic.synth.VisualEqConfi
         }
     }
     let step = (width - 14.0f32) / (curve.len() - 1u64).to_f32()
-    for i in 1..curve.len() {
-        let x = 7.0f32 + i.to_f32() * step
-        stroke_line(mut c, x - step, eq_y(curve[i - 1u64], height), x, eq_y(curve[i], height), 1.8f32, gold)
+    // Pro-Q style colored per-band fills & curves, staying strictly within the 256-stroke canvas budget.
+    if height > EQ_H {
+        let inactive_count = 0u64
+        for bi in 0..8u64 {
+            if cfg.bands[bi].kind != .Off && active != .Some(bi) { inactive_count += 1 }
+        }
+        let inactive_pts = if inactive_count == 0 { 0u64 } else { std.num.clamp(72u64 / inactive_count, 10u64, 24u64) }
+        for bi in 0..8u64 {
+            let b = cfg.bands[bi]
+            if b.kind == .Off { continue }
+            let bc = EQ_BAND_COLORS[bi]
+            let is_sel = active == .Some(bi)
+            if is_sel {
+                let n = 40u64
+                let bcurve = tympanic.synth.visual_eq_band_curve(b, 20.0f32, 20000.0f32, n)
+                let bstep = (width - 14.0f32) / (n - 1u64).to_f32()
+                let fill = ui.Color.from_rgb(bc, 0.22f32)
+                let line = ui.Color.from_rgb(bc, 0.88f32)
+                for i in 1..bcurve.len() {
+                    let x = 7.0f32 + i.to_f32() * bstep
+                    let y0 = eq_y(bcurve[i - 1u64], height)
+                    let y1 = eq_y(bcurve[i], height)
+                    if (y1 - mid).abs() > 0.6f32 {
+                        stroke_line(mut c, x, mid, x, y1, bstep + 0.5f32, fill)
+                    }
+                    stroke_line(mut c, x - bstep, y0, x, y1, 1.5f32, line)
+                }
+            } else if inactive_pts >= 8u64 {
+                let bcurve = tympanic.synth.visual_eq_band_curve(b, 20.0f32, 20000.0f32, inactive_pts)
+                let bstep = (width - 14.0f32) / (inactive_pts - 1u64).to_f32()
+                let line = ui.Color.from_rgb(bc, 0.45f32)
+                for i in 1..bcurve.len() {
+                    let x = 7.0f32 + i.to_f32() * bstep
+                    stroke_line(mut c, x - bstep, eq_y(bcurve[i - 1u64], height), x, eq_y(bcurve[i], height), 1.1f32, line)
+                }
+            }
+        }
+    }
+    let stride = if height > EQ_H && curve.len() > 72u64 { 2u64 } else { 1u64 }
+    let prev_i = 0u64
+    let i = stride
+    while i < curve.len() {
+        let x0 = 7.0f32 + prev_i.to_f32() * step
+        let x1 = 7.0f32 + i.to_f32() * step
+        stroke_line(mut c, x0, eq_y(curve[prev_i], height), x1, eq_y(curve[i], height), if height > EQ_H { 2.2f32 } else { 1.8f32 }, gold)
+        prev_i = i
+        i += stride
+    }
+    if prev_i + 1u64 < curve.len() {
+        let last = curve.len() - 1u64
+        stroke_line(mut c, 7.0f32 + prev_i.to_f32() * step, eq_y(curve[prev_i], height), 7.0f32 + last.to_f32() * step, eq_y(curve[last], height), if height > EQ_H { 2.2f32 } else { 1.8f32 }, gold)
     }
     for i in 0..8u64 {
         let b = cfg.bands[i]
         if b.kind == .Off { continue }
         let p = ui.canvas.Pt.new(eq_x(b.freq_hz, w), eq_y(band_db(b), height))
-        let color = if active == .Some(i) { ui.Color.from_rgb(ACCENT_CYAN, 1.0f32) } else { gold }
-        c.ring(p, 3.0f32, 0.0f32, 6.283185f32, 1.0f32, ui.canvas.StrokeStyle { width: 5.8f32, ink: ui.Color.from_rgb(BG_ROOT, 1.0f32) })
-        c.ring(p, 3.5f32, 0.0f32, 6.283185f32, 1.0f32, ui.canvas.StrokeStyle { width: 2.3f32, ink: color })
+        let is_sel = active == .Some(i)
+        let color = ui.Color.from_rgb(EQ_BAND_COLORS[i], 1.0f32)
+        c.ring(p, if is_sel { 5.2f32 } else { 3.5f32 }, 0.0f32, 6.283185f32, 1.0f32, ui.canvas.StrokeStyle { width: 5.5f32, ink: ui.Color.from_rgb(BG_ROOT, 1.0f32) })
+        if is_sel && height > EQ_H {
+            c.ring(p, 6.8f32, 0.0f32, 6.283185f32, 1.0f32, ui.canvas.StrokeStyle { width: 1.8f32, ink: ui.Color.from_rgb(INK_TEXT, 0.92f32) })
+        }
+        c.ring(p, if is_sel { 4.2f32 } else { 3.5f32 }, 0.0f32, 6.283185f32, 1.0f32, ui.canvas.StrokeStyle { width: 2.6f32, ink: color })
     }
     stroke_line(mut c, width, 0.0f32, width, height, 1.0f32, dim)
     let colors: [u32; 3] = [ACCENT_MUTE, ACCENT_GOLD, ACCENT_CYAN]
@@ -922,9 +979,9 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
     v.on_drag { ev => .Some(StudioMsg.RollDrag { ev: local_drag(ev) }) }
 
     let dock = midi_docked(s)
-    if !dock { lane_toolbar(mut v, s, w, label, mono) }
-    if !dock && shape_tools(s) { shape_toolbar(mut v, s, w, mono) }
-    if !dock && s.lane.picker {
+    lane_toolbar(mut v, s, w, label, mono)
+    if shape_tools(s) { shape_toolbar(mut v, s, w, mono) }
+    if s.lane.picker {
         lane_picker(mut v, s, w, vel_h, label)
     } else {
     v.stack("vel_lane", ui.Box.fixed(w, vel_h)) { mut v =>
@@ -932,9 +989,9 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
             canvas_rect(mut c, 0.0f32, 0.0f32, w, vel_h, ui.Color.from_rgb(BG_ROOT, 1.0f32))
             stroke_line(mut c, KEY_GUTTER_W, 0.0f32, KEY_GUTTER_W, vel_h, 1.2f32, ui.Color.from_rgb(BORDER_HI, 1.0f32))
             stroke_line(mut c, KEY_GUTTER_W, vel_h * 0.5f32, w, vel_h * 0.5f32, 0.8f32, ui.Color.from_rgb(BORDER_DIM, 1.0f32))
-            if dock || s.lane.target.is_none() { paint_head(mut c, s, w, vel_h) }
+            if s.lane.target.is_none() { paint_head(mut c, s, w, vel_h) }
         }
-        if !dock && s.lane.target is .Some(id) {
+        if s.lane.target is .Some(id) {
             draw_lane(mut v, s, id, w, vel_h, label)
         } else {
             v.row("legend", ui.Box { pad: ui.Insets { left: 6.0f32, top: 17.0f32 } }) { mut v => v.text("vel", "VEL", label) }
@@ -945,7 +1002,7 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
             }
         }
     }
-    if !dock && s.lane.target.is_some() {
+    if s.lane.target.is_some() {
         v.on_input { move ev => lane_input(move ev) }
         v.on_drag { ev => .Some(StudioMsg.Lane { action: .Drag { ev: local_drag(ev) } }) }
     } else {
@@ -964,6 +1021,15 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     if s.page == .Device && (s.device.entry.is_some() || s.device.pick) {
         v.key(.Escape, plain, .Value { action: .Cancel })
         if s.device.entry.is_some() { v.key(.Enter, plain, .Value { action: .Set }) }
+        return
+    }
+    if s.page == .Device && s.device.saving {
+        v.key(.Escape, plain, .Patch { op: .CloseSave })
+        v.key(.Enter, plain, .Patch { op: .Rename })
+        return
+    }
+    if s.page == .Device && s.device.drawer {
+        v.key(.Escape, plain, .Patch { op: .CloseDrawer })
         return
     }
     if !s.session.take.active {
@@ -1055,7 +1121,9 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     }
     let dock = midi_docked(s)
     if dock {
-        v.key(.Escape, plain, .Arrange { action: .Dock })
+        if s.keys.learn.is_some() { v.key(.Escape, plain, .Lane { action: .Learn }) }
+        else if s.lane.picker { v.key(.Escape, plain, .Lane { action: .Pick }) }
+        else { v.key(.Escape, plain, .Arrange { action: .Dock }) }
         v.key(.Enter, plain, .Arrange { action: .Roll })
     }
     if s.page != .Roll && (!dock || s.session.tracks[s.session.selected_track].bus) {
@@ -1071,15 +1139,15 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     if !dock {
         if s.keys.learn.is_some() { v.key(.Escape, plain, .Lane { action: .Learn }) }
         else { v.key(.Escape, plain, .Roll { action: .Deselect }) }
-        v.key(.Char { ch: 'a' }, plain, .Lane { action: .Toggle })
-        v.key(.Char { ch: 'b' }, plain, .Lane { action: .Pencil })
-        if s.lane.target.is_some() {
-            v.key(.Char { ch: ',' }, plain, .Lane { action: .SelectPoint { delta: -1 } })
-            v.key(.Char { ch: '.' }, plain, .Lane { action: .SelectPoint { delta: 1 } })
-            v.key(.Char { ch: 'p' }, plain, .Lane { action: .AddAtPlayhead })
-        }
     }
-    if !dock && s.lane.selected.is_some() {
+    v.key(.Char { ch: 'a' }, plain, .Lane { action: .Toggle })
+    v.key(.Char { ch: 'b' }, plain, .Lane { action: .Pencil })
+    if s.lane.target.is_some() {
+        v.key(.Char { ch: ',' }, plain, .Lane { action: .SelectPoint { delta: -1 } })
+        v.key(.Char { ch: '.' }, plain, .Lane { action: .SelectPoint { delta: 1 } })
+        v.key(.Char { ch: 'p' }, plain, .Lane { action: .AddAtPlayhead })
+    }
+    if s.lane.selected.is_some() {
         let step = if s.lane.snap { s.session.grid_ticks.to_i32() } else { 1i32 }
         v.key(.Delete, plain, .Lane { action: .Delete })
         v.key(.Backspace, plain, .Lane { action: .Delete })
@@ -1367,34 +1435,39 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 
         if s.roll.expanded { return }
         v.row("rack", ui.Box { w: .Fill, h: ui.Sizing.fixed(198.0f32), gap: 8.0f32, pad: ui.Insets { left: 8.0f32, top: 0.0f32, right: 8.0f32, bottom: 8.0f32 } }) { mut v =>
-            // PANEL A: UNIFIED 3-SYNTH (TympWT / TympFM / TympVA) + 64-VOICE JRPG DX7 RACK
-            v.col("rack_wt", ui.Box { w: .Fill, h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
-                v.row("wt_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    pill_btn(mut v, "wt_t", if rack_inner < 440.0 { "Edit" } else { "Edit  ${sel_tr.inst.bank_label()}" }, false, sel_tr.color_rgb, .Page { page: .Device })
-                    v.row("presets", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
-                        pill_btn(mut v, "e_wt", "WT", is_wt, sel_tr.color_rgb, .SwitchEngine { engine: .Wavetable })
-                        pill_btn(mut v, "e_fm", "FM", is_fm, sel_tr.color_rgb, .SwitchEngine { engine: .Fm })
-                        pill_btn(mut v, "e_va", "VA", is_va, sel_tr.color_rgb, .SwitchEngine { engine: .Analog })
-                        pill_btn(mut v, "e_dx", "DX7", is_dx, ACCENT_GOLD, .ToggleDx7Bank)
-                        pill_btn(mut v, "e_model", "MDL", is_modal, ACCENT_PLAY, .SwitchEngine { engine: .Modal })
-                        pill_btn(mut v, "e_kit", "KIT", is_kit, ACCENT_MUTE, .SwitchEngine { engine: .Drums })
+            // PANEL A: UNIFIED SYNTH RACK WITH HUMAN ENGINE LABELS & PATCH PICKER
+            v.col("rack_wt", ui.Box { w: .Fill, h: .Fill, gap: 5.0f32, style: st_panel }) { mut v =>
+                v.row("wt_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0f32 }) { mut v =>
+                    v.row("presets", ui.Box { w: .Hug, gap: 3.0f32, align: .Center }) { mut v =>
                         pill_btn(mut v, "p_prev", "<", false, BORDER_HI, .StepPreset { delta: -1i64 })
+                        let eng = if rack_inner < 440.0 { sel_tr.inst.short_engine_display() } else { sel_tr.inst.engine_display() }
+                        let pname = short_text(sel_tr.inst.patch_name(), if rack_inner < 440.0 { 14u64 } else { 22u64 })
+                        pill_btn(mut v, "pick_patch", "$eng · $pname ▾", false, sel_tr.color_rgb, .Patch { op: .OpenDrawer })
                         pill_btn(mut v, "p_next", ">", false, BORDER_HI, .StepPreset { delta: 1i64 })
                     }
+                    pill_btn(mut v, "wt_t", if rack_inner < 440.0 { "Synth" } else { "Edit Synth" }, true, sel_tr.color_rgb, .Page { page: .Device })
+                }
+                v.row("engines", ui.Box { w: .Fill, align: .Center, gap: 3.0f32 }) { mut v =>
+                    pill_btn(mut v, "e_wt", if rack_inner < 440.0 { "Wave" } else { "Wavetable" }, is_wt, sel_tr.color_rgb, .SwitchEngine { engine: .Wavetable })
+                    pill_btn(mut v, "e_fm", "FM", is_fm, sel_tr.color_rgb, .SwitchEngine { engine: .Fm })
+                    pill_btn(mut v, "e_va", "Analog", is_va, sel_tr.color_rgb, .SwitchEngine { engine: .Analog })
+                    pill_btn(mut v, "e_dx", "DX7", is_dx, ACCENT_GOLD, .ToggleDx7Bank)
+                    pill_btn(mut v, "e_model", if rack_inner < 440.0 { "Acoust" } else { "Acoustic" }, is_modal, ACCENT_PLAY, .SwitchEngine { engine: .Modal })
+                    pill_btn(mut v, "e_kit", "Drums", is_kit, ACCENT_MUTE, .SwitchEngine { engine: .Drums })
                 }
                 v.row("wt_body", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0f32 }) { mut v =>
-                    // Live Single-Cycle Synth Waveform Scope (WT / FM / VA / DX7)!
-                    v.canvas_static("wt_scope", ui.Size.new(wt_w, 102.0f32)) { mut c =>
-                        canvas_rect(mut c, 0.0f32, 0.0f32, wt_w, 102.0f32, ui.Color.from_rgb(0x0E1118u32, 1.0f32))
-                        stroke_line(mut c, 0.0f32, 51.0f32, wt_w, 51.0f32, 0.8f32, ui.Color.from_rgb(0x252B3Bu32, 1.0f32))
-                        stroke_line(mut c, wt_w * 0.5f32, 0.0f32, wt_w * 0.5f32, 102.0f32, 0.8f32, ui.Color.from_rgb(0x252B3Bu32, 1.0f32))
+                    // Live Single-Cycle Synth Waveform Scope (Wavetable / FM / Analog / DX7)!
+                    v.canvas_static("wt_scope", ui.Size.new(wt_w, 92.0f32)) { mut c =>
+                        canvas_rect(mut c, 0.0f32, 0.0f32, wt_w, 92.0f32, ui.Color.from_rgb(0x0E1118u32, 1.0f32))
+                        stroke_line(mut c, 0.0f32, 46.0f32, wt_w, 46.0f32, 0.8f32, ui.Color.from_rgb(0x252B3Bu32, 1.0f32))
+                        stroke_line(mut c, wt_w * 0.5f32, 0.0f32, wt_w * 0.5f32, 92.0f32, 0.8f32, ui.Color.from_rgb(0x252B3Bu32, 1.0f32))
                         if wt_wave.len() >= 2u64 {
                             let step_x = (wt_w - 8.0f32) / (wt_wave.len() - 1u64).to_f32()
                             for i in 0..(wt_wave.len() - 1u64) {
                                 let x0 = 4.0f32 + i.to_f32() * step_x
                                 let x1 = 4.0f32 + (i + 1u64).to_f32() * step_x
-                                let y0 = 51.0f32 - audio.clamp_f32(wt_wave[i], -1.1f32, 1.1f32) * 39.0f32
-                                let y1 = 51.0f32 - audio.clamp_f32(wt_wave[i + 1u64], -1.1f32, 1.1f32) * 39.0f32
+                                let y0 = 46.0f32 - audio.clamp_f32(wt_wave[i], -1.1f32, 1.1f32) * 35.0f32
+                                let y1 = 46.0f32 - audio.clamp_f32(wt_wave[i + 1u64], -1.1f32, 1.1f32) * 35.0f32
                                 stroke_line(mut c, x0, y0, x1, y1, 2.2f32, sel_accent)
                             }
                         }
@@ -1481,6 +1554,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
 priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
     match msg {
         .Browse { action: .Load } | .Browse { action: .Add } => ("load instrument", .None)
+        .Patch { op } => patch_identity(op)
         .Track { .. } => ("track", .None)
         .Arrange { action: .Edit { .. } } => ("arrangement", .None)
         .Arrange { action: .Seek { ev } } => if ev.start_y < BRACE_H { ("loop", .Some(ev.kind)) } else { ("", .None) }
@@ -1496,7 +1570,7 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
         .Perform { action: .Chain { .. } } => ("MIDI chain",.None)
         .Perform { action: .Arp { op: .Print } } => ("print arpeggio", .None)
         .Perform { action: .Arp { .. } } => ("arpeggiator", .None)
-        .Mixer { action: .SelectSlot { .. } } => ("", .None)
+        .Mixer { action: .SelectSlot { .. } } | .Mixer { action: .Inserts } | .Mixer { action: .Strip { .. } } => ("", .None)
         .Mixer { .. } => ("mixer", .None)
         .Master { action: .Apply } | .Master { action: .Enable } | .Master { action: .Reset } => ("master bus", .None)
         .Param { ev, .. } => ("parameter", .Some(ev.kind))
@@ -1783,12 +1857,21 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .Param { id, axis, ev } => param_drag(mut s, id, axis, ev)
         .OpenLane { index, target } => {
             if index >= s.session.tracks.len() || !target.valid() { return }
-            select_track(mut s, index)
-            open_page(mut s, .Roll)
+            if s.page == .Arrange && !s.session.tracks[index].bus {
+                s.arrange.dock = true
+                s.arrange.naming = false
+                select_track(mut s, index)
+            } else {
+                select_track(mut s, index)
+                open_page(mut s, .Roll)
+            }
             choose_lane(mut s, .Some(target))
         }
         .Browse { action } => {
             browse(mut s, action) catch { StudioError { detail } => s.session.status_msg = detail }
+        }
+        .Patch { op } => {
+            patch_action(mut s, op, mut cmds) catch { StudioError { detail } => s.session.status_msg = detail }
         }
         .Input { field, value } => edit_field(mut s, field, move value)
         .Track { action } => {
@@ -1819,13 +1902,13 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .SwapDawPreset { preset } => {
             s.eq_band = .None
             s.session.tracks[ti].swap_daw_preset(preset, s.session.tempo_now())
-            s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
+            s.session.status_msg = "${s.session.tracks[ti].inst.engine_display()}: ${s.session.tracks[ti].inst.patch_name()}"
         }
         .StepPreset { delta } => {
             s.eq_band = .None
             let next = step_preset_in_bank(s.session.tracks[ti].preset, delta)
             s.session.tracks[ti].swap_daw_preset(next, s.session.tempo_now())
-            s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
+            s.session.status_msg = "${s.session.tracks[ti].inst.engine_display()}: ${s.session.tracks[ti].inst.patch_name()}"
         }
         .SwitchEngine { engine } => {
             s.eq_band = .None
@@ -1837,7 +1920,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
                 .Drums     => DawPresetId.Drums { kind: .DeepCircuit }
             }
             s.session.tracks[ti].swap_daw_preset(target, s.session.tempo_now())
-            s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
+            s.session.status_msg = "${s.session.tracks[ti].inst.engine_display()}: ${s.session.tracks[ti].inst.patch_name()}"
         }
         .ToggleDx7Bank => {
             s.eq_band = .None
@@ -1846,7 +1929,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
                 _ => DawPresetId.Dx7 { cart: .SnesJrpg, voice_idx: 0u8 }
             }
             s.session.tracks[ti].swap_daw_preset(next, s.session.tempo_now())
-            s.session.status_msg = "${s.session.tracks[ti].inst.bank_label()}: ${s.session.tracks[ti].inst.patch_name()}"
+            s.session.status_msg = "${s.session.tracks[ti].inst.engine_display()}: ${s.session.tracks[ti].inst.patch_name()}"
         }
         .ScrollPitch { delta_rows } => {
             let all = s.session.visible_pitches(24u8, 108u8)
@@ -2081,7 +2164,10 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
             state.session.tracks[0].takes.push(TakeLane { start_tick: 0,end_tick: end,notes,controllers: [] })
         }
     }
-    if page == "mixer" { mixer_fixture(mut state) }
+    if page == "mixer" || page == "console" {
+        mixer_fixture(mut state)
+        state.show_inserts = page != "console"
+    }
     if page == "scope" { scope_fixture(mut state) }
     if page.starts_with("device") { device_fixture(mut state, page) }
     if page == "perform" { performance_fixture(mut state) }
@@ -2108,13 +2194,20 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         state.session.grid_ticks = 80
     }
     if page == "clips" { clip_fixture_view(mut state) catch { StudioError { .. } => return false } }
-    if page == "dock" {
+    if page == "dock" || page == "dock-lane" {
         arrangement_fixture(mut state) catch { StudioError { .. } => return false }
         state.arrange.dock = true
         state.theme = .Ink
+        if page == "dock-lane" {
+            state.arrange.mix = true
+            choose_lane(mut state, .Some(LaneId { control: .Expression }))
+        }
         fit_region(mut state)
     }
-    if page == "arrange" { arrangement_fixture(mut state) catch { StudioError { .. } => return false } }
+    if page == "arrange" || page == "arrange-mix" {
+        arrangement_fixture(mut state) catch { StudioError { .. } => return false }
+        state.arrange.mix = page == "arrange-mix"
+    }
     if page == "find" { search_studio(mut state, "automation") }
     if page == "transform" || page == "generate" {
         let config = roll_defaults(state,if page == "transform" { .Ornament } else { .Euclidean })

@@ -16,8 +16,7 @@ priv fn next_table(current: tympanic.synth.WtPreset, back: bool) -> tympanic.syn
         .MetallicBell, .DigitalCrunch, .PwmSuper, .OrganDrawbar, .SubHarmonic], back)
 }
 
-priv fn switch_table(mut s: tympanic.synth.TympWtSynth, b: bool, back: bool) {
-    let wt = next_table(if b { s.patch.osc_b.wt } else { s.patch.osc_a.wt }, back)
+priv fn set_wt_table(mut s: tympanic.synth.TympWtSynth, b: bool, wt: tympanic.synth.WtPreset) {
     if b {
         s.wt_b = tympanic.synth.build_wavetable(wt, s.wt_b.frames)
         s.patch.osc_b.wt = wt
@@ -25,6 +24,11 @@ priv fn switch_table(mut s: tympanic.synth.TympWtSynth, b: bool, back: bool) {
         s.wt_a = tympanic.synth.build_wavetable(wt, s.wt_a.frames)
         s.patch.osc_a.wt = wt
     }
+}
+
+priv fn switch_table(mut s: tympanic.synth.TympWtSynth, b: bool, back: bool) {
+    let wt = next_table(if b { s.patch.osc_b.wt } else { s.patch.osc_a.wt }, back)
+    set_wt_table(mut s, b, wt)
 }
 
 priv fn edit_osc(mut p: tympanic.synth.WtOscConfig, id: OscField, x: f32, back: bool, b: bool) {
@@ -79,21 +83,40 @@ priv fn edit_wt(mut p: tympanic.synth.WtCorePatch, id: WtField, x: f32, back: bo
     }
 }
 
-priv fn table_buttons(mut v: ui.View<StudioMsg>, g: DeviceSize, table: tympanic.synth.WtPreset, b: bool) {
+priv fn table_buttons(mut v: ui.View<StudioMsg>, g: DeviceSize, table: tympanic.synth.WtPreset, b: bool, open: bool = false) {
     v.row("table", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
         device_button(mut v, "prev", "<", false, g.color, .Table { b, back: true })
-        device_button(mut v, "next", "${table.label()}  >", false, g.color, .Table { b, back: false })
+        device_button(mut v, "menu", "${table.label()} ▾", open, g.color, .Focus { target: .TableMenu { b } })
+        device_button(mut v, "next", ">", false, g.color, .Table { b, back: false })
     }
 }
 
-priv fn wt_oscillator(mut v: ui.View<StudioMsg>, g: DeviceSize, p: tympanic.synth.WtOscConfig, wt: tympanic.synth.Wavetable, b: bool, aux: bool) {
+priv fn table_chip_grid(mut v: ui.View<StudioMsg>, g: DeviceSize, current: tympanic.synth.WtPreset, b: bool) {
+    let all: [tympanic.synth.WtPreset; 10] = [.BasicShapes, .AnalogSaw, .MonsterGrowl, .AcidReso, .VocalChoir,
+        .MetallicBell, .DigitalCrunch, .PwmSuper, .OrganDrawbar, .SubHarmonic]
+    v.col("wt_grid", ui.Box { w: .Fill, h: ui.Sizing.fixed(g.plot), justify: .Center, gap: 6.0 }) { mut v =>
+        for row in 0..2u64 {
+            v.row("r$row", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                for col in 0..5u64 {
+                    let i = row * 5 + col
+                    let wt = all[i]
+                    let st = v.style(control_style(wt == current, g.color, wt == current))
+                    v.button_box("t$i", wt.label(), .Fill, ui.Sizing.fixed(28.0), st, .Device { action: .SetTable { b, table: wt } })
+                }
+            }
+        }
+    }
+}
+
+priv fn wt_oscillator(mut v: ui.View<StudioMsg>, g: DeviceSize, p: tympanic.synth.WtOscConfig, wt: tympanic.synth.Wavetable, b: bool, aux: bool, picking: bool) {
     v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
         device_title(mut v, if b { "Osc   B" } else { "Osc   A" }, g.color)
         device_pick(mut v, "enable", if p.enabled { "On" } else { "Off" }, .Osc { b, id: .Enabled }, g.color, p.enabled)
-        table_buttons(mut v, g, p.wt, b)
+        table_buttons(mut v, g, p.wt, b, picking)
         device_steps(mut v, "mode", "Warp   ${device_label(p.warp_mode)}", .Osc { b, id: .WarpMode }, g.color)
     }
-    device_wave(mut v, g, wt.frame_snapshot(p.wt_pos, 120), g.plot)
+    if picking { table_chip_grid(mut v, g, p.wt, b) }
+    else { device_wave(mut v, g, wt.frame_snapshot(p.wt_pos, 120), g.plot) }
     device_row(mut v, g, "osc", [
         dial("Position", .Osc { b, id: .Position }, p.wt_pos)
         dial("Warp", .Osc { b, id: .Warp }, p.warp_amt)
@@ -124,8 +147,8 @@ priv fn wt_oscillator(mut v: ui.View<StudioMsg>, g: DeviceSize, p: tympanic.synt
 
 priv fn wt_card(mut v: ui.View<StudioMsg>, e: DeviceEditor, s: tympanic.synth.TympWtSynth, slot: u64, g: DeviceSize) {
     let p = s.patch
-    if slot == 0 { wt_oscillator(mut v, g, p.osc_a, s.wt_a, false, e.aux[0]); return }
-    if slot == 1 { wt_oscillator(mut v, g, p.osc_b, s.wt_b, true, e.aux[1]); return }
+    if slot == 0 { wt_oscillator(mut v, g, p.osc_a, s.wt_a, false, e.aux[0], e.table_picker == .Some(false)); return }
+    if slot == 1 { wt_oscillator(mut v, g, p.osc_b, s.wt_b, true, e.aux[1], e.table_picker == .Some(true)); return }
     if slot == 3 {
         envelope_tabs(mut v, g, e.env, false)
         envelope_controls(mut v, g, e.env, [p.env1, p.env2, p.env3][e.env])
@@ -134,9 +157,29 @@ priv fn wt_card(mut v: ui.View<StudioMsg>, e: DeviceEditor, s: tympanic.synth.Ty
     let f = p.filter
     v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
         device_title(mut v, "Filter", g.color)
-        device_steps(mut v, "type", "${device_label(f.mode)}", .Wt { id: .Mode }, g.color)
+        v.row("type", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+            device_button(mut v, "prev", "<", false, g.color, .Press { field: .Wt { id: .Mode }, back: true })
+            device_button(mut v, "menu", "${device_label(f.mode)} ▾", e.filter_picker, g.color, .Focus { target: .FilterMenu })
+            device_button(mut v, "next", ">", false, g.color, .Press { field: .Wt { id: .Mode }, back: false })
+        }
         device_pick(mut v, "mono", if p.mono { "Mono" } else { "Poly" }, .Wt { id: .Mono }, g.color, p.mono)
         device_pick(mut v, "legato", "Legato", .Wt { id: .Legato }, g.color, p.legato)
+    }
+    if e.filter_picker {
+        let modes: [tympanic.synth.WtFilterMode; 12] = [.Off, .LadderLP24, .LadderLP12, .SvfLP12, .SvfHP12,
+            .SvfBP12, .SvfNotch, .CombPlus, .CombMinus, .Flange, .Formant, .DiodeAcid]
+        v.col("flt_grid", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            for row in 0..2u64 {
+                v.row("fr$row", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    for col in 0..6u64 {
+                        let i = row * 6 + col
+                        let m = modes[i]
+                        let st = v.style(control_style(m == f.mode, g.color, m == f.mode))
+                        v.button_box("m$i", device_label(m), .Fill, ui.Sizing.fixed(26.0), st, .Device { action: .SetFilter { mode: m } })
+                    }
+                }
+            }
+        }
     }
     device_row(mut v, g, "filter", [
         dial("Cutoff", .Wt { id: .Cutoff }, f.cutoff_hz, 20.0, 18000.0, .Hz)

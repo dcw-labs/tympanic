@@ -18,7 +18,9 @@ Press **Space** to hear the example. **Ctrl+N** starts with a blank eight-bar pi
 
 ## Build a phrase
 
-**Arrange → MIDI** opens the piano roll under the arrangement. Drag across bars on an instrument track to frame them below. **X** changes the dock height. With the editor open, Delete and Ctrl+D target notes and Ctrl+L loops selected notes. **Esc** returns to region shortcuts. **Full roll** opens the full editor with automation and note tools.
+**Arrange → MIDI** opens the piano roll under the arrangement. Drag across bars on an instrument track to frame them below. Drag the horizontal divider to resize the editor or press **X** to switch heights. **Full roll** opens the full editor with the Transform and Generate panels.
+
+Use **A** to switch between velocity and [automation](AUTOMATION.md). With an automation point selected, Delete removes the point and the arrow keys nudge it. Otherwise they edit notes. Ctrl+D duplicates notes and Ctrl+L loops the selected notes. **Esc** cancels MIDI Learn or closes an open lane picker first. Press it again to close the dock and return to region shortcuts.
 
 | In Studio | Try this |
 | --- | --- |
@@ -31,6 +33,12 @@ Press **Space** to hear the example. **Ctrl+N** starts with a blank eight-bar pi
 | **Tempo** · Ctrl+T | Draw a [tempo map](CONDUCTOR.md), ramp or change meter at a bar line. Home returns to loop start. |
 
 **Ctrl+Z** undoes and **Ctrl+Shift+Z** redoes. Use the transport bar count for song length. The loop is a separate playback range.
+
+## Balance tracks while arranging
+
+**Rows − / +** sizes all tracks together. The stereo meters next to Mute and Solo stay visible at every height. Turn on **Track mix** to adjust volume and pan. Right-click either slider on an instrument to edit that lane in the dock. Group automation opens in the full roll. These controls share the same mix and automation data as Mixer, MCP and Co-producer. Layout changes leave the song and undo history alone.
+
+In **Mix → Mixer**, switch **Inserts** off for longer faders and a peak reading on each strip. The scale beside each stereo meter runs from 0 to −54 dBFS. The white tick beside the fader marks unity gain. Click a meter to select its strip without moving the fader. **FX** reopens the selected strip’s insert controls. For recorded fader moves, use [Touch or Latch](AUTOMATION.md) in Mixer.
 
 ## Develop the arrangement
 

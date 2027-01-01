@@ -195,7 +195,7 @@ priv fn eq_editor(mut v: ui.View<StudioMsg>, g: DeviceSize, cfg: tympanic.synth.
     curve: [f32], tel: tympanic.synth.FxTelemetry, index: u64) {
     // Keep labels outside the gesture surface. The canvas and drag event use the same bounds.
     let w = g.width - 48.0
-    let h = g.plot + 108.0
+    let h = g.plot + 86.0
     let axis = studio_text(mut v, .Caption, INK_SECONDARY, true)
     v.col("plot", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
         v.row("graph", ui.Box { w: .Fill }) { mut v =>
@@ -232,12 +232,14 @@ priv fn rack_eq(mut v: ui.View<StudioMsg>, s: StudioState, d: DawInstrument, g: 
     }
     let index = std.num.min(s.device.band, count - 1)
     let b = cfg.bands[index]
+    let band_col = EQ_BAND_COLORS[index % 8]
     v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
         device_title(mut v, "Visual EQ", g.color)
         v.row("bands", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
             for i in 0..count {
+                let col = EQ_BAND_COLORS[i % 8]
                 device_button(mut v, "band$i", if cfg.bands[i].kind == .Off { "+${i + 1}" } else { "${i + 1}" },
-                    index == i, g.color, .Focus { target: .Band { index: i } })
+                    index == i, col, .Focus { target: .Band { index: i } })
             }
         }
     }
@@ -249,15 +251,32 @@ priv fn rack_eq(mut v: ui.View<StudioMsg>, s: StudioState, d: DawInstrument, g: 
         v.on_drag { ev => .Some(StudioMsg.Device { action: .Graph { ev } }) }
     }
     v.row("shape", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-        device_steps(mut v, "type", "Band ${index + 1}   ${device_label(b.kind)}", .Eq { index, id: .Kind }, g.color)
-        if b.kind != .Off { device_pick(mut v, "remove", "Remove", .Eq { index, id: .Remove }, g.color) }
+        if g.large {
+            v.row("kinds", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                let shapes: [tympanic.synth.VisualEqKind; 6] = [.Bell, .LoShelf, .HiShelf, .HiPass, .LoPass, .Notch]
+                for k in 0..shapes.len() {
+                    let kind = shapes[k]
+                    device_button(mut v, "k$k", device_label(kind), b.kind == kind, band_col, .SetBandKind { index, kind })
+                }
+            }
+        } else {
+            device_steps(mut v, "type", "Band ${index + 1}   ${device_label(b.kind)}", .Eq { index, id: .Kind }, band_col)
+        }
+        if b.kind != .Off { device_pick(mut v, "remove", "Remove", .Eq { index, id: .Remove }, ACCENT_MUTE) }
     }
     let knobs: Vec<DeviceKnob> = [dial("Frequency", .Eq { index, id: .Freq }, b.freq_hz, 20.0, 20000.0, .Hz)]
     if b.kind == .Off || b.kind == .Bell || b.kind == .HiShelf || b.kind == .LoShelf {
         knobs.push(dial("Gain", .Eq { index, id: .Gain }, b.gain_db, -12.0, 12.0, .Db))
     }
     knobs.push(dial("Q", .Eq { index, id: .Q }, b.q, 0.15, 18.0, .Amount))
-    device_row(mut v, g, "values", knobs.view_of(), true)
+    if g.large {
+        let knob_g = g
+        knob_g.large = false
+        knob_g.color = band_col
+        device_row(mut v, knob_g, "values", knobs.view_of(), false)
+    } else {
+        device_row(mut v, g, "values", knobs.view_of(), true)
+    }
     device_hint(mut v, "hint", "Drag a point or click the graph to add a bell. Meters show OTT gain.")
 }
 

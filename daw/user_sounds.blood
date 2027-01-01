@@ -147,6 +147,7 @@ priv fn use_sound(mut s: DawSession, i: u64, item: SavedSound, add: bool) -> u64
 
 priv enum BankChange {
     Save { item: SavedSound }
+    Store { item: SavedSound }
     Favorite { preset: DawPresetId, user: Option<str> }
 }
 
@@ -169,6 +170,17 @@ priv fn change_bank(path: str, move change: BankChange) -> SoundBank
             }
             if item.patch_json.len() > 262144 { fail StudioError { detail: "Sound exceeds 256 KiB" } }
             bank.sounds.push(move item)
+        }
+        .Store { item } => {
+            if item.patch_json.len() > 262144 { fail StudioError { detail: "Sound exceeds 256 KiB" } }
+            if sound_index(bank, item.name) is .Some(existing) {
+                let keep_fav = bank.sounds[existing].favorite
+                item.favorite = keep_fav
+                bank.sounds[existing] = move item
+            } else {
+                if bank.sounds.len() >= MAX_SOUNDS { fail StudioError { detail: "User bank full ($MAX_SOUNDS sounds)" } }
+                bank.sounds.push(move item)
+            }
         }
         .Favorite { preset, user } => {
             if user is .Some(name) {

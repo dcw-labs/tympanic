@@ -162,6 +162,64 @@ pub fn DawInstrument.patch_name(d: DawInstrument) -> str {
     "Empty"
 }
 
+pub fn DawInstrument.set_patch_name(mut d: DawInstrument, name: str) {
+    if !d.wt.is_empty() { d.wt[0].synth.patch.name = name.clone() }
+    else if !d.fm.is_empty() { d.fm[0].synth.patch.name = name.clone() }
+    else if !d.va.is_empty() { d.va[0].synth.patch.name = name.clone() }
+    else if !d.modal.is_empty() { d.modal[0].synth.patch.name = name.clone() }
+    else if !d.drums.is_empty() { d.drums[0].synth.patch.name = name.clone() }
+}
+
+/// Clean playable Init voice for the current engine (Dexed INIT / modern synth Init).
+pub fn DawInstrument.init_for_preset(preset: DawPresetId, bpm: f32, max_voices: u64) -> DawInstrument {
+    match preset {
+        .Wt { .. } => {
+            let p = tympanic.synth.WtPatch {}
+            p.core.name = "Init Wavetable"
+            DawInstrument {
+                kind: .Wavetable, preset, voice_cap: max_voices
+                wt: [tympanic.synth.TympWtInstrument.new(move p, max_voices, 32u64, audio.SR_F32, bpm)]
+            }
+        }
+        .Fm { .. } => {
+            let p = tympanic.synth.FmPatch {}
+            p.core.name = "Init FM"
+            DawInstrument {
+                kind: .Fm, preset, voice_cap: max_voices
+                fm: [tympanic.synth.TympFmInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+        .Dx7 { .. } => {
+            let p = tympanic.synth.FmPatch {}
+            p.core.name = "Init DX7"
+            DawInstrument {
+                kind: .Fm, preset, voice_cap: max_voices
+                fm: [tympanic.synth.TympFmInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+        .Va { .. } => {
+            let p = tympanic.synth.VaPatch {}
+            p.core.name = "Init Analog"
+            DawInstrument {
+                kind: .Analog, preset, voice_cap: max_voices
+                va: [tympanic.synth.TympVaInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+        .Modal { kind } => {
+            let p = tympanic.synth.factory_modal_patch(kind)
+            p.fx = tympanic.synth.FxRackConfig {}
+            p.core.name = "Init Acoustic"
+            modal_instrument(move p, bpm, max_voices)
+        }
+        .Drums { kind } => {
+            let p = tympanic.synth.factory_drum_patch(kind)
+            p.fx = tympanic.synth.FxRackConfig {}
+            p.core.name = "Init Drums"
+            drum_instrument(move p, bpm, max_voices)
+        }
+    }
+}
+
 pub fn DawInstrument.note_on(mut d: DawInstrument, midi: u8, vel: f32) {
     if !d.wt.is_empty() { d.wt[0].synth.note_on(midi, vel) }
     else if !d.fm.is_empty() { d.fm[0].synth.note_on(midi, vel) }
@@ -672,6 +730,35 @@ pub fn DawInstrument.bank_label(d: DawInstrument) -> str {
         .Fm { .. } => "TYMPFM"
         .Va { .. } => "TYMPVA"
         .Modal { .. } | .Drums { .. } => d.kind.label()
+        .Dx7 { cart, .. } => match cart {
+            .SnesJrpg => "DX7 SNES"
+            .Ps1Jrpg  => "DX7 PS1"
+        }
+    }
+}
+
+/// Musician-facing instrument name (never internal acronyms like TYMPWT/TYMPVA).
+pub fn DawInstrument.engine_display(d: DawInstrument) -> str {
+    match d.preset {
+        .Wt { .. } => "Wavetable"
+        .Fm { .. } => "FM Synth"
+        .Va { .. } => "Analog"
+        .Modal { .. } => "Acoustic"
+        .Drums { .. } => "Drums"
+        .Dx7 { cart, .. } => match cart {
+            .SnesJrpg => "DX7 · SNES"
+            .Ps1Jrpg  => "DX7 · PS1"
+        }
+    }
+}
+
+pub fn DawInstrument.short_engine_display(d: DawInstrument) -> str {
+    match d.preset {
+        .Wt { .. } => "Wavetable"
+        .Fm { .. } => "FM"
+        .Va { .. } => "Analog"
+        .Modal { .. } => "Acoustic"
+        .Drums { .. } => "Drums"
         .Dx7 { cart, .. } => match cart {
             .SnesJrpg => "DX7 SNES"
             .Ps1Jrpg  => "DX7 PS1"

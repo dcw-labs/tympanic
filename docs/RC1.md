@@ -4,14 +4,15 @@ The candidate targets Linux x86-64. Extract the folder, keep its contents togeth
 
 ## Try these workflows
 
-- In **Compose → Arrange**, select bars on a track and click **MIDI**. Drag a new note in the lower editor, edit its velocity and press **Ctrl+Z**. Change the selected bars above it. **X** toggles height, **Enter** opens the full roll and **Esc** restores the arrangement controls. The top row's time commands still edit the whole song.
+- In **Compose → Arrange**, select bars on a track and click **MIDI**. Drag a new note in the lower editor, edit its velocity and press **Ctrl+Z**. Change the selected bars above it. Drag the divider or press **X** to resize. Turn on **Track mix**, right-click Pan and edit an automation point below the notes. Press **Enter** to open the full roll or **Esc** to restore the arrangement controls. The top row's time commands still edit the whole song.
+- In **Mix → Mixer**, turn off **Inserts**, check the stereo peak meters and use **FX** on a different strip to reopen its inserts.
 - In **Piano Roll**, use **Edit → Focus**. Switch between oscillators, filter and envelopes, or explore the FM phase matrix. Switch to **Effects → Equalizer** and Ctrl-click Frequency to enter a value. Try **Fine**, right-click a mapped control to open its automation lane, and audition a patch while stopped. The audition keyboard plays short notes. Use **Perform** to sustain or record.
 - Open **Project** to choose a theme or give the selected track a color. Save, restart, then reopen another song. Track colors belong to the song. Theme belongs to the user.
 - Open **Co-producer → Ask** and connect a local model or a Review client. Propose a change to a synth knob and track color together. Compare **A** and **B** in Device. Review the changes in Co-producer before applying. One undo restores the previous patch and color. Review access starts off, and built-in tools work offline.
 
 ## Scope and remaining checks
 
-Studio records MIDI and renders its own instruments. Comping uses MIDI takes. The compact dock shows velocity, with full automation in Piano Roll. Focus expands a module in the Studio window. The themes change the main surfaces, roll and navigation, retaining the functional colors of meters and device controls.
+Studio records MIDI and renders its own instruments. Comping uses MIDI takes. The Arrange dock shares velocity and automation editing with Piano Roll. Focus expands a module in the Studio window. The themes change the main surfaces, roll and navigation, retaining the functional colors of meters and device controls.
 
 Before publishing, check a fresh installation on another supported machine, including a real display at its normal scaling. Listen through a physical audio output while playing fast chords, using sustain, changing patches, looping and previewing a proposal. Test ALSA device reconnect, MIDI Learn, hot unplug and recovery of a real working project. Check exported files in a second DAW. The automated tests use isolated displays and file comparisons.
 
@@ -29,7 +30,7 @@ bundle=Tympanic-Studio-0.1.0-rc1-linux-x86_64
 work=$(mktemp -d)
 tar -xzf "out/rc1/$bundle.tar.gz" -C "$work"
 bin="$work/$bundle/bin/tympanic"
-for check in package live_studio local_model recovery recording subscriptions finder roll device studio_audio delivery
+for check in package live_studio local_model recovery recording subscriptions finder roll device console studio_audio delivery
 do
     python3 -B "scripts/check_$check.py" "$bin"
 done
@@ -39,4 +40,4 @@ The package contains the CLI, launcher, optional per-user menu installer, docume
 
 ## Interaction references
 
-Live 12 manual pages 207–209 informed the selection-driven editor below Arrange. Pages 771–774 show how Operator keeps the instrument structure visible while a selected module gets the detailed controls. The [Pro Tools docked editor](https://apps.avid.com/ProToolsHelp/version2025.12/enu/Content/Pro%20Tools%20Reference%20Guide/Part3_Sessions_Projects_Tracks/Docked_Displays_in_the_Edit_Window.htm) also keeps MIDI editing in the arrangement window. [Dexed](https://asb2m10.github.io/dexed/) and [FM8](https://www.native-instruments.com/products/fm8/?tab=feature-details) informed the operator bank and matrix, and [Serum](https://support.xferrecords.com/article/50-getting-started-with-serum) informed oscillator and filter grouping.
+Live 12 manual pages 185–186 and 400–409 informed the shared track controls, optional mixer sections and separate level meters. Pages 207–209 informed the selection-driven editor below Arrange. Pages 771–774 show how Operator keeps the instrument structure visible while a selected module gets the detailed controls. The [Pro Tools docked editor](https://apps.avid.com/ProToolsHelp/version2025.12/enu/Content/Pro%20Tools%20Reference%20Guide/Part3_Sessions_Projects_Tracks/Docked_Displays_in_the_Edit_Window.htm) also keeps MIDI editing in the arrangement window. [Dexed](https://asb2m10.github.io/dexed/) and [FM8](https://www.native-instruments.com/products/fm8/?tab=feature-details) informed the operator bank and matrix, and [Serum](https://support.xferrecords.com/article/50-getting-started-with-serum) informed oscillator and filter grouping.

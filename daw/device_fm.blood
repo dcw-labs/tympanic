@@ -33,15 +33,73 @@ priv fn edit_fm(mut p: tympanic.synth.FmCorePatch, op: u64, id: FmField, x: f32,
     }
 }
 
+priv fn apply_fm_algorithm(mut p: tympanic.synth.FmCorePatch, index: u64) {
+    p.mod_matrix = [[0.0f32; 6]; 6]
+    p.out_levels = [0.0f32; 6]
+    match index {
+        0 => {
+            // Dual EP: 3 classic modulator->carrier pairs (DX7 Alg 5 feel)
+            p.out_levels = [1.0, 0.0, 0.85, 0.0, 0.65, 0.0]
+            p.mod_matrix[0][1] = 2.2
+            p.mod_matrix[2][3] = 1.6
+            p.mod_matrix[4][5] = 2.4
+            p.mod_matrix[5][5] = 0.6
+        }
+        1 => {
+            // 4-op stack + sub carrier
+            p.out_levels = [1.0, 0.0, 0.0, 0.0, 0.7, 0.0]
+            p.mod_matrix[0][1] = 2.4
+            p.mod_matrix[1][2] = 1.8
+            p.mod_matrix[2][3] = 1.3
+            p.mod_matrix[3][3] = 0.8
+            p.mod_matrix[4][5] = 1.2
+        }
+        2 => {
+            // Drawbar organ: 6 parallel carriers
+            p.out_levels = [1.0, 0.8, 0.7, 0.55, 0.45, 0.35]
+            let ratios: [f32; 6] = [0.5, 1.0, 2.0, 3.0, 4.0, 6.0]
+            for i in 0..6u64 { p.ops[i].ratio = ratios[i] }
+        }
+        3 => {
+            // Metallic bell pairs
+            p.out_levels = [1.0, 0.0, 0.75, 0.0, 0.5, 0.0]
+            p.mod_matrix[0][1] = 3.2
+            p.mod_matrix[2][3] = 2.8
+            p.mod_matrix[4][5] = 1.9
+            let ratios: [f32; 6] = [1.0, 3.5, 1.0, 7.0, 2.0, 5.41]
+            for i in 0..6u64 { p.ops[i].ratio = ratios[i] }
+        }
+        4 => {
+            // Dual 3-op brass stacks
+            p.out_levels = [1.0, 0.0, 0.0, 0.85, 0.0, 0.0]
+            p.mod_matrix[0][1] = 2.2
+            p.mod_matrix[1][2] = 1.5
+            p.mod_matrix[3][4] = 2.0
+            p.mod_matrix[4][5] = 1.6
+            p.mod_matrix[5][5] = 1.2
+        }
+        _ => {
+            // Init Sine: clean OP1 carrier
+            p.out_levels = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for i in 0..6u64 { p.ops[i].ratio = 1.0 }
+        }
+    }
+}
+
 priv fn fm_matrix(mut v: ui.View<StudioMsg>, g: DeviceSize, p: tympanic.synth.FmCorePatch, op: u64) {
     let hint = studio_text(mut v, .Caption, INK_MUTED)
     let bright = studio_text(mut v, .Caption, g.color)
     let dark = studio_text(mut v, .Caption, BG_ROOT, true)
     let cell = (g.width - 7.0 * 4.0) / 7.0
-    let height = 24.0f32 + (g.plot - 56.0) * 0.12
+    let height = 22.0f32 + (g.plot - 56.0) * 0.11
     v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-        device_title(mut v, "Phase matrix  ·  rad", g.color)
-        v.text("hint", "Drag cells vertically   •   Diagonal = feedback", hint)
+        device_title(mut v, "Algorithm & Phase Matrix", g.color)
+        v.row("algos", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+            let names: [str; 6] = ["Dual EP", "Stack", "Organ", "Bell", "Brass", "Init"]
+            for i in 0..6u64 {
+                device_button(mut v, "algo$i", names[i], false, g.color, .FmAlgo { index: i })
+            }
+        }
     }
     v.row("sources", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
         for i in 0..7u64 {
@@ -76,10 +134,30 @@ priv fn fm_matrix(mut v: ui.View<StudioMsg>, g: DeviceSize, p: tympanic.synth.Fm
 priv fn fm_operator(mut v: ui.View<StudioMsg>, g: DeviceSize, p: tympanic.synth.FmCorePatch, op: u64) {
     let o = p.ops[op]
     let fixed = o.fixed_hz > 0.0
-    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-        device_title(mut v, "Operator", g.color)
+    let cap_car = studio_text(mut v, .Dial, ACCENT_GOLD, true)
+    let cap_mod = studio_text(mut v, .Dial, INK_MUTED, true)
+    let cap_val = studio_text(mut v, .Dial, INK_TEXT, true)
+    v.row("head", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
         for j in 0..6u64 {
-            device_button(mut v, "op$j", "OP ${j + 1}", op == j, g.color, .Focus { target: .Operator { index: j } })
+            let cur = p.ops[j]
+            let carrier = p.out_levels[j] > 0.0
+            let chosen = op == j
+            let col_rgb = if carrier { ACCENT_GOLD } else { g.color }
+            let st = v.style(ui.Style {
+                bg: .Some(if chosen { ui.Color.from_rgb(col_rgb, 0.22) } else { ui.Color.from_rgb(BG_CARD, 1.0) }),
+                hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
+                border: .Some(ui.Color.from_rgb(if chosen { col_rgb } else { BORDER_DIM }, 1.0)),
+                border_w: if chosen { 1.5 } else { 1.0 },
+                radius: CONTROL_RADIUS, pad: ui.Insets.xy(5.0, 3.0)
+            })
+            v.col("op$j", ui.Box { w: .Fill, gap: 1.0, align: .Center, style: st }) { mut v =>
+                v.row("t", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("id", "OP${j + 1}", cap_val)
+                    v.text("role", if carrier { "CAR" } else { "MOD" }, if carrier { cap_car } else { cap_mod })
+                }
+                v.text("info", "${audio.fmt_fixed(cur.ratio, 1)}× · ${audio.fmt_fixed(cur.level * 100.0, 0)}%", if carrier { cap_car } else { cap_mod })
+            }
+            v.on_click(.Device { action: .Focus { target: .Operator { index: j } } })
         }
     }
     v.row("osc", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>

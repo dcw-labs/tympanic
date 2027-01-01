@@ -16,6 +16,8 @@ priv enum DeviceFocus {
     Route { index: u64 }
     Band { index: u64 }
     Aux { index: u64 }
+    TableMenu { b: bool }
+    FilterMenu
 }
 
 @derive(Copy, Eq)
@@ -55,6 +57,10 @@ pub enum DeviceAction {
     Drag { range: DeviceRange, horizontal: bool, ev: ui.DragEvent }
     Press { field: DeviceField, back: bool = false }
     Table { b: bool, back: bool }
+    SetTable { b: bool, table: tympanic.synth.WtPreset }
+    SetFilter { mode: tympanic.synth.WtFilterMode }
+    SetBandKind { index: u64, kind: tympanic.synth.VisualEqKind }
+    FmAlgo { index: u64 }
     Route { add: bool }
     Point { add: bool }
     Graph { ev: ui.DragEvent }
@@ -65,6 +71,13 @@ priv struct DeviceEditor {
     focused: bool = false
     pick: bool = false
     entry: Option<ValueDraft> = .None
+    drawer: bool = false
+    saving: bool = false
+    show_keys: bool = false
+    patch_page: u64 = 0
+    patch_draft: str = ""
+    table_picker: Option<bool> = .None
+    filter_picker: bool = false
     modules: [u64; 3] = [0, 0, 2]
     fine: bool = false
     chain: u64 = 0
@@ -101,7 +114,10 @@ priv fn device_identity(action: DeviceAction) -> (str, Option<ui.DragKind>) {
         .Drag { range, ev, .. } => (if range.field is .Fx { .. } || range.field is .Eq { .. } { "rack" } else { "patch" }, .Some(ev.kind))
         .Graph { ev } => ("rack EQ", .Some(ev.kind))
         .Curve { ev } => ("modulation curve", .Some(ev.kind))
-        .Table { .. } => ("wavetable", .None)
+        .Table { .. } | .SetTable { .. } => ("wavetable", .None)
+        .SetFilter { .. } => ("filter", .None)
+        .SetBandKind { .. } => ("EQ band", .None)
+        .FmAlgo { .. } => ("FM algorithm", .None)
         .Press { field: .Fx { id: .Room { .. } }, .. } => ("reverb room", .None)
         .Route { .. } => ("modulation routing", .None)
         .Point { .. } => ("modulation point", .None)
@@ -122,17 +138,28 @@ priv fn device_focus(mut e: DeviceEditor, target: DeviceFocus) {
     match target {
         .Section { tab, index } => {
             e.tab = tab
+            e.drawer = false
+            e.table_picker = .None
+            e.filter_picker = false
             if index is .Some(i) { e.modules[module_bank(tab)] = i }
             e.focused = index.is_some()
         }
         .Fine => e.fine = !e.fine
-        .Tab { tab } => e.tab = tab
+        .Tab { tab } => { e.tab = tab; e.drawer = false; e.table_picker = .None; e.filter_picker = false }
         .Operator { index } => e.op = std.num.min(index, 5u64)
         .Envelope { index } => e.env = std.num.min(index, 2u64)
         .Lfo { index } => { e.lfo = std.num.min(index, 3u64); e.point = 0 }
         .Route { index } => e.route = std.num.min(index, 31u64)
         .Band { index } => e.band = std.num.min(index, 7u64)
         .Aux { index } => { if index < 2 { e.aux[index] = !e.aux[index] } }
+        .TableMenu { b } => {
+            e.filter_picker = false
+            e.table_picker = if e.table_picker == .Some(b) { .None } else { .Some(b) }
+        }
+        .FilterMenu => {
+            e.table_picker = .None
+            e.filter_picker = !e.filter_picker
+        }
     }
 }
 
@@ -203,6 +230,28 @@ priv fn device_action(mut s: StudioState, action: DeviceAction) fails { StudioEr
                 s.session.tracks[i].inst.fm[0].synth.set_operator_table(next_table(current, back))
             }
         }
+        .SetTable { b, table } => {
+            if s.session.tracks[i].inst.kind == .Wavetable { set_wt_table(mut s.session.tracks[i].inst.wt[0].synth, b, table) }
+            if s.session.tracks[i].inst.kind == .Fm { s.session.tracks[i].inst.fm[0].synth.set_operator_table(table) }
+            s.device.table_picker = .None
+        }
+        .SetFilter { mode } => {
+            if s.session.tracks[i].inst.kind == .Wavetable { s.session.tracks[i].inst.wt[0].synth.patch.filter.mode = mode }
+            s.device.filter_picker = false
+        }
+        .SetBandKind { index, kind } => {
+            if index < 8 {
+                let bands = s.session.tracks[i].inst.eq_bands()
+                let b = bands[index]
+                b.kind = kind
+                s.session.tracks[i].inst.set_eq_band_full(index, b)
+            }
+        }
+        .FmAlgo { index } => {
+            if !s.session.tracks[i].inst.fm.is_empty() {
+                apply_fm_algorithm(mut s.session.tracks[i].inst.fm[0].synth.patch, index)
+            }
+        }
         .Route { add } => change_route(mut s.session.tracks[i].inst, mut s.device, add)
         .Point { add } => change_device_point(mut s.session.tracks[i].inst, mut s.device, add)
         .Graph { ev } => {
@@ -241,14 +290,25 @@ priv fn device_fixture(mut s: StudioState, page: str) {
     open_page(mut s, .Device)
     select_track(mut s, 0)
     let preset: Option<DawPresetId> = match page {
-        "device-fm" | "device-fm-focus" => .Some(.Fm { kind: .CrystalEp })
-        "device-dx" => .Some(.Dx7 { cart: .Ps1Jrpg, voice_idx: 0 })
+        "device-fm" | "device-fm-focus" | "device-fm-op" => .Some(.Fm { kind: .CrystalEp })
+        "device-dx" | "device-dx-cart" => .Some(.Dx7 { cart: .Ps1Jrpg, voice_idx: 0 })
         "device-va" | "device-va-focus" => .Some(.Va { kind: .JunoWarmPad })
         "device-model" => .Some(.Modal { kind: .FeltPiano })
         "device-kit" => .Some(.Drums { kind: .DeepCircuit })
         _ => .None
     }
     if preset is .Some(p) { s.session.tracks[0].swap_daw_preset(p, s.session.bpm); select_track(mut s, 0) }
+    if page == "device-patches" || page == "device-dx-cart" {
+        s.device.drawer = true
+        sync_picker_to_track(mut s)
+    }
+    if page == "device-save" {
+        s.device.saving = true
+        s.device.patch_draft = s.session.tracks[0].inst.patch_name()
+    }
+    if page == "device-fm-op" {
+        device_focus(mut s.device, .Section { tab: .Voice, index: .Some(0) })
+    }
     if page.ends_with("-focus") {
         let tab = if page == "device-eq-focus" { DeviceTab.Effects }
             else if page == "device-lfo-focus" || page == "device-routing-focus" { DeviceTab.Motion } else { DeviceTab.Voice }

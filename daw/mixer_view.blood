@@ -3,6 +3,8 @@ namespace tympanic.daw
 
 @derive(Copy, Eq)
 pub enum MixerAction {
+    Inserts
+    Strip { index: u64, first: u64, fx: bool = false }
     SelectSlot { slot: u64 }
     Insert { kind: tympanic.synth.InsertKind }
     Bypass { slot: u64 }
@@ -17,6 +19,12 @@ priv fn mixer_action(mut s: StudioState, action: MixerAction) {
     let i = s.session.selected_track
     let slot = s.insert_slot
     match action {
+        .Inserts => s.show_inserts = !s.show_inserts
+        .Strip { index, first, fx } => {
+            s.mixer_first = first
+            select_track(mut s, index)
+            if fx { s.show_inserts = true }
+        }
         .SelectSlot { slot: to } => s.insert_slot = std.num.min(3u64, to)
         .Insert { kind } => {
             s.session.tracks[i].inserts[slot] = kind.defaults()
@@ -81,7 +89,35 @@ priv fn mix_button(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool
     pill_btn(mut v, key, label, active, color, .Mixer { action })
 }
 
-priv fn draw_strip(mut v: ui.View<StudioMsg>, s: StudioState, index: u64, width: f32, height: f32) {
+// Peaks have a logarithmic scale. Keep the meter out of the fader's
+// linear hit area, so selecting a strip by its meter cannot change gain.
+priv fn scaled_meter(mut v: ui.View<StudioMsg>, h: f32, left: f32, right: f32) {
+    let mark = studio_text(mut v, .Caption, INK_MUTED, true)
+    let height = h - 16.0
+    v.stack("meter", ui.Box.fixed(50.0, h)) { mut v =>
+        v.canvas_static("stereo", ui.Size.new(50.0, h)) { mut c =>
+            paint_meter(mut c, 30.0, 8.0, 8.0, height, left)
+            paint_meter(mut c, 41.0, 8.0, 8.0, height, right)
+            for j in 0..19u64 {
+                let y = 8.0f32 + j.to_f32() / 18.0 * height
+                let line = if j % 2 == 0 { BORDER_HI } else { BORDER_DIM }
+                stroke_line(mut c, 24.0, y, 28.0, y, 1.0, ui.Color.from_rgb(line, 1.0))
+            }
+        }
+        let step = if h >= 200.0 { 1u64 } else if h >= 118.0 { 2u64 } else { 3u64 }
+        for i in 0..10u64 {
+            if i % step != 0 { continue }
+            let top = i.to_f32() * height / 9.0
+            v.row_ix(i, ui.Box { pad: ui.Insets { top } }) { mut v =>
+                v.row("scale", ui.Box { w: ui.Sizing.fixed(22.0), h: ui.Sizing.fixed(16.0), align: .Center, justify: .End }) { mut v =>
+                    v.text("db", if i == 0 { "0" } else { "-${i * 6}" }, mark)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_strip(mut v: ui.View<StudioMsg>, s: StudioState, index: u64, first: u64, width: f32, height: f32) {
     let tr = s.session.tracks[index]
     let focus = index == s.session.selected_track
     let color = tr.color_rgb
@@ -97,17 +133,17 @@ priv fn draw_strip(mut v: ui.View<StudioMsg>, s: StudioState, index: u64, width:
     let target = LaneId { control: .Volume }
     let source = StudioParam.Strip { index, target }
     let db = param_value(s, source, true)
-    let h = std.num.max(64.0f32, height - 246.0)
+    let h = std.num.max(64.0f32, height - (if s.show_inserts { 246.0f32 } else { 269.0f32 }))
     v.col_ix(index, ui.Box { w: ui.Sizing.fixed(width), h: .Fill, gap: 7.0, align: .Center, style: panel }) { mut v =>
         v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
             v.text("number", "${index + 1}", cap)
-            v.text("bank", if tr.bus { "Group" } else if tr.group is .Some(g) { "→ Bus ${g+1}" } else { tr.inst.bank_label() }, cap)
+            v.text("bank", if tr.bus { "Group" } else if tr.group is .Some(g) { "→ Bus ${g+1}" } else { tr.inst.short_engine_display() }, cap)
         }
         v.text("name", short_text(tr.name, (inner / 7.0).to_u64()), title)
         v.row("mute_solo", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
             pill_btn(mut v, "mute", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: index }, true)
             pill_btn(mut v, "solo", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: index }, true)
-            pill_btn(mut v, "fx", "FX", focus, color, .SelectTrack { idx: index })
+            mix_button(mut v, "fx", "FX", focus && s.show_inserts, color, .Strip { index, first, fx: true })
         }
         let ids = [LaneId { control: .Pan }, LaneId { control: .Send }, LaneId { control: .Send, slot: 1 }]
         for j in 0..3u64 {
@@ -117,34 +153,51 @@ priv fn draw_strip(mut v: ui.View<StudioMsg>, s: StudioState, index: u64, width:
             param_slider(mut v, s, "mix$j", id, label, lane_value_text(ids[j], value), inner,
                 [color, ACCENT_CYAN, ACCENT_VIOLET][j])
         }
-        v.canvas_static("fader", ui.Size.new(inner, h)) { mut c =>
-            let x = inner * 0.37
-            let y = 6.0f32 + (1.0 - db) * (h - 12.0)
-            let muted = tr.muted
-            let ink = ui.Color.from_rgb(if muted { INK_MUTED } else { color }, 1.0)
-            let bg = ui.Color.from_rgb(BG_ROOT, 1.0)
-            canvas_rect(mut c, x - 2.5, 5.0, 5.0, h - 10.0, bg)
-            for j in 0..11u64 {
-                let tick_y = 6.0f32 + j.to_f32() * (h - 12.0) / 10.0
-                let long = j == 2 || j % 5 == 0
-                let d = if long { 17.0f32 } else { 11.0f32 }
-                let tint = ui.Color.from_rgb(if j == 2 { INK_TEXT } else { BORDER_HI }, 1.0)
-                stroke_line(mut c, x - d, tick_y, x - 6.0, tick_y, 1.0, tint)
-                stroke_line(mut c, x + 6.0, tick_y, x + d, tick_y, 1.0, tint)
+        v.row("levels", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.canvas_static("fader", ui.Size.new(inner - 52.0, h)) { mut c =>
+                let x = (inner - 52.0) * 0.5
+                let y = 6.0f32 + (1.0 - db) * (h - 12.0)
+                let muted = tr.muted
+                let ink = ui.Color.from_rgb(if muted { INK_MUTED } else { color }, 1.0)
+                let bg = ui.Color.from_rgb(BG_ROOT, 1.0)
+                canvas_rect(mut c, x - 2.5, 5.0, 5.0, h - 10.0, bg)
+                for j in 0..11u64 {
+                    let tick_y = 6.0f32 + j.to_f32() * (h - 12.0) / 10.0
+                    let long = j == 2 || j % 5 == 0
+                    let d = if long { 17.0f32 } else { 11.0f32 }
+                    let tint = ui.Color.from_rgb(if j == 2 { INK_TEXT } else { BORDER_HI }, 1.0)
+                    stroke_line(mut c, x - d, tick_y, x - 6.0, tick_y, 1.0, tint)
+                    stroke_line(mut c, x + 6.0, tick_y, x + d, tick_y, 1.0, tint)
+                }
+                canvas_rect(mut c, x - 15.0, y - 6.0, 30.0, 12.0, ink)
+                stroke_line(mut c, x - 12.0, y, x + 12.0, y, 1.6, bg)
             }
-            canvas_rect(mut c, x - 15.0, y - 6.0, 30.0, 12.0, ink)
-            stroke_line(mut c, x - 12.0, y, x + 12.0, y, 1.6, bg)
-            paint_meter(mut c, inner - 21.0, 4.0, 6.0, h - 8.0, tr.peak_l)
-            paint_meter(mut c, inner - 12.0, 4.0, 6.0, h - 8.0, tr.peak_r)
+            bind_parameter(mut v, source, .Vertical)
+            scaled_meter(mut v, h, tr.peak_l, tr.peak_r)
         }
-        bind_parameter(mut v, source, .Vertical)
         let value_text = lane_value_text(target, db)
-        v.text("gain", if param_automated(s, source) { "• $value_text" } else { value_text }, mono)
+        let gain = if param_automated(s, source) { "• $value_text" } else { value_text }
+        if s.show_inserts { v.text("gain", gain, mono) }
+        else {
+            let peak = std.num.max(tr.peak_l, tr.peak_r)
+            let peak_style = studio_text(mut v, .Caption, if peak >= 1.0 { ACCENT_MUTE } else { INK_SECONDARY }, true)
+            for j in 0..2u64 {
+                v.row("reading$j", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+                    if j == 0 {
+                        v.text("label", "Gain", cap)
+                        v.text("gain", gain, mono)
+                    } else {
+                        v.text("label", "Peak", cap)
+                        v.text("level", if peak < 0.001 { "–" } else { "${audio.fmt_fixed(audio.lin_to_db(peak.to_f64()), 1)} dB" }, peak_style)
+                    }
+                }
+            }
+        }
     }
-    v.on_click(.SelectTrack { idx: index })
+    v.on_click(.Mixer { action: .Strip { index, first } })
 }
 
-priv fn draw_returns(mut v: ui.View<StudioMsg>, s: StudioState) {
+priv fn draw_returns(mut v: ui.View<StudioMsg>, s: StudioState, strip_h: f32) {
     let cfg = s.session.returns
     let panel = studio_card(mut v, palette(s.theme).panel)
     let title = studio_text(mut v, .Heading, INK_TEXT)
@@ -172,14 +225,17 @@ priv fn draw_returns(mut v: ui.View<StudioMsg>, s: StudioState) {
                 }
             }
         }
+        let height = std.num.max(76.0f32, strip_h - 262.0)
         v.row("out", ui.Box { w: .Fill, gap: 16.0, align: .Center }) { mut v =>
-            v.canvas_static("stereo", ui.Size.new(32.0, 90.0)) { mut c =>
-                paint_meter(mut c, 2.0, 1.0, 11.0, 88.0, s.session.master_peak_l)
-                paint_meter(mut c, 17.0, 1.0, 11.0, 88.0, s.session.master_peak_r)
-            }
+            scaled_meter(mut v, height, s.session.master_peak_l, s.session.master_peak_r)
             v.col("stats", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
                 v.text("destination", if s.session.master.enabled { "Master  ·  Active" } else { "Master  ·  Bypass" }, small)
                 v.text("loudness", "${audio.fmt_fixed(s.session.loudness.momentary, 1)} LUFS-M", meter)
+                if !s.show_inserts {
+                    let peak = std.num.max(s.session.master_peak_l, s.session.master_peak_r)
+                    v.text("peak", "Peak   ${meter_text(audio.lin_to_db(peak.to_f64()))} dBFS", small)
+                    pill_btn(mut v, "master", "Open Master", false, BORDER_HI, .Page { page: .Master })
+                }
                 v.text("phase", "Correlation   ${audio.fmt_fixed(s.session.loudness.correlation, 2)}", small)
                 v.text("reduction", "Limiter   ${audio.fmt_fixed(s.session.master_chain.reduction_db(), 2)} dB", small)
             }
@@ -197,7 +253,7 @@ priv fn draw_slots(mut v: ui.View<StudioMsg>, s: StudioState, tr: DawTrack) {
             let present = cfg.kind != .Off
             let chosen = s.insert_slot == slot
             let slot_style = control_style(false, tr.color_rgb)
-            slot_style.font = studio_font(.Body)
+            slot_style.font = studio_font(.Body, false, .Center)
             slot_style.pad = ui.Insets.xy(8.0, 4.0)
             if chosen {
                 slot_style.border = .Some(ui.Color.from_rgb(tr.color_rgb, 1.0))
@@ -286,14 +342,19 @@ priv fn draw_mixer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let index = s.session.selected_track
     let tr = s.session.tracks[index]
     let page = std.num.clamp((available / 114.0).to_u64(), 1u64, STUDIO_MAX_TRACKS)
-    let first = index / page * page
+    // Backfill the last bank. Selecting its overlapping strips keeps the
+    // faders under the same pointer even when the bank is only one track short.
+    let last = count - std.num.min(count, page)
+    let anchor = std.num.min(last, s.mixer_first)
+    let first = if index >= anchor && index < anchor + page { anchor }
+        else { std.num.min(last, index / page * page) }
     let end = std.num.min(count, first + page)
     let shown = std.num.max(5u64, std.num.min(count, page))
     let width = std.num.min(175.0f32, (available + 6.0) / shown.to_f32() - 6.0)
     let panel = studio_card(mut v, palette(s.theme).panel, 12.0)
     let caption = studio_text(mut v, .Caption, INK_MUTED)
     let label = studio_text(mut v, .Body, tr.color_rgb)
-    let strip_h = h - 48.0f32 - NAV_H - 20.0 - 20.0 - 26.0 - 210.0
+    let strip_h = h - 48.0f32 - NAV_H - 20.0 - 10.0 - 26.0 - (if s.show_inserts { 220.0f32 } else { 0.0f32 })
     v.col("mixer", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(10.0) }) { mut v =>
         v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), justify: .SpaceBetween, align: .Center }) { mut v =>
             track_buttons(mut v, s)
@@ -309,27 +370,29 @@ priv fn draw_mixer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
                 if s.ride.active { ACCENT_MUTE } else { ACCENT_GOLD }, .RideMode)
             if w >= 1180.0 { v.text("status", short_text(s.session.status_msg, 26), caption) }
             v.row("bank", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                mix_button(mut v, "inserts", "Inserts", s.show_inserts, palette(s.theme).accent, .Inserts)
                 pill_btn(mut v, "focus", "Make space", false, ACCENT_VIOLET, .Page { page: .Focus })
                 mix_button(mut v, "reset", "Reset strip", false, BORDER_HI, .ResetMix)
                 if count > page {
                     let prev = if first == 0 { count - 1 } else { first - 1 }
-                    pill_btn(mut v, "prev", "<", false, BORDER_HI, .SelectTrack { idx: prev })
+                    mix_button(mut v, "prev", "<", false, BORDER_HI, .Strip { index: prev, first: std.num.min(last, prev / page * page) })
                     v.text("range", "${first + 1}–$end", caption)
-                    pill_btn(mut v, "next", ">", false, BORDER_HI, .SelectTrack { idx: end % count })
+                    mix_button(mut v, "next", ">", false, BORDER_HI, .Strip { index: end % count, first: std.num.min(last, end % count) })
                 }
             }
         }
         v.row("console", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
             v.row("strips", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-                for i in first..end { draw_strip(mut v, s, i, width, strip_h) }
+                for i in first..end { draw_strip(mut v, s, i, first, width, strip_h) }
                 if count < page && available - (end - first).to_f32() * (width + 6.0) > 100.0 {
                     v.col("add", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                         pill_btn(mut v, "new", "+ Track", false, BORDER_HI, .Track { action: .Add })
                     }
                 }
             }
-            draw_returns(mut v, s)
+            draw_returns(mut v, s, strip_h)
         }
+        if !s.show_inserts { return }
         v.row("inserts", ui.Box { w: .Fill, h: ui.Sizing.fixed(210.0), gap: 18.0, style: panel }) { mut v =>
             draw_slots(mut v, s, tr)
             draw_insert_grid(mut v, s, tr, w - 571.0)

@@ -252,41 +252,33 @@ priv fn draw_device(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let d = tr.inst
     let has_motion = d.kind != .Modal && d.kind != .Drums
     let tab = visible_device_tab(s)
-    let accent = studio_text(mut v, .Body, tr.color_rgb)
-    let name = studio_text(mut v, .Heading, INK_TEXT)
     let muted = studio_text(mut v, .Caption, INK_MUTED)
     let panel = studio_card(mut v, palette(s.theme).panel, 12.0)
     let width = (w - 28.0) * 0.5 - 24.0
-    let plot = audio.clamp_f32(56.0 + (h - 720.0) * 0.42, 48.0, 140.0)
+    let keys_in_overview = s.device.show_keys && tab != .Chains && !s.device.focused && !s.device.drawer
+    let plot = audio.clamp_f32(56.0 + (h - 720.0) * 0.42 - (if keys_in_overview { 32.0f32 } else { 0.0f32 }), 36.0, 140.0)
     v.col("device", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 8.0), gap: 8.0 }) { mut v =>
         if s.device.entry is .Some(draft) {
             value_bar(mut v, draft)
+        } else if s.device.saving {
+            draw_patch_save_bar(mut v, s)
         } else {
             v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), align: .Center, justify: .SpaceBetween }) { mut v =>
                 track_buttons(mut v, s)
-                v.row("patch", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    v.text("bank", d.bank_label(), accent)
-                    v.text("name", short_text(d.patch_name(), if w < 1120.0 { 23u64 } else { 37u64 }), name)
-                    if !s.session.playing && has_motion {
-                        device_button(mut v, "test", "Test C4", false, tr.color_rgb, .Play { pitch: 60, velocity: 103 })
-                    }
-                    if w >= 1120.0 { v.text("voices", "${d.active_voices()} / ${d.max_voices()} voices", muted) }
-                    v.canvas_static("meter", ui.Size.new(15.0, 25.0)) { mut c =>
-                        paint_meter(mut c, 0.0, 0.0, 6.0, 25.0, tr.peak_l)
-                        paint_meter(mut c, 9.0, 0.0, 6.0, 25.0, tr.peak_r)
-                    }
-                }
+                draw_patch_bar(mut v, s, tr, w)
                 v.row("tabs", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                    device_button(mut v, "voice", "Voice", tab == .Voice, tr.color_rgb, .Focus { target: .Tab { tab: .Voice } })
+                    device_button(mut v, "voice", "Voice", !s.device.drawer && tab == .Voice, tr.color_rgb, .Focus { target: .Tab { tab: .Voice } })
                     if has_motion {
-                        device_button(mut v, "motion", "Modulation", tab == .Motion, ACCENT_VIOLET, .Focus { target: .Tab { tab: .Motion } })
+                        device_button(mut v, "motion", "Modulation", !s.device.drawer && tab == .Motion, ACCENT_VIOLET, .Focus { target: .Tab { tab: .Motion } })
                     }
-                    device_button(mut v, "rack", "Rack", tab == .Chains, ACCENT_PLAY, .Focus { target: .Tab { tab: .Chains } })
-                    device_button(mut v, "effects", "Effects", tab == .Effects, ACCENT_GOLD, .Focus { target: .Tab { tab: .Effects } })
+                    device_button(mut v, "rack", "Rack", !s.device.drawer && tab == .Chains, ACCENT_PLAY, .Focus { target: .Tab { tab: .Chains } })
+                    device_button(mut v, "effects", "Effects", !s.device.drawer && tab == .Effects, ACCENT_GOLD, .Focus { target: .Tab { tab: .Effects } })
                 }
             }
         }
-        if tab != .Chains && s.device.focused {
+        if s.device.drawer {
+            draw_patch_drawer(mut v, s, w, panel)
+        } else if tab != .Chains && s.device.focused {
             focused_device(mut v, s, tab, s.device.modules[module_bank(tab)], w, h, panel)
         } else {
             for row in 0..2u64 {
@@ -300,14 +292,17 @@ priv fn draw_device(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
                     }
                 }
             }
+            if keys_in_overview { voice_audition(mut v, s, w - 20.0) }
         }
         v.row("footer", ui.Box { w: .Fill, h: ui.Sizing.fixed(18.0), justify: .SpaceBetween, align: .Center }) { mut v =>
-            v.text("hint", if s.device.pick { "Click a dial, slider or FM cell to type its value. Esc cancels." }
+            v.text("hint", if s.device.drawer { "Click any patch or DX7 cartridge slot to load and audition. Esc closes browser." }
+                else if s.device.saving { "Enter renames the patch. Click Save to User Bank to keep it in your library. Esc cancels." }
+                else if s.device.pick { "Click a dial, slider or FM cell to type its value. Esc cancels." }
                 else if s.device.entry.is_some() { "Enter sets the value. Esc cancels." }
                 else if tab == .Chains { "Select a chain to edit its levels and mapping." }
                 else if s.device.fine { "Fine   •   Drag at 1/8 speed   •   Ctrl-click to type a value" }
-                else { "Drag dials vertically   •   Ctrl-click to type   •   Right-click mapped controls to automate" }, muted)
-            v.text("status", short_text(s.session.status_msg, if w < 1120.0 { 44u64 } else { 72u64 }), muted)
+                else { "Click the patch name to browse banks & DX7 cartridges   •   Drag dials vertically   •   Right-click to automate" }, muted)
+            v.text("status", short_text(s.session.status_msg, if w < 1120.0 { 40u64 } else { 64u64 }), muted)
         }
     }
 }

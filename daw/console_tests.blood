@@ -1,0 +1,137 @@
+namespace tympanic.daw
+
+test "Console meters select without changing gain, Inserts expands the fader, FX returns to the chosen rack" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0), ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            mixer_fixture(mut p.state)
+            let shell = ui.FakeShell {}
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let root = ui.Id.root().child("root").child("mixer")
+            let strips = root.child("console").child("strips")
+            let levels = strips.index(0).child("levels")
+            let gain = p.state.session.tracks[0].volume
+            click_studio_control(mut scene,mut p,levels.child("meter").child("stereo"),size)
+            assert p.state.session.selected_track == 0 && p.state.session.tracks[0].volume == gain
+            let .Some(original) = scene.rect_of(levels.child("fader")) else { assert false; return }
+            click_studio_control(mut scene,mut p,root.child("toolbar").child("bank").child("inserts"),size)
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            assert !p.state.show_inserts && scene.rect_of(root.child("inserts")).is_none()
+            let .Some(tall) = scene.rect_of(levels.child("fader")) else { assert false; return }
+            assert tall.h > original.h + 180.0 && ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+            click_studio_control(mut scene,mut p,strips.index(3).child("mute_solo").child("fx"),size)
+            assert p.state.session.selected_track == 3 && p.state.show_inserts
+            assert !p.state.session.can_undo() && !p.state.session.modified()
+        }
+    }
+}
+
+test "Console Arrange shares levels and right-click automation, point Delete leaves notes intact" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            open_page(mut p.state,.Arrange)
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root").child("arrange")
+            let layout = root.child("actions").child("layout")
+            let strip = root.child("rows").child("row0").child("strip")
+            let controls = strip.child("title").child("levels")
+            let initial = p.state.session.tracks[0].volume
+            let notes = p.state.session.tracks[0].notes.len()
+            click_studio_control(mut scene,mut p,layout.child("mix"),size)
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            let .Some(r) = scene.rect_of(controls.child("volume").child("slider")) else { assert false; return }
+            assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+            let x = r.x + 0.64 * r.w
+            let y = r.y + 6.0
+            studio_input(mut scene,mut p,.Down { x,y })
+            studio_input(mut scene,mut p,.Up { x,y })
+            assert (p.state.session.tracks[0].volume - 0.8).abs() < 0.001
+            assert p.state.session.history_step(false) && p.state.session.tracks[0].volume == initial
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            let .Some(pan) = scene.rect_of(controls.child("pan").child("slider")) else { assert false; return }
+            studio_right(mut scene,mut p.state,pan.x + 24.0,pan.y + 5.0)
+            studio_input(mut scene,mut p,.Up { x: pan.x + 24.0,y: pan.y + 5.0 })
+            assert midi_docked(p.state) && p.state.session.selected_track == 0
+            let target = LaneId { control: .Pan }
+            assert p.state.lane.target == .Some(target)
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            let .Some(lane) = scene.rect_of(root.child("midi").child("vel_lane")) else { assert false; return }
+            let px = lane.x + lane.w * 0.5
+            let py = lane.y + lane_y(0.75,lane.h)
+            studio_input(mut scene,mut p,.Down { x: px, y: py })
+            studio_input(mut scene,mut p,.Up { x: px, y: py })
+            assert p.state.lane.selected.is_some() && p.state.session.tracks[0].lane_index(target).is_some()
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            studio_input(mut scene,mut p,.Key { key: .Delete })
+            assert p.state.session.tracks[0].lane_index(target).is_none() && p.state.session.tracks[0].notes.len() == notes
+            assert p.state.session.history_step(false) && p.state.session.tracks[0].lane_index(target).is_some()
+            assert p.state.session.history_step(false) && !p.state.session.modified()
+        }
+    }
+}
+
+test "Console dock divider tracks the pointer, protects the picker and keeps the selected row visible" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            open_page(mut p.state,.Arrange)
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root").child("arrange")
+            let row = root.child("rows").child("row3")
+            let tools = root.child("midi").child("lane_tools").child("target")
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            let .Some(before) = scene.rect_of(row) else { assert false; return }
+            click_studio_control(mut scene,mut p,root.child("actions").child("layout").child("more"),size)
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            assert scene.rect_of(row) is .Some(larger) && larger.h > before.h
+            click_studio_control(mut scene,mut p,root.child("actions").child("selection").child("dock"),size)
+            for delta in [-58.0f32, 400.0f32, -550.0f32] {
+                let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+                let .Some(split) = scene.rect_of(root.child("divider")) else { assert false; return }
+                let x = split.x + split.w * 0.5
+                let y = split.y + 6.0
+                studio_input(mut scene,mut p,.Down { x,y })
+                studio_input(mut scene,mut p,.Move { x,y: y + delta * 0.5 })
+                studio_input(mut scene,mut p,.Move { x,y: y + delta })
+                studio_input(mut scene,mut p,.Up { x,y: y + delta })
+                let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+                let .Some(after) = scene.rect_of(root.child("divider")) else { assert false; return }
+                if delta == -58.0 { assert (after.y - split.y - delta).abs() < 1.0 }
+                assert scene.rect_of(row).is_some() && ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+                click_studio_control(mut scene,mut p,tools.child("pick"),size)
+                let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+                assert p.state.lane.picker && ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+                studio_input(mut scene,mut p,.Key { key: .Escape })
+                assert !p.state.lane.picker && midi_docked(p.state)
+            }
+            assert !p.state.session.modified() && !p.state.session.can_undo()
+        }
+    }
+}
+
+test "Console last bank fills the window and selecting an overlapping strip keeps it in place" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let size = ui.Size.new(1024.0,720.0)
+        let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+        let shell = ui.FakeShell {}
+        let p = StudioProbe { state: StudioState.new(false) }
+        let _ = create_group(mut p.state.session,GroupArgs { name: "Rhythm",members: [1,5] })?
+        open_page(mut p.state,.Mixer)
+        let root = ui.Id.root().child("root").child("mixer")
+        let strips = root.child("console").child("strips")
+        let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+        let .Some(before) = scene.rect_of(strips.index(1)) else { assert false; return }
+        assert scene.rect_of(strips.index(6)).is_some() && scene.rect_of(strips.index(0)).is_none()
+        click_studio_control(mut scene,mut p,strips.index(1).child("name"),size)
+        let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+        assert p.state.session.selected_track == 1
+        assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+        assert scene.rect_of(strips.index(1)) is .Some(after) && before.x == after.x
+        click_studio_control(mut scene,mut p,root.child("toolbar").child("bank").child("prev"),size)
+        let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+        assert p.state.session.selected_track == 0 && scene.rect_of(strips.index(0)).is_some()
+    }
+}

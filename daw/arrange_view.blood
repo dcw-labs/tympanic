@@ -30,8 +30,14 @@ priv fn arrange_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
             arr_btn(mut v, "roll", "Full roll", ACCENT_CYAN, .Roll)
             arr_edit(mut v, "clear", "Clear", .Clear, ACCENT_MUTE)
         }
+        v.row("layout", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            arr_btn(mut v, "mix", "Track mix", palette(s.theme).accent, .Mix, s.arrange.mix)
+            v.text("label", "Rows", caption)
+            arr_btn(mut v, "less", "−", BORDER_HI, .Rows { larger: false })
+            arr_btn(mut v, "more", "+", BORDER_HI, .Rows { larger: true })
+        }
         v.row("time", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
-            if w >= 1120.0 { v.text("title", "Song time  ·  All tracks", caption) }
+            if w >= 1300.0 { v.text("title", "Song time  ·  All tracks", caption) }
             arr_edit(mut v, "insert", "Insert", .InsertTime, ACCENT_PLAY)
             arr_edit(mut v, "double", "Duplicate", .DuplicateTime, ACCENT_CYAN)
             arr_edit(mut v, "delete", "Delete", .DeleteTime, ACCENT_MUTE)
@@ -237,20 +243,42 @@ priv fn arrange_row(mut v: ui.View<StudioMsg>, s: StudioState, track: u64, w: f3
     })
     v.row("row$track", ui.Box { w: .Fill, h: ui.Sizing.fixed(h), align: .Center, gap: 8.0 }) { mut v =>
         v.row("strip", ui.Box { w: ui.Sizing.fixed(ARR_HEADERS), h: .Fill, align: .Center, justify: .SpaceBetween, style }) { mut v =>
-            v.col("title", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
-                let prefix = if tr.group.is_some() { "  ↳ " } else { "" }
-                v.text("name", "$prefix${track + 1}    ${short_text(tr.name, 14)}", main)
-                let num = if tr.notes.len() == 1 { "1 note" } else { "${tr.notes.len()} notes" }
-                let stats = if tr.automation.is_empty() { num }
-                    else if tr.automation.len() == 1 { "$num    /    1 lane" }
-                    else { "$num    /    ${tr.automation.len()} lanes" }
-                if tr.bus {
+            v.col("title", ui.Box { w: ui.Sizing.fixed(180.0), gap: 4.0 }) { mut v =>
+                v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    let prefix = if tr.group.is_some() { "↳ " } else { "" }
+                    let name = short_text(tr.name, if track >= 9 || tr.group.is_some() { 11u64 } else { 14u64 })
+                    if tr.bus && s.arrange.mix {
+                        mix_button(mut v, "group", if tr.folded { "▸  $name" } else { "▾  $name" },
+                            tr.folded, ACCENT_CYAN, .Fold { track })
+                    } else { v.text("name", "$prefix${track + 1}  $name", main) }
+                    v.row("ms", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                        pill_btn(mut v, "mute", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: track }, true)
+                        pill_btn(mut v, "solo", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: track }, true)
+                    }
+                }
+                if s.arrange.mix {
+                    v.row("levels", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        for target in [LaneId { control: .Volume }, LaneId { control: .Pan }] {
+                            let id = StudioParam.Strip { index: track, target }
+                            let vol = target.control == .Volume
+                            let value = lane_value_text(target, param_value(s, id, true))
+                            param_slider(mut v, s, if vol { "volume" } else { "pan" }, id,
+                                if vol { "Vol" } else { "Pan" }, value, if vol { 94.0 } else { 78.0 }, tr.color_rgb)
+                        }
+                    }
+                } else if tr.bus {
                     mix_button(mut v,"fold",if tr.folded { "▸  Expand group" } else { "▾  Fold group" },tr.folded,ACCENT_CYAN,.Fold { track })
-                } else { v.text("stats", stats, small) }
+                } else {
+                    let num = if tr.notes.len() == 1 { "1 note" } else { "${tr.notes.len()} notes" }
+                    let stats = if tr.automation.is_empty() { num }
+                        else if tr.automation.len() == 1 { "$num    /    1 lane" }
+                        else { "$num    /    ${tr.automation.len()} lanes" }
+                    v.text("stats", stats, small)
+                }
             }
-            v.row("ms", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
-                pill_btn(mut v, "mute", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: track }, true)
-                pill_btn(mut v, "solo", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: track }, true)
+            v.canvas_static("stereo", ui.Size.new(10.0, h - 12.0)) { mut c =>
+                paint_meter(mut c, 0.0, 0.0, 4.0, h - 12.0, tr.peak_l)
+                paint_meter(mut c, 6.0, 0.0, 4.0, h - 12.0, tr.peak_r)
             }
         }
         v.on_click(.SelectTrack { idx: track })
@@ -292,7 +320,8 @@ priv fn midi_editor(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let label = studio_text(mut v, .Caption, INK_SECONDARY)
     let mono = studio_text(mut v, .Body, tr.color_rgb, true)
     let pitches = pitch_window(s)
-    let vel = if s.arrange.tall { 64.0f32 } else { 48.0f32 }
+    let vel = lane_height(s, h)
+    let tools = if shape_tools(s) { 2.0f32 * LANE_TOOLS_H + 4.0 } else { LANE_TOOLS_H }
     v.col("midi", ui.Box { w: .Fill, h: ui.Sizing.fixed(h), gap: 4.0 }) { mut v =>
         v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center, justify: .SpaceBetween }) { mut v =>
             if tr.bus { v.text("bus","Select an instrument track to edit MIDI",label) }
@@ -307,26 +336,35 @@ priv fn midi_editor(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
             arr_btn(mut v,"close","Close",BORDER_HI,.Dock)
         }
         if !tr.bus {
-            draw_timeline(mut v,s,pitches.view_of(),w,h - 28.0 - RULER_H - vel - 12.0,vel,label,mono,ui.Color.from_rgb(tr.color_rgb,1.0))
+            draw_timeline(mut v,s,pitches.view_of(),w,h - 28.0 - RULER_H - vel - tools - 16.0,vel,label,mono,ui.Color.from_rgb(tr.color_rgb,1.0))
         }
     }
 }
 
 priv fn draw_arrangement(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height: f32) {
     let w = std.num.max(120.0f32, width - 28.0 - 8.0 - ARR_HEADERS)
-    let dock = if s.arrange.tall { 366.0f32 } else { 284.0f32 }
-    let dh = dock + (height - 720.0) * 0.4
-    let extra = if s.arrange.dock { dh - 106.0 } else { 0.0f32 }
+    // Keep a playable note grid, a visible track and enough height for the picker.
+    let lane = lane_height(s, 314.0)
+    let tools = if shape_tools(s) { LANE_TOOLS_H + 4.0 } else { 0.0f32 }
+    let base = 316.0f32 + (height - 720.0) * 0.4
+    let lo = 208.0f32 + lane + tools - base
+    let hi = std.num.max(lo, height - 310.0 - base)
+    let dh = base + audio.clamp_f32(s.arrange.dock_offset, lo, hi)
+    let extra = if s.arrange.dock { dh - 106.0 + 18.0 } else { 0.0f32 }
     let area = std.num.max(height - NAV_H - 48.0 - 20.0 - 159.0 - 30.0 - extra, 48.0f32)
-    let shown = std.num.clamp(((area + 4.0) / 53.0).to_u64(), 1u64, STUDIO_MAX_TRACKS)
+    let grouped = for tr in s.session.tracks { if tr.bus { break true } } else { false }
+    let minimum = if s.arrange.mix { 76.0f32 } else if grouped { 66.0f32 } else { 56.0f32 }
     let order = arrange_order(s.session)
+    let fit = std.num.min(minimum + 45.0, (area + 4.0) / order.len().to_f32())
+    let stride = std.num.max(minimum, fit) + s.arrange.row_size.to_f32() * 24.0
+    let shown = std.num.clamp(((area + 4.0) / stride + 0.0001).to_u64(), 1u64, STUDIO_MAX_TRACKS)
     let selected = for j in 0..order.len() {
         if order[j] == s.session.selected_track || (s.session.tracks[order[j]].folded &&
            s.session.tracks[s.session.selected_track].group == .Some(order[j])) { break j }
     } else { 0u64 }
     let first = selected / shown * shown
     let count = std.num.min(shown,order.len()-first)
-    let h = std.num.min(94.0f32, (area + 4.0) / std.num.min(shown,order.len()).to_f32() - 4.0)
+    let h = std.num.min(stride + 15.0, (area + 4.0) / std.num.min(shown,order.len()).to_f32() - 4.0)
     v.col("arrange", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
         arrange_toolbar(mut v, s, width)
         if !s.arrange.dock { arrange_markers(mut v, s, width) }
@@ -342,7 +380,17 @@ priv fn draw_arrangement(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, 
                 }
             }
         }
-        if s.arrange.dock { midi_editor(mut v,s,width - 28.0,dh) }
-        else { arrange_footer(mut v, s, width) }
+        if s.arrange.dock {
+            let span = width - 28.0
+            v.canvas_static("divider", ui.Size.new(span, 12.0)) { mut c =>
+                let mid = span * 0.5f32
+                let ink = ui.Color.from_rgb(INK_MUTED, 1.0)
+                canvas_rect(mut c, 0.0, 5.5, span, 1.0, ui.Color.from_rgb(BORDER_HI, 1.0))
+                canvas_rect(mut c, mid - 32.0, 3.0, 64.0, 1.5, ink)
+                canvas_rect(mut c, mid - 32.0, 7.5, 64.0, 1.5, ink)
+            }
+            v.on_drag { ev => .Some(StudioMsg.Arrange { action: .Split { ev, lo, hi } }) }
+            midi_editor(mut v, s, span, dh)
+        } else { arrange_footer(mut v, s, width) }
     }
 }
