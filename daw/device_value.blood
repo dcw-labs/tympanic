@@ -1,0 +1,129 @@
+/// Numeric entry is a view draft. Only Set enters project history, through
+/// the same field setter as a drag. A remote edit invalidates the draft.
+namespace tympanic.daw
+
+@derive(Eq)
+pub enum ValueAction {
+    Pick
+    Open { track: u64, name: str, range: DeviceRange }
+    Text { text: str }
+    Set
+    Cancel
+}
+
+priv struct ValueDraft {
+    track: u64
+    revision: u64
+    name: str
+    range: DeviceRange
+    text: str = ""
+    error: bool = false
+}
+
+priv fn unit_label(unit: DeviceUnit) -> str {
+    match unit {
+        .Hz => "Hz"
+        .Ms => "ms"
+        .Seconds => "s"
+        .Percent => "%"
+        .Semis => "st"
+        .Cents => "ct"
+        .Octaves => "oct"
+        .Db => "dB"
+        .Radians => "rad"
+        .Beats => "beats"
+        .Gain => "×"
+        .Ratio => ":1"
+        .Amount | .Integer => ""
+    }
+}
+
+// The small dials round for space. Keep the editable value in its native
+// unit so typing it back does not lose a sixteenth or round to whole percent.
+priv fn entry_display(r: DeviceRange) -> str {
+    let value = if r.unit == .Percent { r.value * 100.0f32 } else { r.value }
+    "${audio.fmt_fixed(value, if r.unit == .Beats { 4u32 } else { 2u32 })} ${unit_label(r.unit)}"
+}
+
+priv fn read_device_value(r: DeviceRange, input: str) -> Option<f32> {
+    if input.len() > 48 { return .None }
+    let raw = std.text.ascii_lower_str(input.trim())
+    let suffix = std.text.ascii_lower_str(unit_label(r.unit))
+    let scale = 1.0f32
+    if r.unit == .Hz && (raw.ends_with("k") || raw.ends_with("khz")) {
+        suffix = if raw.ends_with("k") { "k" } else { "khz" }
+        scale = 1000.0
+    } else if r.unit == .Ms && raw.ends_with("s") && !raw.ends_with("ms") {
+        suffix = "s"
+        scale = 1000.0
+    } else if r.unit == .Seconds && raw.ends_with("ms") {
+        suffix = "ms"
+        scale = 0.001
+    }
+    if r.unit == .Beats && raw.ends_with("b") { suffix = "b" }
+    let end = if !suffix.is_empty() && raw.ends_with(suffix) { raw.len() - suffix.len() } else { raw.len() }
+    let value = std.num.parse_f32(raw[0..end].trim()) catch { std.Malformed { .. } => return .None }
+    let x = if r.unit == .Percent { value / 100.0 } else { value * scale }
+    if !std.f32.is_finite(x) || x < r.lo || x > r.hi { return .None }
+    if (r.unit == .Integer || r.unit == .Semis) && x != std.f32.round(x) { return .None }
+    if r.unit == .Beats && x * 16.0 != std.f32.round(x * 16.0) { return .None }
+    .Some(x)
+}
+
+priv fn value_action(mut s: StudioState, move action: ValueAction, mut cmds: ui.Cmds<StudioMsg>) {
+    let id = ui.Id.root().child("root").child("device").child("entry").child("number")
+    match move action {
+        .Pick => s.device.pick = !s.device.pick
+        .Cancel => { s.device.pick = false; s.device.entry = .None }
+        .Open { track, name, range } => {
+            s.device.pick = false
+            if s.session.auditioning() || track != s.session.selected_track || s.session.in_gesture() { return }
+            s.device.entry = .Some(ValueDraft { track, revision: s.session.revision(), name, range })
+            cmds.focus(id)
+        }
+        .Text { text } => {
+            if s.device.entry is .Some(draft) {
+                s.device.entry = .Some(ValueDraft { track: draft.track, revision: draft.revision,
+                    name: draft.name.clone(), range: draft.range, text })
+            }
+        }
+        .Set => {
+            let .Some(draft) = std.mem.replace(mut s.device.entry, .None) else { return }
+            if draft.revision != s.session.revision() || draft.track != s.session.selected_track || s.page != .Device {
+                s.session.status_msg = "Project changed. Select the control again."
+                return
+            }
+            let .Some(x) = read_device_value(draft.range, draft.text) else {
+                draft.error = true
+                s.device.entry = .Some(move draft)
+                cmds.focus(id)
+                return
+            }
+            let field = draft.range.field
+            if draft.range.value != x { set_device_field(mut s.session.tracks[draft.track].inst, field, x, false) }
+            let updated = draft.range
+            updated.value = x
+            s.session.status_msg = "${draft.name}   ${entry_display(updated)}"
+        }
+    }
+}
+
+priv fn value_bar(mut v: ui.View<StudioMsg>, draft: ValueDraft) {
+    let r = draft.range
+    let factor = if r.unit == .Percent { 100.0f32 } else { 1.0f32 }
+    let title = studio_text(mut v, .Body, INK_TEXT)
+    let caption = studio_text(mut v, .Caption, if draft.error { ACCENT_MUTE } else { INK_SECONDARY })
+    let suffix = unit_label(r.unit)
+    let step = if r.unit == .Integer || r.unit == .Semis { "whole numbers" }
+        else if r.unit == .Beats { "1/16 steps" } else { "" }
+    let bounds = "${r.lo * factor} … ${r.hi * factor} $suffix  $step"
+    let spec = text_field_style(mut v)
+    spec.w = ui.Sizing.fixed(152.0)
+    v.row("entry", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), gap: 12.0, align: .Center }) { mut v =>
+        v.text("name", "${draft.name}   ${entry_display(r)}", title)
+        v.field("number", "New value  $suffix", draft.text, spec) { move text => .Value { action: .Text { text } } }
+        pill_btn(mut v, "set", "Set", true, ACCENT_CYAN, .Value { action: .Set })
+        pill_btn(mut v, "cancel", "Cancel", false, BORDER_HI, .Value { action: .Cancel })
+        v.text("range", if draft.error { "Enter $bounds" } else { bounds }, caption)
+    }
+}

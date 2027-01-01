@@ -47,6 +47,7 @@ pub struct ProposalInfo {
 priv struct ReviewDecision { id: u64, action: ReviewAction, revision: u64, title: str }
 
 priv struct StudioProposal {
+    controls: Vec<ControlDifference> = []
     new_song: bool = false
     from_roll: bool = false
     info: ProposalInfo
@@ -106,6 +107,7 @@ priv fn prepare_batch(move original: StudioSessionDoc, move args: ProposalArgs, 
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     let trial = original.to_session()?
+    let before = patch_snapshot(trial)
     trial.sounds_path = bank.clone()
     trial.recent = recent.clone()
     let steps: Vec<str> = []
@@ -117,8 +119,10 @@ priv fn prepare_batch(move original: StudioSessionDoc, move args: ProposalArgs, 
         let _ = dispatch_studio_tool(mut trial, edit.tool, arg)?
         steps.push(row)
     }
-    assemble_draft(args.expected_revision, move args.title, move args.reason, move steps, move original,
+    let draft = assemble_draft(args.expected_revision, move args.title, move args.reason, move steps, move original,
         StudioSessionDoc.from_session(trial), args.brief_id)?
+    compare_controls(mut draft.proposal, before.view_of(), trial)
+    draft
 }
 
 /// During comparison the two snapshots are immutable. Keeping the original

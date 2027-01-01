@@ -5,6 +5,7 @@ namespace tympanic.daw
 @derive(Copy)
 priv struct DeviceSize {
     large: bool = false
+    pick: bool = false
     track: u64
     width: f32
     plot: f32
@@ -39,7 +40,7 @@ priv fn device_display(r: DeviceRange) -> str {
         .Ratio => "${audio.fmt_fixed(x, 2)}:1"
         .Radians => "${audio.fmt_fixed(x, 2)} rad"
         .Amount => audio.fmt_fixed(x, 2)
-        .Beats => if x == 0.0 { "Free" } else { "${audio.fmt_fixed(x, 3)} b" }
+        .Beats => if x == 0.0 { "Free" } else { "${audio.fmt_fixed(x, 4)} b" }
     }
 }
 
@@ -138,18 +139,21 @@ priv fn device_lane(field: DeviceField) -> Option<LaneId> {
     .Some(LaneId { control: .Synth, slot })
 }
 
-priv fn bind_device(mut v: ui.View<StudioMsg>, range: DeviceRange, horizontal: bool, index: u64) {
-    if device_lane(range.field) is .Some(target) {
-        v.on_input { move ev =>
-            if ev.kind is .Down { button: .Right, .. } {
-                ui.Reply<StudioMsg>.Send(.OpenLane { index, target })
-            } else { .Pass }
-        }
+priv fn bind_device(mut v: ui.View<StudioMsg>, name: str, range: DeviceRange, horizontal: bool, g: DeviceSize) {
+    let index = g.track
+    let pick = g.pick
+    let lane = device_lane(range.field)
+    v.on_input { move ev =>
+        if ev.kind is .Down { button: .Right, .. } && lane is .Some(target) {
+            ui.Reply<StudioMsg>.Send(.OpenLane { index, target })
+        } else if ev.kind is .Down { button: .Left, .. } && (pick || ev.mods.ctrl || ev.mods.cmd) {
+            ui.Reply<StudioMsg>.Send(.Value { action: .Open { track: index, name: name.clone(), range } })
+        } else { .Pass }
     }
     v.on_drag { ev => .Some(StudioMsg.Device { action: .Drag { range, horizontal, ev } }) }
 }
 
-priv fn device_slider(mut v: ui.View<StudioMsg>, key: str, control: DeviceKnob, width: f32, g: DeviceSize) {
+priv fn device_slider(mut v: ui.View<StudioMsg>, key: str, control: DeviceKnob, width: f32, g: DeviceSize, diff: Option<ControlDifference> = .None) {
     let color = g.color
     let label = studio_text(mut v, .Caption, INK_SECONDARY)
     let value = studio_text(mut v, .Caption, INK_TEXT, true)
@@ -158,17 +162,29 @@ priv fn device_slider(mut v: ui.View<StudioMsg>, key: str, control: DeviceKnob, 
     v.col(key, ui.Box { w: ui.Sizing.fixed(width), gap: 1.0 }) { mut v =>
         v.row("readout", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.text("name", control.name, label)
-            v.text("value", device_display(r), value)
+            if diff is .Some(change) {
+                let a = studio_text(mut v, .Caption, ACCENT_CYAN, true)
+                let b = studio_text(mut v, .Caption, ACCENT_GOLD, true)
+                v.row("comparison", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    v.text("a", "A ${audio.fmt_fixed(change.before * 100.0, 1)}", a)
+                    v.text("b", "B ${audio.fmt_fixed(change.after * 100.0, 1)}%", b)
+                }
+            } else { v.text("value", device_display(r), value) }
         }
         v.canvas_static("bar", ui.Size.new(width, 13.0)) { mut c =>
             let axis = if r.lo < 0.0 { -r.lo * width / (r.hi - r.lo) } else { 0.0f32 }
             let x = amount * width
             canvas_rect(mut c, 0.0, 4.0, width, 5.0, ui.Color.from_rgb(BG_ROOT, 1.0))
             canvas_rect(mut c, std.num.min(axis, x), 4.0, (x - axis).abs(), 5.0, ui.Color.from_rgb(color, 0.85))
+            if diff is .Some(change) {
+                let other = if amount == change.before { change.after } else { change.before }
+                let marker = if amount == change.before { ACCENT_GOLD } else { ACCENT_CYAN }
+                stroke_line(mut c, other * width, 1.0, other * width, 12.0, 2.5, ui.Color.from_rgb(marker, 1.0))
+            }
             stroke_line(mut c, x, 1.0, x, 12.0, 2.5, ui.Color.from_rgb(INK_TEXT, 1.0))
         }
     }
-    bind_device(mut v, r, true, g.track)
+    bind_device(mut v, control.name, r, true, g)
 }
 
 priv fn device_row(mut v: ui.View<StudioMsg>, g: DeviceSize, key: str, controls: [DeviceKnob], sliders: bool = false) {
@@ -180,7 +196,7 @@ priv fn device_row(mut v: ui.View<StudioMsg>, g: DeviceSize, key: str, controls:
             if sliders { device_slider(mut v, "param$i", k, width, g) }
             else {
                 dial_face(mut v, "param$i", k.name, device_norm(k.range), device_display(k.range), ui.Color.from_rgb(g.color, 1.0), width, g.large)
-                bind_device(mut v, k.range, false, g.track)
+                bind_device(mut v, k.name, k.range, false, g)
             }
         }
     }
@@ -235,7 +251,7 @@ priv fn draw_device(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let tr = s.session.tracks[s.session.selected_track]
     let d = tr.inst
     let has_motion = d.kind != .Modal && d.kind != .Drums
-    let tab = if !has_motion && s.device.tab == .Motion { DeviceTab.Voice } else { s.device.tab }
+    let tab = visible_device_tab(s)
     let accent = studio_text(mut v, .Body, tr.color_rgb)
     let name = studio_text(mut v, .Heading, INK_TEXT)
     let muted = studio_text(mut v, .Caption, INK_MUTED)
@@ -243,31 +259,35 @@ priv fn draw_device(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let width = (w - 28.0) * 0.5 - 24.0
     let plot = audio.clamp_f32(56.0 + (h - 720.0) * 0.42, 48.0, 140.0)
     v.col("device", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 8.0), gap: 8.0 }) { mut v =>
-        v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-            track_buttons(mut v, s)
-            v.row("patch", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                v.text("bank", d.bank_label(), accent)
-                v.text("name", short_text(d.patch_name(), if w < 1120.0 { 23u64 } else { 37u64 }), name)
-                if !s.session.playing && has_motion {
-                    device_button(mut v, "test", "Test C4", false, tr.color_rgb, .Play { pitch: 60, velocity: 103 })
+        if s.device.entry is .Some(draft) {
+            value_bar(mut v, draft)
+        } else {
+            v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                track_buttons(mut v, s)
+                v.row("patch", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    v.text("bank", d.bank_label(), accent)
+                    v.text("name", short_text(d.patch_name(), if w < 1120.0 { 23u64 } else { 37u64 }), name)
+                    if !s.session.playing && has_motion {
+                        device_button(mut v, "test", "Test C4", false, tr.color_rgb, .Play { pitch: 60, velocity: 103 })
+                    }
+                    if w >= 1120.0 { v.text("voices", "${d.active_voices()} / ${d.max_voices()} voices", muted) }
+                    v.canvas_static("meter", ui.Size.new(15.0, 25.0)) { mut c =>
+                        paint_meter(mut c, 0.0, 0.0, 6.0, 25.0, tr.peak_l)
+                        paint_meter(mut c, 9.0, 0.0, 6.0, 25.0, tr.peak_r)
+                    }
                 }
-                if w >= 1120.0 { v.text("voices", "${d.active_voices()} / ${d.max_voices()} voices", muted) }
-                v.canvas_static("meter", ui.Size.new(15.0, 25.0)) { mut c =>
-                    paint_meter(mut c, 0.0, 0.0, 6.0, 25.0, tr.peak_l)
-                    paint_meter(mut c, 9.0, 0.0, 6.0, 25.0, tr.peak_r)
+                v.row("tabs", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    device_button(mut v, "voice", "Voice", tab == .Voice, tr.color_rgb, .Focus { target: .Tab { tab: .Voice } })
+                    if has_motion {
+                        device_button(mut v, "motion", "Modulation", tab == .Motion, ACCENT_VIOLET, .Focus { target: .Tab { tab: .Motion } })
+                    }
+                    device_button(mut v, "rack", "Rack", tab == .Chains, ACCENT_PLAY, .Focus { target: .Tab { tab: .Chains } })
+                    device_button(mut v, "effects", "Effects", tab == .Effects, ACCENT_GOLD, .Focus { target: .Tab { tab: .Effects } })
                 }
-            }
-            v.row("tabs", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                device_button(mut v, "voice", "Voice", tab == .Voice, tr.color_rgb, .Focus { target: .Tab { tab: .Voice } })
-                if has_motion {
-                    device_button(mut v, "motion", "Modulation", tab == .Motion, ACCENT_VIOLET, .Focus { target: .Tab { tab: .Motion } })
-                }
-                device_button(mut v, "rack", "Rack", tab == .Chains, ACCENT_PLAY, .Focus { target: .Tab { tab: .Chains } })
-                device_button(mut v, "effects", "Effects", tab == .Effects, ACCENT_GOLD, .Focus { target: .Tab { tab: .Effects } })
             }
         }
-        if tab == .Voice && s.device.section is .Some(slot) {
-            focused_voice(mut v, s, slot, w, h, panel)
+        if tab != .Chains && s.device.focused {
+            focused_device(mut v, s, tab, s.device.modules[module_bank(tab)], w, h, panel)
         } else {
             for row in 0..2u64 {
                 v.row("row$row", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
@@ -275,14 +295,18 @@ priv fn draw_device(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
                         let slot = row * 2 + col
                         let color = [ACCENT_CYAN, ACCENT_VIOLET, ACCENT_GOLD, ACCENT_PLAY][slot]
                         v.col("card$slot", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
-                            device_card(mut v, s, tab, slot, DeviceSize { track: s.session.selected_track, width, plot, color })
+                            device_card(mut v, s, tab, slot, DeviceSize { track: s.session.selected_track, width, plot, color, pick: s.device.pick })
                         }
                     }
                 }
             }
         }
         v.row("footer", ui.Box { w: .Fill, h: ui.Sizing.fixed(18.0), justify: .SpaceBetween, align: .Center }) { mut v =>
-            v.text("hint", if s.device.fine { "Fine   •   Drag dials vertically and sliders horizontally at 1/8 speed" } else { "Drag dials vertically   •   Click sliders   •   Right-click mapped controls to automate" }, muted)
+            v.text("hint", if s.device.pick { "Click a dial, slider or FM cell to type its value. Esc cancels." }
+                else if s.device.entry.is_some() { "Enter sets the value. Esc cancels." }
+                else if tab == .Chains { "Select a chain to edit its levels and mapping." }
+                else if s.device.fine { "Fine   •   Drag at 1/8 speed   •   Ctrl-click to type a value" }
+                else { "Drag dials vertically   •   Ctrl-click to type   •   Right-click mapped controls to automate" }, muted)
             v.text("status", short_text(s.session.status_msg, if w < 1120.0 { 44u64 } else { 72u64 }), muted)
         }
     }

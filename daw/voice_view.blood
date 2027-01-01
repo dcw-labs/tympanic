@@ -3,17 +3,24 @@ namespace tympanic.daw
 
 priv fn voice_navigation(mut v: ui.View<StudioMsg>, s: StudioState) {
     let color = palette(s.theme).accent
-    let focused = s.device.section.is_some()
-    let module = s.device.section ?? 0u64
-    let voice = s.device.tab == .Voice
-    device_button(mut v,"overview","Overview",voice && !focused,color,.Focus { target: .Section { index: .None } })
-    device_button(mut v,"focus","Focus voice",voice && focused,color,.Focus { target: .Section { index: .Some(module) } })
-    device_button(mut v,"fine","Fine",s.device.fine,ACCENT_GOLD,.Focus { target: .Fine })
+    let focused = s.device.focused
+    let tab = visible_device_tab(s)
+    let module = s.device.modules[module_bank(tab)]
+    if tab != .Chains {
+        device_button(mut v, "overview", "Overview", !focused, color, .Focus { target: .Section { tab, index: .None } })
+        device_button(mut v, "focus", "Focus", focused, color, .Focus { target: .Section { tab, index: .Some(module) } })
+        device_button(mut v, "fine", "Fine", s.device.fine, ACCENT_GOLD, .Focus { target: .Fine })
+    }
     pill_btn(mut v,"notes","Piano Roll",false,BORDER_HI,.Page { page: .Roll })
     if s.session.proposal is .Some(p) {
         let id = p.info.id
         co_button(mut v,"a","A  Original",!p.info.previewing,ACCENT_CYAN,.Review { id, action: .Original })
         co_button(mut v,"b","B  Preview",p.info.previewing,ACCENT_GOLD,.Review { id, action: .Preview })
+    }
+    // Entry is unavailable during preview. Keep the A/B hit targets stationary.
+    if tab != .Chains && !s.session.auditioning() && s.device.entry.is_none() {
+        pill_btn(mut v, "type", if s.device.pick { "Pick a control" } else { "Type value" },
+            s.device.pick, color, .Value { action: .Pick })
     }
 }
 
@@ -52,23 +59,29 @@ priv fn voice_audition(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     }
 }
 
-priv fn focused_voice(mut v: ui.View<StudioMsg>, s: StudioState, slot: u64, w: f32, h: f32, panel: ui.StyleId) {
+priv fn focused_device(mut v: ui.View<StudioMsg>, s: StudioState, tab: DeviceTab, slot: u64, w: f32, h: f32, panel: ui.StyleId) {
     let track = s.session.selected_track
     let tr = s.session.tracks[track]
     let d = tr.inst
-    let names = voice_sections(d)
+    let names = match tab {
+        .Effects => ["Color and phaser", "Dynamics", "Equalizer", "Echo and reverb"]
+        .Motion => ["LFO editor", "Routing", "Patch macros", ""]
+        _ => voice_sections(d)
+    }
     let accents = [ACCENT_CYAN,ACCENT_VIOLET,ACCENT_GOLD,ACCENT_PLAY]
-    let plot = audio.clamp_f32(130.0 + (h - 720.0) * 0.65, 90.0, 360.0)
-    let g = DeviceSize { track, width: w - 264.0, plot, color: accents[slot], large: true }
+    let base = if tab == .Motion { 184.0f32 } else { 130.0f32 }
+    let plot = audio.clamp_f32(base + (h - 720.0) * 0.65, 90.0, 410.0)
+    let g = DeviceSize { track, width: w - 264.0, plot, color: accents[slot], large: true, pick: s.device.pick }
     let title = studio_text(mut v,.Caption,INK_SECONDARY)
     v.row("focus",ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
         v.col("modules",ui.Box { w: ui.Sizing.fixed(212.0), h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
             for i in 0..4u64 {
+                if names[i].is_empty() { continue }
                 let style = pill_style(mut v,i == slot,accents[i],false)
                 v.button_box("module$i",names[i],.Fill,ui.Sizing.fixed(30.0),style,
-                    .Device { action: .Focus { target: .Section { index: .Some(i) } } })
+                    .Device { action: .Focus { target: .Section { tab, index: .Some(i) } } })
             }
-            if d.kind == .Fm {
+            if tab == .Voice && d.kind == .Fm {
                 for row in 0..2u64 {
                     v.row("ops$row",ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
                         for col in 0..3u64 {
@@ -78,14 +91,21 @@ priv fn focused_voice(mut v: ui.View<StudioMsg>, s: StudioState, slot: u64, w: f
                     }
                 }
             }
-            v.text("title","Automatable controls",title)
+            v.text("title","Voice controls",title)
             let labels = d.synth_knob_labels()
             for i in 0..5u64 {
-                device_slider(mut v,"knob$i",dial(labels[i],.Panel { slot: i },d.get_synth_knob(i)),188.0,g)
+                let diff = if s.session.proposal is .Some(p) {
+                    for item in p.controls {
+                        if item.track == track && item.target.control == .Synth && item.target.slot.to_u64() == i {
+                            break Option<ControlDifference>.Some(item)
+                        }
+                    } else { Option<ControlDifference>.None }
+                } else { Option<ControlDifference>.None }
+                device_slider(mut v, "knob$i", dial(labels[i], .Panel { slot: i }, d.get_synth_knob(i)), 188.0, g, diff)
             }
         }
         v.col("detail",ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
-            device_card(mut v,s,.Voice,slot,g)
+            device_card(mut v,s,tab,slot,g)
         }
     }
     voice_audition(mut v,s,w - 20.0)

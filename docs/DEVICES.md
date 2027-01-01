@@ -1,10 +1,19 @@
 # Studio Device editor
 
-**Piano Roll → Edit** opens the track instrument. **Focus voice** enlarges one module while keeping five automatable controls, a module selector and audition keys visible. In FM, the operator selector also stays available on the envelope and matrix pages. **Overview** returns to four panels. **Fine** slows dial and slider drags to one eighth of the normal rate. A fine slider drag starts at its current value. Click low on a key for a stronger strike. With a proposal pending, compare **A Original** and **B Preview** here. Play the transport to hear B. Accept or reject in Co-producer.
+**Piano Roll → Edit** opens the track instrument. Choose **Focus** to expand one module and keep the five automatable voice controls and audition keys visible. **Voice**, **Modulation** and **Effects** each remember the last module you selected. Use **Overview** for the four-panel layout. Rack keeps its own chain view.
+
+- In **Voice**, select an oscillator, filter or envelope. In FM you can change operators from the envelope and matrix pages.
+- In **Modulation**, select **LFO editor**, **Routing** or **Patch macros**. Select a route to adjust its depth.
+- In **Effects → Equalizer**, read frequency from left to right on the logarithmic scale and gain in dB vertically. Click to add a band, drag a point to tune it and use **Remove** to delete the selected band.
+- Click low on a key for a stronger strike. With a proposal pending, switch between **A Original** and **B Preview**. Changed voice sliders show both values and mark the other setting on the bar. Play the transport to hear B. Accept or reject in Co-producer.
 
 Select a track and open **Device**. Use the arrows beside **Track** to keep the editor open while moving between instruments. **Instruments** is where you load a different preset. Device edits the current track's patch in place, retaining its original bank, preset key and track name.
 
-Drag dials and FM matrix cells vertically. Click or drag along a horizontal slider to set its value. Use the arrows beside a name to cycle choices. Click a highlighted toggle to turn it off.
+## Set a value
+
+**Ctrl-click** a dial, slider or FM matrix cell, or choose **Type value** and click the control. The field shows the current setting and allowed range. Enter a percentage as `61.25` or `61.25%`, a frequency as `1250` or `1.25 kHz`, or a time as `500 ms` or `0.5 s`. Beat lengths use sixteenth-of-a-beat increments. Press **Enter** to set the value or **Esc** to cancel. One undo restores the previous value. If another edit changes the project, select the control again.
+
+**Fine** slows dial and slider drags to one eighth speed. A fine slider drag starts at its current value. Drag dials and FM matrix cells vertically. Click or drag along a horizontal slider to set its value. Use the arrows beside a name to cycle choices. Click a highlighted toggle to turn it off.
 
 Play the arrangement to hear edits in context. With playback stopped, **Test C4** plays a short note on a WT, FM or VA track. The modeled instruments and drum kits have audition pads on **Voice**. Auditions follow the track's mute, solo and effects, leave the playhead in place and add no notes.
 

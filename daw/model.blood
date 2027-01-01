@@ -437,6 +437,7 @@ priv fn prepare_model_batch(move original: StudioSessionDoc, brief: ArtistBrief,
         }
     }
     let trial = original.to_session()?
+    let before = patch_snapshot(trial)
     trial.recent = recent.clone()
     let steps: Vec<str> = []
     if model_loop(plan) {
@@ -571,8 +572,10 @@ priv fn prepare_model_batch(move original: StudioSessionDoc, brief: ArtistBrief,
         trial.edit_beats(row)?
         steps.push("Drum ${row.pitch} in bar ${row.bar + 1} on track ${row.track_idx + 1}")
     }
-    assemble_draft(brief.revision, plan.title.clone(), short_text(plan.reply, 512), move steps, move original,
+    let draft = assemble_draft(brief.revision, plan.title.clone(), short_text(plan.reply, 512), move steps, move original,
         StudioSessionDoc.from_session(trial), .Some(brief.id), .Some(plan.reply.clone()))?
+    compare_controls(mut draft.proposal, before.view_of(), trial)
+    draft
 }
 
 priv fn accept_model_reply(mut s: DawSession, id: u64, revision: u64, bytes: [u8],

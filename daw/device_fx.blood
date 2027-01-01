@@ -189,6 +189,39 @@ priv fn rack_space(mut v: ui.View<StudioMsg>, g: DeviceSize, f: tympanic.synth.F
     ], true)
 }
 
+priv const EQ_TICKS: [f32; 10] = [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0]
+
+priv fn eq_editor(mut v: ui.View<StudioMsg>, g: DeviceSize, cfg: tympanic.synth.VisualEqConfig,
+    curve: [f32], tel: tympanic.synth.FxTelemetry, index: u64) {
+    // Keep labels outside the gesture surface. The canvas and drag event use the same bounds.
+    let w = g.width - 48.0
+    let h = g.plot + 108.0
+    let axis = studio_text(mut v, .Caption, INK_SECONDARY, true)
+    v.col("plot", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.row("graph", ui.Box { w: .Fill }) { mut v =>
+            v.col("gain", ui.Box { w: ui.Sizing.fixed(48.0), h: ui.Sizing.fixed(h), justify: .SpaceBetween }) { mut v =>
+                for label in ["+12", "+6", "0 dB", "−6", "−12"] { v.text(label, label, axis) }
+            }
+            v.canvas_static("curve", ui.Size.new(w, h)) { mut c =>
+                paint_eq(mut c, w, cfg, curve, tel, .Some(index), h)
+            }
+            v.on_drag { ev => .Some(StudioMsg.Device { action: .Graph { ev } }) }
+        }
+        v.stack("frequency", ui.Box.fixed(g.width, 18.0)) { mut v =>
+            let labels = ["20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k"]
+            for i in 0..EQ_TICKS.len() {
+                let x = 48.0f32 + eq_x(EQ_TICKS[i], w) - 14.0
+                v.row_ix(i, ui.Box { pad: ui.Insets { left: x } }) { mut v =>
+                    v.row("center", ui.Box { w: ui.Sizing.fixed(28.0), justify: .Center }) { mut v =>
+                        v.text("tick", labels[i], axis)
+                    }
+                }
+            }
+            v.text("unit", "Hz", axis)
+        }
+    }
+}
+
 priv fn rack_eq(mut v: ui.View<StudioMsg>, s: StudioState, d: DawInstrument, g: DeviceSize) {
     let cfg = d.eq_config()
     let curve = d.eq_curve_snapshot(20.0, 20000.0, 144)
@@ -208,10 +241,13 @@ priv fn rack_eq(mut v: ui.View<StudioMsg>, s: StudioState, d: DawInstrument, g: 
             }
         }
     }
-    v.canvas_static("curve", ui.Size.new(g.width, EQ_H)) { mut c =>
-        paint_eq(mut c, g.width, cfg, curve, tel, .Some(index))
+    if g.large { eq_editor(mut v, g, cfg, curve.view_of(), tel, index) }
+    else {
+        v.canvas_static("curve", ui.Size.new(g.width, EQ_H)) { mut c =>
+            paint_eq(mut c, g.width, cfg, curve, tel, .Some(index))
+        }
+        v.on_drag { ev => .Some(StudioMsg.Device { action: .Graph { ev } }) }
     }
-    v.on_drag { ev => .Some(StudioMsg.Device { action: .Graph { ev } }) }
     v.row("shape", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
         device_steps(mut v, "type", "Band ${index + 1}   ${device_label(b.kind)}", .Eq { index, id: .Kind }, g.color)
         if b.kind != .Off { device_pick(mut v, "remove", "Remove", .Eq { index, id: .Remove }, g.color) }

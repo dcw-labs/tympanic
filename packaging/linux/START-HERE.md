@@ -8,7 +8,7 @@ The build includes the native GPU library and runs without the Blood compiler. I
 
 1. Press **Space** to play the example. Press **Ctrl+N** for an empty song. Use **Ctrl+Shift+S** to save a copy somewhere writable.
 2. In **Compose → Arrange**, drag across bars and choose **MIDI** to edit the notes below. **X** changes editor height. **Esc** closes the dock.
-3. In **Piano Roll**, click **Edit** on the instrument. Choose **Focus voice**, drag a dial and click the keys with playback stopped. **Fine** slows adjustments. Right-click a mapped parameter to edit automation.
+3. In **Piano Roll**, click **Edit** on the instrument. Choose **Focus**, drag a dial and click the keys with playback stopped. **Fine** slows adjustments. Ctrl-click a dial to type a value. Try **Modulation** or **Effects** to expand another module. Right-click a mapped parameter to edit automation.
 4. Open **Project** to change the workspace theme or the selected track's color. **Ctrl+P** searches sounds, commands and tracks.
 5. Open **Co-producer** to propose a change. Compare A and B, then approve or reject. For an external agent choose **Review** and copy the config. Full access allows direct edits. The CLI and MCP entry point is `bin/tympanic`.
 

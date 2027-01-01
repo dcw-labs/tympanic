@@ -216,3 +216,49 @@ priv fn pad_summary(list: [DrumPad], pitch: u8, row: u64) -> str {
     }
     "Shared kit"
 }
+
+/// Compare the actual control values on the worker's trial engines. This also
+/// catches repeated writes and changes made through a full patch replacement.
+@derive(Copy)
+priv struct ControlDifference {
+    track: u64
+    target: LaneId
+    before: f32
+    after: f32
+}
+
+priv fn patch_target(index: u64) -> LaneId {
+    if index < 5 { return LaneId { control: .Synth, slot: index.to_u8() } }
+    if index < 13 { return LaneId { control: .Macro, slot: (index - 5).to_u8() } }
+    LaneId { control: .Fx, slot: (index - 13).to_u8() }
+}
+
+priv fn patch_snapshot(trial: DawSession) -> Vec<[f32; 17]> {
+    let tracks: Vec<[f32; 17]> = []
+    for tr in trial.tracks {
+        let values = [0.0f32; 17]
+        for i in 0..17u64 { values[i] = tr.lane_base(patch_target(i)) }
+        tracks.push(values)
+    }
+    tracks
+}
+
+priv fn compare_controls(mut proposal: StudioProposal, before: [[f32; 17]], trial: DawSession) {
+    for track in 0..std.num.min(before.len, trial.tracks.len()) {
+        let original = proposal.original.tracks[track]
+        let tr = trial.tracks[track]
+        let preset = original.daw_preset ?? DawPresetId.Wt { kind: original.preset }
+        if tr.bus || original.bus || preset != tr.preset || tr.name != original.name { continue }
+        for i in 0..17u64 {
+            let target = patch_target(i)
+            let a = before[track][i]
+            let b = tr.lane_base(target)
+            if a == b { continue }
+            let left = audio.fmt_fixed(a * 100.0, 2)
+            let right = audio.fmt_fixed(b * 100.0, 2)
+            if left == right { continue }
+            proposal.controls.push(ControlDifference { track, target, before: a, after: b })
+            edit_line(mut proposal.info.changes, "${track + 1}  ${tr.lane_label(target)}", "$left%", "$right%")
+        }
+    }
+}

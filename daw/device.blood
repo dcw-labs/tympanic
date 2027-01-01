@@ -7,7 +7,7 @@ priv enum DeviceTab { Voice, Motion, Effects, Chains }
 
 @derive(Copy, Eq)
 priv enum DeviceFocus {
-    Section { index: Option<u64> }
+    Section { tab: DeviceTab, index: Option<u64> }
     Fine
     Tab { tab: DeviceTab }
     Operator { index: u64 }
@@ -62,7 +62,10 @@ pub enum DeviceAction {
 }
 
 priv struct DeviceEditor {
-    section: Option<u64> = .None
+    focused: bool = false
+    pick: bool = false
+    entry: Option<ValueDraft> = .None
+    modules: [u64; 3] = [0, 0, 2]
     fine: bool = false
     chain: u64 = 0
     macro_idx: u8 = 0
@@ -106,9 +109,22 @@ priv fn device_identity(action: DeviceAction) -> (str, Option<ui.DragKind>) {
     }
 }
 
+priv fn module_bank(tab: DeviceTab) -> u64 {
+    match tab { .Voice | .Chains => 0, .Motion => 1, .Effects => 2 }
+}
+
+priv fn visible_device_tab(s: StudioState) -> DeviceTab {
+    if s.device.tab == .Motion && !s.session.tracks[s.session.selected_track].inst.has_macros() { .Voice }
+    else { s.device.tab }
+}
+
 priv fn device_focus(mut e: DeviceEditor, target: DeviceFocus) {
     match target {
-        .Section { index } => { e.section = index; e.tab = .Voice }
+        .Section { tab, index } => {
+            e.tab = tab
+            if index is .Some(i) { e.modules[module_bank(tab)] = i }
+            e.focused = index.is_some()
+        }
         .Fine => e.fine = !e.fine
         .Tab { tab } => e.tab = tab
         .Operator { index } => e.op = std.num.min(index, 5u64)
@@ -234,8 +250,20 @@ priv fn device_fixture(mut s: StudioState, page: str) {
     }
     if preset is .Some(p) { s.session.tracks[0].swap_daw_preset(p, s.session.bpm); select_track(mut s, 0) }
     if page.ends_with("-focus") {
-        s.device.section = .Some(if page == "device-fm-focus" { 2u64 } else { 0u64 })
+        let tab = if page == "device-eq-focus" { DeviceTab.Effects }
+            else if page == "device-lfo-focus" || page == "device-routing-focus" { DeviceTab.Motion } else { DeviceTab.Voice }
+        let index = if page == "device-routing-focus" { 1u64 }
+            else if page == "device-fm-focus" || tab == .Effects { 2u64 } else { 0u64 }
+        device_focus(mut s.device, .Section { tab, index: .Some(index) })
         s.theme = .Ember
+    }
+    if page == "device-compare-focus" {
+        post_brief(mut s.session, "Raise wavetable position", MusicRange {}) catch { StudioError { .. } => return }
+        let .Some(brief) = s.session.brief.clone() else { return }
+        let plan = ModelPlan { reply: "Adjust wavetable position", knobs: [
+            SetKnobArgs { track_idx: 0, target: LaneId { control: .Synth, slot: 0 }, value: 0.68 }
+        ] }
+        stage_model_plan(mut s.session, brief, plan, .None, .None) catch { StudioError { .. } => return }
     }
     if page == "device-rack" {
         s.device.tab = .Chains

@@ -396,6 +396,7 @@ def exercise(binary, work):
                  "arguments": {"track_idx": 3, "rule": {"start_bar": 0, "action": "next"}}},
             ])
             pending = reviewer.call("propose_edits", **plan, edits=batch)
+            assert any(c["item"] == "4  WT POS" and c["after"] == "61.00%" for c in pending["changes"]), pending
             for action in ("apply", "preview", "reject"):
                 refuse("review_edits", action=action, id=pending["id"])
             untouched = reviewer.resource("session")

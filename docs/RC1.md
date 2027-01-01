@@ -5,13 +5,13 @@ The candidate targets Linux x86-64. Extract the folder, keep its contents togeth
 ## Try these workflows
 
 - In **Compose → Arrange**, select bars on a track and click **MIDI**. Drag a new note in the lower editor, edit its velocity and press **Ctrl+Z**. Change the selected bars above it. **X** toggles height, **Enter** opens the full roll and **Esc** restores the arrangement controls. The top row's time commands still edit the whole song.
-- In **Piano Roll**, use **Edit → Focus voice**. Switch between oscillators, filter and envelopes, or explore the FM phase matrix. Try **Fine**, right-click a mapped control to open its automation lane, and audition a patch while stopped. The audition keyboard plays short notes. Use **Perform** to sustain or record.
+- In **Piano Roll**, use **Edit → Focus**. Switch between oscillators, filter and envelopes, or explore the FM phase matrix. Switch to **Effects → Equalizer** and Ctrl-click Frequency to enter a value. Try **Fine**, right-click a mapped control to open its automation lane, and audition a patch while stopped. The audition keyboard plays short notes. Use **Perform** to sustain or record.
 - Open **Project** to choose a theme or give the selected track a color. Save, restart, then reopen another song. Track colors belong to the song. Theme belongs to the user.
 - Open **Co-producer → Ask** and connect a local model or a Review client. Propose a change to a synth knob and track color together. Compare **A** and **B** in Device. Review the changes in Co-producer before applying. One undo restores the previous patch and color. Review access starts off, and built-in tools work offline.
 
 ## Scope and remaining checks
 
-Studio records MIDI and renders its own instruments. Comping uses MIDI takes. The compact dock shows velocity, with full automation in Piano Roll. Voice focus expands a module in the Studio window. The themes change the main surfaces, roll and navigation, retaining the functional colors of meters and device controls.
+Studio records MIDI and renders its own instruments. Comping uses MIDI takes. The compact dock shows velocity, with full automation in Piano Roll. Focus expands a module in the Studio window. The themes change the main surfaces, roll and navigation, retaining the functional colors of meters and device controls.
 
 Before publishing, check a fresh installation on another supported machine, including a real display at its normal scaling. Listen through a physical audio output while playing fast chords, using sustain, changing patches, looping and previewing a proposal. Test ALSA device reconnect, MIDI Learn, hot unplug and recovery of a real working project. Check exported files in a second DAW. The automated tests use isolated displays and file comparisons.
 
@@ -29,7 +29,7 @@ bundle=Tympanic-Studio-0.1.0-rc1-linux-x86_64
 work=$(mktemp -d)
 tar -xzf "out/rc1/$bundle.tar.gz" -C "$work"
 bin="$work/$bundle/bin/tympanic"
-for check in package live_studio local_model recovery recording subscriptions finder roll studio_audio delivery
+for check in package live_studio local_model recovery recording subscriptions finder roll device studio_audio delivery
 do
     python3 -B "scripts/check_$check.py" "$bin"
 done

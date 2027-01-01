@@ -57,7 +57,7 @@ test "RC1 every voice module fits, auditions and shares the same undoable fine g
                 for i in 0..4u64 {
                     click_studio_control(mut scene,mut p,focus.child("modules").child("module$i"),size)
                     let _ = scene.step(p.state,mut shell,ui.OutlineText {})
-                    assert p.state.device.section == .Some(i)
+                    assert p.state.device.focused && p.state.device.modules[0] == i
                     assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
                 }
                 if p.state.session.tracks[0].inst.kind != .Wavetable { continue }
@@ -110,10 +110,23 @@ test "RC1 local model knob and ink plan is atomic, compared in Device, locked du
         assert p.state.session.tracks[0].color_rgb == ink && p.state.session.proposal.is_none()
         let ok = mock_model(r#"{"reply":"New position","mix":[{"track_idx":0,"color":"mint"}],"knobs":[{"track_idx":0,"target":{"control":"synth","slot":0},"value":0.61}]}"#)
         accept_model_reply(mut p.state.session,1,0,ok.view_of())?
+        assert p.state.session.proposal is .Some(pending) && pending.controls.len() == 1 &&
+            pending.controls[0].before == initial && pending.controls[0].after == 0.61 &&
+            pending.controls[0].target == LaneId { control: .Synth, slot: 0 }
         let size = ui.Size.new(1024.0,720.0)
         let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
         let nav = ui.Id.root().child("root").child("subnav").child("pages")
+        click_studio_control(mut scene,mut p,nav.child("focus"),size)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+        let readout = ui.Id.root().child("root").child("device").child("focus").child("modules").child("knob0").child("readout")
+        let .Some(a) = scene.rect_of(nav.child("a")) else { assert false; return }
+        assert scene.rect_of(readout.child("comparison")).is_some()
         click_studio_control(mut scene,mut p,nav.child("b"),size)
+        let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+        assert scene.rect_of(nav.child("a")) is .Some(r) && r.x == a.x && r.y == a.y
+        assert scene.rect_of(readout.child("comparison")).is_some() && scene.rect_of(nav.child("type")).is_none()
+        assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
         assert p.state.session.auditioning() && p.state.session.tracks[0].color_rgb == track_ink(.Mint)
         assert (p.state.session.tracks[0].inst.get_synth_knob(0) - 0.61).abs() < 0.0001
         let cmds = ui.Cmds.new<StudioMsg>()

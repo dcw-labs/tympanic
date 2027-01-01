@@ -30,6 +30,11 @@ class Handler(BaseHTTPRequestHandler):
                     "message": {"role": "assistant", "content": json.dumps({
                         "title": "Make space", "reply": "Try a slightly wider voice.",
                         "mix": [{"track_idx": 3, "pan": 0.42}],
+                        "knobs": [
+                            {"track_idx": 3, "target": {"control": "synth", "slot": 0}, "value": 0.6125},
+                            {"track_idx": 3, "target": {"control": "macro", "slot": 2}, "value": 0.36},
+                            {"track_idx": 3, "target": {"control": "fx", "slot": 0}, "value": 0.12},
+                        ],
                         "racks": [
                             {"tool": "add_rack_chain", "arguments": {"track_idx": 3, "chain": {"name": "Dry"}}},
                             {"tool": "map_macro", "arguments": {"track_idx": 3,
@@ -127,6 +132,10 @@ def exercise(binary, work):
                     release.set()
                     pending = until(lambda: client.call("session_info").get("proposal"), 5)
                     assert pending["title"] == "Make space" and not pending["previewing"]
+                    changes = {row["item"]: row["after"] for row in pending["changes"]}
+                    assert changes["4  WT POS"] == "61.25%", changes
+                    assert changes["4  Macro 3"] == "36.00%", changes
+                    assert changes["4  OTT"] == "12.00%", changes
                     assert client.call("session_info")["tracks"][3]["pan"] == before["tracks"][3]["pan"]
                     assert client.resource("brief")["brief"]["reply"].startswith("Try")
                     assert client.call("get_rack", track_idx=3) == original_rack
