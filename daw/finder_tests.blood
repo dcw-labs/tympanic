@@ -53,13 +53,19 @@ test "Quick Find refreshes stale results and keeps an existing artist draft priv
         search_studio(mut s, "Move the bass")
         find_action(mut s, .Ask, mut cmds)?
         assert s.co.request == "Soften these notes" && s.session.brief.is_none()
-        search_studio(mut s, "Loudness")
+        search_studio(mut s, "undo")
+        assert s.finder.hits[0].dest == (.Command { action: .Undo })
         update_studio(mut s, .File { action: .Quit }, mut cmds)
         assert !s.finder.visible && s.page == .Project && s.files.confirm == .Some(.Quit)
-        search_studio(mut s, "")
+        update_studio(mut s, .Find { action: .Open }, mut cmds)
+        assert s.files.confirm == .Some(.Quit) && s.session.revision() == 1
+        update_studio(mut s, .File { action: .Cancel }, mut cmds)
+        search_studio(mut s, "undo")
         let _ = remote_record(mut s, r#"{"action":"start","settings":{"count_in":false}}"#)?
-        assert !s.finder.visible && s.session.take.active
+        update_studio(mut s, .Find { action: .Open }, mut cmds)
+        assert !s.finder.visible && s.session.take.active && s.session.revision() == 1
         let _ = remote_record(mut s, r#"{"action":"discard"}"#)?
+        assert s.session.can_undo() && s.session.tracks[0].name == "Round Bass"
     }
 }
 
@@ -89,5 +95,211 @@ test "Quick Find controls fit both sizes, wrap by page and open a lane by pointe
             assert !p.state.finder.visible && p.state.lane.target == .Some(LaneId { control: .PitchBend })
             assert !p.state.session.modified()
         }
+    }
+}
+
+test "UX9B Quick Find opens every named workspace, page and Co-producer or Device tab" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        s.model.scanned = true
+        for (name, page) in [
+            ("Piano Roll", StudioPage.Roll), ("Beats", .Beats), ("Arrange", .Arrange), ("Clips", .Clips), ("Tempo", .Tempo),
+            ("Instruments", .Library), ("Device", .Device), ("Perform", .Perform),
+            ("Mixer", .Mixer), ("Make space", .Focus), ("Master", .Master), ("Scope", .Scope),
+            ("Compose", .Tempo), ("Sound", .Perform), ("Mix", .Scope), ("Co-producer", .Assistant), ("Project", .Project)
+        ] {
+            search_studio(mut s, name)
+            assert s.finder.hits[0].name == name
+            find_action(mut s, .Open, mut cmds)?
+            assert !s.finder.visible && s.page == page
+        }
+        for (name, tab) in [("Generate", AssistTab.Ideas), ("Chords", .Chords), ("Groove", .Groove), ("MIDI FX", .MidiFx), ("Ask", .Ask)] {
+            open_page(mut s, .Roll)
+            search_studio(mut s, name)
+            assert s.finder.hits[0].name == name
+            find_action(mut s, .Open, mut cmds)?
+            assert s.page == .Assistant && s.co.tab == tab
+        }
+        // Generate is a tab in both Co-producer and the Piano Roll.
+        search_studio(mut s, "Generate")
+        assert s.finder.hits[1].name == "Generate" && s.finder.hits[1].kind == "Piano Roll"
+        find_action(mut s, .Pick { row: 1 }, mut cmds)?
+        assert s.page == .Roll && s.roll.inspector is .Some(c) && generates(c.kind)
+        search_studio(mut s, "Transform")
+        find_action(mut s, .Open, mut cmds)?
+        assert s.roll.inspector is .Some(c) && !generates(c.kind)
+        search_studio(mut s, "Tracks")
+        find_action(mut s, .Open, mut cmds)?
+        assert s.roll.inspector.is_none()
+        select_track(mut s, 0)
+        for (name, tab) in [("Voice", DeviceTab.Voice), ("Modulation", .Motion), ("Rack", .Chains), ("Effects", .Effects)] {
+            open_page(mut s, .Roll)
+            search_studio(mut s, name)
+            assert s.finder.hits[0].name == name
+            find_action(mut s, .Open, mut cmds)?
+            assert s.page == .Device && visible_device_tab(s) == tab
+        }
+        for name in ["Focus", "Overview", "Patches"] {
+            search_studio(mut s, name)
+            assert s.finder.hits[0].name == name
+            find_action(mut s, .Open, mut cmds)?
+            assert s.device.focused == (name == "Focus") && s.device.drawer == (name == "Patches")
+        }
+        assert !s.session.modified()
+    }
+}
+
+priv fn run_find_command(mut scene: ui.Scene<StudioMsg>, mut p: StudioProbe, q: str, keys: str = "")
+    needs { LiveAudio, std.sys.Fs }
+{
+    search_studio(mut p.state, q)
+    assert p.state.finder.hits[0].kind == "Actions" && p.state.finder.hits[0].keys == keys
+    scene.invalidate()
+    studio_key(mut scene, mut p, .Enter)
+    assert !p.state.finder.visible
+}
+
+test "UX9B Quick Find keyboard and pointer actions share transport, undo labels and save handling" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let p = StudioProbe { state: StudioState.new(false) }
+            let cmds = ui.Cmds.new<StudioMsg>()
+            let i = p.state.session.selected_track
+            let looped = p.state.session.loop_enabled
+            search_studio(mut p.state, "actions")
+            assert p.state.finder.hits.len() == 5
+            run_find_command(mut scene, mut p, "play", "Space")
+            assert p.state.session.playing
+            run_find_command(mut scene, mut p, "stop", "Space")
+            assert !p.state.session.playing && !p.state.session.modified()
+            search_studio(mut p.state, "mute")
+            scene.invalidate()
+            let results = ui.Id.root().child("root").child("finder").child("results")
+            click_studio_control(mut scene, mut p, results.index(0), size)
+            let label = "Mute · ${edit_target(p.state.session, i)}"
+            assert p.state.session.tracks[i].muted && p.state.session.history.undo[0].label == label
+            search_studio(mut p.state, p.state.session.tracks[i].name)
+            assert p.state.finder.hits[0].dest == (.Track { index: i })
+            for hit in p.state.finder.hits { assert !(hit.dest is .Command { .. }) }
+            run_find_command(mut scene, mut p, "solo")
+            assert p.state.session.tracks[i].soloed && p.state.session.history.undo[1].label.starts_with("Solo · ")
+            run_find_command(mut scene, mut p, "toggle loop")
+            assert p.state.session.loop_enabled != looped && p.state.session.history.undo.len() == 3
+            run_find_command(mut scene, mut p, "undo", "Ctrl Z")
+            assert p.state.session.loop_enabled == looped && p.state.session.history.redo.len() == 1
+            search_studio(mut p.state, "actions")
+            assert p.state.finder.hits.len() == 7 && p.state.finder.hits[1].hint == p.state.session.history.redo[0].label
+            run_find_command(mut scene, mut p, "redo", "Ctrl Y / Ctrl Shift Z")
+            assert p.state.session.loop_enabled != looped && !p.state.session.can_redo()
+            p.state.files.path = "out/find-${size.w.to_u32()}.tympanic.json"
+            run_find_command(mut scene, mut p, "save", "Ctrl S")
+            assert p.state.page == .Project && p.state.session.modified()
+            update_studio(mut p.state, .File { action: .Save }, mut cmds)
+            assert !p.state.session.modified()
+            run_find_command(mut scene, mut p, "unmute")
+            run_find_command(mut scene, mut p, "unsolo")
+            assert p.state.session.modified() && !p.state.session.tracks[i].muted && !p.state.session.tracks[i].soloed
+            run_find_command(mut scene, mut p, "save", "Ctrl S")
+            assert !p.state.session.modified() && p.state.files.error.is_empty()
+            let saved = load_project(p.state.files.saved_path)?
+            assert !saved.tracks[i].muted && !saved.tracks[i].soloed && saved.loop_enabled != looped
+        }
+    }
+}
+
+test "UX9B stale Quick Find picks refresh without editing a new target or bypassing B preview" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        let scene = ui.Scene.open<StudioMsg>(2048, 1024.0, 720.0)
+        let _ = session_call(mut p.state.session, "propose_edits", PAN_REVIEW, true, "Guest")?
+        search_studio(mut p.state, "Co-producer •")
+        assert p.state.finder.hits[0].dest == (.Page { page: .Assistant })
+        search_studio(mut p.state, "mute")
+        select_track(mut p.state, 0)
+        studio_key(mut scene, mut p, .Enter)
+        assert p.state.finder.visible && !p.state.session.tracks[0].muted && !p.state.session.tracks[3].muted
+        assert p.state.finder.notice.starts_with("Selected track changed")
+        studio_key(mut scene, mut p, .Enter)
+        assert p.state.session.tracks[0].muted && p.state.session.can_undo()
+        search_studio(mut p.state, "undo")
+        p.state.session.review(1, .Preview)?
+        scene.invalidate()
+        studio_key(mut scene, mut p, .Enter)
+        assert p.state.finder.visible && p.state.session.auditioning() && p.state.session.revision() == 1
+        assert p.state.finder.notice.starts_with("Preview changed")
+        search_studio(mut p.state, "actions")
+        let preview_track = p.state.session.selected_track
+        assert p.state.finder.hits.len() == 4
+        for row in p.state.finder.hits { assert row.name != "Save" && row.name != "Undo" && row.name != "Redo" }
+        run_find_command(mut scene, mut p, "solo")
+        run_find_command(mut scene, mut p, "toggle loop")
+        assert p.state.session.auditioning() && p.state.session.tracks[preview_track].soloed && p.state.session.revision() == 3
+        p.state.session.review(1, .Reject)?
+        assert p.state.session.tracks[preview_track].soloed && p.state.session.tracks[0].muted
+    }
+}
+
+test "UX9B Quick Find explains a completed transport action and never reverses it on refresh" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let finder = ui.Id.root().child("root").child("finder")
+            let rows = finder.child("results")
+            let cmds = ui.Cmds.new<StudioMsg>()
+            update_studio(mut p.state, .ToggleLoop, mut cmds)
+            assert !p.state.session.loop_enabled
+            search_studio(mut p.state, "actions")
+            assert p.state.finder.hits[1].name == "Play"
+            p.state.session.toggle_play()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert scene.rect_of(rows.index(1).child("refresh")).is_some()
+            click_studio_control(mut scene, mut p, rows.index(1), size)
+            assert p.state.finder.visible && p.state.session.playing && p.state.finder.notice.starts_with("Already playing")
+            assert p.state.finder.cursor == 1 && p.state.finder.hits[1].name == "Stop"
+            search_studio(mut p.state, "stop")
+            p.state.session.seek(p.state.session.song_ticks() - 1)
+            let _ = p.state.session.render_block_interleaved()
+            assert !p.state.session.playing
+            scene.invalidate()
+            studio_key(mut scene, mut p, .Enter)
+            assert p.state.finder.visible && !p.state.session.playing && p.state.finder.notice.starts_with("Already stopped")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert scene.rect_of(finder.child("count").child("notice")) is .Some(r) && r.x + r.w <= size.w
+            // An unrelated action is still valid when playback alone changes.
+            search_studio(mut p.state, "mute")
+            p.state.session.toggle_play()
+            scene.invalidate()
+            studio_key(mut scene, mut p, .Enter)
+            assert !p.state.finder.visible && p.state.session.playing && p.state.session.tracks[3].muted
+        }
+    }
+}
+
+test "UX9B a linked history change refreshes the command list without running a different row" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        let scene = ui.Scene.open<StudioMsg>(2048, 1024.0, 720.0)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut p.state, .ToggleLoop, mut cmds)
+        search_studio(mut p.state, "undo")
+        let _ = session_call(mut p.state.session, "history", r#"{"action":"undo"}"#)?
+        studio_key(mut scene, mut p, .Enter)
+        assert p.state.finder.visible && p.state.finder.notice.starts_with("Project changed")
+        assert p.state.session.revision() == 2 && !p.state.session.can_undo() && p.state.session.can_redo()
+        for row in p.state.finder.hits { assert row.dest != (.Command { action: .Undo }) }
+        search_studio(mut p.state, "actions")
+        p.state.finder.cursor = 2
+        assert p.state.finder.hits[2].dest == (.Command { action: .Mute })
+        let _ = session_call(mut p.state.session, "history", r#"{"action":"redo"}"#)?
+        let _ = session_call(mut p.state.session, "set_track_mix", r#"{"track_idx":0,"pan":0.32}"#)?
+        let _ = session_call(mut p.state.session, "history", r#"{"action":"undo"}"#)?
+        scene.invalidate()
+        studio_key(mut scene, mut p, .Enter)
+        assert p.state.finder.cursor == 3 && p.state.finder.hits[3].dest == (.Command { action: .Mute })
+        assert p.state.session.revision() == 5 && !p.state.session.tracks[3].muted
     }
 }

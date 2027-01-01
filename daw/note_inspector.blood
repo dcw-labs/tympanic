@@ -48,21 +48,32 @@ priv fn roll_defaults(s: StudioState, kind: NoteTool) -> NoteToolConfig {
     config
 }
 
+@derive(Copy, Eq)
+priv enum InspectorTab { Tracks, Transform, Generate }
+
+priv fn inspector_available(s: StudioState) -> bool {
+    !s.offline.roll_preview && !(s.session.proposal is .Some(p) && p.from_roll)
+}
+
+priv fn inspector_config(s: StudioState, tab: InspectorTab) -> Option<NoteToolConfig> {
+    if tab == .Tracks { return .None }
+    if s.roll.inspector is .Some(c) && generates(c.kind) == (tab == .Generate) { return .Some(c) }
+    .Some(if tab == .Generate { roll_defaults(s, .Euclidean) } else { default_note_tool(.Span) })
+}
+
 priv fn note_tool_tabs(mut v: ui.View<StudioMsg>, s: StudioState) {
-    if s.offline.roll_preview || (s.session.proposal is .Some(p) && p.from_roll) { return }
+    if !inspector_available(s) { return }
     let current = s.roll.inspector
     let generate = current is .Some(c) && generates(c.kind)
     let transform = current.is_some() && !generate
-    let rhythm = if generate { current ?? default_note_tool(.Euclidean) } else { roll_defaults(s,.Euclidean) }
-    let change_tool = if transform { current ?? default_note_tool(.Span) } else { default_note_tool(.Span) }
     v.row("note_tabs", ui.Box { w: .Fill, gap: CONTROL_GAP }) { mut v =>
         let tracks = v.style(tab_style(current.is_none(),true))
         let change = v.style(tab_style(transform,true))
         let add = v.style(tab_style(generate,true))
         let h = ui.Sizing.fixed(CONTROL_H)
         v.button_box("tracks","Tracks",.Fill,h,tracks,.Roll { action: .Inspector { config: .None } })
-        v.button_box("transform","Transform",.Fill,h,change,inspector_msg(change_tool))
-        v.button_box("generate","Generate",.Fill,h,add,inspector_msg(rhythm))
+        v.button_box("transform","Transform",.Fill,h,change,.Roll { action: .Inspector { config: inspector_config(s, .Transform) } })
+        v.button_box("generate","Generate",.Fill,h,add,.Roll { action: .Inspector { config: inspector_config(s, .Generate) } })
     }
 }
 

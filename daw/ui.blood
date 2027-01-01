@@ -103,6 +103,7 @@ pub enum StudioMsg {
     ToggleScaleFold
     CycleGrid
     SelectTrack { idx: u64 }
+    StepTrack { back: bool }
     ToggleMute { idx: u64 }
     ToggleSolo { idx: u64 }
     TrackVolume { idx: u64, vol: f32, phase: ui.DragKind }
@@ -1020,6 +1021,23 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
     v.on_drag { ev => .Some(StudioMsg.OverviewDrag { ev: local_drag(ev) }) }
 }
 
+priv fn history_enabled(s: StudioState, redo: bool) -> bool {
+    if s.session.take.active || s.session.auditioning() || s.files.confirm.is_some() || s.popup.kind != .Closed { return false }
+    if redo { s.session.can_redo() } else { s.session.can_undo() }
+}
+
+// The field owns native editing chords before View.key. Also swallow aliases
+// the platform editor doesn't use (e.g. Cmd+Y on Mac) and keep a track-name
+// draft attached to its original track while typing.
+priv fn studio_field_keys(move ev: ui.InputEvent) -> ui.Reply<StudioMsg> {
+    if ev.kind is .Key { key, .. } && (ev.mods.cmd || ev.mods.ctrl) {
+        if ui.edit_key(key, ev.mods) != .Pass { return .Pass }
+        if key == .PageUp || key == .PageDown { return .Take }
+        if key is .Char { ch } && (ch == 'z' || ch == 'y' || (ch >= '1' && ch <= '9')) { return .Take }
+    }
+    .Pass
+}
+
 priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     let plain = ui.Mods {}
     let shift = ui.Mods { shift: true }
@@ -1035,7 +1053,8 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         }
         return
     }
-    if s.popup.kind != .Closed {
+    if s.popup.kind != .Closed || s.files.confirm.is_some() {
+        if s.popup.kind == .Closed { v.key(.Escape, plain, .File { action: .Cancel }) }
         for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
             v.key(.Char { ch: '.' }, mods, .Perform { action: .Panic })
         }
@@ -1070,6 +1089,16 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 's' }, mods, .File { action: .QuickSave })
         let shifted = mods
         shifted.shift = true
+        // Consecutive keys can arrive between frames. Resolve history and
+        // relative track positions at dispatch, against the latest session.
+        v.key(.Char { ch: 'z' }, mods, .Undo)
+        v.key(.Char { ch: 'z' }, shifted, .Redo)
+        v.key(.Char { ch: 'y' }, mods, .Redo)
+        v.key(.PageUp, mods, .StepTrack { back: true })
+        v.key(.PageDown, mods, .StepTrack { back: false })
+        for idx in 0..9u64 {
+            v.key(.Char { ch: '1' + idx.to_u32() }, mods, .SelectTrack { idx })
+        }
         v.key(.Char { ch: 'c' }, shifted, .Perform { action: .Capture })
         v.key(.Char { ch: 's' }, shifted, .File { action: .SaveAs })
         v.key(.Char { ch: 'o' }, mods, .Page { page: .Project })
@@ -1122,10 +1151,6 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     if s.page == .Assistant && s.co.tab == .Ask && !s.model.name.is_empty() {
         for mods in primary { v.key(.Enter, mods, .Assist { action: .AskModel }) }
     }
-    if s.page == .Project && s.files.confirm.is_some() {
-        v.key(.Escape, plain, .File { action: .Cancel })
-        return
-    }
     // Focused fields claim plain characters and spaces before window shortcuts.
     v.key(.Space, plain, .TogglePlay)
     v.key(.Char { ch: 'r' }, plain, .Perform { action: .Record })
@@ -1147,11 +1172,6 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     }
     if s.page != .Roll && (!dock || s.session.tracks[s.session.selected_track].bus) {
         if s.page != .Mixer && !dock { v.key(.Escape, plain, .Page { page: if s.page == .Clips { .Arrange } else if s.page == .Focus { .Mixer } else { .Roll } }) }
-        for mods in primary {
-            v.key(.Char { ch: 'z' }, mods, .Undo)
-            v.key(.Char { ch: 'y' }, mods, .Redo)
-            v.key(.Char { ch: 'z' }, ui.Mods { cmd: mods.cmd, ctrl: mods.ctrl, shift: true }, .Redo)
-        }
         return
     }
     roll_keys(mut v)
@@ -1188,9 +1208,6 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     // Linux Ctrl is MOD_PRIMARY, represented by cmd in ui.Mods.
     for mods in primary {
         let shifted = ui.Mods { cmd: mods.cmd, ctrl: mods.ctrl, shift: true }
-        v.key(.Char { ch: 'z' }, mods, .Undo)
-        v.key(.Char { ch: 'z' }, shifted, .Redo)
-        v.key(.Char { ch: 'y' }, mods, .Redo)
         v.key(.Char { ch: 'd' }, mods, .DuplicateSel)
         v.key(.Char { ch: 'u' }, mods, .QuantizeSel)
         v.key(.Char { ch: 'l' }, mods, .LoopSelection)
@@ -1202,9 +1219,6 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: '=' }, shifted, closer.clone())
         v.key(.Char { ch: '+' }, shifted, closer)
         v.key(.Char { ch: '-' }, mods, .Zoom { closer: false, anchor: 0.5f32 })
-        for idx in 0..5u64 {
-            v.key(.Char { ch: 49u32 + idx.to_u32() }, mods, .SelectTrack { idx })
-        }
     }
 }
 
@@ -1277,8 +1291,8 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
                     pill_btn(mut v, "mode", s.session.mode.label(), false, ACCENT_CYAN, .CycleMode)
                     pill_btn(mut v, "fold", switch_text(if vw < 1170.0 { "Scale only" } else { "Fold to scale" }, s.session.scale_fold), s.session.scale_fold, ACCENT_CYAN, .ToggleScaleFold)
                     pill_btn(mut v, "grid", "Grid ${grid_label(s.session.grid_ticks)}", false, ACCENT_GOLD, .CycleGrid)
-                    pill_btn(mut v, "undo", "Undo", false, BORDER_HI, .Undo)
-                    pill_btn(mut v, "redo", "Redo", false, BORDER_HI, .Redo)
+                    edit_button(mut v, "undo", "Undo", history_enabled(s, false), .Undo, 6.0)
+                    edit_button(mut v, "redo", "Redo", history_enabled(s, true), .Redo, 6.0)
                     pill_btn(mut v, "exp", "Export", false, ACCENT_GOLD, .Page { page: .Project })
                 }
             }
@@ -1628,11 +1642,19 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
             _ => { s.session.status_msg = "Keep the take with Space or discard it with Esc"; return }
         }
     }
+    if msg is .StepTrack { back } {
+        let n = s.session.tracks.len()
+        let i = s.session.selected_track
+        msg = .SelectTrack { idx: (i + if back { n - 1 } else { 1u64 }) % n }
+    }
+    if msg is .SelectTrack { idx } && (idx >= s.session.tracks.len() ||
+            (s.session.in_gesture() && !s.ride.active)) { return }
     if !(msg is .Value { .. } || msg == .AudioTick) {
         s.device.entry = .None
         s.device.pick = false
     }
     if route_ride(mut s, msg) { return }
+    if (msg == .Undo || msg == .Redo) && !history_enabled(s, msg == .Redo) { return }
     let (label, phase) = ui_edit(msg)
     if !label.is_empty() || msg == .Undo || msg == .Redo || msg is .Perform { action: .Record } {
         s.keys.learn = .None
@@ -1688,7 +1710,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
 {
     let ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
     match move msg {
-        .Panel { .. } | .SetPlaying { .. } => ()
+        .Panel { .. } | .SetPlaying { .. } | .StepTrack { .. } => ()
         .AudioTick => {
             if s.audio_live && LiveAudio.is_open() != 0i32 {
                 let target = if s.session.take.active || s.keys.want_port || s.page == .Perform || s.page == .Clips || (s.page == .Mixer && s.ride.mode != .Read) { 512u32 }
@@ -2079,8 +2101,8 @@ priv fn studio_send(mut stage: ui.Session<StudioMsg>, mut s: StudioState, move m
 }
 
 // Blood 0.0.28 exposes MOD_REPEAT on host events but drops it from View.key.
-// Let the focused control process the event first, then suppress only repeated
-// transport commands. This keeps text entry and deliberate fast punches intact.
+// Route to the focused control first. A held Enter must not run the new
+// Quick Find result after refreshing a stale target.
 priv fn studio_event(mut window: ui.Window, mut stage: ui.Session<StudioMsg>, mut s: StudioState, ev: ui.engine.HostEvent)
     needs { ui.WindowHost, LiveAudio, MidiPort, std.sys.Fs, std.sys.Clock }
 {
@@ -2095,7 +2117,8 @@ priv fn studio_event(mut window: ui.Window, mut stage: ui.Session<StudioMsg>, mu
     let _ = window.route_event(ev, mut stage.scene, mut s)
     loop {
         let .Some(msg) = s.routed.pop_front() else { break }
-        if repeat && (msg == .TogglePlay || msg is .Perform { action: .Record } | .Perform { action: .Keep }) { continue }
+        if repeat && (msg == .TogglePlay || msg is .Perform { action: .Record } |
+                .Perform { action: .Keep } | .Find { action: .Open }) { continue }
         studio_send(mut stage, mut s, move msg)
     }
 }
@@ -2184,9 +2207,27 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
     0u8
 }
 
+// View.field reconciles its text and undo stack on the draw immediately
+// following App.on. Deferring the draft through routed would redraw the old
+// value and reset the field's own history before the next keystroke.
+priv fn accept_field_edit(mut s: StudioState, msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) -> bool {
+    if s.session.take.active || s.ride.active || (s.popup.kind != .Closed &&
+            !(s.popup.kind == .Connections && setup_message(msg))) { return false }
+    match msg {
+        .Input { field, value } => edit_field(mut s, field, value.clone())
+        .FindQuery { value } if s.finder.visible => search_studio(mut s, value)
+        .Arrange { action: .Label { value } } => s.arrange.label = value.clone()
+        .Value { action: .Text { text } } => value_action(mut s, .Text { text: text.clone() }, mut cmds)
+        _ => return false
+    }
+    true
+}
+
 impl ui.App<StudioMsg> for StudioState {
     fn draw(s: StudioState, mut v: ui.View<StudioMsg>) { draw_studio(s, mut v) }
-    fn on(mut s: StudioState, msg: StudioMsg, mut _cmds: ui.Cmds<StudioMsg>) { s.routed.push_back(msg.clone()) }
+    fn on(mut s: StudioState, msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) {
+        if !accept_field_edit(mut s, msg, mut cmds) { s.routed.push_back(msg.clone()) }
+    }
 }
 
 /// Render a UI fixture to a real offscreen GPU surface.
@@ -2508,13 +2549,16 @@ priv struct StudioProbe {
 priv fn studio_input(mut scene: ui.Scene<StudioMsg>, mut probe: StudioProbe, move event: ui.Input) needs { LiveAudio, std.sys.Fs } {
     probe.pending = .None
     scene.input_with(mut probe, event, |p, mut v| draw_studio(p.state, mut v), |mut p, move msg, move cmds| {
-        p.pending = .Some(msg)
+        if !accept_field_edit(mut p.state, msg, mut cmds) { p.pending = .Some(msg) }
         cmds
     })
     if std.mem.replace(mut probe.pending, .None) is .Some(msg) {
         let cmds = ui.Cmds.new<StudioMsg>()
         update_studio(mut probe.state, move msg, mut cmds)
-        // The test harness applies service-bound messages outside Scene.on.
+        // Mirror studio_send for immediate commands, including Quick Find actions.
+        while cmds.pop() is .Some(effect) {
+            if effect is .Send { msg: next } { update_studio(mut probe.state, move next, mut cmds) }
+        }
         scene.invalidate()
     }
 }

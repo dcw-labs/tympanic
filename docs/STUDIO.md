@@ -14,7 +14,13 @@ out/tympanic-studio studio
 
 Press **Space** to hear the example. **Ctrl+N** starts with a blank eight-bar piano project. Open an existing project or [MIDI file](MIDI_IMPORT.md) with **Ctrl+O** or `studio --open sketch.mid`. Save the Studio JSON to keep your instrument settings, automation, chord chart and mix. Use **Ctrl+Shift+S** for Save As. [Recovery](RECOVERY.md) keeps unsaved work on this computer.
 
-**Ctrl+P** or **F1** opens **Quick Find**. Try `bar 3`, `expression`, `Rose Marimba`, a marker name or a track name. Choose with ↑ and ↓, then press Enter. Esc returns to your previous view. A sound opens in the browser for audition. **Load on track** changes the track.
+**Ctrl+P** or **F1** opens **Quick Find**. Type a tab name such as `Instruments` or `MIDI FX`, a marker or track name, or try `bar 3`, `expression` or `Rose Marimba`. Choose with ↑ and ↓, then press Enter. Esc returns to your previous view. A sound opens in the browser for audition. **Load on track** changes the track.
+
+Type `actions` to see available commands and shortcuts. You can play or stop, mute or solo the selected track, toggle Loop, undo, redo or save. Check the track name or edit label in the result before pressing Enter. The first Save opens Project so you can choose a file.
+
+If a result says **Refresh**, choosing it updates the list without running the command. For example, if the song ends while you’re searching for Stop, Quick Find shows **Already stopped**. Check the refreshed result before pressing Enter again.
+
+**Ctrl+1** through **Ctrl+9** select tracks by number without changing pages. **Ctrl+Page Up** and **Ctrl+Page Down** step through all 16 possible tracks and wrap at either end. Selecting a track keeps any pending proposal. Missing track numbers do nothing. Leave the text field before using track shortcuts. On Mac, use Cmd in place of Ctrl.
 
 ## Play and record
 
@@ -62,7 +68,7 @@ You can mute or solo a track, toggle the loop or change the grid on either side.
 
 Studio withdraws a proposal if you change a setting it also changes. Return to A before editing notes, key or other musical content. Those edits also withdraw the proposal. The status line explains why. You can adjust the loop brace on A when both versions share the range, meter and song length.
 
-Open **History** in the top row of workspaces to see up to 32 project edits. **Undo 3** reverses the three most recent edits, including the one named on that row. **Redo** works in the other direction. Use **Ctrl+Z** or **Ctrl+Shift+Z** for one step. A new edit clears Redo. Moving through history dismisses the current Co-producer request and proposal.
+Open **History** in the top row of workspaces to see up to 32 project edits. **Undo 3** reverses the three most recent edits, including the one named on that row. **Redo** works in the other direction. Use **Ctrl+Z** to undo one step and **Ctrl+Y** or **Ctrl+Shift+Z** to redo it on any page. While typing, these shortcuts stay in the text field. Dimmed Undo and Redo buttons are unavailable. A new edit clears Redo. Moving through history dismisses the current Co-producer request and proposal.
 
 With no automation point selected, **Delete** in the Piano Roll removes selected notes. **Clear all…** asks before removing every note on the track, even beyond the current song end. Automation stays. **Project → Remove track…** also removes the track’s automation and effects. Esc cancels either dialog. One Undo restores a confirmed edit. [User Bank saves](DEVICES.md#personal-sounds) stay on disk.
 
