@@ -36,6 +36,7 @@ priv struct OfflineQueue {
     pending: Option<OfflineJob> = .None
     busy: bool = false
     remote: bool = false
+    origin: ProposalOrigin = ProposalOrigin {}
     from_preview: bool = false
     roll_preview: bool = false
     model_id: Option<u64> = .None
@@ -44,7 +45,7 @@ priv struct OfflineQueue {
     stems: Option<StemReport> = .None
 }
 
-priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote: bool) fails { StudioError } {
+priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote: bool, client: str = "") fails { StudioError } {
     if action is .Game { args } { check_proposal(state.session, args.expected_revision)? }
     if action is .Focus { args } { check_focus(state.session, args)? }
     if action is .Edits { args, review_only, .. } { validate_batch(state.session, args, review_only)? }
@@ -69,6 +70,7 @@ priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote
     }
     state.offline.busy = true
     state.offline.remote = remote
+    state.offline.origin = if remote { mcp_origin(client) } else { ProposalOrigin {} }
     state.offline.from_preview = state.session.auditioning()
     state.offline.pending = .Some(OfflineJob {
         recent: if action is .Edits { .. } || action is .Model { .. } { state.session.recent.clone() } else { RecentPerformance {} },

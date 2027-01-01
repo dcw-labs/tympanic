@@ -477,7 +477,7 @@ priv struct PreviewInfo {
     priv spectrum_64: Vec<f32>
 }
 
-priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
+priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str, client: str = "") -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     match name {
@@ -488,7 +488,7 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
         "reply_to_artist" => {
             let args = std.json.decode<ReplyArgs>(json)?
             require_mcp_brief(s, args.id, args.expected_revision)?
-            reply_to_artist(mut s, move args)?
+            reply_to_artist(mut s, move args, client)?
         }
         "inspect_groove" => std.json.encode(inspect_groove(s, std.json.decode<GrooveGuide>(json)?)?)
         "apply_groove" => std.json.encode(apply_groove(mut s, std.json.decode<GrooveArgs>(json)?)?)
@@ -641,7 +641,7 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str) -> str
             let args: FocusArgs = std.json.decode(json)?
             check_focus(s, args)?
             let scan = analyze_focus(StudioSessionDoc.from_session(s), s.revision(), args)?
-            focus_reply(mut s, move scan)?
+            focus_reply(mut s, move scan, mcp_origin(client))?
         }
         "get_master" => {
             let _ = std.json.decode<NoArgs>(json)?
@@ -720,7 +720,7 @@ priv fn is_edit_command(name: str, review_only: bool = false) -> bool {
     false
 }
 
-priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool = false) -> str
+priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool = false, client: str = "") -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
@@ -732,9 +732,9 @@ priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool 
         let _ = std.json.decode<NoArgs>(json)?
         return session_info(s, true)
     }
-    if name == "propose_edits" { return propose_edits(mut s, std.json.decode<ProposalArgs>(json)?, review_only)? }
-    if name == "suggest_game_music" { return std.json.encode(suggest_game(mut s, std.json.decode<GameRequest>(json)?)?) }
-    if name == "suggest_part" { return std.json.encode(s.suggest_part(std.json.decode<PartRequest>(json)?)?) }
+    if name == "propose_edits" { return propose_edits(mut s, std.json.decode<ProposalArgs>(json)?, review_only, mcp_origin(client))? }
+    if name == "suggest_game_music" { return std.json.encode(suggest_game(mut s, std.json.decode<GameRequest>(json)?, mcp_origin(client))?) }
+    if name == "suggest_part" { return std.json.encode(s.suggest_part(std.json.decode<PartRequest>(json)?, mcp_origin(client))?) }
     if name == "review_edits" {
         let args: ReviewArgs = std.json.decode(json)?
         s.review(args.id, args.action)?
@@ -744,7 +744,7 @@ priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool 
         name == "save_session_json" || name == "save_user_sound") {
         fail StudioError { detail: "Finish the proposal preview first" }
     }
-    if !is_edit_command(name) { return dispatch_studio_tool(mut s, name, json)? }
+    if !is_edit_command(name) { return dispatch_studio_tool(mut s, name, json, client)? }
     s.begin_edit("MCP · ${name.replace("_", " ")}")
     errdefer { s.cancel_edit() }
     let reply = dispatch_studio_tool(mut s, name, json)?
@@ -755,11 +755,11 @@ priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool 
     reply
 }
 
-pub fn handle_session_tool(mut s: DawSession, name: str, args_json: str, review_only: bool = false) -> Result<str, str>
+pub fn handle_session_tool(mut s: DawSession, name: str, args_json: str, review_only: bool = false, client: str = "") -> Result<str, str>
     needs { std.sys.Fs }
 {
     if review_only && !review_tool(name) { return .Err(REVIEW_DENIED) }
-    let reply = session_call(mut s, name, args_json, review_only) catch {
+    let reply = session_call(mut s, name, args_json, review_only, client) catch {
         StudioError { detail } => return .Err(detail)
         std.json.Bad { at, field, expected, found } => {
             let bad = std.json.Bad { at, field, expected, found }
@@ -915,10 +915,16 @@ priv fn studio_protocol(review_only: bool, linked: bool = false) -> mcp.Session 
 pub fn run_mcp_server(sounds_path: str = "") needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let studio = McpStudio.new()
     studio.session.sounds_path = sounds_path.clone()
-    serve_mcp(|name, args| handle_mcp_tool(mut studio, name, args))?
+    serve_mcp(|name, args, client| handle_session_tool(mut studio.session, name, args, false, client))?
 }
 
-priv fn serve_mcp(handle: |str, str| -> Result<str, str> from { handle })
+priv fn caller_name(protocol: mcp.Session, ev: mcp.Event) -> str {
+    if ev is .CallTool(call) && call.meta.client_info is .Some(client) { return display_client(client.name) }
+    if protocol.phase() is .Ready { client, .. } { return display_client(client.name) }
+    ""
+}
+
+priv fn serve_mcp(handle: |str, str, str| -> Result<str, str> from { handle })
     needs { std.sys.Stdio } fails { std.sys.IoError }
 {
     let protocol = studio_protocol(false) catch {
@@ -930,7 +936,8 @@ priv fn serve_mcp(handle: |str, str| -> Result<str, str> from { handle })
             err => fail std.sys.IoError { kind: .Other(-1), path: "MCP stdio: ${err.message}" }
         }
         let .Some(ev) = move event else { break }
-        answer_mcp(mut protocol, move ev, handle)?
+        let client = caller_name(protocol, ev)
+        answer_mcp(mut protocol, move ev, |name, args| handle(name, args, client))?
     }
 }
 

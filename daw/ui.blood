@@ -161,6 +161,7 @@ pub struct StudioState {
     priv copy_config: bool = false
     priv peers: u64 = 0
     priv listeners: u64 = 0
+    priv linked_clients: Vec<str> = []
     priv socket_path: str = ""
     pub audio_live: bool = false
     pub mcp_live: bool = false
@@ -1628,10 +1629,10 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     if msg is .Panel { action } {
         let .Some(command) = panel_action(mut s, action) else { return }
         msg = move command
-    } else if s.popup.kind != .Closed {
+    } else if s.popup.kind != .Closed && !(s.popup.kind == .Connections && setup_message(msg)) {
         match msg {
             .AudioTick | .Perform { action: .Panic } | .Perform { action: .Blur } => ()
-            .File { action: .Quit } => s.popup = EditPopup {}
+            .File { action: .Quit } => { s.popup = EditPopup {}; s.full_warning = false }
             _ => return
         }
     }
@@ -1878,7 +1879,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .Scope { action } => scope_action(mut s, action)
         .Assist { action } => {
             if action == (.Tab { tab: .Chords }) || action == (.Tab { tab: .Groove }) { open_page(mut s, .Assistant) }
-            if action == (.Tab { tab: .Ask }) {
+            if action == (.Tab { tab: .Ask }) || action is .Example { .. } {
                 open_page(mut s, .Assistant)
                 cmds.focus(ui.Id.root().child("root").child("assistant").child("body").child("local").child("request").child("brief"))
             }
@@ -2263,16 +2264,32 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         state.co.pad.bar = 2
         state.session.status_msg = "Choose a chord, then pin it to the chart"
     }
-    if page == "assistant" || page == "midi-fx" || page == "review" || page == "brief" {
+    if page == "assistant" || page == "midi-fx" || page == "review" || page == "brief" || page == "connections" || page == "request" || page == "offline" {
         open_page(mut state, .Assistant)
         if page == "midi-fx" { state.co.tab = .MidiFx }
-        if page == "brief" {
+        if page == "offline" { state.co.tab = .Ask }
+        if page == "brief" || page == "connections" || page == "request" {
             state.co.tab = .Ask
             state.model.name = "local-model"
             state.mcp_live = true
             state.review_only = true
             state.socket_path = "/tmp/tympanic-1000-review.sock"
             state.listeners = 1
+            state.linked_clients = ["Studio companion"]
+            if page == "connections" { state.popup = edit_popup(state, .Connections) }
+            if page == "request" {
+                post_brief(mut state.session, "Give the lead more room in the chorus.", MusicRange {}) catch { StudioError { .. } => return false }
+                let _ = reply_to_artist(mut state.session, ReplyArgs { id: 1, expected_revision: 0,
+                    message: "I pulled the bass back a little and moved the pluck to the left. Listen for the lead over the second bar." },
+                    "Studio companion") catch { StudioError { .. } => return false }
+                let original = StudioSessionDoc.from_session(state.session)
+                let proposed = original.clone()
+                proposed.tracks[0].volume = 0.32
+                proposed.tracks[1].pan = -0.55
+                let _ = stage_proposal(mut state.session, "Make room for the lead", "Reduce masking without changing the notes.",
+                    ["Lower bass", "Pan pluck"], move original, move proposed,
+                    ProposalOrigin { source: .Mcp, client: "Studio companion", brief_id: .Some(1) }) catch { StudioError { .. } => return false }
+            }
         }
         if page == "review" {
             let req = PartRequest { kind: .Answer, expected_revision: 0 }

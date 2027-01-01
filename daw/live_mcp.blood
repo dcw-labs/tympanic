@@ -9,7 +9,7 @@ priv const LINK_CHUNK: u64 = 65536
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct LinkCall { tool: str, arguments: str }
+priv struct LinkCall { tool: str, arguments: str, client: str = "" }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -22,12 +22,15 @@ priv linear struct LinkPeer {
     sent: u64 = 0
     waiting: bool = false
     watch: bool = false
+    presence: bool = false
     started: u64
 }
 
 priv linear struct StudioLink {
     listener: Option<std.os.Fd>
     clients: Vec<LinkPeer>
+    presence: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    next_presence: u64 = 0
     watches: Vec<std.os.Fd>
     changes: StudioChanges = StudioChanges {}
     path: str
@@ -72,7 +75,8 @@ priv fn close_peer(move peer: LinkPeer) needs { std.sys.Net } {
 }
 
 priv fn close_link(move link: StudioLink) needs { std.sys.Fs, std.sys.Net } {
-    let StudioLink { listener, clients, watches, path, identity, .. } = move link
+    let StudioLink { listener, clients, watches, presence, path, identity, .. } = move link
+    for fd in move presence { close_socket(move fd) }
     for fd in move watches { close_socket(move fd) }
     if move listener is .Some(fd) { close_socket(move fd) }
     for peer in move clients { close_peer(move peer) }
@@ -125,7 +129,7 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
             else if call.tool == "export_stems" { .Stems { args: std.json.decode<StemArgs>(call.arguments)? } }
             else { .Render { args: std.json.decode<RenderArgs>(call.arguments)? } }
         } catch { err => return .Some(LinkReply { ok: false, text: err.format() }) }
-        queue_offline(mut state, move action, true) catch {
+        queue_offline(mut state, move action, true, call.client) catch {
             StudioError { detail } => return .Some(LinkReply { ok: false, text: detail })
         }
         return .None
@@ -137,7 +141,7 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
     if replace_project && (state.session.modified() || state.session.proposal.is_some() || state.offline.busy) {
         return .Some(LinkReply { ok: false, text: "Save the open Studio project before replacing it" })
     }
-    let result = match handle_session_tool(mut state.session, call.tool, call.arguments, state.review_only) {
+    let result = match handle_session_tool(mut state.session, call.tool, call.arguments, state.review_only, call.client) {
         .Err(text) => LinkReply { ok: false, text }
         .Ok(text) => {
             if new_song && revision != state.session.revision() { reset_song_path(mut state) }
@@ -194,6 +198,14 @@ priv fn pump_peer(mut state: StudioState, mut p: LinkPeer) -> bool
             if p.input.len() > LINK_REQUEST_LIMIT { return false }
             // A reserved non-JSON byte opens the read-only change stream.
             if n == 1 && p.input.len() == 1 && p.input.byte(0) == WATCH_OPEN { p.watch = true; return true }
+            if !p.input.is_empty() && p.input.byte(0) == PRESENCE_OPEN {
+                if n == 0 || p.input.len() > 66 { return false }
+                if p.input.len() < 2 { return true }
+                let needed = 2 + p.input.byte(1).to_u64()
+                if needed > 66 || p.input.len() > needed { return false }
+                p.presence = p.input.len() == needed
+                return true
+            }
             if n > 0 { return true }
             if p.input.is_empty() { return false }
             link_result(mut state, p.input)
@@ -214,6 +226,7 @@ priv fn pump_link(mut link: StudioLink, mut state: StudioState)
 {
     let .Some(listener) = link.listener else { return }
     pump_changes(mut link, state.session)
+    pump_presence(mut link, mut state)
     if link.clients.len_linear() < 8 {
         let incoming: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(listener)?) }
             catch { std.sys.IoError { .. } => .None }
@@ -230,7 +243,10 @@ priv fn pump_link(mut link: StudioLink, mut state: StudioState)
     for peer in move clients {
         let keep = if !peer.waiting && std.sys.Clock.now() - peer.started > 10_000_000_000u64 { false }
             else { pump_peer(mut state, mut peer) catch { std.sys.IoError { kind, .. } => kind == .WouldBlock } }
-        if peer.watch {
+        if peer.presence {
+            let LinkPeer { socket, input, .. } = move peer
+            add_presence(mut link, mut state, move socket, input)
+        } else if peer.watch {
             let LinkPeer { socket, .. } = move peer
             add_watch(mut link, move socket, state.session)
         } else if keep { link.clients.push_linear(move peer) } else { close_peer(move peer) }
@@ -244,20 +260,14 @@ priv fn wait_socket(fd: std.os.Fd, events: i16, until: u64) needs { std.os.Libc,
     }
 }
 
-priv fn proxy_request(path: str, name: str, args: str) -> LinkReply
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, std.json.Bad }
+priv fn send_link_packet(path: str, tx: std.bytes.Bytes, deadline: u64) -> std.os.Fd
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
 {
-    let tx = std.bytes.Bytes.new()
-    tx.push_str(std.json.encode(LinkCall { tool: name.clone(), arguments: args.clone() }))
-    if tx.len() > LINK_REQUEST_LIMIT {
-        return LinkReply { ok: false, text: "Request exceeds the 2 MiB Studio bridge limit" }
-    }
     let fd = std.os.unix_connect_nonblocking(path) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path)
     }
-    defer close_socket(move fd)
+    errdefer close_socket(move fd)
     check_peer(fd)?
-    let deadline = std.sys.Clock.now() + 120_000_000_000u64
     let sent = 0u64
     while sent < tx.len() {
         wait_socket(fd, std.os.POLLOUT, deadline)?
@@ -268,6 +278,20 @@ priv fn proxy_request(path: str, name: str, args: str) -> LinkReply
         if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: path.clone() } }
         sent += n
     }
+    move fd
+}
+
+priv fn proxy_request(path: str, call: LinkCall) -> LinkReply
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, std.json.Bad }
+{
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(std.json.encode(call))
+    if tx.len() > LINK_REQUEST_LIMIT {
+        return LinkReply { ok: false, text: "Request exceeds the 2 MiB Studio bridge limit" }
+    }
+    let deadline = std.sys.Clock.now() + 120_000_000_000u64
+    let fd = send_link_packet(path, tx, deadline)?
+    defer close_socket(move fd)
     std.sys.Net.shutdown_write(fd)?
     let rx = std.bytes.Bytes.new()
     loop {
@@ -282,10 +306,10 @@ priv fn proxy_request(path: str, name: str, args: str) -> LinkReply
     std.json.decode_bytes<LinkReply>(rx.view_of())?
 }
 
-priv fn proxy_tool(path: str, name: str, args: str) -> Result<str, str>
+priv fn proxy_tool(path: str, call: LinkCall) -> Result<str, str>
     needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock }
 {
-    let reply = proxy_request(path, name, args) catch {
+    let reply = proxy_request(path, call) catch {
         std.json.Bad { .. } => return .Err("Invalid response from Tympanic Studio")
         err => return .Err("Studio link failed ($path): $err")
     }
@@ -295,7 +319,7 @@ priv fn proxy_tool(path: str, name: str, args: str) -> Result<str, str>
 pub fn run_mcp_proxy(path: str)
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
 {
-    let access = proxy_tool(path, LINK_ACCESS, "{}")
+    let access = proxy_tool(path, LinkCall { tool: LINK_ACCESS, arguments: "{}" })
     let review = match move access {
         .Ok("review") => true
         .Ok("full") => false
@@ -335,5 +359,6 @@ priv fn update_link(mut link: StudioLink, mut s: StudioState) needs { std.sys.Ne
     s.review_only = mode == .Review
     s.peers = 0
     s.listeners = 0
+    s.linked_clients.clear()
     s.session.status_msg = if s.mcp_live { "MCP $access  •  $path" } else { "MCP off" }
 }

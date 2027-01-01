@@ -4,7 +4,9 @@ Track entries in `session_info` report `color`. Use `set_track_mix` with `track_
 
 See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio controls, MCP arguments and Ask proposals.
 
-Open **Co-producer → Ask** with **Ctrl+K**. Click **Review**, then **Copy config** and paste the JSON into your MCP host. The panel shows the socket path, subscribed listeners and any active requests. One listener represents one linked client with at least one subscription. Clients that only make requests can still connect when the count is zero. The workspace bar shows **MCP · Can suggest** for Review and **MCP · Full access** for Full. These labels describe permissions even when no client is connected. **Off** closes the listener. **Full** requires confirmation and allows direct editing and file access. Copy the config again after changing modes.
+Press **Ctrl+K**, then click the connection status near **History**. In **Connections**, select **Review**. Choose **Copy config** and paste the JSON into your MCP host. When the host connects, its name or the number of clients appears in the status button. **Off** closes the listener. **Full access** requires a second click and permits direct editing and file operations. Copy the configuration again after changing modes.
+
+**Connections** lists linked clients, subscriptions, current requests and the socket path. A client can read the song without subscribing. One listener represents one proxy with at least one subscription. A connected client may be idle. A posted request stays available until you withdraw it, replace it or edit the project.
 
 For a custom socket path, launch Studio with a socket in your private runtime directory. Leave it open.
 
@@ -34,6 +36,18 @@ Run `out/tympanic-studio mcp` by itself for a separate, in-memory session with t
 2. Ask your client to run the **co-produce** prompt. **arrangement-check**, [**mix-check**](MIX_ASSIST.md) and **master-check** work without a posted brief.
 3. Read the changes in **Co-producer**. Compare **A Original** and **B Preview**, then **Apply changes** as a single undo step or **Reject**. Unapproved changes stay out of automatic recovery.
 
+Studio shows the sender of each reply separately from the source of a proposal. These are display names supplied by the client. Studio uses the socket access mode to decide which operations are allowed. Keep Review enabled unless you trust every client with direct edits and files.
+
+| Proposal field | Meaning |
+| --- | --- |
+| `source` | `built_in`, `local_model` or `mcp` |
+| `source_client` | Local model or client name when available, otherwise an empty string |
+| `brief_id` and `requested` | The matched request ID and original text, or null for an independent suggestion |
+| `summary` | A description derived from the project differences. Use `changes` for the individual values. |
+| `replaces_song` | True for a whole-song replacement. Approving clears the quick-save path. |
+
+These fields accompany the existing proposal response and session resource. Clients continue to supply `expected_revision` and, when answering a posted request, `brief_id`. The brief includes `model_name` for local requests and `reply_client` when available. The session keeps this information out of saved projects.
+
 Use `tools/list` for current argument schemas. The four read-only resources are `tympanic://studio/session`, `/arrangement`, `/master` and `/brief` under the same prefix. Tool results include JSON in both structured and text form.
 
 ## Live updates
@@ -59,6 +73,7 @@ Clients using the Blood library's `2026-07-28` protocol can send `subscriptions/
 - Treat an update as a reason to refresh. Studio combines changes within 40 ms and skips playhead and meter frames. A busy proxy can deliver updates after its current call finishes. Only the latest state is available.
 - On a brief update, use `get_brief`. Skip missing, answered or `local_model` requests. Deduplicate by brief ID and revision so your own reply cannot start another turn. Use the current `expected_revision` and include `brief_id` when staging an answer.
 - On a session update, compare `proposal.id`, `proposal.previewing` and `last_review`. The last explicit decision records proposal ID, title, `action` (`apply` or `reject`) and the revision at that decision. Undo can change the project afterward. Read the current revision before proposing more changes.
+- The linked proxy reports its display name from `initialize.clientInfo.name` or the client metadata on a newer tool call. Studio tracks up to eight such proxies on separate presence sockets. Closing the proxy removes its name. Unnamed or older connections may still make requests without appearing in the list. Client identity follows the individual call through background processing.
 - Studio reserves four listener slots separately from eight active requests. A proxy shares one slot across its subscriptions. If all slots are busy, a subscription can fail while ordinary reads remain available. Switching access, closing Studio or a stalled reader can close a stream. Reconnect, subscribe and refresh after disconnect. Use a pipe for live stdio input.
 
 ## Client workflow

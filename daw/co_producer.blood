@@ -21,7 +21,8 @@ pub enum AssistAction {
     Notes, Division, Degree { up: bool }, Variation
     TryEffect
     Review { id: u64, action: ReviewAction }
-    NextChanges, Post, AskModel, Withdraw, NextReply
+    NextChanges, Post, AskModel, Withdraw, NextReply, NextRequest
+    Example { index: u64 }
     Discover, NextModel, Forget, CopyConfig, Advice
     Connect { mode: LinkMode }
 }
@@ -39,6 +40,7 @@ priv struct AssistPanel {
     scope: NoteRange = .Track
     request: str = ""
     reply_page: u64 = 0
+    request_page: u64 = 0
 }
 
 priv fn assist_range(s: StudioState) -> MusicRange {
@@ -207,10 +209,11 @@ priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } 
         .AskModel => ask_model(mut s)?
         .Post => {
             if s.model.busy { fail StudioError { detail: "Withdraw the model request first" } }
-            if !s.mcp_live { fail StudioError { detail: "Enable MCP Review below to share requests" } }
+            if !s.mcp_live { fail StudioError { detail: "Open Connections and select Review to share requests" } }
             let span = assist_range(s)
             post_brief(mut s.session, s.co.request, span, false, s.co.loop_only)?
             s.co.reply_page = 0
+            s.co.request_page = 0
         }
         .Withdraw => {
             s.model.discovering = false
@@ -223,6 +226,8 @@ priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } 
             s.session.status_msg = "Request withdrawn"
         }
         .NextReply => s.co.reply_page += 1
+        .NextRequest => s.co.request_page += 1
+        .Example { index } => { if index < ASK_STARTS.len() { s.co.request = ASK_STARTS[index].clone() } }
     }
 }
 

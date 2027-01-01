@@ -34,6 +34,12 @@ priv struct ReviewArgs {
 pub struct ProposalInfo {
     pub id: u64
     pub base_revision: u64
+    pub source: ProposalSource = .BuiltIn
+    pub source_client: str = ""
+    pub summary: str = ""
+    pub brief_id: Option<u64> = .None
+    pub requested: Option<str> = .None
+    pub replaces_song: bool = false
     pub title: str
     pub reason: str
     pub steps: Vec<str>
@@ -48,6 +54,7 @@ priv struct ReviewDecision { id: u64, action: ReviewAction, revision: u64, title
 
 priv struct StudioProposal {
     controls: Vec<ControlDifference> = []
+    review: ReviewMap = ReviewMap {}
     new_song: bool = false
     from_roll: bool = false
     info: ProposalInfo
@@ -72,18 +79,18 @@ priv fn check_proposal(s: DawSession, revision: u64) fails { StudioError } {
 }
 
 priv fn stage_proposal(mut s: DawSession, move title: str, move reason: str, move steps: Vec<str>,
-    move original: StudioSessionDoc, move proposed: StudioSessionDoc) -> ProposalInfo fails { StudioError }
+    move original: StudioSessionDoc, move proposed: StudioSessionDoc, origin: ProposalOrigin = ProposalOrigin {}) -> ProposalInfo fails { StudioError }
 {
     let draft = assemble_draft(s.revision(), move title, move reason, move steps, move original, move proposed)?
-    publish_draft(mut s, move draft)?
+    publish_draft(mut s, move draft, origin)?
 }
 
-priv fn propose_edits(mut s: DawSession, move args: ProposalArgs, review_only: bool = false) -> str
+priv fn propose_edits(mut s: DawSession, move args: ProposalArgs, review_only: bool = false, origin: ProposalOrigin = ProposalOrigin { source: .Mcp }) -> str
     needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
 {
     validate_batch(s, args, review_only)?
     let draft = prepare_batch(StudioSessionDoc.from_session(s), move args, s.sounds_path,s.recent)?
-    std.json.encode(publish_draft(mut s, move draft)?)
+    std.json.encode(publish_draft(mut s, move draft, origin)?)
 }
 
 priv fn validate_batch(s: DawSession, args: ProposalArgs, review_only: bool) fails { StudioError } {
@@ -157,7 +164,7 @@ pub fn DawSession.review(mut s: DawSession, id: u64, action: ReviewAction) fails
         .Apply => {
             if p.new_song { s.origin = .None; s.recent = RecentPerformance {} }
             s.status_msg = "Applied ${p.info.title}"
-            let frame = EditFrame { label: "Proposal · ${p.info.title}", version: s.history.version, doc: move p.original }
+            let frame = EditFrame { label: "Proposal · ${source_label(p.info)} · ${p.info.title}", version: s.history.version, doc: move p.original }
             record_edit(mut s, move frame)
         }
     }

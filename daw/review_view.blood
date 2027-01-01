@@ -1,0 +1,56 @@
+namespace tympanic.daw
+
+priv fn level_change(a: StudioTrackDoc, b: StudioTrackDoc) -> (str, str) {
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    if a.volume != b.volume {
+        keys.push("Gain")
+        values.push(lane_value_text(LaneId { control: .Volume }, a.volume / 1.25f32))
+    }
+    if a.pan != b.pan {
+        keys.push("Pan")
+        values.push(lane_value_text(LaneId { control: .Pan }, 0.5f32 + a.pan * 0.5f32))
+    }
+    if a.muted != b.muted { keys.push("Mute"); values.push(if a.muted { "Muted" } else { "Unmuted" }) }
+    if a.soloed != b.soloed { keys.push("Solo"); values.push(if a.soloed { "Solo" } else { "Solo off" }) }
+    (std.text.join(keys, " / "), std.text.join(values, " · "))
+}
+
+priv fn review_values(p: StudioProposal, row: u64) -> (str, ProjectChange) {
+    let change = p.info.changes[row]
+    let .Some(i) = p.review.tracks[row] else { return ("Song", change.clone()) }
+    let prefix = "${i + 1}  "
+    let name = if i < p.original.tracks.len() { p.original.tracks[i].name } else { p.proposed.tracks[i].name }
+    let label = "$prefix${short_text(name, 30)}"
+    if change.item == "${prefix}Level / Pan" {
+        let a = p.original.tracks[i]
+        let b = p.proposed.tracks[i]
+        let (item, before) = level_change(a, b)
+        let (_, after) = level_change(b, a)
+        return (label, ProjectChange { item, before, after })
+    }
+    let result = change.clone()
+    if result.item.starts_with(prefix) { result.item = change.item[prefix.len()..].clone() }
+    (label, move result)
+}
+
+priv fn review_detail(mut v: ui.View<StudioMsg>, p: StudioProposal, row: u64, w: f32) {
+    let label = studio_text(mut v, .Caption, INK_MUTED)
+    let normal = studio_text(mut v, .Body, INK_TEXT)
+    let before = studio_text(mut v, .Body, ACCENT_CYAN)
+    let after = studio_text(mut v, .Body, ACCENT_GOLD)
+    let (scope, change) = review_values(p, row)
+    let panel = studio_card(mut v, BG_CARD, 8.0)
+    v.col_ix(row, ui.Box { w: .Fill, gap: 5.0, style: panel }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("track", scope, normal)
+            v.text("item", short_text(change.item, 24), label)
+        }
+        let cap = ((w - 72.0) / 15.5).to_u64()
+        v.row("values", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+            v.text("a", "A   ${short_text(change.before, cap)}", before)
+            v.text("arrow", "→", label)
+            v.text("b", "B   ${short_text(change.after, cap)}", after)
+        }
+    }
+}

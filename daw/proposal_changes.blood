@@ -48,7 +48,8 @@ priv fn lane_totals(lanes: [AutomationLane]) -> str {
     "${lanes.len()} lanes, $points pts"
 }
 
-priv fn track_changes(mut rows: Vec<ProjectChange>, num: u64, a: StudioTrackDoc, b: StudioTrackDoc) {
+priv fn track_changes(mut rows: Vec<ProjectChange>, num: u64, a: StudioTrackDoc, b: StudioTrackDoc) -> bool {
+    let notes_changed = false
     if a.color_rgb != b.color_rgb { edit_line(mut rows,"$num  Track color",ink_name(a.color_rgb),ink_name(b.color_rgb)) }
     if a.folded != b.folded {
         edit_line(mut rows,"$num  Group",if a.folded { "Folded" } else { "Open" },if b.folded { "Folded" } else { "Open" })
@@ -70,6 +71,7 @@ priv fn track_changes(mut rows: Vec<ProjectChange>, num: u64, a: StudioTrackDoc,
     if a.notes != b.notes {
         let (added, removed, edited) = changes_in_notes(a.notes.view_of(), b.notes.view_of())
         if added + removed + edited > 0 {
+            notes_changed = true
             edit_line(mut rows, "$num  Notes", "${a.notes.len()} notes", "+$added  −$removed  $edited edited")
         }
     }
@@ -136,6 +138,7 @@ priv fn track_changes(mut rows: Vec<ProjectChange>, num: u64, a: StudioTrackDoc,
     if a.automation != b.automation {
         edit_line(mut rows, "$num  Automation", lane_totals(a.automation.view_of()), lane_totals(b.automation.view_of()))
     }
+    notes_changed
 }
 
 priv fn describe_master(cfg: tympanic.synth.MasterConfig) -> str {
@@ -148,7 +151,14 @@ priv fn loop_description(d: StudioSessionDoc) -> str {
     else { "Bars ${d.loop_start_bar + 1}–${d.loop_end_bar ?? d.loop_bars}" }
 }
 
-priv fn proposal_changes(a: StudioSessionDoc, b: StudioSessionDoc) -> Vec<ProjectChange> {
+// Preserve the existing wire rows. The native view can identify each row's
+// track and choose a meaningful MIDI comparison without rescanning at draw time.
+priv struct ReviewMap {
+    tracks: Vec<Option<u64>> = []
+    notes: Option<u64> = .None
+}
+
+priv fn proposal_changes(a: StudioSessionDoc, b: StudioSessionDoc) -> (Vec<ProjectChange>, str, ReviewMap) {
     let rows: Vec<ProjectChange> = []
     if a.title != b.title { edit_line(mut rows, "Project", a.title.clone(), b.title.clone()) }
     if a.bpm != b.bpm { edit_line(mut rows, "Tempo", "${a.bpm} BPM", "${b.bpm} BPM") }
@@ -178,14 +188,30 @@ priv fn proposal_changes(a: StudioSessionDoc, b: StudioSessionDoc) -> Vec<Projec
     }
     if a.master != b.master { edit_line(mut rows, "Master chain", describe_master(a.master), describe_master(b.master)) }
     if a.returns != b.returns { edit_line(mut rows, "FX returns", "Current", "Edited") }
+    let globals = rows.len()
+    let review = ReviewMap { tracks: Vec.filled(globals, .None) }
+    let changed = 0u64
+    let first = 0u64
+    let last = 0u64
     for i in 0..std.num.max(a.tracks.len(), b.tracks.len()) {
         if i >= a.tracks.len() {
             edit_line(mut rows, if b.tracks[i].bus { "${i + 1}  New group" } else { "${i + 1}  New track" }, "–", "${b.tracks[i].name} • ${b.tracks[i].notes.len()}")
         } else if i >= b.tracks.len() {
             edit_line(mut rows, "${i + 1}  Remove track", a.tracks[i].name.clone(), "–")
-        } else { track_changes(mut rows, i + 1, a.tracks[i], b.tracks[i]) }
+        } else {
+            let before = rows.len()
+            if track_changes(mut rows, i + 1, a.tracks[i], b.tracks[i]) &&
+                (review.notes.is_none() || i == b.selected_track) { review.notes = .Some(i) }
+            if rows.len() > before {
+                if changed == 0 { first = i }
+                changed += 1
+                last = i
+            }
+        }
+        while review.tracks.len() < rows.len() { review.tracks.push(.Some(i)) }
     }
-    rows
+    let summary = proposal_summary(a, b, rows.view_of(), changed, first, last, globals)
+    (move rows, move summary, move review)
 }
 
 priv fn stage_summary(list: [MidiStage], i: u64) -> str {
@@ -257,6 +283,7 @@ priv fn compare_controls(mut proposal: StudioProposal, before: [[f32; 17]], tria
             let left = audio.fmt_fixed(a * 100.0, 2)
             let right = audio.fmt_fixed(b * 100.0, 2)
             if left == right { continue }
+            proposal.review.tracks.push(.Some(track))
             proposal.controls.push(ControlDifference { track, target, before: a, after: b })
             edit_line(mut proposal.info.changes, "${track + 1}  ${tr.lane_label(target)}", "$left%", "$right%")
         }

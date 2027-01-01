@@ -284,7 +284,7 @@ priv fn ask_model(mut s: StudioState) fails { StudioError } {
     if s.model.name.is_empty() { fail StudioError { detail: "Scan and choose a local model first" } }
     if s.model.busy || s.model.discovering { fail StudioError { detail: "Withdraw the current model request first" } }
     let span = assist_range(s)
-    post_brief(mut s.session, s.co.request, span, true, s.co.loop_only)?
+    post_brief(mut s.session, s.co.request, span, true, s.co.loop_only, s.model.name)?
     let mix = model_mix_report(s, span)
     s.model.sent_mix = if mix is .Some(data) { .Some(std.json.encode(data)) } else { .None }
     let input = model_input(s.session, span, mix)?
@@ -307,6 +307,7 @@ priv fn ask_model(mut s: StudioState) fails { StudioError } {
     s.model.measured = measured_master(s.session, span)
     s.model.busy = true
     s.co.reply_page = 0
+    s.co.request_page = 0
     s.session.status_msg = "Waiting for the local model  •  Withdraw to cancel"
 }
 
@@ -384,6 +385,7 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
     let span = MusicRange { start_bar: brief.start_bar, bars: .Some(brief.bars) }
     let b = music_bounds(s, span)?
     let edits = model_edit_count(plan)
+    let origin = ProposalOrigin { source: .LocalModel, client: brief.model_name.clone(), brief_id: .Some(brief.id) }
     if plan.use_measured_mix {
         if plan.use_measured_master || edits > 0 || plan.part.is_some() {
             fail StudioError { detail: "A measured mix needs its own review" }
@@ -392,7 +394,7 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
         if scan.report.track_idx != brief.track_idx || scan.report.start_bar != brief.start_bar || scan.report.bars != brief.bars {
             fail StudioError { detail: "Mix analysis does not match the request" }
         }
-        let _ = propose_focus(mut s, scan)?
+        let _ = propose_focus(mut s, scan, origin)?
         return
     }
     if plan.use_measured_master {
@@ -405,13 +407,13 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
         let proposed = original.clone()
         proposed.master = config.clone()
         let _ = stage_proposal(mut s, plan.title.clone(), short_text(plan.reply, 512),
-            ["Use measured whole-song master"], move original, move proposed)?
+            ["Use measured whole-song master"], move original, move proposed, origin)?
         return
     }
     if plan.part is .Some(kind) {
         if edits > 0 { fail StudioError { detail: "A generated part needs a separate review" } }
         let _ = s.suggest_part(PartRequest { kind, expected_revision: brief.revision, track_idx: .Some(brief.track_idx),
-            start_bar: span.start_bar, bars: span.bars })?
+            start_bar: span.start_bar, bars: span.bars }, origin)?
         return
     }
     if edits == 0 { return }

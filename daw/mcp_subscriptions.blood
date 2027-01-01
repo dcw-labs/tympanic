@@ -141,6 +141,8 @@ priv fn serve_linked(path: str, review: bool)
     } catch { std.sys.IoError { .. } => false }
     let watch: Option<std.os.Fd> = .None
     defer drop_watch(move watch, mut poll)
+    let presence: Option<std.os.Fd> = .None
+    defer drop_presence(move presence)
     let subs = Subscriptions {}
     let events: Vec<std.sys.PollEvent> = []
     let chunk = std.bytes.Bytes.new()
@@ -200,14 +202,19 @@ priv fn serve_linked(path: str, review: bool)
                         if subs.streams[i].id == id { let _ = subs.streams.remove_copy(i) catch { std.NotFound => break }; break }
                     }
                 } else {
+                    let client = caller_name(protocol, ev)
+                    if presence.is_none() && !client.is_empty() { drop_presence(std.mem.replace(mut presence, announce_client(path, client))) }
                     answer_mcp(mut protocol, move ev, |name, args| {
                         if review && name == "describe_edit" { describe_edit(args) }
-                        else { proxy_tool(path, name, args) }
+                        else { proxy_tool(path, LinkCall { tool: name.clone(), arguments: args.clone(), client: client.clone() }) }
                     })?
                 }
                 if subs.legacy == 0 && subs.streams.is_empty() { drop_watch(std.mem.replace(mut watch, .None), mut poll) }
             }
             let initializing = fresh && protocol.phase() is .Initializing { .. }
+            if initializing && protocol.phase() is .Initializing { client, .. } {
+                drop_presence(std.mem.replace(mut presence, announce_client(path, display_client(client.name))))
+            }
             if !flush_linked(mut protocol, initializing)? || n == 0 { return }
         }
     }

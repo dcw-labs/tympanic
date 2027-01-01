@@ -9,7 +9,7 @@ The candidate targets Linux x86-64. Extract the folder, keep its contents togeth
 - In **Piano Roll**, use **Edit Synth → Focus** (**Synth** in narrow windows). Switch between oscillators, filter and envelopes, or explore the FM phase matrix. Switch to **Effects → Equalizer** and Ctrl-click Frequency to enter a value. Try **Fine**, right-click a mapped control to open its automation lane, and audition a patch while stopped. The audition keyboard plays short notes. Use **Perform** to sustain or record.
 - Adjust a track fader twice and open **History**. Check the track and final gain on both rows. Click **Undo 2**, reopen **History** and select the **Redo** tab. Click **Redo 2** to restore both changes. In Piano Roll, try **Clear all…** and press **Esc** to keep the notes.
 - Open **Project** to choose a theme or give the selected track a color. Save, restart, then reopen another song. Track colors belong to the song. Theme belongs to the user.
-- Open **Co-producer → Ask** and connect a local model or a Review client. Propose a change to a synth knob and track color together. Compare **A** and **B** in Device. Review the changes in Co-producer before applying. One undo restores the previous patch and color. Review access starts off, and built-in tools work offline.
+- Open **Co-producer → Ask** and click the status beside **History**. In **Connections**, choose a local model or connect a Review client. Check the client name, then send a draft. Propose a change to a synth knob and track color together. Compare **A** and **B** in Device. Review the changes in Co-producer before applying. One undo restores the previous patch and color. Review access starts off, and built-in tools work offline.
 
 ## Scope and remaining checks
 

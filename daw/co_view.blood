@@ -13,7 +13,7 @@ priv fn co_inspect(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     let readout = studio_text(mut v, .Body, ACCENT_GOLD, true)
     let idx = s.session.selected_track
     v.row("header", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.text("title", "Arrangement check", title)
+        v.text("title", "Inspect   ·   Arrangement", title)
         co_button(mut v, "refresh", "Refresh", false, BORDER_HI, .Inspect)
     }
     if !(s.co.report is .Some(data) && data.revision == s.session.revision()) {
@@ -251,87 +251,6 @@ priv fn co_midi_fx(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     }
 }
 
-priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
-    let title = studio_text(mut v, .Heading, INK_TEXT)
-    let note = studio_text(mut v, .Caption, INK_MUTED)
-    let command = studio_text(mut v, .Caption, ACCENT_CYAN, true)
-    let body = studio_text(mut v, .Body, INK_TEXT)
-    let model = !s.model.name.is_empty()
-    v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-        v.text("title", "Ask", title)
-        let label = if model { short_text(s.model.name, 26) } else { "MCP" }
-        v.text("link", if model && s.mcp_live { "$label  +  MCP" } else if model || s.mcp_live { label } else { "OFFLINE" }, command)
-    }
-    v.col("request", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
-        v.text("scope", "Track ${s.session.selected_track + 1}    /    ${if s.co.loop_only { "Loop" } else { "Whole song" }}    /    Selected notes", note)
-        project_field(mut v, "brief", "What would you like to change?", s.co.request, .Request)
-        v.row("controls", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
-            if model && !s.model.busy {
-                pill_btn(mut v, "model", "Ask    Ctrl ↵", true, ACCENT_VIOLET, .Assist { action: .AskModel }, true)
-                co_button(mut v, "advice", if s.model.advice { "Mode · Answer only" } else { "Mode · Proposals" }, s.model.advice, ACCENT_CYAN, .Advice)
-            }
-            if s.mcp_live && !s.model.busy { co_button(mut v, "post", "Send to MCP", !model, ACCENT_CYAN, .Post) }
-            if s.session.brief.is_some() { co_button(mut v, "withdraw", "Withdraw", false, ACCENT_MUTE, .Withdraw) }
-        }
-    }
-    if s.session.brief is .Some(b) {
-        v.col("messages", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-            v.text("id", "Request ${b.id}  ·  Revision ${b.revision}", note)
-            studio_lines(mut v, "brief", b.request, body, w, 3)
-            if b.reply is .Some(reply) {
-                let per_page = 300u64
-                let pages = (reply.len() + per_page - 1) / per_page
-                let page = s.co.reply_page % pages
-                let first = reply.floor_char_boundary(page * per_page)
-                let end = reply.floor_char_boundary(std.num.min(reply.len(), (page + 1) * per_page))
-                v.row("reply", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
-                    v.text("label", "Reply", command)
-                    if pages > 1 { co_button(mut v, "next", "Next    ${page + 1} / $pages", false, BORDER_HI, .NextReply) }
-                }
-                studio_lines(mut v, "line", reply[first..end], body, w, 6)
-            } else if s.model.busy {
-                let status = if s.model.batch.is_some() || s.offline.model_id == .Some(b.id) {
-                    "Checking the proposal… Editing the project cancels this request."
-                } else { "Model stream   •   ${s.model.chunks} chunks   /   ${s.model.reads} reads   •   Edit to cancel" }
-                studio_lines(mut v, "busy", status, note, w)
-            } else if s.mcp_live && !b.local_model {
-                studio_lines(mut v, "waiting", "Posted to MCP. Editing the project withdraws this request.", note, w)
-            }
-        }
-    } else {
-        if model {
-            studio_lines(mut v, "explain", "Ask about your arrangement or request a change. Review the proposed edit on the right, then audition or reject it.", body, w)
-        } else {
-            studio_lines(mut v, "explain", "Scan a trusted local model service, or turn on MCP Review and copy the config to your client. Audition proposed changes here.", body, w)
-        }
-    }
-    v.col("connection", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-        v.row("models", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-            v.text("ip", "127.0.0.1", command)
-            v.col("port", ui.Box { w: ui.Sizing.fixed(80.0) }) { mut v =>
-                project_field(mut v, "number", "Port", s.model.port_text, .ModelPort)
-            }
-            co_button(mut v, "scan", if s.model.discovering { "Scanning…" } else { "Scan" }, false, ACCENT_CYAN, .Discover)
-            if s.model.models.len() > 1 { co_button(mut v, "pick", "Next model", false, ACCENT_VIOLET, .NextModel) }
-            if !s.model.history.is_empty() { co_button(mut v, "clear", "Clear chat", false, BORDER_HI, .Forget) }
-        }
-        studio_lines(mut v, "privacy", "Ask shares musical context and up to three prior turns with the selected local service. Only use a trusted port.", note, w)
-        v.row("link", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-            v.text("label", "MCP", command)
-            co_button(mut v, "off", "Off", !s.mcp_live, BORDER_HI, .Connect { mode: .Off })
-            co_button(mut v, "review", "Review", s.mcp_live && s.review_only, ACCENT_CYAN, .Connect { mode: .Review })
-            co_button(mut v, "full", if s.full_warning { "Allow full" } else { "Full" }, s.mcp_live && !s.review_only, ACCENT_MUTE, .Connect { mode: .Full })
-            if s.mcp_live { co_button(mut v, "copy", "Copy config", false, ACCENT_GOLD, .CopyConfig) }
-        }
-        if s.full_warning { studio_lines(mut v, "alert", "Full access permits direct edits and file operations. Click Allow full to confirm.", body, w) }
-        else if s.mcp_live {
-            let listening = if s.listeners == 1 { "1 listener" } else { "${s.listeners} listeners" }
-            let requests = if s.peers == 0 { "" } else { "  •  ${s.peers} active" }
-            studio_lines(mut v, "path", "$listening$requests  •  ${s.socket_path}", command, w)
-        } else { v.text("trust", "Review lets clients inspect and propose. You approve edits here.", note) }
-    }
-}
-
 priv fn co_review(mut v: ui.View<StudioMsg>, s: StudioState, p: StudioProposal, w: f32, h: f32) {
     let info = p.info
     let title = studio_text(mut v, .Heading, ACCENT_VIOLET)
@@ -341,50 +260,79 @@ priv fn co_review(mut v: ui.View<StudioMsg>, s: StudioState, p: StudioProposal, 
     let after = studio_text(mut v, .Caption, ACCENT_GOLD)
     let id = info.id
     let count = info.changes.len()
-    let per_page = if h >= 795.0 { 6u64 } else { 4u64 }
+    let chart = p.new_song || p.review.notes.is_some() || p.proposed.tracks.len() > p.original.tracks.len()
+    let per_page = if h >= 795.0 { if chart { 5u64 } else { 4u64 } } else { 3u64 }
     let pages = std.num.max(1u64, (count + per_page - 1) / per_page)
     let page = s.co.change_page % pages
     let first = page * per_page
     let end = std.num.min(first + per_page, count)
-    let col = (w - 14.0f32) / 3.0
-    let cap = (col / 7.0).to_u64()
+    let col = (w - 36.0f32) / 3.0
+    let cap = (col / 7.5).to_u64()
+    let heading = studio_text(mut v, .Title, INK_TEXT)
+    let panel = studio_card(mut v, BG_GRID_OUT, 10.0)
     v.col("summary", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
-        v.text("label", if p.new_song { "Replaces the whole song · Undo restores the music" }
-            else { "Proposal  ·  One undo step" }, if p.new_song { after } else { caption })
-        v.text("title", short_text(info.title, (w / 9.0).to_u64()), title)
-        studio_lines(mut v, "reason", info.reason, text, w, 3)
-    }
-    v.col("changes", ui.Box { w: .Fill, gap: 9.0 }) { mut v =>
-        v.row("header", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("label", "Changes  ·  $count", caption)
-            if pages > 1 { co_button(mut v, "next", "Next    ${page + 1} / $pages", false, ACCENT_GOLD, .NextChanges) }
+        v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("label", "Proposal", title)
+            v.text("source", source_label(info), before)
         }
-        for i in first..end {
-            let change = info.changes[i]
-            v.row_ix(i, ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        v.text("title", short_text(info.title, (w / 10.0).to_u64()), heading)
+        if info.requested is .Some(request) {
+            v.text("request", short_text("You asked   ·   $request", (w / 7.5).to_u64()), caption)
+        }
+        studio_lines(mut v, "impact", info.summary, if p.new_song { after } else { text }, w, 2)
+        if info.reason != info.summary && !p.new_song { studio_lines(mut v, "reason", info.reason, caption, w, 2) }
+    }
+    v.col("changes", ui.Box { w: .Fill, gap: 8.0, style: panel }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("label", if count == 1 { "1 change" } else { "$count changes" }, text)
+            if pages > 1 { co_button(mut v, "next", "Next    ${page + 1} / $pages", false, BORDER_HI, .NextChanges) }
+        }
+        if !chart {
+            for i in first..end { review_detail(mut v, p, i, w - 38.0) }
+        } else {
+            v.row("columns", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
                 for j in 0..3u64 {
                     v.col_ix(j, ui.Box { w: ui.Sizing.fixed(col) }) { mut v =>
-                        let value = if j == 0 { change.item } else if j == 1 { change.before } else { change.after }
-                        v.text("value", short_text(value, cap), [text, before, after][j])
+                        v.text("column", ["Control", "A   Original", "B   Preview"][j], [caption, before, after][j])
+                    }
+                }
+            }
+            for i in first..end {
+                let change = info.changes[i]
+                v.row_ix(i, ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                    for j in 0..3u64 {
+                        v.col_ix(j, ui.Box { w: ui.Sizing.fixed(col) }) { mut v =>
+                            let value = if j == 0 { change.item } else if j == 1 { change.before } else { change.after }
+                            v.text("value", short_text(value, cap), [text, before, after][j])
+                        }
                     }
                 }
             }
         }
     }
-    let a = p.original.tracks[p.original.selected_track]
-    let b = p.proposed.tracks[p.proposed.selected_track]
-    let a_ticks = meter_starts(p.original.meters.view_of())
-    let b_ticks = meter_starts(p.proposed.meters.view_of())
-    let a_end = p.original.loop_bars.to_u64()
-    let b_end = p.proposed.loop_bars.to_u64()
-    let ticks = std.num.max(a_ticks[a_end], b_ticks[b_end])
-    let chart_h = std.num.clamp(h - 657.0f32, 52.0f32, 90.0f32)
-    v.col("compare", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-        v.text("original", "A    ${short_text(a.name, 36)}    •    ${a.notes.len()} notes", before)
-        render_note_strip(mut v, "notes_a", a.notes.view_of(), ACCENT_CYAN, ticks, a_ticks[0..a_end + 1], s.session.visual_playhead_tick(), w, chart_h)
-        v.text("proposed", "B    ${short_text(b.name, 36)}    •    ${b.notes.len()} notes", after)
-        render_note_strip(mut v, "notes_b", b.notes.view_of(), ACCENT_GOLD, ticks, b_ticks[0..b_end + 1], s.session.visual_playhead_tick(), w, chart_h)
+    if chart {
+        let use_changed = !p.new_song && p.original.tracks.len() == p.proposed.tracks.len()
+        let ai = if use_changed { p.review.notes ?? p.original.selected_track } else { p.original.selected_track }
+        let bi = if use_changed { p.review.notes ?? p.proposed.selected_track } else { p.proposed.selected_track }
+        let a = p.original.tracks[ai]
+        let b = p.proposed.tracks[bi]
+        let a_ticks = meter_starts(p.original.meters.view_of())
+        let b_ticks = meter_starts(p.proposed.meters.view_of())
+        let a_end = p.original.loop_bars.to_u64()
+        let b_end = p.proposed.loop_bars.to_u64()
+        let ticks = std.num.max(a_ticks[a_end], b_ticks[b_end])
+        let chart_h = std.num.clamp(h - 688.0f32, 32.0f32, 58.0f32)
+        v.col("compare", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.text("original", "A    ${short_text(a.name, 36)}    •    ${a.notes.len()} notes", before)
+            render_note_strip(mut v, "notes_a", a.notes.view_of(), ACCENT_CYAN, ticks, a_ticks[0..a_end + 1], s.session.visual_playhead_tick(), w, chart_h)
+            v.text("proposed", "B    ${short_text(b.name, 36)}    •    ${b.notes.len()} notes", after)
+            render_note_strip(mut v, "notes_b", b.notes.view_of(), ACCENT_GOLD, ticks, b_ticks[0..b_end + 1], s.session.visual_playhead_tick(), w, chart_h)
+        }
     }
+    v.text("decision", if p.new_song { "Replaces all tracks. One Undo restores the music." }
+        else if info.previewing { "B Preview   ·   Apply as one undo step or reject to restore A." }
+        else { "A Original   ·   Preview is temporary. Apply makes one undo step." },
+        if p.new_song { after } else { caption })
     v.row("actions", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
         co_button(mut v, "original", "A    Original", !info.previewing, ACCENT_CYAN, .Review { id, action: .Original })
         co_button(mut v, "preview", "B    Preview", info.previewing, ACCENT_GOLD, .Review { id, action: .Preview })

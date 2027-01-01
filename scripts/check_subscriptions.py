@@ -74,6 +74,16 @@ def exercise(binary, work):
         writer = Client(connect())
         reader = Subscriber(connect())
         modern = Subscriber(connect(), modern=True)
+        # Newer hosts identify themselves on the request. The caller who
+        # reads or dismisses the proposal need not be its author.
+        meta = {**META, "io.modelcontextprotocol/clientInfo": {"name": "Session helper", "version": "1"}}
+        modern.send("tools/call", {"_meta": meta, "name": "suggest_part",
+                                   "arguments": {"kind": "bass", "expected_revision": 0}})
+        part = modern.read()["result"]["structuredContent"]
+        assert part["source"] == "mcp" and part["source_client"] == "Session helper"
+        assert part["summary"].startswith("Adds") and part.get("requested") is None
+        assert writer.resource("session")["proposal"] == part
+        writer.call("review_edits", id=part["id"], action="reject")
         reader.send("resources/subscribe", {"uri": BASE + "unknown"})
         assert reader.read()["error"]["code"] == -32002
         reader.send("resources/subscribe", {})
@@ -147,16 +157,20 @@ def exercise(binary, work):
         key("windowfocus", "--sync", str(wid), "key", "ctrl+k")
         time.sleep(.3)
         key("type", "--delay", "10", "Lift the chorus")
-        key("mousemove", "--window", str(wid), "219", "355", "click", "1")
+        key("mousemove", "--window", str(wid), "252", "255", "click", "1")
         reader.update("brief")
         brief = artist.resource("brief")["brief"]
         assert brief["request"] == "Lift the chorus" and not brief["local_model"]
         artist.call("reply_to_artist", id=brief["id"], expected_revision=0, message="Try a faster tempo")
         reader.update("brief")
+        assert artist.resource("brief")["brief"]["reply_client"] == "live-test"
         proposal = artist.call("propose_edits", title="Lift", reason="More energy", brief_id=brief["id"],
                                expected_revision=0, edits=[{"tool": "set_session", "arguments": {"bpm": 132}}])
         reader.update("session")
-        assert artist.resource("session")["proposal"]["id"] == proposal["id"]
+        assert artist.resource("session")["proposal"] == proposal
+        assert proposal["source"] == "mcp" and proposal["source_client"] == "live-test"
+        assert proposal["requested"] == brief["request"] and proposal["brief_id"] == brief["id"]
+        assert "132" in proposal["summary"] and not proposal["replaces_song"]
         reader.send("tools/call", {"name": "review_edits", "arguments": {"id": proposal["id"], "action": "apply"}})
         assert reader.read()["error"]["code"] == -32602
         reader.quiet()
@@ -172,7 +186,9 @@ def exercise(binary, work):
         key("mousemove", "--window", str(wid), "1174", "25", "click", "1")
         reader.update("session")
         assert artist.resource("session")["revision"] == 2
-        key("mousemove", "--window", str(wid), "62", "735", "click", "1")
+        key("mousemove", "--window", str(wid), "1080", "64", "click", "1")  # Connections
+        time.sleep(.25)
+        key("mousemove", "--window", str(wid), "821", "296", "click", "1")  # Off
         assert reader.proc.wait(timeout=5) == 0 and not path.exists()
         print("Verified native brief, reply, Review permissions, preview, apply, undo and disconnect.")
 

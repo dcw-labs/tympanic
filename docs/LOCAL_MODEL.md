@@ -6,7 +6,7 @@ See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio con
 
 Start a trusted local service with a model you already have. Studio supports the [Chat Completions interface](https://docs.ollama.com/api/openai-compatibility) with JSON object responses. The Linux client needs `/usr/bin/curl`.
 
-Open **Co-producer → Ask** with **Ctrl+K**. On the first visit without a configured model, Studio checks the local model list on port 11434. To use another port, type it and click **Scan**. Studio selects the first eligible model. Use **Next model** to cycle through the list. Switch **Mode** from **Proposals** to **Answer only** for a question. In this mode Studio discards proposed edits even if the model returns them.
+Open **Co-producer → Ask** with **Ctrl+K**. The first visit checks port 11434 if no model is configured. Click the status next to **History** to open **Connections**. To use another port, enter it and choose **Scan**. Studio selects the first eligible model. Use **Next model** to cycle through the list, then **Done** to return. Switch **Proposals on** to **Answer only** to discard proposed edits even if a model returns them.
 
 You can also specify a model at launch.
 
@@ -17,7 +17,7 @@ tympanic studio --model YOUR_LOCAL_MODEL --port 8080 --mcp-review "$XDG_RUNTIME_
 
 1. Select a source track and optionally select notes.
 2. Press **Ctrl+K** to open **Co-producer → Ask**. Choose the whole song or the current loop.
-3. Write a request and press **Ctrl+Enter**. Try “Give the selected phrase a lighter touch and move the bass slightly left.” For mastering advice, run **Analyze** in **Master** first.
+3. Choose an example to fill the draft or write your own request. Choose **Ask local** or press **Ctrl+Enter**. Try “Give the selected phrase a lighter touch and move the bass slightly left.” For mastering advice, run **Analyze** in **Master** first.
 4. Compare **A** and **B**. Choose **Apply changes** for one undo step or **Reject** to discard the proposal. Use **Clear chat** to start over.
 
 You can keep playing while Studio prepares a batch on a copy of the project. If an export is running, the batch waits for it. Editing, withdrawing the request or receiving an answer from another client prevents an old result from taking over.

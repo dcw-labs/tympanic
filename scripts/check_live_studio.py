@@ -456,6 +456,8 @@ def exercise(binary, work):
             song = reviewer.call("suggest_game_music", style="boss", track_idx=3, bars=4,
                                  expected_revision=session()["revision"])
             assert len(session()["tracks"]) == bus and not session()["modified"]
+            assert song["source"] == "mcp" and song["source_client"] == "live-test"
+            assert song["replaces_song"] and "16 tracks" in song["summary"]
             refuse("review_edits", action="apply", id=song["id"])
             click(798, 758)
             until(lambda: len(session()["tracks"]) == 16, 5)

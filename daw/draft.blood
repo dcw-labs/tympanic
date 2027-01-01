@@ -22,17 +22,29 @@ priv fn assemble_draft(revision: u64, move title: str, move reason: str, move st
     if !content_changed(original, proposed.clone()) {
         fail StudioError { detail: "This proposal makes no project changes" }
     }
-    let changes = proposal_changes(original, proposed)
+    let (changes, summary, review) = proposal_changes(original, proposed)
     if changes.is_empty() { fail StudioError { detail: "The proposal has no audible or project changes" } }
-    let info = ProposalInfo { id: 0, base_revision: revision, title, reason, steps, changes }
-    EditDraft { proposal: StudioProposal { info, original, proposed }, brief_id, reply }
+    let info = ProposalInfo { id: 0, base_revision: revision, title, reason, steps, changes, summary }
+    EditDraft { proposal: StudioProposal { info, original, proposed, review }, brief_id, reply }
 }
 
-priv fn publish_draft(mut s: DawSession, move draft: EditDraft) -> ProposalInfo fails { StudioError } {
+priv fn publish_draft(mut s: DawSession, move draft: EditDraft, origin: ProposalOrigin = ProposalOrigin {}) -> ProposalInfo fails { StudioError } {
     let revision = draft.proposal.info.base_revision
     check_proposal(s, revision)?
+    draft.proposal.info.source = origin.source
+    draft.proposal.info.source_client = origin.client.clone()
+    draft.proposal.info.replaces_song = draft.proposal.new_song
+    if draft.brief_id.is_none() { draft.brief_id = origin.brief_id }
     if draft.brief_id is .Some(id) {
         require_brief(s, id, revision)?
+        if s.brief is .Some(b) {
+            draft.proposal.info.brief_id = .Some(id)
+            draft.proposal.info.requested = .Some(b.request.clone())
+            if b.local_model {
+                draft.proposal.info.source = .LocalModel
+                draft.proposal.info.source_client = b.model_name.clone()
+            }
+        }
         if draft.reply.is_some() && s.brief is .Some(b) && b.reply.is_some() {
             fail StudioError { detail: "The artist already received an answer" }
         }
@@ -50,7 +62,7 @@ priv fn publish_draft(mut s: DawSession, move draft: EditDraft) -> ProposalInfo 
 
 priv fn draft_ready(mut state: StudioState, move draft: EditDraft, remote: bool) -> LinkReply {
     let from_roll = draft.proposal.from_roll
-    let info = publish_draft(mut state.session, move draft) catch {
+    let info = publish_draft(mut state.session, move draft, state.offline.origin) catch {
         StudioError { detail } => {
             if !remote { state.session.status_msg = detail.clone() }
             return LinkReply { ok: false, text: detail }

@@ -182,7 +182,7 @@ priv fn analyze_focus(doc: StudioSessionDoc, revision: u64, args: FocusArgs) -> 
     scan
 }
 
-priv fn propose_focus(mut s: DawSession, scan: FocusScan) -> ProposalInfo fails { StudioError } {
+priv fn propose_focus(mut s: DawSession, scan: FocusScan, origin: ProposalOrigin = ProposalOrigin {}) -> ProposalInfo fails { StudioError } {
     let report = scan.report
     check_proposal(s, report.revision)?
     if scan.args.brief_id is .Some(id) { require_brief(s, id, report.revision)? }
@@ -198,12 +198,12 @@ priv fn propose_focus(mut s: DawSession, scan: FocusScan) -> ProposalInfo fails 
     if steps.is_empty() { fail StudioError { detail: "Select at least one eligible track" } }
     let title = "Make space for ${short_text(report.rows[report.track_idx].name, 58)}"
     let reason = "Ease competing parts under the focus in bars ${report.start_bar + 1}–${report.start_bar + report.bars}. New expression lanes return to unity at the edges."
-    stage_proposal(mut s, title, reason, move steps, move original, move proposed)?
+    stage_proposal(mut s, title, reason, move steps, move original, move proposed, origin)?
 }
 
-priv fn focus_reply(mut s: DawSession, move scan: FocusScan) -> str fails { StudioError } {
+priv fn focus_reply(mut s: DawSession, move scan: FocusScan, origin: ProposalOrigin = ProposalOrigin { source: .Mcp }) -> str fails { StudioError } {
     if scan.args.propose && for row in scan.report.rows { if row.included { break true } } else { false } {
-        let info = propose_focus(mut s, scan)?
+        let info = propose_focus(mut s, scan, ProposalOrigin { source: origin.source, client: origin.client.clone(), brief_id: scan.args.brief_id })?
         scan.report.proposal = .Some(move info)
     }
     std.json.encode(scan.report)

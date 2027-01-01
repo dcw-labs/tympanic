@@ -4,13 +4,13 @@ namespace tympanic.daw
 
 @derive(Copy, Eq)
 pub enum PanelAction {
-    Clear, Remove, Cancel, Confirm
+    Clear, Remove, Cancel, Confirm, Connections
     History { redo: bool = false, page: u64 = 0 }
     Jump { steps: u64 }
 }
 
 @derive(Copy, Eq)
-priv enum PopupKind { Closed, Clear, Remove, Replace, History }
+priv enum PopupKind { Closed, Clear, Remove, Replace, History, Connections }
 
 priv struct EditPopup {
     kind: PopupKind = .Closed
@@ -32,15 +32,17 @@ priv fn popup_current(s: StudioState) -> bool {
 
 priv fn panel_action(mut s: StudioState, action: PanelAction) -> Option<StudioMsg> needs { LiveAudio } {
     if action == .Cancel {
+        s.full_warning = false
         s.popup = EditPopup {}
         return .None
     }
+    if s.popup.kind == .Connections { return .None }
     if s.popup.kind != .Closed && !popup_current(s) {
         s.popup = EditPopup {}
         s.session.status_msg = "Project changed. Check the current track and try again."
         return .None
     }
-    if s.session.auditioning() || s.session.take.active || s.session.in_gesture() || s.ride.active {
+    if (s.session.auditioning() && action != .Connections) || s.session.take.active || s.session.in_gesture() || s.ride.active {
         s.session.status_msg = "Finish the current edit, recording or preview first"
         return .None
     }
@@ -51,6 +53,7 @@ priv fn panel_action(mut s: StudioState, action: PanelAction) -> Option<StudioMs
             } else { s.popup = edit_popup(s, .Clear) }
         }
         .Remove => s.popup = edit_popup(s, .Remove)
+        .Connections => s.popup = edit_popup(s, .Connections)
         .Cancel => ()
         .Confirm => {
             let kind = s.popup.kind
@@ -87,6 +90,7 @@ priv fn confirm_name(mut v: ui.View<StudioMsg>, name: str) {
 }
 
 priv fn draw_edit_popup(mut v: ui.View<StudioMsg>, s: StudioState) {
+    if s.popup.kind == .Connections { draw_connections(mut v, s); return }
     let cancel = StudioMsg.Panel { action: .Cancel }
     let text = studio_text(mut v, .Body, INK_TEXT)
     let warn = studio_text(mut v, .Body, ACCENT_GOLD)

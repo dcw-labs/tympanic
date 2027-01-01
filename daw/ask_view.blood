@@ -1,0 +1,142 @@
+namespace tympanic.daw
+
+priv const ASK_STARTS: [str; 3] = [
+    "Where does this track compete with the rest of the mix?",
+    "Suggest a bass line that follows the chords.",
+    "Add a short melodic reply in the gaps."
+]
+
+priv fn request_scope(s: StudioState) -> str {
+    let index = s.session.selected_track
+    let start = if s.co.loop_only { s.session.loop_begin_tick() } else { 0u32 }
+    let end = if s.co.loop_only { s.session.loop_finish_tick() } else { s.session.song_ticks() }
+    let count = 0u64
+    for n in s.session.tracks[index].notes {
+        if n.selected && n.start_tick >= start && n.start_tick < end { count += 1 }
+    }
+    let span = if s.co.loop_only { "Loop" } else { "Whole song" }
+    let notes = if count == 0 { "" } else if count == 1 { "    /    1 selected note" } else { "    /    $count selected notes" }
+    "Track ${index + 1}  ·  ${short_text(s.session.tracks[index].name, 22)}    /    $span$notes"
+}
+
+// Break at word boundaries where possible, including across pages. Do not
+// drop the tail of a long word or skip bytes between pages.
+priv fn message_lines(value: str, width: f32) -> Vec<str> {
+    let clean = value.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let limit = std.num.max(16u64, (width / 7.5).to_u64())
+    let lines: Vec<str> = []
+    let start = 0u64
+    while start < clean.len() {
+        let end = clean.floor_char_boundary(std.num.min(start + limit, clean.len()))
+        if end < clean.len() {
+            let i = end
+            while i > start && clean.byte(i) != ' ' { i -= 1 }
+            if i > start { end = i }
+        }
+        lines.push(clean[start..end].clone())
+        start = end
+        while start < clean.len() && clean.byte(start) == ' ' { start += 1 }
+    }
+    lines
+}
+
+priv fn ask_message(mut v: ui.View<StudioMsg>, label: str, message: str, width: f32, page: u64, reply: bool) {
+    let lines = message_lines(message, width)
+    let per = if reply { 6u64 } else { 2u64 }
+    let pages = std.num.max(1u64, (lines.len() + per - 1) / per)
+    let n = page % pages
+    let accent = if reply { ACCENT_CYAN } else { ACCENT_VIOLET }
+    let name = studio_text(mut v, .Body, accent)
+    let body = studio_text(mut v, .Body, INK_TEXT)
+    v.col(if reply { "reply" } else { "posted" }, ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+        v.row("heading", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("label", label, name)
+            if pages > 1 {
+                co_button(mut v, "more", "Next   ${n + 1} / $pages", false, BORDER_HI, if reply { .NextReply } else { .NextRequest })
+            }
+        }
+        for i in n * per..std.num.min(lines.len(), (n + 1) * per) { v.text("line$i", lines[i], body) }
+    }
+}
+
+priv fn ask_activity(mut v: ui.View<StudioMsg>, s: StudioState, b: ArtistBrief, w: f32) {
+    let note = studio_text(mut v, .Body, INK_MUTED)
+    let good = studio_text(mut v, .Body, ACCENT_PLAY)
+    let wait = studio_text(mut v, .Body, ACCENT_GOLD)
+    let linked = s.session.proposal is .Some(p) && p.info.brief_id == .Some(b.id)
+    let target = if b.local_model { "Local model" } else { "MCP" }
+    let client = if b.reply_client.is_empty() { target } else { short_text(b.reply_client, 32) }
+    let scope = if b.bars == 1 { "Bar ${b.start_bar + 1}" } else { "Bars ${b.start_bar + 1}–${b.start_bar + b.bars}" }
+    ask_message(mut v, "Request   /   $target   ·   Track ${b.track_idx + 1}   ·   $scope", b.request, w, s.co.request_page, false)
+    if b.reply is .Some(message) {
+        ask_message(mut v, "Reply   /   $client", message, w, s.co.reply_page, true)
+    } else if !linked {
+        let status = if b.local_model {
+            if s.model.busy { if s.offline.model_id.is_some() { "Preparing changes…" } else { "Waiting for the local model…" } }
+            else { "No reply received. Check Connections or try again." }
+        } else if !s.mcp_live { "MCP is off. Reconnect or withdraw this request." }
+        else if s.linked_clients.is_empty() { "Request posted. Waiting for an MCP client to connect." }
+        else { "Request posted. Waiting for a client to reply or propose changes." }
+        studio_lines(mut v, "waiting", status, wait, w)
+    }
+    if linked { v.text("ready", "Proposal ready   →   Compare the changes on the right.", good) }
+    else if b.reply.is_some() { v.text("answered", "Reply received. Your song is unchanged.", note) }
+    else { v.text("cancel", "Editing the song withdraws this request.", note) }
+}
+
+priv fn co_ask(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let note = studio_text(mut v, .Caption, INK_MUTED)
+    let active = studio_text(mut v, .Body, ACCENT_VIOLET)
+    let body = studio_text(mut v, .Body, INK_SECONDARY)
+    let model = !s.model.name.is_empty()
+    let online = model || s.mcp_live
+    let pending = s.session.proposal.is_some()
+    v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("title", "Ask", title)
+        if model { v.text("model", "Local   ·   ${short_text(s.model.name, 32)}", active) }
+        else if s.mcp_live { v.text("target", if s.review_only { "MCP   ·   You approve edits" } else { "MCP   ·   Full access" }, active) }
+    }
+    v.col("request", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+        v.text("scope", request_scope(s), note)
+        project_field(mut v, "brief", "Ask a question or describe a change…", s.co.request, .Request)
+        v.row("controls", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            if pending { v.text("review", "Apply or reject the proposal before sending another request.", body) }
+            else {
+                if model && !s.model.busy {
+                    pill_btn(mut v, "model", "Ask local   Ctrl ↵", true, ACCENT_VIOLET, .Assist { action: .AskModel }, true)
+                    co_button(mut v, "advice", if s.model.advice { "Answer only" } else { "Proposals on" }, s.model.advice, ACCENT_CYAN, .Advice)
+                }
+                if s.mcp_live && !s.model.busy { co_button(mut v, "post", "Send to MCP", !model, ACCENT_CYAN, .Post) }
+                if !online { pill_btn(mut v, "setup", "Connections", true, ACCENT_CYAN, .Panel { action: .Connections }) }
+                if s.session.brief.is_some() { co_button(mut v, "withdraw", "Withdraw", false, ACCENT_MUTE, .Withdraw) }
+            }
+        }
+    }
+    let card = studio_card(mut v, BG_GRID_OUT, 14.0)
+    v.col("conversation", ui.Box { w: .Fill, h: .Fill, gap: 15.0, style: card }) { mut v =>
+        if s.session.brief is .Some(b) {
+            ask_activity(mut v, s, b, w - 30.0)
+        } else if !online {
+            v.text("title", "Work offline", title)
+            studio_lines(mut v, "local", "Generate a part from your song, shape the chords or try a groove. You can preview every change first.", body, w - 30.0)
+            co_button(mut v, "generate", "Generate a part", true, ACCENT_VIOLET, .Tab { tab: .Ideas })
+            v.text("connect", "To ask a question", title)
+            studio_lines(mut v, "help", "Open Connections to choose a local model or let an MCP client read your request and suggest changes.", body, w - 30.0)
+        } else {
+            v.text("title", "Try a request", title)
+            let style = v.style(control_style(false, ACCENT_VIOLET))
+            for i in 0..ASK_STARTS.len() {
+                v.button_box("example$i", ASK_STARTS[i], .Fill, ui.Sizing.fixed(36.0), style, .Assist { action: .Example { index: i } })
+            }
+            v.text("hint", "Choose an example to edit it before sending.", note)
+        }
+    }
+    v.row("footer", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+        let hint = if s.mcp_live { "Linked clients can read the current request." }
+            else if model { "Ask shares song context and up to three earlier turns." }
+            else { "Built-in tools work without a connection." }
+        v.text("privacy", hint, note)
+        if !s.model.history.is_empty() && !s.model.busy { co_button(mut v, "clear", "Clear chat", false, BORDER_HI, .Forget) }
+    }
+}

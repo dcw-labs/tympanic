@@ -132,6 +132,8 @@ def exercise(binary, work):
                     release.set()
                     pending = until(lambda: client.call("session_info").get("proposal"), 5)
                     assert pending["title"] == "Make space" and not pending["previewing"]
+                    assert pending["source"] == "local_model" and pending["source_client"] == body["model"]
+                    assert pending["requested"] == request and pending["summary"] and not pending["replaces_song"]
                     changes = {row["item"]: row["after"] for row in pending["changes"]}
                     assert changes["4  WT POS"] == "61.25%", changes
                     assert changes["4  Macro 3"] == "36.00%", changes
