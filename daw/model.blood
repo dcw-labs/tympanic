@@ -52,6 +52,8 @@ priv struct ModelSlot {
 
 @derive(std.Json)
 priv struct ModelChannel {
+    color: str
+    synth_values: Vec<f32> = []
     track_idx: u64
     name: str
     patch: str
@@ -126,6 +128,7 @@ priv struct ModelCompletion { choices: Vec<ModelChoice> }
 @derive(Copy, std.Json)
 @std.Json(deny_unknown_fields)
 priv struct MixSuggestion {
+    color: Option<TrackInk> = .None
     track_idx: u64
     volume: Option<f32> = .None
     pan: Option<f32> = .None
@@ -164,6 +167,7 @@ priv struct ModelPlan {
     racks: Vec<ProposedEdit> = []
     arrangement: Vec<ProposedEdit> = []
     performance: Vec<ProposedEdit> = []
+    knobs: Vec<SetKnobArgs> = []
     mix: Vec<MixSuggestion> = []
     automation: Vec<ModelCurve> = []
     notes: Vec<NoteInput> = []
@@ -181,7 +185,8 @@ priv fn plan_reference() -> str {
     r#"Optional proposal fields. All edits require artist review.
 - "game_music":"field" or "town", "battle", "boss", "dungeon" stages a 16-track whole-song replacement from the selected sketch (first eight requested bars at most). Only when explicitly requested. Use alone with reply.
 - "part":"bass" or "voicings" or "answer" or "ensemble" proposes a new complementary part using our harmony engine. Use part alone with title and reply.
-- "mix":[{"track_idx":0,"volume":0.7,"pan":-0.2,"send_room":0.1,"send_echo":0.0}] uses absolute linear values. All knobs optional. Pan -1..1, others 0..1.
+- "mix":[{"track_idx":0,"volume":0.7,"pan":-0.2,"send_room":0.1,"send_echo":0.0}] uses absolute linear values. Optional color rose, cyan, violet, gold, mint, orange, blue or pink. All knobs optional. Pan -1..1, others 0..1.
+- "knobs":[{"track_idx":0,"target":{"control":"synth","slot":2},"value":0.4}] sets normalized 0..1 base values. Choose synth 0..4 using synth_knobs and synth_values, macro 0..7 or fx 0..3 (OTT, Crunch, Echo, Reverb). Automation may override the base.
 - "automation":[{"track_idx":0,"target":{"control":"pan"},"points":[{"tick":0,"value":0.5,"curve":"linear"},{"tick":960,"value":0.7}]}] merges points in order. Control volume, pan, expression, pitch_bend, mod_wheel, sustain, pressure. Include "slot" inside target for synth 0..4 (synth_knobs), macro 0..7, fx 0..3, send 0..1 or insert 0..15 (4*device slot + knob). Values 0..1, pan and bend center 0.5. Curve linear, smooth, hold, ease_in, ease_out.
 - "shapes":[{"track_idx":0,"target":{"control":"expression"},"start_tick":0,"end_tick":1920,"form":"sine","from_value":0.4,"to_value":0.9,"cycles":2}] replaces a half-open range with a line, smooth, sine, triangle, saw, pulse or stairs shape. Cycles 1..64.
 - "inserts":[{"track_idx":0,"slot":1,"kind":"Chorus"}] adds an effect with defaults. Use free slots 0..3, matching the exact insert_catalog kind. Optional params are four 0..1 values in listed order, last is wet. To edit an existing device, omit kind and send params or bypass boolean.
@@ -237,6 +242,7 @@ priv fn model_input(s: DawSession, span: MusicRange, mix: Option<FocusReport>) -
     for part in ctx.report.tracks {
         let tr = s.tracks[part.track_idx]
         let ch = ModelChannel {
+            color: std.text.ascii_lower_str(ink_name(tr.color_rgb)),
             track_idx: part.track_idx, name: short_text(tr.name, 64), patch: if tr.bus { "Group bus" } else { short_text(tr.inst.patch_name(), 64) },
             volume: tr.volume, pan: tr.pan, send_room: tr.send_room, send_echo: tr.send_echo, notes: part.notes,
             audible: part.audible, percussion: part.percussion, midi_devices: chain_devices(tr).len(),
@@ -247,8 +253,12 @@ priv fn model_input(s: DawSession, span: MusicRange, mix: Option<FocusReport>) -
         for i in 0..4u64 {
             if tr.inserts[i].kind != .Off { ch.inserts.push(ModelSlot { slot: i, config: tr.inserts[i] }) }
         }
-        if part.track_idx == brief.track_idx {
-            for i in 0..5u64 { ch.synth_knobs.push(tr.lane_label(LaneId { control: .Synth, slot: i.to_u8() })) }
+        if part.track_idx == brief.track_idx && !tr.bus {
+            for i in 0..5u64 {
+                let target = LaneId { control: .Synth, slot: i.to_u8() }
+                ch.synth_values.push(tr.lane_base(target))
+                ch.synth_knobs.push(tr.lane_label(target))
+            }
         }
         input.channels.push(move ch)
     }
@@ -362,7 +372,7 @@ priv fn model_loop(p: ModelPlan) -> bool {
 }
 
 priv fn model_edit_count(plan: ModelPlan) -> u64 {
-    (if plan.game_music.is_some() { 1u64 } else { 0u64 }) + (if model_loop(plan) { 1u64 } else { 0u64 }) + plan.arrangement.len() + plan.performance.len() + plan.racks.len() + plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.chords.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
+    (if plan.game_music.is_some() { 1u64 } else { 0u64 }) + (if model_loop(plan) { 1u64 } else { 0u64 }) + plan.arrangement.len() + plan.performance.len() + plan.racks.len() + plan.knobs.len() + plan.mix.len() + plan.automation.len() + plan.beats.len() + plan.chords.len() + plan.inserts.len() + plan.shapes.len() + plan.arpeggiators.len() +
         (if plan.tempos.is_empty() { 0u64 } else { 1u64 }) + (if plan.fx.is_some() { 1u64 } else { 0u64 }) +
         (if plan.note_tool.is_some() { 1u64 } else { 0u64 }) + (if plan.groove.is_some() { 1u64 } else { 0u64 }) + (if plan.notes.is_empty() { 0u64 } else { 1u64 })
 }
@@ -489,9 +499,18 @@ priv fn prepare_model_batch(move original: StudioSessionDoc, brief: ArtistBrief,
         steps.push("${trial.tracks[i].inserts[device.slot].kind.label()} on track ${i + 1}, slot ${device.slot + 1}")
     }
     for m in plan.mix {
-        let _ = set_mix(mut trial, MixArgs { track_idx: m.track_idx, volume: m.volume, pan: m.pan,
+        let _ = set_mix(mut trial, MixArgs { track_idx: m.track_idx, color: m.color, volume: m.volume, pan: m.pan,
             send_room: m.send_room, send_echo: m.send_echo })?
         steps.push("Mix track ${m.track_idx + 1}")
+    }
+    for knob in plan.knobs {
+        let i = checked_track(trial,knob.track_idx)?
+        if trial.tracks[i].bus || (knob.target.control != .Synth && knob.target.control != .Macro && knob.target.control != .Fx) {
+            fail StudioError { detail: "Choose an instrument synth, macro or FX control" }
+        }
+        apply_control(mut trial,knob)?
+        let value = audio.fmt_fixed(trial.tracks[i].lane_base(knob.target) * 100.0,1)
+        steps.push("${trial.tracks[i].lane_label(knob.target)} on track ${i+1} to $value%")
     }
     for item in plan.arpeggiators {
         trial.set_arpeggiator(item.track_idx, item.config)?

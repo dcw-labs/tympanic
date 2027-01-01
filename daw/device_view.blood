@@ -4,6 +4,7 @@ namespace tympanic.daw
 
 @derive(Copy)
 priv struct DeviceSize {
+    large: bool = false
     track: u64
     width: f32
     plot: f32
@@ -178,7 +179,7 @@ priv fn device_row(mut v: ui.View<StudioMsg>, g: DeviceSize, key: str, controls:
             let k = controls[i]
             if sliders { device_slider(mut v, "param$i", k, width, g) }
             else {
-                dial_face(mut v, "param$i", k.name, device_norm(k.range), device_display(k.range), ui.Color.from_rgb(g.color, 1.0), width)
+                dial_face(mut v, "param$i", k.name, device_norm(k.range), device_display(k.range), ui.Color.from_rgb(g.color, 1.0), width, g.large)
                 bind_device(mut v, k.range, false, g.track)
             }
         }
@@ -238,7 +239,7 @@ priv fn draw_device(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     let accent = studio_text(mut v, .Body, tr.color_rgb)
     let name = studio_text(mut v, .Heading, INK_TEXT)
     let muted = studio_text(mut v, .Caption, INK_MUTED)
-    let panel = studio_card(mut v, BG_PANEL, 12.0)
+    let panel = studio_card(mut v, palette(s.theme).panel, 12.0)
     let width = (w - 28.0) * 0.5 - 24.0
     let plot = audio.clamp_f32(56.0 + (h - 720.0) * 0.42, 48.0, 140.0)
     v.col("device", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(10.0, 8.0), gap: 8.0 }) { mut v =>
@@ -265,19 +266,23 @@ priv fn draw_device(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
                 device_button(mut v, "effects", "Effects", tab == .Effects, ACCENT_GOLD, .Focus { target: .Tab { tab: .Effects } })
             }
         }
-        for row in 0..2u64 {
-            v.row("row$row", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-                for col in 0..2u64 {
-                    let slot = row * 2 + col
-                    let color = [ACCENT_CYAN, ACCENT_VIOLET, ACCENT_GOLD, ACCENT_PLAY][slot]
-                    v.col("card$slot", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
-                        device_card(mut v, s, tab, slot, DeviceSize { track: s.session.selected_track, width, plot, color })
+        if tab == .Voice && s.device.section is .Some(slot) {
+            focused_voice(mut v, s, slot, w, h, panel)
+        } else {
+            for row in 0..2u64 {
+                v.row("row$row", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                    for col in 0..2u64 {
+                        let slot = row * 2 + col
+                        let color = [ACCENT_CYAN, ACCENT_VIOLET, ACCENT_GOLD, ACCENT_PLAY][slot]
+                        v.col("card$slot", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
+                            device_card(mut v, s, tab, slot, DeviceSize { track: s.session.selected_track, width, plot, color })
+                        }
                     }
                 }
             }
         }
         v.row("footer", ui.Box { w: .Fill, h: ui.Sizing.fixed(18.0), justify: .SpaceBetween, align: .Center }) { mut v =>
-            v.text("hint", "Drag dials vertically   •   Click sliders   •   Right-click mapped controls to automate", muted)
+            v.text("hint", if s.device.fine { "Fine   •   Drag dials vertically and sliders horizontally at 1/8 speed" } else { "Drag dials vertically   •   Click sliders   •   Right-click mapped controls to automate" }, muted)
             v.text("status", short_text(s.session.status_msg, if w < 1120.0 { 44u64 } else { 72u64 }), muted)
         }
     }

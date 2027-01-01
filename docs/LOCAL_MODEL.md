@@ -1,5 +1,7 @@
 # Ask a local model
 
+For an instrument source, `synth_knobs` and `synth_values` use the same five slot indices as Device. A ModelPlan can combine `"knobs":[{"track_idx":0,"target":{"control":"synth","slot":2},"value":0.45}]` and `"mix":[{"track_idx":0,"color":"mint"}]`. These are normalized base values. Automation can override them on playback. Other supported knob targets are synth macros 0–7 on compatible engines and FX 0–3. A bad value rejects the batch. Verify the actual changes in Review before applying.
+
 See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio controls, MCP arguments and Ask proposals.
 
 Start a trusted local service with a model you already have. Studio supports the [Chat Completions interface](https://docs.ollama.com/api/openai-compatibility) with JSON object responses. The Linux client needs `/usr/bin/curl`.

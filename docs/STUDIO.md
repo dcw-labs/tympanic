@@ -1,5 +1,7 @@
 # Tympanic Studio
 
+For the [Linux RC1 bundle](RC1.md), run **Tympanic-Studio**. In **Project**, choose **Slate**, **Ink** or **Ember** to change the workspace. This saves a per-user preference beside the sound bank. The eight track color swatches change the selected track and follow it through save, reopen and undo.
+
 See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio controls, MCP arguments and Ask proposals.
 
 Build and run from the project root with [Blood 0.0.28 and wgpu-native](../README.md#requirements).
@@ -15,6 +17,8 @@ Press **Space** to hear the example. **Ctrl+N** starts with a blank eight-bar pi
 **Ctrl+P** or **F1** opens **Quick Find**. Try `bar 3`, `expression`, `Rose Marimba`, a marker name or a track name. Choose with ↑ and ↓, then press Enter. Esc returns to your previous view. A sound opens in the browser for audition. **Load on track** changes the track.
 
 ## Build a phrase
+
+**Arrange → MIDI** opens the piano roll under the arrangement. Drag across bars on an instrument track to frame them below. **X** changes the dock height. With the editor open, Delete and Ctrl+D target notes and Ctrl+L loops selected notes. **Esc** returns to region shortcuts. **Full roll** opens the full editor with automation and note tools.
 
 | In Studio | Try this |
 | --- | --- |

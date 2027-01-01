@@ -1,5 +1,7 @@
 # Connect an assistant to Studio
 
+Track entries in `session_info` report `color`. Use `set_track_mix` with `track_idx` and a color from `rose`, `cyan`, `violet`, `gold`, `mint`, `orange`, `blue` or `pink`. An existing custom RGB value reads as `custom`. Use `get_automation` to inspect the five synth targets and their base and current values. `set_knob` takes the corresponding target and a normalized value in 0–1. Review clients use `describe_edit` and include both operations in one `propose_edits` batch. A user can switch A/B in Device. Theme and panel layout stay local.
+
 See [groups, clip launching and take comping](ARRANGEMENT.md) for the Studio controls, MCP arguments and Ask proposals.
 
 Open **Co-producer → Ask** with **Ctrl+K**. Click **Review**, then **Copy config** and paste the JSON into your MCP host. The panel shows the socket path, subscribed listeners and any active requests. One listener represents one linked client with at least one subscription. Clients that only make requests can still connect when the count is zero. **Off** closes the listener. **Full** requires confirmation and allows direct editing and file access. Copy the config again after changing modes.

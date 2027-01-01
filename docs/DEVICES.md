@@ -1,5 +1,7 @@
 # Studio Device editor
 
+**Piano Roll → Edit** opens the track instrument. **Focus voice** enlarges one module while keeping five automatable controls, a module selector and audition keys visible. In FM, the operator selector also stays available on the envelope and matrix pages. **Overview** returns to four panels. **Fine** slows dial and slider drags to one eighth of the normal rate. A fine slider drag starts at its current value. Click low on a key for a stronger strike. With a proposal pending, compare **A Original** and **B Preview** here. Play the transport to hear B. Accept or reject in Co-producer.
+
 Select a track and open **Device**. Use the arrows beside **Track** to keep the editor open while moving between instruments. **Instruments** is where you load a different preset. Device edits the current track's patch in place, retaining its original bank, preset key and track name.
 
 Drag dials and FM matrix cells vertically. Click or drag along a horizontal slider to set its value. Use the arrows beside a name to cycle choices. Click a highlighted toggle to turn it off.

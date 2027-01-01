@@ -1,0 +1,74 @@
+/// Workspace contrast is a per-user choice. Track ink travels with the song.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json)
+pub enum StudioTheme { Slate, Ink, Ember }
+
+@derive(Copy)
+priv struct StudioPalette { root: u32, panel: u32, grid: u32, off: u32, accent: u32 }
+
+priv fn palette(theme: StudioTheme) -> StudioPalette {
+    match theme {
+        .Slate => StudioPalette { root: BG_ROOT, panel: BG_PANEL, grid: BG_GRID_IN, off: BG_GRID_OUT, accent: ACCENT_CYAN }
+        .Ink => StudioPalette { root: 0x020305, panel: 0x0B0E12, grid: 0x161B21, off: 0x080A0D, accent: 0x88E6B0 }
+        .Ember => StudioPalette { root: 0x19120F, panel: 0x28201D, grid: 0x251E1C, off: 0x191411, accent: 0xFFC180 }
+    }
+}
+
+priv fn load_theme(path: str) -> StudioTheme needs { std.sys.Fs } {
+    if path.is_empty() { return .Slate }
+    let data = std.sys.Fs.read_regular_bounded(path, 64) catch { std.sys.IoError { .. } => return .Slate }
+    std.json.decode_bytes<StudioTheme>(data.view_of()) catch { std.json.Bad { .. } => .Slate }
+}
+
+priv fn set_theme(mut s: StudioState, theme: StudioTheme) needs { std.sys.Fs } {
+    s.theme = theme
+    if s.theme_path.is_empty() { return }
+    output_parent(s.theme_path) catch { StudioError { .. } | std.sys.IoError { .. } => { s.session.status_msg = "Cannot save theme"; return } }
+    std.sys.Fs.write_durable(s.theme_path, std.json.encode(theme), .Ordered) catch {
+        std.sys.IoError { .. } => s.session.status_msg = "Cannot save theme"
+    }
+}
+
+priv fn theme_buttons(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let caption = studio_text(mut v, .Caption, INK_SECONDARY)
+    v.row("themes", ui.Box { w: .Hug, align: .Center, gap: CONTROL_GAP }) { mut v =>
+        v.text("title","Theme",caption)
+        for theme in [StudioTheme.Slate, .Ink, .Ember] {
+            let name = match theme { .Slate => "Slate", .Ink => "Ink", .Ember => "Ember" }
+            pill_btn(mut v, name, name, s.theme == theme, palette(theme).accent, .Theme { theme })
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TrackInk { Rose, Cyan, Violet, Gold, Mint, Orange, Blue, Pink }
+
+priv const TRACK_INKS: [TrackInk;8] = [.Rose,.Cyan,.Violet,.Gold,.Mint,.Orange,.Blue,.Pink]
+
+priv fn track_ink(ink: TrackInk) -> u32 {
+    for i in 0..8u64 { if TRACK_INKS[i] == ink { return track_color(i) } }
+    ACCENT_CYAN
+}
+
+priv fn ink_name(rgb: u32) -> str {
+    for i in 0..8u64 {
+        if track_color(i) == rgb { return ["Rose","Cyan","Violet","Gold","Mint","Orange","Blue","Pink"][i].clone() }
+    }
+    "Custom"
+}
+
+priv fn track_colors(mut v: ui.View<StudioMsg>, rgb: u32) {
+    let text = studio_text(mut v,.Body,INK_SECONDARY)
+    v.row("colors",ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+        for i in 0..8u64 {
+            let color = track_color(i)
+            let ink = TRACK_INKS[i]
+            let on = rgb == color
+            let st = pill_style(mut v,true,color,true)
+            v.button_box("color$i",if on { "✓" } else { "" },ui.Sizing.fixed(24.0),ui.Sizing.fixed(24.0),st,.Track { action: .Color { ink } })
+        }
+        v.text("name","Track color  ·  ${ink_name(rgb)}",text)
+    }
+}

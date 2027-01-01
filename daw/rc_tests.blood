@@ -1,0 +1,141 @@
+namespace tympanic.daw
+
+test "RC1 dock draws and deletes notes, never regions, and preserves undo at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: device_test_state(.Modal { kind: .FeltPiano }) }
+            open_page(mut p.state,.Arrange)
+            let bars = p.state.session.song_bars
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root").child("arrange")
+            let editor = root.child("midi")
+            click_studio_control(mut scene,mut p,root.child("actions").child("selection").child("dock"),size)
+            assert midi_docked(p.state) && !p.state.session.modified()
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+            let .Some(grid) = scene.rect_of(editor.child("roll_stack")) else { assert false; return }
+            let .Some(vel) = scene.rect_of(editor.child("vel_lane")) else { assert false; return }
+            assert grid.h >= 160.0 && vel.y > grid.y && vel.y + vel.h <= size.h
+            let x = grid.x + grid.w * 0.4
+            let y = grid.y + 41.0
+            studio_input(mut scene,mut p,.Down { x,y })
+            studio_input(mut scene,mut p,.Move { x: x + 90.0,y })
+            studio_input(mut scene,mut p,.Up { x: x + 90.0,y })
+            assert p.state.session.tracks[0].notes.len() == 1
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            studio_input(mut scene,mut p,.Key { key: .Char { ch: 'd' }, mods: ui.Mods { ctrl: true } })
+            assert p.state.session.tracks[0].notes.len() == 2 && p.state.session.song_bars == bars
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            studio_input(mut scene,mut p,.Key { key: .Delete })
+            assert p.state.session.tracks[0].notes.len() == 1
+            assert p.state.session.history_step(false) && p.state.session.tracks[0].notes.len() == 2
+            click_studio_control(mut scene,mut p,editor.child("header").child("tools").child("focus"),size)
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            assert p.state.arrange.tall && ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+            studio_input(mut scene,mut p,.Key { key: .Escape })
+            assert !p.state.arrange.dock && p.state.page == .Arrange
+        }
+    }
+}
+
+test "RC1 every voice module fits, auditions and shares the same undoable fine gestures" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            let nav = root.child("subnav").child("pages")
+            let voice = root.child("device")
+            let focus = voice.child("focus")
+            for preset in device_test_presets() {
+                let p = StudioProbe { state: device_test_state(preset) }
+                scene.invalidate()
+                click_studio_control(mut scene,mut p,nav.child("focus"),size)
+                click_studio_control(mut scene,mut p,voice.child("audition").child("keyboard"),size)
+                assert p.state.device.velocity > 0 && !p.state.session.modified()
+                for i in 0..4u64 {
+                    click_studio_control(mut scene,mut p,focus.child("modules").child("module$i"),size)
+                    let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+                    assert p.state.device.section == .Some(i)
+                    assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+                }
+                if p.state.session.tracks[0].inst.kind != .Wavetable { continue }
+                click_studio_control(mut scene,mut p,nav.child("fine"),size)
+                click_studio_control(mut scene,mut p,focus.child("modules").child("module0"),size)
+                let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+                let before = p.state.session.tracks[0].inst.get_synth_knob(0)
+                device_test_drag(mut scene,mut p,focus.child("detail").child("osc").child("param0"),-64.0)
+                let after = p.state.session.tracks[0].inst.get_synth_knob(0)
+                assert (after - before - 0.05).abs() < 0.0001
+                assert p.state.session.history_step(false) && !p.state.session.modified()
+                assert p.state.session.tracks[0].inst.get_synth_knob(0) == before
+            }
+        }
+    }
+}
+
+test "RC1 themes persist separately and project ink is undoable" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        p.state.theme_path = "/workspace/theme.json"
+        open_page(mut p.state,.Project)
+        let size = ui.Size.new(1024.0,720.0)
+        let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+        let root = ui.Id.root().child("root").child("project").child("body")
+        let track = p.state.session.selected_track
+        let original = p.state.session.tracks[track].color_rgb
+        for theme in [StudioTheme.Ink,.Ember,.Slate] { check_control_ink(tab_style(true,true,theme)) }
+        click_studio_control(mut scene,mut p,root.child("export").child("appearance").child("themes").child("Ink"),size)
+        assert p.state.theme == .Ink && load_theme(p.state.theme_path) == .Ink && !p.state.session.modified()
+        click_studio_control(mut scene,mut p,root.child("session").child("track").child("colors").child("color7"),size)
+        assert p.state.session.tracks[track].color_rgb == track_ink(.Pink)
+        assert p.state.session.history_step(false) && p.state.session.tracks[track].color_rgb == original
+        assert p.state.theme == .Ink && !p.state.session.modified()
+        std.sys.Fs.write_durable(p.state.theme_path,"broken",.Ordered)?
+        assert load_theme(p.state.theme_path) == .Slate
+    }
+}
+
+test "RC1 local model knob and ink plan is atomic, compared in Device, locked during B and undone once" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: device_test_state(.Wt { kind: .NeuroGrowlBass }) }
+        let ink = p.state.session.tracks[0].color_rgb
+        let initial = p.state.session.tracks[0].inst.get_synth_knob(0)
+        post_brief(mut p.state.session,"Change wavetable position and use mint",MusicRange {})?
+        let ctx = model_input(p.state.session,MusicRange {},.None)?
+        assert ctx.channels[0].synth_values[0] == initial && ctx.channels[0].synth_knobs.len() == 5
+        let bad = mock_model(r#"{"reply":"Oops","mix":[{"track_idx":0,"color":"mint"}],"knobs":[{"track_idx":0,"target":{"control":"synth","slot":5},"value":0.3}]}"#)
+        assert (try accept_model_reply(mut p.state.session,1,0,bad.view_of())).is_err()
+        assert p.state.session.tracks[0].color_rgb == ink && p.state.session.proposal.is_none()
+        let ok = mock_model(r#"{"reply":"New position","mix":[{"track_idx":0,"color":"mint"}],"knobs":[{"track_idx":0,"target":{"control":"synth","slot":0},"value":0.61}]}"#)
+        accept_model_reply(mut p.state.session,1,0,ok.view_of())?
+        let size = ui.Size.new(1024.0,720.0)
+        let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+        let nav = ui.Id.root().child("root").child("subnav").child("pages")
+        click_studio_control(mut scene,mut p,nav.child("b"),size)
+        assert p.state.session.auditioning() && p.state.session.tracks[0].color_rgb == track_ink(.Mint)
+        assert (p.state.session.tracks[0].inst.get_synth_knob(0) - 0.61).abs() < 0.0001
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut p.state,.Track { action: .Color { ink: .Rose } },mut cmds)
+        assert p.state.session.tracks[0].color_rgb == track_ink(.Mint)
+        click_studio_control(mut scene,mut p,nav.child("a"),size)
+        assert !p.state.session.modified() && p.state.session.tracks[0].color_rgb == ink
+        p.state.session.review(1,.Apply)?
+        assert p.state.session.history_step(false) && p.state.session.tracks[0].color_rgb == ink
+        assert p.state.session.tracks[0].inst.get_synth_knob(0) == initial
+    }
+}
+
+test "RC1 each normalized voice control reads back the value written by an agent" {
+    for preset in device_test_presets() {
+        let s = device_test_state(preset)
+        for i in 0..5u64 {
+            let target = LaneId { control: .Synth, slot: i.to_u8() }
+            for value in [0.0f32,0.41f32,1.0f32] {
+                apply_control(mut s.session,SetKnobArgs { track_idx: 0, target, value })?
+                assert (s.session.tracks[0].lane_base(target) - value).abs() < 0.0001
+            }
+        }
+    }
+}

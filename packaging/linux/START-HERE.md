@@ -1,0 +1,15 @@
+# Tympanic Studio 0.1.0 RC1
+
+This is a Linux x86-64 test build. Extract the entire archive to a writable location and run **Tympanic-Studio**. You can also pass it one Studio project or MIDI file. For a menu entry, run `python3 install-menu.py` after choosing the final folder. Move the whole folder together and rerun the installer if its location changes.
+
+The build includes the native GPU library and runs without the Blood compiler. It needs a modern Linux desktop with glibc 2.38 or newer, Vulkan, XCB, Wayland client, xkbcommon, HarfBuzz, FreeType and Fontconfig. Audio uses PulseAudio or PipeWire with Pulse support. Hardware MIDI uses ALSA Sequencer. Local chat needs /usr/bin/curl and a separately installed model service. The bundled starter song and instruments work offline.
+
+## First session
+
+1. Press **Space** to play the example. Press **Ctrl+N** for an empty song. Use **Ctrl+Shift+S** to save a copy somewhere writable.
+2. In **Compose → Arrange**, drag across bars and choose **MIDI** to edit the notes below. **X** changes editor height. **Esc** closes the dock.
+3. In **Piano Roll**, click **Edit** on the instrument. Choose **Focus voice**, drag a dial and click the keys with playback stopped. **Fine** slows adjustments. Right-click a mapped parameter to edit automation.
+4. Open **Project** to change the workspace theme or the selected track's color. **Ctrl+P** searches sounds, commands and tracks.
+5. Open **Co-producer** to propose a change. Compare A and B, then approve or reject. For an external agent choose **Review** and copy the config. Full access allows direct edits. The CLI and MCP entry point is `bin/tympanic`.
+
+See the [Studio guide](docs/STUDIO.md), [recovery instructions](docs/RECOVERY.md) and [release checklist](docs/RC1.md). Keep a backup of important projects during testing.

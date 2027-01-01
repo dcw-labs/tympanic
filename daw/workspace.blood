@@ -33,7 +33,7 @@ priv fn workspace_page(s: StudioState, ws: NavWorkspace) -> StudioPage {
 }
 
 @derive(Copy, Eq)
-pub enum TrackAction { Add, Duplicate, Up, Down, Delete, Rename, PrintGroove }
+pub enum TrackAction { Color { ink: TrackInk }, Add, Duplicate, Up, Down, Delete, Rename, PrintGroove }
 
 priv fn short_text(value: str, max_bytes: u64) -> str {
     if value.len() <= max_bytes { return value.clone() }
@@ -42,12 +42,12 @@ priv fn short_text(value: str, max_bytes: u64) -> str {
 }
 
 priv fn nav_tab(mut v: ui.View<StudioMsg>, s: StudioState, key: str, name: str, ws: NavWorkspace) {
-    let st = v.style(tab_style(workspace_of(s.page) == ws, false))
+    let st = v.style(tab_style(workspace_of(s.page) == ws, false, s.theme))
     v.button_box(key, name, .Hug, ui.Sizing.fixed(CONTROL_H), st, .Page { page: workspace_page(s, ws) })
 }
 
 priv fn subnav_tab(mut v: ui.View<StudioMsg>, s: StudioState, key: str, name: str, page: StudioPage) {
-    let st = v.style(tab_style(s.page == page, true))
+    let st = v.style(tab_style(s.page == page, true, s.theme))
     v.button_box(key, name, .Hug, ui.Sizing.fixed(SUBNAV_H), st, .Page { page })
 }
 
@@ -96,6 +96,7 @@ priv fn draw_navigation(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 subnav_tab(mut v, s, "library", "Instruments", .Library)
                 subnav_tab(mut v, s, "device", "Device", .Device)
                 subnav_tab(mut v, s, "perform", "Perform", .Perform)
+                if s.page == .Device { voice_navigation(mut v, s) }
             }
         }
     } else if ws == .Mix {
@@ -155,12 +156,14 @@ priv fn select_track(mut s: StudioState, index: u64) {
         for n in s.session.tracks[index].notes { hi = std.num.max(hi, n.pitch) }
         s.scroll_top_midi = std.num.clamp(hi + 4u8, 24u8, 108u8)
     } else if s.session.tracks[index].inst.kind == .Drums { s.scroll_top_midi = 52 }
+    if midi_docked(s) { fit_region(mut s) }
     s.session.status_msg = s.session.tracks[index].name.clone()
 }
 
 priv fn track_action(mut state: StudioState, action: TrackAction) fails { StudioError } {
     let i = state.session.selected_track
     match action {
+        .Color { ink } => { state.session.tracks[i].color_rgb = track_ink(ink); return }
         .Add => { let _ = state.session.add_track(.Modal { kind: .FeltPiano }, "")? }
         .Duplicate => state.session.duplicate_track(i)?
         .Up => { if i > 0 { state.session.move_track(i, i - 1)? } }

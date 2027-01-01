@@ -58,7 +58,7 @@ For layout checks, capture the same view at both window sizes. Try `roll`, `tran
 ```sh
 out/tympanic-studio studio-shot out/automation.png automation
 out/tympanic-studio studio-shot out/automation-compact.png automation compact
-for page in group-mixer groups clips takes transform generate
+for page in group-mixer groups clips takes transform generate dock device-focus device-fm-focus device-va-focus project ink ember
 do
     out/tympanic-studio studio-shot "out/$page.png" "$page"
     out/tympanic-studio studio-shot "out/$page-compact.png" "$page" compact
@@ -76,6 +76,8 @@ Use `pill_btn` for the 24-point toolbar controls. Use `control_style` when the g
 Run `blood test -k "Studio shared"` to check the shared text contrast floor of 4.5 to 1 and the default layouts of all 14 pages at both sizes. The layout test checks four common targets per page. Also exercise the changed view in the running application and inspect the GPU captures for clipped labels, canvas alignment and state changes.
 
 ## Rack and local model checks
+
+For [RC1](RC1.md), verify the extracted launcher with `scripts/check_package.py`. Pass the extracted bin/tympanic path to each check. With a trusted local model, `python3 -B scripts/check_ollama_voice.py out/tympanic-studio` requests a combined voice and color proposal. It checks that preview leaves the other four controls alone, then rejects and compares to the original. It uses the same model and port overrides as the note check.
 
 Use a fresh starter session. Open Sound → Device → Rack and add an instrument. Check for Dry plus the new layer. Map M1 to gain, save a named variation, move M1 and save another variation. Check recall, undo and the right-click Morph lane during playback.
 

@@ -3,6 +3,8 @@
 namespace tympanic.daw
 
 priv struct ArrangePanel {
+    dock: bool = false
+    tall: bool = false
     start: u32 = 0
     bars: u32 = 1
     all: bool = false
@@ -25,6 +27,7 @@ pub enum ArrangeAction {
     Scope
     Automation
     Roll
+    Dock
     Name
     Cancel
     Label { value: str }
@@ -46,12 +49,29 @@ priv fn bar_at_x(x: f32, width: f32, s: DawSession) -> u32 {
     s.bar_index(std.num.min((ratio * s.song_ticks().to_f32()).to_u32(), s.song_ticks() - 1))
 }
 
+priv fn midi_docked(s: StudioState) -> bool {
+    s.page == .Arrange && s.arrange.dock
+}
+
+priv fn fit_region(mut s: StudioState) {
+    let (start, bars) = arrange_range(s)
+    let a = s.session.bar_start(start)
+    let b = s.session.bar_start(start + bars)
+    set_view(mut s, a.to_f32(), (b - a).to_f32())
+    let hi = 0u8
+    for n in s.session.tracks[s.session.selected_track].notes {
+        if n.start_tick >= a && n.start_tick < b { hi = std.num.max(hi,n.pitch) }
+    }
+    if hi > 0 { s.scroll_top_midi = std.num.clamp(hi + 2u8, 24u8, 108u8) }
+}
+
 priv fn select_region(mut s: StudioState, start: u32, bars: u32) {
     s.arrange.start = std.num.min(start, s.session.song_bars - 1)
     s.arrange.bars = std.num.min(bars, s.session.song_bars - s.arrange.start)
     s.arrange.dest = std.num.min(s.arrange.start + s.arrange.bars, STUDIO_MAX_BARS - s.arrange.bars)
     s.arrange.to_track = .None
     s.arrange.naming = false
+    if midi_docked(s) { fit_region(mut s) }
 }
 
 priv fn arrange_edit(mut s: StudioState, kind: RegionAction) needs { LiveAudio } fails { StudioError } {
@@ -110,7 +130,7 @@ priv fn arrange_action(mut s: StudioState, move action: ArrangeAction) needs { L
             let b = bar_at_x(ev.x, ev.rect.w, s.session)
             let first = std.num.min(a, b)
             select_region(mut s, first, std.num.max(a, b) + 1 - first)
-            s.session.status_msg = "Right-click a destination to copy or move"
+            s.session.status_msg = if s.arrange.dock { "MIDI · Edit notes below   /   Esc closes editor" } else { "Right-click a destination to copy or move" }
         }
         .Target { track, x, w } => {
             s.arrange.dest = bar_at_x(x, w, s.session)
@@ -142,6 +162,11 @@ priv fn arrange_action(mut s: StudioState, move action: ArrangeAction) needs { L
         }
         .Scope => { s.arrange.all = !s.arrange.all; s.arrange.to_track = .None }
         .Automation => s.arrange.automation = !s.arrange.automation
+        .Dock => {
+            if s.arrange.naming { return }
+            s.arrange.dock = !s.arrange.dock
+            if s.arrange.dock { fit_region(mut s) }
+        }
         .Roll => {
             set_view(mut s, s.session.bar_start(start).to_f32(), (s.session.bar_start(start + bars) - s.session.bar_start(start)).to_f32())
             open_page(mut s, .Roll)

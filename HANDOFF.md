@@ -1,5 +1,7 @@
 # Tympanic — Architecture, Engineering Notes & Composition Rules
 
+The [RC1 release checklist](docs/RC1.md) covers packaging and hardware acceptance. The Arrange dock and full roll share draw_timeline, pitch_window and note gestures. Voice focus calls device_card on the live track. Keep layout preferences out of session history. Track ink uses color_rgb, and model knobs use apply_control on the proposal worker. Check normalized voice round trips before changing knob ranges.
+
 [Tympanic Studio](docs/STUDIO.md) is a native MIDI workstation built with Blood 0.0.28. Its instruments use wavetable, FM including DX7, virtual analog, modal and drum synthesis. The [assistant](docs/MCP.md), [local model](docs/LOCAL_MODEL.md) and desktop edit the same session. The package also includes the MIDI composition and REAPER 7 session tools below.
 
 Preserve editable MIDI and human review. Keep model calls, project copies, file operations and heap allocation outside the audio pump. A suggested edit stays separate until approved. Committed notes, curves, patches and the master chain belong in the Studio project.

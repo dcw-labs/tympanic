@@ -1,5 +1,7 @@
 # Tympanic
 
+[Linux release candidate](docs/RC1.md) · [Build and verify](docs/VERIFY.md)
+
 Tympanic Studio is a native MIDI workstation written in [Blood](https://github.com/anomalyco/blood). Record a phrase, develop it in the piano roll, automate the synths and mixer, then export MIDI, stereo audio or aligned stems. Studio generates its instruments and effects locally. No plug-ins, samples or model service are required.
 
 [Studio guide](docs/STUDIO.md) · [Groups, Follow Actions and takes](docs/ARRANGEMENT.md) · [Recording and MIDI Learn](docs/MIDI_PORT.md) · [Drawing automation](docs/AUTOMATION.md) · [Clips](docs/CLIPS.md) · [Groove](docs/MIDI_FX.md#groove-transfer) · [Mix assistant](docs/MIX_ASSIST.md) · [Local AI](docs/LOCAL_MODEL.md) · [MCP](docs/MCP.md) · [Mastering](docs/MASTER_DSP.md)

@@ -309,6 +309,9 @@ def exercise(binary, work):
                                 ("set_clip_follow_action", "rule"), ("comp_takes", "take_idx"), ("delete_take", "take_idx")):
                 assert tool in edits["tool"]["enum"] and tool not in catalog
                 assert field in reviewer.call("describe_edit", tool=tool)["properties"]
+            colors = reviewer.call("describe_edit", tool="set_track_mix")["properties"]["color"]["enum"]
+            assert set(colors) == {"rose", "cyan", "violet", "gold", "mint", "orange", "blue", "pink"}
+            assert "target" in reviewer.call("describe_edit", tool="set_knob")["properties"]
             note_schema = reviewer.call("describe_edit", tool="apply_note_tool")["properties"]["config"]
             assert set(note_schema["properties"]["kind"]["enum"]) == {
                 "strum_up", "strum_down", "ornament", "span", "time_warp", "euclidean", "seed", "stacks"}
@@ -341,6 +344,8 @@ def exercise(binary, work):
                     assert not reply["ok"] and "Review access" in reply["text"]
 
             refuse("set_session", bpm=205)
+            refuse("set_track_mix", track_idx=3, color="mint")
+            refuse("set_knob", track_idx=3, target={"control": "synth", "slot": 0}, value=0.61)
             refuse("apply_note_tool", track_idx=0, start_tick=0, end_tick=960, config={"kind": "seed"})
             assert reviewer.call("list_takes", track_idx=3)["takes"] == []
             refuse("create_group_track", name="Keys", members=[1])
@@ -369,7 +374,15 @@ def exercise(binary, work):
             bus = len(info["tracks"])
             original_rack = reviewer.call("get_rack", track_idx=3)
             source = reviewer.call("list_notes", track_idx=3)
+            def position():
+                return next(t["base"] for t in reviewer.call("get_automation", track_idx=3)["targets"]
+                            if t["target"]["control"] == "synth" and t["target"].get("slot", 0) == 0)
+
+            before_position = position()
+            assert abs(before_position - 0.61) > 0.001 and info["tracks"][3]["color"] != "mint"
             batch.extend([
+                {"tool": "set_track_mix", "arguments": {"track_idx": 3, "color": "mint"}},
+                {"tool": "set_knob", "arguments": {"track_idx": 3, "target": {"control": "synth", "slot": 0}, "value": 0.61}},
                 {"tool": "apply_note_tool", "arguments": {
                     "track_idx": 3, "start_tick": 75, "end_tick": 1035,
                     "config": {"kind": "euclidean", "pitch": 60, "steps": 8, "pulses": 3}}},
@@ -409,6 +422,7 @@ def exercise(binary, work):
             click(798, 758)  # B
             until(lambda: session()["bpm"] == 137, 5)
             assert session()["proposal"]["previewing"] and envelope()
+            assert session()["tracks"][3]["color"] == "mint" and abs(position() - 0.61) < 0.0001
             audition = reviewer.call("list_notes", track_idx=3)
             assert len(audition["notes"]) == len(source["notes"]) + 3
             rolled = reviewer.call("get_rack", track_idx=3)
@@ -423,6 +437,7 @@ def exercise(binary, work):
             assert not envelope() and not session()["modified"] and len(session()["tracks"]) == bus
             assert reviewer.call("get_rack", track_idx=3) == original_rack
             assert reviewer.call("list_notes", track_idx=3) == source
+            assert session()["tracks"][3]["color"] == info["tracks"][3]["color"] and position() == before_position
             click(960, 758)  # Apply from the original
             until(lambda: session()["modified"], 5)
             assert session()["bpm"] == 137 and not session().get("proposal") and envelope()
@@ -433,6 +448,7 @@ def exercise(binary, work):
             assert session()["bpm"] == info["bpm"] and not envelope()
             assert reviewer.call("get_rack", track_idx=3) == original_rack
             assert reviewer.call("list_notes", track_idx=3) == source
+            assert session()["tracks"][3]["color"] == info["tracks"][3]["color"] and position() == before_position
             print("Verified review-only A/B, approval of Euclidean notes, a seeded variation, bus, routing, follow, tempo and curve, and one-step undo.")
             schema = catalog["suggest_game_music"]["inputSchema"]
             assert {"field", "town", "battle", "boss", "dungeon"} <= set(schema["properties"]["style"]["enum"])

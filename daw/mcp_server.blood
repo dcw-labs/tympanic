@@ -11,6 +11,7 @@ pub fn McpStudio.new() -> McpStudio {
 
 @derive(std.Json)
 priv struct TrackInfo {
+    priv color: str
     priv folded: bool
     priv bus: bool
     priv group: Option<u64>
@@ -74,7 +75,7 @@ priv struct SessionInfo {
 
 priv fn track_info(tr: DawTrack, index: u64) -> TrackInfo {
     TrackInfo {
-        index, folded: tr.folded, bus: tr.bus, group: tr.group, take_count: tr.takes.len(), follows: tr.follows.clone(),
+        color: std.text.ascii_lower_str(ink_name(tr.color_rgb)), index, folded: tr.folded, bus: tr.bus, group: tr.group, take_count: tr.takes.len(), follows: tr.follows.clone(),
         name: tr.name.clone(), engine: if tr.bus { "Group" } else { tr.inst.bank_label() }, preset: tr.preset_kind,
         daw_preset: tr.preset, arpeggiator: tr.arp, lane_count: tr.automation.len(), peak: std.num.max(tr.peak_l, tr.peak_r),
         send_room: tr.send_room, send_echo: tr.send_echo, sidechain: tr.sidechain,
@@ -179,6 +180,7 @@ priv fn set_session(mut s: DawSession, args: SessionArgs) -> str fails { StudioE
 @derive(Copy, std.Json)
 @std.Json(deny_unknown_fields)
 priv struct MixArgs {
+    priv color: Option<TrackInk> = .None
     priv track_idx: u64
     priv volume: Option<f32> = .None
     priv pan: Option<f32> = .None
@@ -221,6 +223,7 @@ priv fn set_mix(mut s: DawSession, args: MixArgs) -> str fails { StudioError } {
     } else if args.preset is .Some(kind) {
         s.tracks[i].swap_preset(kind, s.tempo_now())
     }
+    if args.color is .Some(ink) { s.tracks[i].color_rgb = track_ink(ink) }
     s.tracks[i].volume = volume
     s.tracks[i].pan = pan
     s.tracks[i].send_room = room
@@ -781,6 +784,7 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         "type":"object","additionalProperties":false,"required":["track_idx"],
         "properties":{
             "track_idx":{"type":"integer","minimum":0},
+            "color":{"type":"string","enum":["rose","cyan","violet","gold","mint","orange","blue","pink"]},
             "volume":{"type":"number","minimum":0,"maximum":1.25},
             "pan":{"type":"number","minimum":-1,"maximum":1},
             "muted":{"type":"boolean"},"soloed":{"type":"boolean"},
@@ -870,7 +874,7 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<TrackArgs>("clear_track", "Remove all notes from one track, preserving undo and its instrument.")?
         studio_tool<ClipArgs>("edit_clip", "Edit the entire track or undo its last note edit. Duplicates must fit in the loop.")?
         studio_tool<SessionArgs>("set_session", "Change initial tempo, key, song length (loop_bars), playback loop, drums or scale folding. For tempo and meter changes use set_conductor.")?
-        mcp.Tool.new("set_track_mix", "Set gain, pan, sends, compressor key, mute, solo or load a preset from list_library.", move mix)
+        mcp.Tool.new("set_track_mix", "Set color, gain, pan, sends, compressor key, mute, solo or load a preset from list_library.", move mix)
         studio_tool<TrackArgs>("get_patch_json", "Read the complete editable instrument patch, including modulation, OTT and EQ.")?
         mcp.Tool.new("update_patch_json", "Replace a complete instrument preset, including its device FX rack.", move patch)
         studio_tool<FocusArgs>("analyze_mix", "Measure stereo spectral overlap with track_idx using post-fader signals. Set propose and expected_revision to stage gentle expression cuts on up to four other tracks. Preserves existing expression lanes and MIDI mappings.")?
@@ -1056,7 +1060,7 @@ test "MCP stdio frames initialization, complete tool schemas, ping, stateful cal
             ("clear_track", ["track_idx"], [])
             ("edit_clip", ["track_idx", "action"], ["semitones"])
             ("set_session", [], ["title", "bpm", "root", "mode", "loop_bars", "loop_start_bar", "loop_end_bar", "loop_enabled", "loop_start_tick", "loop_end_tick", "grid_ticks", "drum_vol", "drums_on", "scale_fold"])
-            ("set_track_mix", ["track_idx"], ["volume", "pan", "muted", "soloed", "send_room", "send_echo", "sidechain", "preset", "daw_preset"])
+            ("set_track_mix", ["track_idx"], ["color", "volume", "pan", "muted", "soloed", "send_room", "send_echo", "sidechain", "preset", "daw_preset"])
             ("get_patch_json", ["track_idx"], [])
             ("update_patch_json", ["track_idx", "patch_json"], [])
             ("get_master", [], [])

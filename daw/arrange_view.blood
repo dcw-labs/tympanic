@@ -26,11 +26,12 @@ priv fn arrange_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 ACCENT_VIOLET, .Automation)
             arr_edit(mut v, "loop", "Loop", .Loop, ACCENT_CYAN)
             pill_btn(mut v, "full", "Full song", false, BORDER_HI, .ResetLoop)
-            arr_btn(mut v, "roll", "Open roll", ACCENT_CYAN, .Roll)
+            arr_btn(mut v, "dock", "MIDI", palette(s.theme).accent, .Dock, s.arrange.dock)
+            arr_btn(mut v, "roll", "Full roll", ACCENT_CYAN, .Roll)
             arr_edit(mut v, "clear", "Clear", .Clear, ACCENT_MUTE)
         }
         v.row("time", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
-            v.text("title", if w >= 1150.0 { "Song time  ·  All tracks" } else { "All tracks" }, caption)
+            if w >= 1120.0 { v.text("title", "Song time  ·  All tracks", caption) }
             arr_edit(mut v, "insert", "Insert", .InsertTime, ACCENT_PLAY)
             arr_edit(mut v, "double", "Duplicate", .DuplicateTime, ACCENT_CYAN)
             arr_edit(mut v, "delete", "Delete", .DeleteTime, ACCENT_MUTE)
@@ -230,7 +231,7 @@ priv fn arrange_row(mut v: ui.View<StudioMsg>, s: StudioState, track: u64, w: f3
     let main = studio_text(mut v, .Body, tr.color_rgb)
     let small = studio_text(mut v, .Caption, INK_MUTED)
     let style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(if active { BG_CARD_HI } else { BG_PANEL }, 1.0)),
+        bg: .Some(ui.Color.from_rgb(if active { BG_CARD_HI } else { palette(s.theme).panel }, 1.0)),
         border: .Some(ui.Color.from_rgb(if active { tr.color_rgb } else { BORDER_DIM }, 1.0)), border_w: 1.0,
         radius: CONTROL_RADIUS, pad: ui.Insets.xy(8.0, 4.0)
     })
@@ -286,9 +287,37 @@ priv fn arrange_row(mut v: ui.View<StudioMsg>, s: StudioState, track: u64, w: f3
     }
 }
 
+priv fn midi_editor(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
+    let tr = s.session.tracks[s.session.selected_track]
+    let label = studio_text(mut v, .Caption, INK_SECONDARY)
+    let mono = studio_text(mut v, .Body, tr.color_rgb, true)
+    let pitches = pitch_window(s)
+    let vel = if s.arrange.tall { 64.0f32 } else { 48.0f32 }
+    v.col("midi", ui.Box { w: .Fill, h: ui.Sizing.fixed(h), gap: 4.0 }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            if tr.bus { v.text("bus","Select an instrument track to edit MIDI",label) }
+            else {
+                roll_header(mut v, s, w - 200.0, mono)
+                v.row("scroll", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    pill_btn(mut v,"snap","Snap",s.roll.snap,ACCENT_CYAN,.Roll { action: .Snap })
+                    pill_btn(mut v,"up","Up",false,BORDER_HI,.ScrollPitch { delta_rows: -4 })
+                    pill_btn(mut v,"down","Down",false,BORDER_HI,.ScrollPitch { delta_rows: 4 })
+                }
+            }
+            arr_btn(mut v,"close","Close",BORDER_HI,.Dock)
+        }
+        if !tr.bus {
+            draw_timeline(mut v,s,pitches.view_of(),w,h - 28.0 - RULER_H - vel - 12.0,vel,label,mono,ui.Color.from_rgb(tr.color_rgb,1.0))
+        }
+    }
+}
+
 priv fn draw_arrangement(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height: f32) {
     let w = std.num.max(120.0f32, width - 28.0 - 8.0 - ARR_HEADERS)
-    let area = std.num.max(height - NAV_H - 48.0 - 20.0 - 159.0 - 30.0, 48.0f32)
+    let dock = if s.arrange.tall { 366.0f32 } else { 284.0f32 }
+    let dh = dock + (height - 720.0) * 0.4
+    let extra = if s.arrange.dock { dh - 106.0 } else { 0.0f32 }
+    let area = std.num.max(height - NAV_H - 48.0 - 20.0 - 159.0 - 30.0 - extra, 48.0f32)
     let shown = std.num.clamp(((area + 4.0) / 53.0).to_u64(), 1u64, STUDIO_MAX_TRACKS)
     let order = arrange_order(s.session)
     let selected = for j in 0..order.len() {
@@ -300,7 +329,7 @@ priv fn draw_arrangement(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, 
     let h = std.num.min(94.0f32, (area + 4.0) / std.num.min(shown,order.len()).to_f32() - 4.0)
     v.col("arrange", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
         arrange_toolbar(mut v, s, width)
-        arrange_markers(mut v, s, width)
+        if !s.arrange.dock { arrange_markers(mut v, s, width) }
         arrange_ruler(mut v, s, w, shown, first,order.view_of())
         v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
             for i in first..first + count { arrange_row(mut v, s, order[i], w, h) }
@@ -313,6 +342,7 @@ priv fn draw_arrangement(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, 
                 }
             }
         }
-        arrange_footer(mut v, s, width)
+        if s.arrange.dock { midi_editor(mut v,s,width - 28.0,dh) }
+        else { arrange_footer(mut v, s, width) }
     }
 }

@@ -7,6 +7,8 @@ priv enum DeviceTab { Voice, Motion, Effects, Chains }
 
 @derive(Copy, Eq)
 priv enum DeviceFocus {
+    Section { index: Option<u64> }
+    Fine
     Tab { tab: DeviceTab }
     Operator { index: u64 }
     Envelope { index: u64 }
@@ -60,6 +62,8 @@ pub enum DeviceAction {
 }
 
 priv struct DeviceEditor {
+    section: Option<u64> = .None
+    fine: bool = false
     chain: u64 = 0
     macro_idx: u8 = 0
     destination: u64 = 0
@@ -104,6 +108,8 @@ priv fn device_identity(action: DeviceAction) -> (str, Option<ui.DragKind>) {
 
 priv fn device_focus(mut e: DeviceEditor, target: DeviceFocus) {
     match target {
+        .Section { index } => { e.section = index; e.tab = .Voice }
+        .Fine => e.fine = !e.fine
         .Tab { tab } => e.tab = tab
         .Operator { index } => e.op = std.num.min(index, 5u64)
         .Envelope { index } => e.env = std.num.min(index, 2u64)
@@ -161,10 +167,13 @@ priv fn device_action(mut s: StudioState, action: DeviceAction) fails { StudioEr
                 s.device.raw = range.value
             }
             if i != s.device.track || ev.kind == .Cancel { return }
-            let t = if horizontal { (ev.x - ev.rect.x) / std.num.max(1.0f32, ev.rect.w) }
-                else { s.device.origin + (ev.start_y - ev.y) / 160.0 }
-            if !std.f32.is_finite(t) || (!horizontal && ev.kind == .Start) { return }
-            let value = if !horizontal && ev.y == ev.start_y { s.device.raw } else { range.read(t) }
+            let relative = !horizontal || s.device.fine
+            let scale = if s.device.fine { 8.0f32 } else { 1.0f32 }
+            let w = std.num.max(1.0f32, ev.rect.w)
+            let diff = if horizontal { (ev.x - ev.start_x) / w } else { (ev.start_y - ev.y) / 160.0 }
+            let t = if relative { s.device.origin + diff / scale } else { (ev.x - ev.rect.x) / w }
+            if !std.f32.is_finite(t) || (relative && ev.kind == .Start) { return }
+            let value = if relative && diff == 0.0 { s.device.raw } else { range.read(t) }
             set_device_field(mut s.session.tracks[i].inst, range.field, value, false)
         }
         .Press { field, back } => {
@@ -216,14 +225,18 @@ priv fn device_fixture(mut s: StudioState, page: str) {
     open_page(mut s, .Device)
     select_track(mut s, 0)
     let preset: Option<DawPresetId> = match page {
-        "device-fm" => .Some(.Fm { kind: .CrystalEp })
+        "device-fm" | "device-fm-focus" => .Some(.Fm { kind: .CrystalEp })
         "device-dx" => .Some(.Dx7 { cart: .Ps1Jrpg, voice_idx: 0 })
-        "device-va" => .Some(.Va { kind: .JunoWarmPad })
+        "device-va" | "device-va-focus" => .Some(.Va { kind: .JunoWarmPad })
         "device-model" => .Some(.Modal { kind: .FeltPiano })
         "device-kit" => .Some(.Drums { kind: .DeepCircuit })
         _ => .None
     }
     if preset is .Some(p) { s.session.tracks[0].swap_daw_preset(p, s.session.bpm); select_track(mut s, 0) }
+    if page.ends_with("-focus") {
+        s.device.section = .Some(if page == "device-fm-focus" { 2u64 } else { 0u64 })
+        s.theme = .Ember
+    }
     if page == "device-rack" {
         s.device.tab = .Chains
         for op in [RackOp.AddAudio, .AddSynth, .NextFx, .Map, .NextMacro, .Destination, .Map, .Save] {

@@ -54,6 +54,7 @@ priv struct BraceDrag {
 
 @derive(Eq)
 pub enum StudioMsg {
+    Theme { theme: StudioTheme }
     Page { page: StudioPage }
     Find { action: FindAction }
     FindQuery { value: str }
@@ -126,6 +127,8 @@ pub enum StudioMsg {
 }
 
 pub struct StudioState {
+    theme: StudioTheme = .Slate
+    theme_path: str = ""
     pub session: DawSession
     pub page: StudioPage = .Roll
     priv nav_compose: StudioPage = .Roll
@@ -194,17 +197,21 @@ priv fn pitch_label(p: u8) -> str {
     "${tympanic.theory.pitch_name(p % 12u8)}${(p / 12u8).to_i32() - 1i32}"
 }
 
+priv fn pitch_rows(s: StudioState) -> u64 {
+    if midi_docked(s) && !s.arrange.tall { 12u64 } else { s.visible_rows }
+}
+
 priv fn pitch_start(s: StudioState, all: [u8]) -> u64 {
     let start = for i in 0..all.len() {
         if all[i] <= s.scroll_top_midi { break i }
     } else { all.len() }
-    std.num.min(start, all.len() - std.num.min(all.len(), s.visible_rows))
+    std.num.min(start, all.len() - std.num.min(all.len(), pitch_rows(s)))
 }
 
 priv fn pitch_window(s: StudioState) -> Vec<u8> {
     let all = s.session.visible_pitches(24u8, 108u8)
     let start = pitch_start(s, all.view_of())
-    all.slice(start, std.num.min(all.len(), start + s.visible_rows))
+    all.slice(start, std.num.min(all.len(), start + pitch_rows(s)))
 }
 
 // Only DragEvent uses window points. InputEvent is already rect-relative in ui.step.
@@ -485,7 +492,8 @@ priv fn paint_grid(mut c: ui.canvas.Ctx, s: StudioState, pitches: [u8], w: f32, 
     for i in 0..pitches.len() {
         let p = pitches[i]
         let y = i.to_f32() * row_h
-        let base = ui.Color.from_rgb(if s.session.is_in_scale(p) { BG_GRID_IN } else { BG_GRID_OUT }, 1.0f32)
+        let colors = palette(s.theme)
+        let base = ui.Color.from_rgb(if s.session.is_in_scale(p) { colors.grid } else { colors.off }, 1.0f32)
         let bg = if p % 12u8 == s.session.root_pc { ui.Color.mix_srgb(base, accent, 0.15f32) } else { base }
         canvas_rect(mut c, KEY_GUTTER_W, y, grid_w(w), row_h, bg)
         stroke_line(mut c, KEY_GUTTER_W, y, w, y, 0.7f32, ui.Color.from_rgb(0x252A39u32, 1.0f32))
@@ -796,9 +804,12 @@ priv fn pct_str(v: f32) -> str {
 // INTERACTIVE WIDGET HELPERS
 // =============================================================================
 
-priv fn dial_face(mut v: ui.View<StudioMsg>, key: str, label: str, val: f32, val_txt: str, accent: ui.Color, width: f32) {
-    let f_lbl = studio_font(.Dial, false, .Center)
-    let f_val = studio_font(.Dial, true, .Center)
+priv fn dial_face(mut v: ui.View<StudioMsg>, key: str, label: str, val: f32, val_txt: str, accent: ui.Color, width: f32, large: bool = false) {
+    let role = if large { StudioType.Body } else { StudioType.Dial }
+    let center = if large { 34.0f32 } else { 20.0f32 }
+    let radius = center - 5.0
+    let f_lbl = studio_font(role, false, .Center)
+    let f_val = studio_font(role, true, .Center)
     let st_lbl = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_MUTED, 1.0f32)), font: f_lbl })
     let st_val = v.style(ui.Style { color: .Some(ui.Color.from_rgb(INK_TEXT, 1.0f32)), font: f_val })
     let st_box = v.style(ui.Style {
@@ -807,18 +818,18 @@ priv fn dial_face(mut v: ui.View<StudioMsg>, key: str, label: str, val: f32, val
         border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0f32))
         border_w: 1.0f32, radius: CONTROL_RADIUS, pad: ui.Insets.xy(4.0f32, 5.0f32),
     })
-    v.col(key, ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(82.0f32), align: .Center, justify: .SpaceBetween, style: st_box }) { mut v =>
+    v.col(key, ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(if large { 120.0f32 } else { 82.0f32 }), align: .Center, justify: .SpaceBetween, style: st_box }) { mut v =>
         v.text("lbl", label, st_lbl)
-        v.canvas_static("dial", ui.Size.new(40.0f32, 40.0f32)) { mut c =>
-            let ctr = ui.canvas.Pt.new(20.0f32, 20.0f32)
+        v.canvas_static("dial", ui.Size.new(center * 2.0, center * 2.0)) { mut c =>
+            let ctr = ui.canvas.Pt.new(center, center)
             let a0 = 2.356194f32 // 135 deg
             let a1 = 7.068583f32 // 405 deg (270 deg sweep)
-            c.ring(ctr, 15.0f32, a0, a1, 1.0f32, ui.canvas.StrokeStyle { width: 3.5f32, ink: ui.Color.from_rgb(0x2D3348u32, 1.0f32) })
-            c.ring(ctr, 15.0f32, a0, a1, audio.clamp_f32(val, 0.02f32, 1.0f32), ui.canvas.StrokeStyle { width: 3.5f32, ink: accent })
+            c.ring(ctr, radius, a0, a1, 1.0f32, ui.canvas.StrokeStyle { width: 3.5f32, ink: ui.Color.from_rgb(0x2D3348u32, 1.0f32) })
+            c.ring(ctr, radius, a0, a1, audio.clamp_f32(val, 0.02f32, 1.0f32), ui.canvas.StrokeStyle { width: 3.5f32, ink: accent })
             let ang = a0 + (a1 - a0) * audio.clamp_f32(val, 0.0f32, 1.0f32)
-            let px = 20.0f32 + 12.0f32 * std.f64.cos(ang.to_f64()).to_f32()
-            let py = 20.0f32 + 12.0f32 * std.f64.sin(ang.to_f64()).to_f32()
-            stroke_line(mut c, 20.0f32, 20.0f32, px, py, 2.2f32, ui.Color.from_rgb(INK_TEXT, 1.0f32))
+            let px = center + (radius - 3.0) * std.f64.cos(ang.to_f64()).to_f32()
+            let py = center + (radius - 3.0) * std.f64.sin(ang.to_f64()).to_f32()
+            stroke_line(mut c, center, center, px, py, 2.2f32, ui.Color.from_rgb(INK_TEXT, 1.0f32))
         }
         v.text("val", val_txt, st_val)
     }
@@ -899,9 +910,10 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
     v.on_input { move ev => roll_input(move ev) }
     v.on_drag { ev => .Some(StudioMsg.RollDrag { ev: local_drag(ev) }) }
 
-    lane_toolbar(mut v, s, w, label, mono)
-    if shape_tools(s) { shape_toolbar(mut v, s, w, mono) }
-    if s.lane.picker {
+    let dock = midi_docked(s)
+    if !dock { lane_toolbar(mut v, s, w, label, mono) }
+    if !dock && shape_tools(s) { shape_toolbar(mut v, s, w, mono) }
+    if !dock && s.lane.picker {
         lane_picker(mut v, s, w, vel_h, label)
     } else {
     v.stack("vel_lane", ui.Box.fixed(w, vel_h)) { mut v =>
@@ -909,9 +921,9 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
             canvas_rect(mut c, 0.0f32, 0.0f32, w, vel_h, ui.Color.from_rgb(BG_ROOT, 1.0f32))
             stroke_line(mut c, KEY_GUTTER_W, 0.0f32, KEY_GUTTER_W, vel_h, 1.2f32, ui.Color.from_rgb(BORDER_HI, 1.0f32))
             stroke_line(mut c, KEY_GUTTER_W, vel_h * 0.5f32, w, vel_h * 0.5f32, 0.8f32, ui.Color.from_rgb(BORDER_DIM, 1.0f32))
-            if s.lane.target.is_none() { paint_head(mut c, s, w, vel_h) }
+            if dock || s.lane.target.is_none() { paint_head(mut c, s, w, vel_h) }
         }
-        if s.lane.target is .Some(id) {
+        if !dock && s.lane.target is .Some(id) {
             draw_lane(mut v, s, id, w, vel_h, label)
         } else {
             v.row("legend", ui.Box { pad: ui.Insets { left: 6.0f32, top: 17.0f32 } }) { mut v => v.text("vel", "VEL", label) }
@@ -922,13 +934,14 @@ priv fn draw_timeline(mut v: ui.View<StudioMsg>, s: StudioState, pitches: [u8], 
             }
         }
     }
-    if s.lane.target.is_some() {
+    if !dock && s.lane.target.is_some() {
         v.on_input { move ev => lane_input(move ev) }
         v.on_drag { ev => .Some(StudioMsg.Lane { action: .Drag { ev: local_drag(ev) } }) }
     } else {
         v.on_drag { ev => .Some(StudioMsg.VelEdit { ev: local_drag(ev) }) }
     }
     }
+    if dock { return }
     v.canvas_static("overview", ui.Size.new(w, OVERVIEW_H)) { mut c => paint_overview(mut c, s, w) }
     v.on_drag { ev => .Some(StudioMsg.OverviewDrag { ev: local_drag(ev) }) }
 }
@@ -999,7 +1012,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 'b' }, plain, .Clip { action: .Original { on: false } })
         v.key(.Backspace, plain, .Clip { action: .Return })
     }
-    if s.page == .Arrange {
+    if s.page == .Arrange && !s.arrange.dock {
         arrange_keys(mut v, s)
         if s.arrange.naming { return }
     }
@@ -1024,8 +1037,13 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Char { ch: 't' }, plain, .RideMode)
         v.key(.Escape, plain, .RideCancel)
     }
-    if s.page != .Roll {
-        if s.page != .Mixer { v.key(.Escape, plain, .Page { page: if s.page == .Clips { .Arrange } else if s.page == .Focus { .Mixer } else { .Roll } }) }
+    let dock = midi_docked(s)
+    if dock {
+        v.key(.Escape, plain, .Arrange { action: .Dock })
+        v.key(.Enter, plain, .Arrange { action: .Roll })
+    }
+    if s.page != .Roll && (!dock || s.session.tracks[s.session.selected_track].bus) {
+        if s.page != .Mixer && !dock { v.key(.Escape, plain, .Page { page: if s.page == .Clips { .Arrange } else if s.page == .Focus { .Mixer } else { .Roll } }) }
         for mods in primary {
             v.key(.Char { ch: 'z' }, mods, .Undo)
             v.key(.Char { ch: 'y' }, mods, .Redo)
@@ -1034,16 +1052,18 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         return
     }
     roll_keys(mut v)
-    if s.keys.learn.is_some() { v.key(.Escape, plain, .Lane { action: .Learn }) }
-    else { v.key(.Escape, plain, .Roll { action: .Deselect }) }
-    v.key(.Char { ch: 'a' }, plain, .Lane { action: .Toggle })
-    v.key(.Char { ch: 'b' }, plain, .Lane { action: .Pencil })
-    if s.lane.target.is_some() {
-        v.key(.Char { ch: ',' }, plain, .Lane { action: .SelectPoint { delta: -1 } })
-        v.key(.Char { ch: '.' }, plain, .Lane { action: .SelectPoint { delta: 1 } })
-        v.key(.Char { ch: 'p' }, plain, .Lane { action: .AddAtPlayhead })
+    if !dock {
+        if s.keys.learn.is_some() { v.key(.Escape, plain, .Lane { action: .Learn }) }
+        else { v.key(.Escape, plain, .Roll { action: .Deselect }) }
+        v.key(.Char { ch: 'a' }, plain, .Lane { action: .Toggle })
+        v.key(.Char { ch: 'b' }, plain, .Lane { action: .Pencil })
+        if s.lane.target.is_some() {
+            v.key(.Char { ch: ',' }, plain, .Lane { action: .SelectPoint { delta: -1 } })
+            v.key(.Char { ch: '.' }, plain, .Lane { action: .SelectPoint { delta: 1 } })
+            v.key(.Char { ch: 'p' }, plain, .Lane { action: .AddAtPlayhead })
+        }
     }
-    if s.lane.selected.is_some() {
+    if !dock && s.lane.selected.is_some() {
         let step = if s.lane.snap { s.session.grid_ticks.to_i32() } else { 1i32 }
         v.key(.Delete, plain, .Lane { action: .Delete })
         v.key(.Backspace, plain, .Lane { action: .Delete })
@@ -1090,13 +1110,14 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
     let vw = if vp.w > 200.0f32 { vp.w } else { 1320.0f32 }
     let vh = if vp.h > 200.0f32 { vp.h } else { 820.0f32 }
 
-    let st_root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BG_ROOT, 1.0f32)) })
+    let colors = palette(s.theme)
+    let st_root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(colors.root, 1.0f32)) })
     let st_topbar = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(BG_PANEL, 1.0f32))
+        bg: .Some(ui.Color.from_rgb(colors.panel, 1.0f32))
         border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0f32))
         border_w: 1.0f32, pad: ui.Insets.xy(12.0f32, 8.0f32),
     })
-    let st_panel = studio_card(mut v, BG_PANEL, PANEL_GAP)
+    let st_panel = studio_card(mut v, colors.panel, PANEL_GAP)
     let f_brand = studio_font(.Heading)
     let f_sec = studio_font(.Caption)
     let f_mono = studio_font(.Body, true)
@@ -1333,7 +1354,7 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<StudioMsg>) {
             // PANEL A: UNIFIED 3-SYNTH (TympWT / TympFM / TympVA) + 64-VOICE JRPG DX7 RACK
             v.col("rack_wt", ui.Box { w: .Fill, h: .Fill, gap: 6.0f32, style: st_panel }) { mut v =>
                 v.row("wt_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.text("wt_t", if rack_inner < 540.0f32 { sel_tr.inst.bank_label() } else { short_text(sel_tr.inst.header_label(), 29) }, st_sec)
+                    pill_btn(mut v, "wt_t", if rack_inner < 440.0 { "Edit" } else { "Edit  ${sel_tr.inst.bank_label()}" }, false, sel_tr.color_rgb, .Page { page: .Device })
                     v.row("presets", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
                         pill_btn(mut v, "e_wt", "WT", is_wt, sel_tr.color_rgb, .SwitchEngine { engine: .Wavetable })
                         pill_btn(mut v, "e_fm", "FM", is_fm, sel_tr.color_rgb, .SwitchEngine { engine: .Fm })
@@ -1687,11 +1708,13 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             s.session.grid_ticks = next_grid(s.session.grid_ticks)
             s.session.status_msg = "Grid snap: ${grid_label(s.session.grid_ticks)}"
         }
+        .Theme { theme } => set_theme(mut s, theme)
         .SelectTrack { idx } => select_track(mut s, idx)
         .Find { action } => find_action(mut s, action, mut cmds) catch { StudioError { detail } => s.session.status_msg = detail }
         .FindQuery { value } => if s.finder.visible { search_studio(mut s, value) }
         .Page { page } => {
             if s.page == .Perform && page != .Perform { stop_computer_keys(mut s) }
+            if page == .Device && s.page == .Roll { s.device.tab = .Voice }
             open_page(mut s, page)
             if page == .Library { refresh_bank(mut s) }
             if page == .Perform { focus_keys(mut cmds) }
@@ -1806,7 +1829,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .ScrollPitch { delta_rows } => {
             let all = s.session.visible_pitches(24u8, 108u8)
             let start = pitch_start(s, all.view_of()).to_i32()
-            let last = std.num.max(0i32, all.len().to_i32() - s.visible_rows.to_i32())
+            let last = std.num.max(0i32, all.len().to_i32() - pitch_rows(s).to_i32())
             s.scroll_top_midi = all[std.num.clamp(start + delta_rows, 0i32, last).to_u64()]
         }
         .Roll { action } => {
@@ -1909,6 +1932,11 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
     defer { if audio_live { LiveAudio.close() } }
 
     let state = StudioState.new(audio_live)
+    let dir = std.path.parent(sounds_path) ?? ""
+    if !dir.is_empty() {
+        state.theme_path = "$dir/theme.json"
+        state.theme = load_theme(state.theme_path)
+    }
     launch_project(mut state, opts.open)?
     state.session.sounds_path = sounds_path.clone()
     let recovery = start_recovery(mut state, if opts.recovery { recovery_dir } else { "" }, opts.open.is_empty())
@@ -1971,6 +1999,8 @@ impl ui.App<StudioMsg> for StudioState {
 /// Render a UI fixture to a real offscreen GPU surface.
 pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool needs { ui.WindowHost } {
     let state = StudioState.new(true)
+    if page == "ember" { state.theme = .Ember }
+    if page == "ink" { state.theme = .Ink }
     if page == "project" { open_page(mut state, .Project) }
     if page == "tempo" || page == "mixed-roll" || page == "mixed-arrange" {
         state.session.edit_conductor(ConductorEdit {
@@ -2056,6 +2086,12 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
         state.session.grid_ticks = 80
     }
     if page == "clips" { clip_fixture_view(mut state) catch { StudioError { .. } => return false } }
+    if page == "dock" {
+        arrangement_fixture(mut state) catch { StudioError { .. } => return false }
+        state.arrange.dock = true
+        state.theme = .Ink
+        fit_region(mut state)
+    }
     if page == "arrange" { arrangement_fixture(mut state) catch { StudioError { .. } => return false } }
     if page == "find" { search_studio(mut state, "automation") }
     if page == "transform" || page == "generate" {

@@ -106,6 +106,10 @@ def exercise(binary, work):
                     assert len(data["channels"]) == len(before["tracks"])
                     assert "insert_catalog" not in data
                     assert len(data["channels"][3]["synth_knobs"]) == 5
+                    controls = client.call("get_automation", track_idx=3)["targets"]
+                    assert data["channels"][3]["synth_values"] == [
+                        t["base"] for t in controls if t["target"]["control"] == "synth"]
+                    assert data["channels"][3]["color"] == before["tracks"][3]["color"]
                     local = client.resource("brief")["brief"]
                     assert local["request"] == request and local["local_model"]
                     client.call("reply_to_artist", id=local["id"], expected_revision=0,
