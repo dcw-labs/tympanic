@@ -86,7 +86,7 @@ priv fn begin_recording(mut s: DawSession, settings: TakeSettings) fails { Studi
     s.take = MidiTake { active: true, first, end, count_left: count, settings, track: ti }
     for _ in 1..settings.passes { s.take.buffers.push(PassBuffer {}) }
     s.playing = true
-    s.status_msg = "Recording  •  ${s.tracks[ti].name}  •  Space to keep  /  Esc to cancel"
+    s.status_msg = "Stop, Space or R keeps the take. Esc discards it."
 }
 
 priv fn capture_tick(s: DawSession, latency: u64) -> u32 {
@@ -140,6 +140,13 @@ priv fn punched_lane(tr: DawTrack, source: AutomationLane, end: u32) -> Automati
     result
 }
 
+priv fn take_contents(notes: u64, lanes: u64) -> str {
+    let keys = if notes == 1 { "1 note" } else { "$notes notes" }
+    if lanes == 0 { return keys }
+    let cc = if lanes == 1 { "1 CC lane" } else { "$lanes CC lanes" }
+    if notes == 0 { cc } else { "$keys  ·  $cc" }
+}
+
 priv fn commit_take(mut s: DawSession, move take: MidiTake, end: u32) fails { StudioError } {
     let ti = take.track
     let _ = checked_track(s, ti)?
@@ -186,9 +193,9 @@ priv fn commit_take(mut s: DawSession, move take: MidiTake, end: u32) fails { St
     s.next_note_id = next
     s.tracks[ti].notes = move notes
     s.tracks[ti].automation = move lanes
-    let _ = s.finish_edit()
-    let notice = if take.lost { "  •  Input limit reached" } else { "" }
-    s.status_msg = "Recorded $count notes  •  $nlanes lanes$notice"
+    if !s.finish_edit() { s.status_msg = "Take matches the score  ·  Nothing changed"; return }
+    let notice = if take.lost { "  ·  Input limit reached" } else { "" }
+    s.status_msg = "Take kept  ·  ${take_contents(count, nlanes)}$notice  ·  Undo to remove"
 }
 
 priv fn finish_recording(mut s: DawSession, discard: bool, latency: u64 = 0) fails { StudioError } {
@@ -221,7 +228,7 @@ priv fn finish_recording(mut s: DawSession, discard: bool, latency: u64 = 0) fai
                 s.status_msg = "$detail  •  Saved raw takes without changing the score"
                 return
             }
-            fail StudioError { detail: "$detail  •  Use Last take on Perform to retry" }
+            fail StudioError { detail: "$detail  •  Use Paste last take on Perform to retry" }
         }
     }
 }

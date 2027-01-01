@@ -7,7 +7,7 @@ pub enum PerformAction {
     Takes, TakePage, Passes, Hear { lane: u64 }, DropTake { lane: u64 }
     Swipe { lane: u64, ev: ui.DragEvent }, Compare { op: ReviewAction }
     Capture, ChainPanel, Chain { op: ChainOp }
-    Record, Discard, LastTake, Panic, Metronome
+    Record, Keep, Discard, LastTake, Panic, Metronome
     ArpPanel, Arp { op: ArpAction }
     CountIn, Quantize, Mode, Controllers
     Port, Channel { up: bool }
@@ -84,18 +84,26 @@ priv fn release_typing(mut s: StudioState) needs { LiveAudio } {
     }
 }
 
-priv fn record_toggle(mut s: StudioState, discard: bool) needs { LiveAudio } fails { StudioError } {
-    if s.session.take.active {
-        let latency = input_latency(s)
-        finish_recording(mut s.session, discard, latency)?
-        s.keys.pointer = .None
-        s.keys.pointing = false
-        if s.audio_live { LiveAudio.clear() }
-    } else if !discard {
-        let from_stop = !s.session.playing
-        begin_recording(mut s.session, s.keys.settings)?
-        if from_stop && s.audio_live { LiveAudio.clear() }
-    }
+priv fn start_take(mut s: StudioState, settings: TakeSettings) needs { LiveAudio } fails { StudioError } {
+    if s.popup.kind != .Closed { fail StudioError { detail: "Close the open dialog before recording" } }
+    let from_stop = !s.session.playing
+    begin_recording(mut s.session, settings)?
+    s.finder.visible = false
+    s.keys.learn = .None
+    s.keys.settings = settings
+    if from_stop && s.audio_live { LiveAudio.clear() }
+}
+
+// A late Keep or Discard must never start another recording.
+priv fn end_take(mut s: StudioState, discard: bool) needs { LiveAudio } fails { StudioError } {
+    if !s.session.take.active { return }
+    let latency = input_latency(s)
+    let natural = s.session.take.done
+    s.keys.pointer = .None
+    s.keys.pointing = false
+    s.keys.typing_until = [0; 17]
+    if !natural && s.audio_live { LiveAudio.clear() }
+    finish_recording(mut s.session, discard, latency)?
 }
 
 priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAudio } fails { StudioError } {
@@ -134,9 +142,10 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
             s.session.status_msg = "Captured $count notes   •   ${audio.fmt_fixed(s.session.bpm,1)} BPM   •   Undo to remove"
         }
         .Arp { op } => arp_action(mut s, op)?
-        .Record => record_toggle(mut s, false)?
+        .Record => { let settings = s.keys.settings; start_take(mut s, settings)? }
+        .Keep => end_take(mut s, false)?
         .LastTake => reuse_take(mut s.session, s.keys.settings)?
-        .Discard => record_toggle(mut s, true)?
+        .Discard => end_take(mut s, true)?
         .Panic => {
             s.keys.learn = .None
             release_controller(mut s.session, latency)
@@ -266,6 +275,7 @@ priv fn pump_silent(mut s: StudioState, now: u64) {
 priv fn live_update(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>)
     needs { LiveAudio, MidiPort, std.sys.Fs, std.sys.Clock }
 {
+    let running = msg == .AudioTick && s.session.playing
     s.keys.now = std.sys.Clock.now()
     s.session.recent.now = s.keys.now
     if msg == .AudioTick {
@@ -275,9 +285,9 @@ priv fn live_update(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<S
     }
     update_studio(mut s, move msg, mut cmds)
     if s.session.take.done {
-        finish_recording(mut s.session, false) catch { StudioError { detail } => s.session.status_msg = detail }
-        s.keys.pointing = false
-        s.keys.pointer = .None
+        end_take(mut s, false) catch { StudioError { detail } => s.session.status_msg = detail }
+    } else if running && !s.session.playing {
+        s.session.status_msg = "Reached song end"
     }
 }
 

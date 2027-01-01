@@ -116,19 +116,17 @@ priv fn perform_button(mut v: ui.View<StudioMsg>, key: str, label: str, on: bool
 }
 
 priv fn draw_take(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
-    let settings = s.keys.settings
     let session = s.session
     let active = session.take.active
+    let settings = if active { session.take.settings } else { s.keys.settings }
     let caption = studio_text(mut v, .Caption, INK_MUTED)
     let label = studio_text(mut v, .Heading, if active { ACCENT_MUTE } else { INK_TEXT })
-    let bar = session.loop_start_bar + 1
-    let end = session.loop_end_bar
-    let remaining = session.count_beats_left()
-    let state = if remaining > 0 { "Count-in    $remaining" } else if active { "Recording    •    ${session.take.notes.len()} notes" } else { "Punch range" }
+    let first = if active { session.take.first } else { session.loop_begin_tick() }
     v.row("state", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.text("title", state, label)
-        perform_button(mut v,"passes",if settings.passes == 1 { "1 pass" } else { "${settings.passes} passes" },settings.passes>1,ACCENT_CYAN,.Passes)
-        v.text("range", "Bars   $bar – $end", caption)
+        v.text("title", if active { "Current pass" } else { "Punch range" }, label)
+        if active { v.text("count", pass_summary(session.take), caption) }
+        else { perform_button(mut v, "passes", if settings.passes == 1 { "1 pass" } else { "${settings.passes} passes" }, settings.passes > 1, ACCENT_CYAN, .Passes) }
+        v.text("range", punch_range(session, first, session.loop_finish_tick()), caption)
     }
     v.stack("plot", ui.Box.fixed(w, h)) { mut v =>
         v.canvas_static("grid", ui.Size.new(w, h)) { mut c => take_plot_grid(mut c, s.session, w, h) }
@@ -136,26 +134,32 @@ priv fn draw_take(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
         take_plot_layer(mut v, "track", tr.notes, if active { INK_MUTED } else { tr.color_rgb }, session, w, h)
         if active { take_plot_layer(mut v, "take", session.take.notes, ACCENT_MUTE, session, w, h) }
     }
-    v.row("mode", ui.Box { w: .Fill, gap: 7.0, align: .Center }) { mut v =>
-        perform_button(mut v, "mode", if settings.mode == .Overdub { "Overdub" } else { "Replace" }, true, ACCENT_VIOLET, .Mode)
-        perform_button(mut v, "count", "Count 1 bar", settings.count_in, ACCENT_CYAN, .CountIn)
-        perform_button(mut v, "click", "Click", session.click, ACCENT_CYAN, .Metronome)
-        perform_button(mut v, "snap", "Snap", settings.quantize, ACCENT_CYAN, .Quantize)
-        perform_button(mut v, "cc", "CC", settings.controllers, ACCENT_CYAN, .Controllers)
+    if active {
+        let hint = if session.count_beats_left() > 0 { "Play when the count-in ends. Held keys start on the first beat." }
+            else if settings.passes > 1 { "Each nonempty pass gets a lane. The last one plays on the track." }
+            else if settings.mode == .Replace { "Keeping notes replaces existing attacks in the recorded range." }
+            else { "Keeping this take adds your notes to the existing part." }
+        studio_lines(mut v, "hint", hint, caption, w)
+        v.text("undo", "One Undo removes a kept take.", caption)
+        return
     }
-    let help = if settings.passes>1 { "Each played pass saves a lane. The last plays on the track." } else if settings.mode == .Overdub { "Layer a take over the loop. R or Space keeps it. Esc discards." }
-        else { "Replace attacks during the pass. An empty take keeps the original." }
+    v.row("mode", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        perform_button(mut v, "mode", take_mode(settings), true, ACCENT_VIOLET, .Mode)
+        perform_button(mut v, "count", if settings.count_in { "Count-in 1 bar" } else { "Count-in off" }, settings.count_in, ACCENT_CYAN, .CountIn)
+        perform_button(mut v, "click", switch_text("Click", session.click), session.click, ACCENT_CYAN, .Metronome)
+        perform_button(mut v, "snap", switch_text("Snap", settings.quantize), settings.quantize, ACCENT_CYAN, .Quantize)
+        perform_button(mut v, "cc", switch_text("Record CC", settings.controllers), settings.controllers, ACCENT_CYAN, .Controllers)
+    }
+    let help = if settings.passes > 1 { "Each nonempty pass gets a lane. The last one plays on the track." }
+        else if settings.mode == .Overdub { "Add notes to this part. Start during playback to punch in." }
+        else { "Replace note attacks in the recorded range. An empty take keeps the original." }
     studio_lines(mut v, "hint", help, caption, w)
     v.row("recording", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-        pill_btn(mut v, "record", if active { "Keep take" } else { "Record    R" }, true, ACCENT_MUTE, .Perform { action: .Record }, true)
-        if active { perform_button(mut v, "discard", "Discard    Esc", false, BORDER_HI, .Discard) }
-        else { pill_btn(mut v, "play", if session.playing { "Stop" } else { "Play" }, session.playing, ACCENT_PLAY, .TogglePlay, true) }
-        if !active && session.last_take is .Some(last) {
+        pill_btn(mut v, "record", "Record    R", true, ACCENT_MUTE, .Perform { action: .Record }, true)
+        if session.last_take is .Some(last) {
             perform_button(mut v, "last", "Paste last take", false, ACCENT_CYAN, .LastTake)
-            v.text("mode", "${last.notes.len()} notes   •   ${last.lanes.len()} lanes", caption)
-        } else {
-            v.text("mode", if active { "Pass ${session.take.pass+1} / ${settings.passes}" } else { "Record from stop or punch in during playback" }, caption)
-        }
+            v.text("mode", take_contents(last.notes.len(), last.lanes.len()), caption)
+        } else { v.text("mode", "Space keeps the take   ·   Esc discards it", caption) }
     }
 }
 
@@ -170,13 +174,18 @@ priv fn draw_input_panel(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
         v.text("port", if on { "ALSA  ${s.keys.port_id}:0  ·  ${s.keys.received} events" } else { "Virtual keys" }, live)
     }
     v.row("external", ui.Box { w: .Fill, gap: 7.0, align: .Center }) { mut v =>
-        perform_button(mut v, "link", if on { "Close port" } else { "Open ALSA" }, on, ACCENT_PLAY, .Port)
-        perform_button(mut v, "prev", "<", false, BORDER_HI, .Channel { up: false })
+        if !s.session.take.active {
+            perform_button(mut v, "link", if on { "Close port" } else { "Open ALSA" }, on, ACCENT_PLAY, .Port)
+            perform_button(mut v, "prev", "<", false, BORDER_HI, .Channel { up: false })
+        }
         v.text("channel", if s.keys.channel == 0 { "All channels" } else { "Channel ${s.keys.channel}" }, label)
-        perform_button(mut v, "next", ">", false, BORDER_HI, .Channel { up: true })
+        if !s.session.take.active { perform_button(mut v, "next", ">", false, BORDER_HI, .Channel { up: true }) }
         perform_button(mut v, "panic", "All notes off   Ctrl .", false, ACCENT_MUTE, .Panic)
     }
-    let help = if on {
+    let help = if s.session.take.active {
+            if on { "Play your controller or the on-screen keys. All notes off releases held keys." }
+            else { "Play with the keys below or your computer keyboard. MIDI input is closed." }
+        } else if on {
             "Patch a controller to Tympanic Studio → MIDI In. Use Learn MIDI in the roll.   ${tr.mappings.len()} linked"
         }
         else { "Open a port to use external gear. You can play the keys below at any time." }
@@ -224,25 +233,37 @@ priv fn draw_perform(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) 
     let plot_h = audio.clamp_f32(101.0f32 + (h - 720.0) * 0.32, 95.0, 220.0)
     v.col("perform", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0), gap: 10.0 }) { mut v =>
         v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-            track_buttons(mut v, s)
-            v.text("name", short_text(tr.name, if w < 1180.0 { 18u64 } else { 35u64 }), name)
-            v.row("links", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
-                let n = capture_size(s.session,s.session.selected_track)
-                perform_button(mut v,"takes","Takes  ${tr.takes.len()}",s.keys.take_panel,ACCENT_CYAN,.Takes)
-                perform_button(mut v,"recent","Capture  $n",n > 0,ACCENT_GOLD,.Capture)
-                perform_button(mut v,"chain","MIDI FX",s.keys.chain_panel,ACCENT_CYAN,.ChainPanel)
-                perform_button(mut v, "arp", if s.keys.arp_panel { "MIDI input" } else if tr.arp.enabled { "Arp  •  On" } else { "Arpeggiator" },
-                    s.keys.arp_panel || tr.arp.enabled, ACCENT_VIOLET, .ArpPanel)
-                pill_btn(mut v, "patch", "Instruments", false, BORDER_HI, .Page { page: .Library })
-                pill_btn(mut v, "device", "Device", false, BORDER_HI, .Page { page: .Device })
+            if s.session.take.active {
+                v.text("name", short_text(tr.name, 40), name)
+                v.row("guide", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                    let recorded = studio_text(mut v, .Body, ACCENT_MUTE)
+                    let held = studio_text(mut v, .Body, ACCENT_GOLD)
+                    v.text("original", "Original", caption)
+                    v.text("take", "Recorded", recorded)
+                    v.text("open", "Held", held)
+                }
+                v.text("grid", "Grid  ${grid_label(s.session.grid_ticks)}", ink)
+            } else {
+                track_buttons(mut v, s)
+                v.text("name", short_text(tr.name, if w < 1180.0 { 18u64 } else { 35u64 }), name)
+                v.row("links", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    let n = capture_size(s.session,s.session.selected_track)
+                    perform_button(mut v,"takes","Takes  ${tr.takes.len()}",s.keys.take_panel,ACCENT_CYAN,.Takes)
+                    perform_button(mut v,"recent","Capture  $n",n > 0,ACCENT_GOLD,.Capture)
+                    perform_button(mut v,"chain","MIDI FX",s.keys.chain_panel,ACCENT_CYAN,.ChainPanel)
+                    perform_button(mut v, "arp", if s.keys.arp_panel { "MIDI input" } else if tr.arp.enabled { "Arp  •  On" } else { "Arpeggiator" },
+                        s.keys.arp_panel || tr.arp.enabled, ACCENT_VIOLET, .ArpPanel)
+                    pill_btn(mut v, "patch", "Instruments", false, BORDER_HI, .Page { page: .Library })
+                    pill_btn(mut v, "device", "Device", false, BORDER_HI, .Page { page: .Device })
+                }
             }
         }
         v.row("panels", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
             v.col("capture", ui.Box { w: ui.Sizing.fixed(width), h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
-                draw_take(mut v, s, inner, plot_h)
+                draw_take(mut v, s, inner, if s.session.take.active { plot_h + 50.0 } else { plot_h })
             }
             v.col("input", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
-                if s.keys.take_panel { draw_comp(mut v,s,inner) } else if s.keys.chain_panel { draw_midi_chain(mut v,s,inner) } else if s.keys.arp_panel { draw_arpeggiator(mut v, s, inner) } else { draw_input_panel(mut v, s, inner) }
+                if s.session.take.active { draw_input_panel(mut v, s, inner) } else if s.keys.take_panel { draw_comp(mut v,s,inner) } else if s.keys.chain_panel { draw_midi_chain(mut v,s,inner) } else if s.keys.arp_panel { draw_arpeggiator(mut v, s, inner) } else { draw_input_panel(mut v, s, inner) }
             }
         }
         v.row("layout", ui.Box { w: .Fill, h: ui.Sizing.fixed(27.0), align: .Center, justify: .SpaceBetween }) { mut v =>

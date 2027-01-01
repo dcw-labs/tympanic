@@ -7,7 +7,7 @@ Press **Ctrl+M** for **Perform**. Choose a track, open **ALSA** or start with `t
 Right-click a strip, insert or mapped device control to open its lane. Choose **Learn MIDI** and move one hardware knob. The button opens the ALSA input if needed. The first CC from the input channel binds to the selected lane. Press **Esc** to cancel, **×** to unlink, or click the CC number to reassign it. The purple line shows the live value. **P** writes that value at the playhead. **Ctrl+.** clears live overrides.
 
 - Each track stores its own bindings in the project. One controller drives one lane. Moving an insert also moves its bindings. The eight modulation macros work on WT, VA, FM and DX7 instruments.
-- A binding overrides the incoming controller's standard meaning. CC 120–127 stay reserved for channel mode. When recording with **CC** enabled, Studio captures the destination envelope, so playback needs no controller. Studio-only controls stay in the project during MIDI export.
+- A binding overrides the incoming controller's standard meaning. CC 120–127 stay reserved for channel mode. When recording with **Record CC** on, Studio captures the destination envelope, so playback needs no controller. Studio-only controls stay in the project during MIDI export.
 - MCP clients inspect bindings with `get_automation` and edit them with `set_midi_mapping`. Supply `track_idx`, `target` and `cc` or `remove: true`. Optional `low` and `high` map the hardware endpoints and can be reversed. Set `reassign: true` to move an occupied CC.
 
 ## Capture MIDI
@@ -18,18 +18,20 @@ Press **Ctrl+Shift+C** after playing with Record off. See [Capture MIDI](PERFORM
 
 Click **1 pass** to record [two to eight passes](ARRANGEMENT.md#recording-and-comping) from the loop start. Use **Takes** to audition and combine phrases. The following punch behavior describes a single pass.
 
-- **R** starts recording. From stop it records the loop, with an optional one-bar count-in. During playback it punches in at the current position inside the loop. At the loop end the take closes automatically.
-- **Space** or **R** keeps the take early. **Esc** discards it. **Ctrl+Z** undoes a kept take in one step. **Ctrl+.** releases stuck notes.
+- **Rec** or **R** starts recording. From stop it records the loop brace even with Loop off. Set **Count-in** for a one-bar lead-in. A held key starts on the downbeat. During playback, a single pass starts immediately at the playhead if it’s inside the brace.
+- The banner names the track and mode. Each gold segment marks one remaining count-in beat. The red bar shows progress through the current pass. A partial bar shows exact start and end ticks. The end tick is excluded. Held notes enter the count on the downbeat. **Click** switches the metronome on or off during a take.
+- **Keep take**, **Stop**, **Space** or **R** keeps the take early. The last pass ends automatically. **Discard** or **Esc** drops all passes in the current take. **Ctrl+Z** undoes a kept take in one step. **Ctrl+.** releases stuck notes.
+- On Linux, a held shortcut can send repeated presses without a release event. Studio ignores repeated **R** presses for 0.8 seconds and filters a continuing repeat stream. **Space** has the same guard after keeping a take. Use the banner or **Stop** to finish immediately.
 - **Overdub** layers notes. **Replace** removes previous note attacks between punch-in and punch-out when the pass contains notes. **Snap** moves attacks to the roll grid and clips releases at the end of the take.
-- **CC** captures wheel, volume, pan, expression, sustain, pressure and 14-bit pitch bend. A performed control takes over from its first recorded point to punch-out and then returns to the authored value. Bypassed lanes are protected.
-- **Paste last take** uses the last nonempty performance at its original time on the currently selected track. Choose different Snap, CC and overdub settings to recover or layer a take. This temporary copy is cleared when a project is opened or closed.
+- **Record CC** captures wheel, volume, pan, expression, sustain, pressure and 14-bit pitch bend. A performed control takes over from its first recorded point to punch-out and then returns to the authored value. Bypassed lanes are protected.
+- **Paste last take** uses the last nonempty performance at its original time on the currently selected track. Choose different Snap, Record CC and overdub settings to recover or layer a take. This temporary copy is cleared when a project is opened or closed.
 - **Click** is for monitoring only. It is excluded from bounces, analysis and bus meters. A silent clock keeps the transport running when audio is unavailable.
 
 Click or drag on the keyboard to play. Lower positions on each key play louder. The **A W S E D F T G Y H U J K O L P ;** row triggers chromatic notes from the current octave. **Typing** sets the gate length because the Blood 0.0.28 Linux host omits printable key-release events. For precise held lengths, use the mouse or a MIDI controller.
 
 The input poll uses the current sample clock and compensates for frames waiting in Studio's output ring and the active mastering delay. The controller, OS and interface can add further latency. Simultaneous channels share a single target instrument. This is channel MIDI, without per-note MPE.
 
-An attached MCP client can call `record_midi` with `status`, `start`, `keep`, `discard` or `panic`. The client cannot open the hardware port. Only a linked desktop can start a pass. Project edits, renders and file replacements wait until the active recording finishes.
+An attached MCP client can call `record_midi` with `status`, `start`, `keep`, `discard` or `panic`. The client cannot open the hardware port. Only a full-access link to Studio can start a pass remotely. Close open confirmation, History or Connections dialogs first. Project edits, renders and file replacements wait until the active recording finishes.
 
 ## External connection
 

@@ -106,26 +106,40 @@ priv fn render_note_strip(mut v: ui.View<StudioMsg>, key: str, notes: [DawNote],
     let range = std.num.max(12.0f32, high.to_f32() - low.to_f32() + 1.0)
     let step = (height - 14.0) / range
     let xscale = width / span.to_f32()
-    v.canvas_static(key, ui.Size.new(width, height)) { mut c =>
-        canvas_rect(mut c, 0.0, 0.0, width, height, ui.Color.from_rgb(BG_ROOT, 1.0))
-        for i in 1..ticks.len() {
-            if ticks[i] >= span { break }
-            let x = ticks[i].to_f32() * xscale
-            stroke_line(mut c, x, 0.0, x, height, 1.0, ui.Color.from_rgb(BORDER_DIM, 1.0))
+    let size = ui.Size.new(width, height)
+    v.stack(key, ui.Box.fixed(width, height)) { mut v =>
+        v.canvas_static("bars", size) { mut c =>
+            canvas_rect(mut c, 0.0, 0.0, width, height, ui.Color.from_rgb(BG_ROOT, 1.0))
+            for i in 1..ticks.len() {
+                if ticks[i] >= span { break }
+                let x = ticks[i].to_f32() * xscale
+                stroke_line(mut c, x, 0.0, x, height, 1.0, ui.Color.from_rgb(BORDER_DIM, 1.0))
+            }
         }
         let y0 = (height - (high.to_f32() - low.to_f32()) * step) * 0.5
         let h = std.num.clamp(step, 1.5f32, 5.0f32)
         let stride = std.num.max(1u64, (notes.len() + 511) / 512)
-        for i in 0..notes.len() {
-            let n = notes[i]
-            if n.start_tick >= span || i % stride != 0 { continue }
-            let x = n.start_tick.to_f32() * xscale
-            let w = std.num.min(width - x, std.num.max(1.5f32, n.dur_tick.to_f32() * xscale - 0.75))
-            let y = y0 + (high - n.pitch).to_f32() * step
-            canvas_rect(mut c, x, y - 0.5 * h, w, h, ui.Color.from_rgb(color, 0.35 + n.velocity.to_f32() * 0.005))
+        // Keep all 512 sampled notes visible. Each canvas holds 256 strokes.
+        let first = 0u64
+        while first < notes.len() {
+            v.canvas_static("notes-$first", size) { mut c =>
+                let i = first
+                while i < std.num.min(notes.len(), first + 256 * stride) {
+                    let n = notes[i]
+                    i += stride
+                    if n.start_tick >= span { continue }
+                    let x = n.start_tick.to_f32() * xscale
+                    let w = std.num.min(width - x, std.num.max(1.5f32, n.dur_tick.to_f32() * xscale - 0.75))
+                    let y = y0 + (high - n.pitch).to_f32() * step
+                    stroke_line(mut c, x, y, x + w, y, h, ui.Color.from_rgb(color, 0.35 + n.velocity.to_f32() * 0.005))
+                }
+            }
+            first += 256 * stride
         }
         if head >= 0.0 && head < span.to_f32() {
-            stroke_line(mut c, head * xscale, 0.0, head * xscale, height, 1.0, ui.Color.from_rgb(INK_TEXT, 0.84))
+            v.canvas_static("head", size) { mut c =>
+                stroke_line(mut c, head * xscale, 0.0, head * xscale, height, 1.0, ui.Color.from_rgb(INK_TEXT, 0.84))
+            }
         }
     }
 }

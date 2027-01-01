@@ -1,0 +1,212 @@
+namespace tympanic.daw
+
+test "UX7 fixed transport starts only on Rec and keeps a single edit on Stop or Keep" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let root = ui.Id.root().child("root")
+            let transport = root.child("topbar").child("transport_grp")
+            let actions = root.child("take").child("actions")
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            p.state.session = DawSession.new_project()
+            p.state.keys.settings.count_in = false
+            for page in [StudioPage.Roll, .Perform] {
+                open_page(mut p.state, page)
+                scene.invalidate()
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(rec) = scene.rect_of(transport.child("rec")) else { assert false; return }
+                let .Some(stop) = scene.rect_of(transport.child("stop")) else { assert false; return }
+                let keyboard = root.child("perform").child("keyboard")
+                let before = scene.rect_of(keyboard)
+                click_studio_control(mut scene, mut p, transport.child("stop"), size)
+                assert !p.state.session.playing
+                click_studio_control(mut scene, mut p, transport.child("play"), size)
+                click_studio_control(mut scene, mut p, transport.child("play"), size)
+                assert p.state.session.playing && !p.state.session.take.active
+                tick_for_test(mut p.state.session, 241)
+                click_studio_control(mut scene, mut p, transport.child("rec"), size)
+                assert p.state.session.take.active && p.state.session.take.first == 241
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                assert scene.rect_of(transport.child("rec")) == .Some(rec) && scene.rect_of(transport.child("stop")) == .Some(stop)
+                assert before == scene.rect_of(keyboard) && ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+                click_studio_control(mut scene, mut p, transport.child("rec"), size)
+                click_studio_control(mut scene, mut p, transport.child("play"), size)
+                assert p.state.session.take.active && p.state.session.playing
+                live_key(mut p.state.session, 1, 63, 96)
+                assert pass_summary(p.state.session.take) == "1 note"
+                tick_for_test(mut p.state.session, 610)
+                let keep = if page == .Roll { actions.child("keep") } else { transport.child("stop") }
+                click_studio_control(mut scene, mut p, keep, size)
+                assert !p.state.session.playing && !p.state.session.take.active
+                assert p.state.session.history.undo.len() == 1 && p.state.session.tracks[0].notes.len() == 1
+                assert p.state.session.tracks[0].notes[0].dur_tick == 369
+                assert p.state.session.status_msg == "Take kept  ·  1 note  ·  Undo to remove"
+                perform_action(mut p.state, .Keep)?
+                perform_action(mut p.state, .Discard)?
+                assert !p.state.session.take.active && p.state.session.history_step(false)
+                assert p.state.session.tracks[0].notes.is_empty() && !p.state.session.modified()
+            }
+        }
+    }
+}
+
+test "UX7 count-in and discard stay accessible across pages without changing the score" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let root = ui.Id.root().child("root")
+        let t = root.child("topbar").child("transport_grp")
+        let actions = root.child("take").child("actions")
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            p.state.session.tracks[3].name = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
+            p.state.keys.settings = TakeSettings { mode: .Replace, passes: 2 }
+            let pages = [StudioPage.Project,.Arrange,.Clips,.Tempo,.Roll,.Beats,.Perform,.Library,.Device,.Mixer,.Focus,.Master,.Scope,.Assistant]
+            for page in pages {
+                open_page(mut p.state, page)
+                scene.invalidate()
+                click_studio_control(mut scene, mut p, t.child("rec"), size)
+                assert p.state.session.count_beats_left() > 0
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                assert scene.rect_of(actions.child("keep")).is_some()
+                assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+                click_studio_control(mut scene, mut p, actions.child("discard"), size)
+                assert !p.state.session.take.active && !p.state.session.modified() && !p.state.session.playing
+            }
+        }
+    }
+}
+
+test "UX7 accepts visible remote takes only and records exact punch bounds with loop off" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        s.popup.kind = .Connections
+        let request = r#"{"action":"start","settings":{"count_in":false}}"#
+        let blocked: Option<str> = try remote_record(mut s, request)
+        assert blocked.is_none()
+        assert s.popup.kind == .Connections && !s.session.take.active
+        s.popup = EditPopup {}
+        s.finder.visible = true
+        s.session.set_loop_ticks(241, 360)
+        s.session.loop_enabled = false
+        let _ = remote_record(mut s, request)?
+        assert !s.finder.visible && s.session.take.active
+        assert punch_range(s.session, s.session.take.first, s.session.take.end) == "Ticks 241–360"
+        live_key(mut s.session, 0, 60, 85)
+        let cmd = ui.Cmds.new<StudioMsg>()
+        update_studio(mut s, .Perform { action: .Discard }, mut cmd)
+        assert !s.session.modified() && s.session.last_take.is_none() && s.session.revision() == 0
+        update_studio(mut s, .TogglePlay, mut cmd)
+        assert s.session.status_msg == "Playing to song end"
+        update_studio(mut s, .Rewind, mut cmd)
+        assert s.session.status_msg == "Rewound to song start" && s.session.playhead_tick == 0.0
+    }
+}
+
+test "UX7 tempo and length controls stay separate at the widest values" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        let shell = ui.FakeShell {}
+        let top = ui.Id.root().child("root").child("topbar")
+        let line = top.child("timeline")
+        let scale = top.child("scale_grp")
+        p.state.session.mode = .PhrygianDominant
+        p.state.session.grid_ticks = 40
+        p.state.session.loop_enabled = false
+        p.state.session.set_song_bars(60)
+        for w in [1024.0f32,1090.0,1170.0,1210.0,1280.0,1320.0] {
+            let size = ui.Size.new(w, 720.0)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(pos) = scene.rect_of(top.child("transport_grp").child("pos")) else { assert false; return }
+            let .Some(tempo) = scene.rect_of(line.child("tempo")) else { assert false; return }
+            let .Some(toggle) = scene.rect_of(line.child("loop_on")) else { assert false; return }
+            let .Some(key) = scene.rect_of(scale.child("root_pc")) else { assert false; return }
+            assert pos.x + pos.w <= tempo.x && toggle.x + toggle.w <= key.x
+            let bpm = p.state.session.bpm
+            click_studio_control(mut scene, mut p, line.child("length").child("longer"), size)
+            assert p.state.session.song_bars == 64 && p.state.session.bpm == bpm
+            click_studio_control(mut scene, mut p, line.child("tempo").child("bpm_p"), size)
+            assert p.state.session.song_bars == 64 && p.state.session.bpm == bpm + 2.0
+            assert p.state.session.history_step(false) && p.state.session.history_step(false)
+        }
+    }
+}
+
+test "UX7 two quick R presses keep a short punch in one edit" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        p.state.session = DawSession.new_project()
+        p.state.keys.settings.count_in = false
+        let scene = ui.Scene.open<StudioMsg>(1024, 1320.0, 820.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        p.state.keys.now = 10_000_000
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: 'r' } })
+        assert p.state.session.take.active
+        live_key(mut p.state.session, 0, 64, 100)
+        tick_for_test(mut p.state.session, 240)
+        p.state.keys.now += 250_000_000
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: 'r' } })
+        assert !p.state.session.take.active && !p.state.session.playing
+        assert p.state.session.tracks[0].notes.len() == 1 && p.state.session.tracks[0].notes[0].dur_tick == 240
+        assert p.state.session.history.undo.len() == 1 && p.state.session.history_step(false)
+        assert p.state.session.tracks[0].notes.is_empty() && !p.state.session.modified()
+    }
+}
+
+test "UX7 Space and R reach the transport on pages with unfocused text fields" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for page in [StudioPage.Project, .Library, .Assistant] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            p.state.co.tab = .Ask
+            open_page(mut p.state, page)
+            let scene = ui.Scene.open<StudioMsg>(1024, 1024.0, 720.0)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Space })
+            assert p.state.session.playing
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'r' } })
+            assert p.state.session.take.active
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Escape })
+            assert !p.state.session.take.active && !p.state.session.playing
+        }
+    }
+}
+
+test "UX7 linked transport stop honors access and clears held desktop keys" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let _ = remote_record(mut s, r#"{"action":"start","settings":{"count_in":false}}"#)?
+        perform_action(mut s, .Point { start: true, pitch: .Some(66), velocity: 80 })?
+        perform_action(mut s, .Computer { offset: 0, down: true })?
+        tick_for_test(mut s.session, 210)
+        let stop = std.bytes.Bytes.new()
+        stop.push_str(std.json.encode(LinkCall { tool: "transport", arguments: r#"{"playing":false}"# }))
+        let seek = std.bytes.Bytes.new()
+        seek.push_str(std.json.encode(LinkCall { tool: "transport", arguments: r#"{"playing":false,"rewind":true}"# }))
+        s.review_only = true
+        assert link_result(mut s, stop) is .Some(a) && !a.ok && s.session.take.active
+        s.review_only = false
+        assert link_result(mut s, seek) is .Some(b) && !b.ok && s.session.take.active
+        assert s.keys.pointing && s.keys.typing_until[0] > 0
+        assert link_result(mut s, stop) is .Some(c) && c.ok
+        assert !s.session.take.active && !s.keys.pointing && s.keys.pointer.is_none() && s.keys.typing_until[0] == 0
+        assert s.session.history.undo.len() == 1 && s.session.history_step(false) && !s.session.modified()
+    }
+}
+
+test "UX7 unchanged controller punches never suggest undoing the prior edit" {
+    let s = DawSession.new_project()
+    begin_recording(mut s, TakeSettings { count_in: false })?
+    live_control(mut s, .Expression, 0.25, 0)
+    tick_for_test(mut s, 720)
+    finish_recording(mut s, false)?
+    assert s.status_msg == "Take kept  ·  1 CC lane  ·  Undo to remove" && s.history.undo.len() == 1
+    reuse_take(mut s, TakeSettings {})?
+    assert s.status_msg == "Take matches the score  ·  Nothing changed" && s.history.undo.len() == 1
+}

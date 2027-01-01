@@ -16,6 +16,14 @@ Press **Space** to hear the example. **Ctrl+N** starts with a blank eight-bar pi
 
 **Ctrl+P** or **F1** opens **Quick Find**. Try `bar 3`, `expression`, `Rose Marimba`, a marker name or a track name. Choose with ↑ and ↓, then press Enter. Esc returns to your previous view. A sound opens in the browser for audition. **Load on track** changes the track.
 
+## Play and record
+
+**Play** starts playback. **Stop** leaves the playhead in place. `|<` returns to the loop start if Loop is on, or to the song start if it’s off. **Space** switches between play and stop. When you type in a text field, Space and R enter text. The − and + buttons beside BPM change tempo by two beats per minute. The separate −4 and +4 buttons change song length in bars.
+
+Select an instrument and press **Rec** or **R**. The take banner shows the track and recording mode. The top row shows the punch range, pass, progress, notes and controller lanes. **Stop**, **Keep take**, **Space** and **R** finish early and keep what you played. **Discard** or **Esc** drops all passes in this recording. Studio keeps the take automatically when the last pass ends. **Undo** removes a kept take in one step.
+
+Set up count-in, passes, Overdub or Replace under [Sound → Perform](MIDI_PORT.md#recording-a-take). Open Perform with **Ctrl+M** or **F4** while recording.
+
 ## Sharing audio with other apps
 
 Studio requests a 24 ms output buffer at launch. Keep this setting when listening in a browser or playing audio from another app. PipeWire can shorten the processing interval for every stream on the same output when one asks for a small buffer.
@@ -54,7 +62,7 @@ Open **History** in the top row of workspaces to see up to 32 project edits. **U
 | **Co-producer → Ask** | Send a request to the local model or choose **Send to MCP** for a linked client. |
 | **Co-producer → Generate** | Preview a built-in idea. Change **Seed** to try another variation of a generated part. |
 | **A Original / B Preview** | Compare the current song with a proposal. **Apply changes** accepts it as one edit. **Replace song** accepts a whole arrangement. |
-| **Keep** and **Print** | Keep a recorded take or write a performance such as a clip scene into the arrangement. |
+| **Keep take** and **Print** | Keep a recorded take or write a performance such as a clip scene into the arrangement. |
 
 ## Balance tracks while arranging
 

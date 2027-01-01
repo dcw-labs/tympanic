@@ -21,7 +21,7 @@ Click a [clip](CLIPS.md) to select its track and source bar. Use the bottom cont
 ## Recording and comping
 
 1. Set a loop, select an instrument and open **Sound → Perform**. Click **1 pass** to cycle through the available pass counts. Single-pass recording retains its usual punch and **Paste last take** behavior.
-2. For 2–8 passes, recording starts at the exact loop start. Count-in runs once. A key held across the wrap is split between lanes. Space keeps a partial final pass. Esc discards the recording.
+2. For 2–8 passes, recording starts at the exact loop start. Count-in runs once. A key held across the wrap is split between lanes. **Keep take**, **Stop**, Space or R keeps the passes so far, including a partial final pass. **Discard** or Esc drops the recording.
 3. Each nonempty pass saves raw notes and captured controller points, up to eight lanes per track. The last nonempty pass goes onto the score with the chosen Overdub, Replace and Snap settings. If a protected envelope or a full score blocks that edit, the raw passes remain available. Undo removes the recording as one edit.
 4. Open **Takes**. Click ▶ to audition a whole lane or drag across a phrase in either direction. Each row spans its own recorded interval. Compare **A** and **B**, then **Keep phrase** or **Cancel**. Keep multiple phrases in succession to build a comp. Delete removes a lane and leaves the score intact.
 5. The selection includes its left tick and excludes its right tick. Notes crossing the boundary retain their outside pieces. Controller curves take over from the first recorded point in scope. A controller-only pass leaves the notes alone. The original performances keep their absolute tick positions when editing song time.

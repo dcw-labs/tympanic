@@ -107,6 +107,19 @@ priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<Li
         }
         return .Some(LinkReply { ok: true, text })
     }
+    // While recording, transport stop is a desktop Keep. Apply the same
+    // latency compensation and release the pointer and typing gates too.
+    if call.tool == "transport" && state.session.take.active {
+        let args: TransportArgs = std.json.decode(call.arguments) catch {
+            std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid transport arguments" })
+        }
+        if args.playing == .Some(false) && args.seek_tick.is_none() && !args.rewind {
+            end_take(mut state, false) catch {
+                StudioError { detail } => return .Some(LinkReply { ok: false, text: detail })
+            }
+            return .Some(LinkReply { ok: true, text: session_info(state.session) })
+        }
+    }
     if call.tool == "record_midi" {
         let text = remote_record(mut state, call.arguments) catch {
             StudioError { detail } => return .Some(LinkReply { ok: false, text: detail })
@@ -192,6 +205,7 @@ priv fn pump_peer(mut state: StudioState, mut p: LinkPeer) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, LiveAudio } fails { std.sys.IoError }
 {
     if p.output.is_empty() {
+        let recording = state.session.take.active
         let response = if p.waiting { std.mem.replace(mut state.offline.reply, .None) }
         else {
             let n = std.sys.Net.recv_upto(p.socket, mut p.input, LINK_CHUNK)?
@@ -215,6 +229,9 @@ priv fn pump_peer(mut state: StudioState, mut p: LinkPeer) -> bool
         p.output.push_str(std.json.encode(result))
         if p.output.len() > LINK_REPLY_LIMIT { return false }
         p.started = std.sys.Clock.now()
+        // This pump runs after the UI turn. Let the next turn present the
+        // changed shortcut map and take buttons before replying to the client.
+        if recording != state.session.take.active { return true }
     }
     let n = std.sys.Net.send_from(p.socket, p.output, p.sent)?
     p.sent += n

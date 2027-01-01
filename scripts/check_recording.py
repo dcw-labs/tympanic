@@ -168,6 +168,87 @@ def exercise(binary, work):
             until(lambda: not status()["active"], 3)
             assert not call("session_info")["modified"]
             print("Verified source chords through an arpeggiator, white and black key glissando, cancellation and undo.")
+
+            def click(x, y):
+                send("mousemove", "--window", wid, x, y, "click", 1)
+
+            for width, height, rec in [(1024, 720, 32), (1320, 820, 262)]:
+                send("windowsize", wid, width, height)
+                time.sleep(0.25)
+                for action in ("discard", "keep", "stop"):
+                    revision = status()["revision"]
+                    click(rec, 24)
+                    until(lambda: status()["active"], 3)
+                    send("key", "a")
+                    until(lambda: status()["recorded_notes"] == 1, 3)
+                    if action == "stop":
+                        click(rec + 88, 24)
+                    else:
+                        click(width - (164 if action == "discard" else 60), 64)
+                    until(lambda: not status()["active"], 3)
+                    assert not call("session_info")["playing"] and not status()["held"]
+                    if action == "discard":
+                        assert status()["revision"] == revision and not selected()
+                    else:
+                        assert [n["pitch"] for n in selected()] == [60]
+                        undo()
+            print("Verified fixed Rec and Stop, banner Keep and Discard and one-step undo at both window sizes.")
+            # A second press is a deliberate punch-out, even on a short note.
+            send("key", "r")
+            until(lambda: status()["active"], 3)
+            send("key", "a")
+            until(lambda: status()["held"] == [60], 3)
+            send("key", "r")
+            until(lambda: not status()["active"], 3)
+            assert [n["pitch"] for n in selected()] == [60]
+            undo()
+            send("key", "ctrl+o")
+            time.sleep(0.2)
+            send("keydown", "space")
+            try:
+                until(lambda: call("session_info")["playing"], 3)
+                time.sleep(0.95)
+                assert call("session_info")["playing"]
+            finally:
+                send("keyup", "space")
+            send("key", "space")
+            until(lambda: not call("session_info")["playing"], 3)
+            send("key", "ctrl+k")
+            time.sleep(0.25)
+            send("type", "--delay", 5, "Private draft")
+            assert not status()["active"] and not call("session_info")["playing"]
+            record()
+            send("key", "space")
+            until(lambda: not status()["active"], 3)
+            assert not call("session_info")["modified"]
+            send("key", "ctrl+m")
+            time.sleep(0.25)
+            send("keydown", "r")
+            try:
+                until(lambda: status()["active"], 3)
+                time.sleep(0.9)
+                assert status()["active"]
+                send("key", "a")
+                until(lambda: status()["recorded_notes"] == 1, 3)
+                current = status()
+                assert current["active"] and current["recorded_notes"] == 1, current
+            finally:
+                send("keyup", "r")
+            assert not call("record_midi", action="discard")["active"]
+            # Use the very next input after an MCP reply. The desktop must
+            # already route keys and clicks to the newly presented controls.
+            send("key", "ctrl+p")
+            time.sleep(0.25)
+            send("type", "--delay", 5, "bar 3")
+            send("key", "Return")
+            until(lambda: call("session_info")["playhead_tick"] == 3840, 3)
+            assert call("record_midi", action="start", settings={"count_in": False})["active"]
+            click(1320 - 164, 64)
+            until(lambda: not status()["active"], 3)
+            assert not call("session_info")["modified"]
+            send("key", "ctrl+m")
+            time.sleep(0.25)
+            print("Verified quick R punch, held R and Space, Project, focused Ask and controls after remote discard and start.")
             call("transport", playing=False, rewind=True)
             call("set_session", loop_enabled=True, loop_start_tick=240, loop_end_tick=1200)
             call("record_midi", action="start", settings={"count_in": False, "passes": 2})

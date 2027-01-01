@@ -63,8 +63,15 @@ priv fn edit_field(mut s: StudioState, field: StudioField, move value: str) {
     }
 }
 
-priv fn project_field(mut v: ui.View<StudioMsg>, key: str, label: str, value: str, field: StudioField) {
+// Focused fields claim Space and R before window shortcuts. Keep the draft
+// visible without an editor while the desktop or a linked client records.
+priv fn project_field(mut v: ui.View<StudioMsg>, s: StudioState, key: str, label: str, value: str, field: StudioField) {
     let spec = text_field_style(mut v)
+    if s.session.take.active {
+        let muted = studio_text(mut v, .Body, INK_MUTED)
+        v.text_box(key, if value.is_empty() { label } else { short_text(value, 50) }, spec.w, spec.h, muted)
+        return
+    }
     v.field(key, label, value, spec) { move text => .Input { field, value: move text } }
 }
 
@@ -316,11 +323,11 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 if s.recovery.visible { draw_recovery(mut v, s, w); return }
                 v.text("title_hdr", "Project title", caption)
                 v.row("title", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                    project_field(mut v, "name", "Project title", s.files.title, .Title)
+                    project_field(mut v, s, "name", "Project title", s.files.title, .Title)
                     pill_btn(mut v, "rename", "Rename", false, BORDER_HI, .File { action: .Rename })
                 }
                 v.text("file_hdr", "Studio project  ·  .tympanic.json", caption)
-                project_field(mut v, "path", "Project path", s.files.path, .Path)
+                project_field(mut v, s, "path", "Project path", s.files.path, .Path)
                 v.row("file_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     pill_btn(mut v, "open", "Open", false, BORDER_HI, .File { action: .Open })
                     pill_btn(mut v, "save", "Save project", true, ACCENT_GOLD, .File { action: .Save }, true)
@@ -330,7 +337,7 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 v.col("track", ui.Box { w: .Fill, style: group, gap: 12.0 }) { mut v =>
                     track_buttons(mut v, s)
                     v.row("title", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                        project_field(mut v, "track", "Track name", s.files.track, .Track)
+                        project_field(mut v, s, "track", "Track name", s.files.track, .Track)
                         pill_btn(mut v, "rename", "Rename", false, BORDER_HI, .Track { action: .Rename })
                     }
                     track_colors(mut v,tr.color_rgb)
@@ -354,7 +361,7 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                     theme_buttons(mut v,s)
                 }
                 v.text("midi_hdr", "Standard MIDI  ·  480 PPQN", caption)
-                project_field(mut v, "midi_path", "MIDI file path", s.files.midi, .MidiPath)
+                project_field(mut v, s, "midi_path", "MIDI file path", s.files.midi, .MidiPath)
                 v.row("midi_actions", ui.Box { w: .Fill, gap: 9.0, align: .Center }) { mut v =>
                     pill_btn(mut v, "import", "Import MIDI", false, BORDER_HI, .File { action: .ImportMidi })
                     pill_btn(mut v, "export", "Export MIDI", true, ACCENT_CYAN, .File { action: .ExportMidi })
@@ -369,9 +376,9 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                     pill_btn(mut v, "codec", format, false, BORDER_HI, .File { action: .ToggleFormat })
                     v.text("depth", if lossless { "48 kHz  ·  24-bit PCM" } else { "48 kHz  ·  32-bit float" }, caption)
                 }
-                if stems { project_field(mut v, "folder", "New folder", s.files.folder, .StemFolder) }
-                else if lossless { project_field(mut v, "flac_path", "New FLAC file", s.files.flac, .FlacPath) }
-                else { project_field(mut v, "wav_path", "WAV file path", s.files.wav, .WavPath) }
+                if stems { project_field(mut v, s, "folder", "New folder", s.files.folder, .StemFolder) }
+                else if lossless { project_field(mut v, s, "flac_path", "New FLAC file", s.files.flac, .FlacPath) }
+                else { project_field(mut v, s, "wav_path", "WAV file path", s.files.wav, .WavPath) }
                 let mode = match s.files.render_mode { .Project => "Project", .Mix => "Pre-master", .Preview => "Preview" }
                 v.row("wav_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     if !stems { pill_btn(mut v, "mode", mode, false, BORDER_HI, .File { action: .CycleMode }) }

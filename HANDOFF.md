@@ -10,7 +10,7 @@ Preserve editable MIDI and human review. Keep model calls, project copies, file 
 
 ## 1. Environment & Blood Toolchain (`0.0.28`)
 
-- **Package:** `tympanic 0.1.0` (`package.blood`, entry `tympanic.main`, deps: `audio`, `flac`, `ui`, `ui.app`, `mcp`, `mcp.stdio`).
+- **Package:** `tympanic 0.1.0` (`package.blood`, entry `tympanic.main`, deps: `audio`, `flac`, `ui`, `mcp`, `mcp.stdio`, `jsonrpc`).
 - **Native GPU build:** `wgpu-native` (`v29.0.1.1`) installed in `/usr/local/{include/webgpu,lib}` (`libwgpu_native.so` via `ldconfig`); plain `blood build --release -o out/tympanic-studio` links Vulkan natively. `native/live_audio.c` includes a constructor that defaults `WGPU_BACKEND=vulkan` when unset so Mesa EGL probe warnings stay silent.
 - **[Verification](docs/VERIFY.md)** requires `blood check && blood lint && BLOOD_TEST_TIMEOUT_MS=120000 blood test` with zero lint findings. Also run the release, audio and live checks when changing DSP, editor behavior or MCP.
 - **Skill / offline docs:** `$HOME/.blood/toolchains/v0.0.28/share/skill/SKILL.md`, `blood guide`, `blood map --sig`.
@@ -25,7 +25,7 @@ Preserve editable MIDI and human review. Keep model calls, project copies, file 
 | `daw/instrument.blood`, `device.blood`, `library.blood`, `user_sounds.blood` | Engine dispatch, patch editing, 128 stable factory indices, favorites and private user bank. Keep the preset identity and raw knob snapshot separate. |
 | `daw/session.blood`, `conductor.blood`, `playback.blood`, `mixer.blood` | 16 strips, 64 bars, 480 PPQN and 48 kHz. Split 256-frame blocks at tempo, loop and clip boundaries. Preserve master history on loop wraps. Explicit seek resets limiter and monitor together. |
 | `daw/project.blood`, `history.blood`, `recovery.blood` | Validated `tympanic.studio.v1` snapshots, grouped undo/redo, file conflict checks and private crash recovery. Revision and next note ID stay monotonic across undo. |
-| `daw/ui.blood`, `studio_style.blood`, `workspace.blood`, `finder.blood` | Native views, [shared controls](docs/VERIFY.md#studio-control-styles), shortcuts and search. Normalize window-relative drag coordinates once. Pointer input is already local. Test presented hit boxes at 1024×720 and 1320×820. |
+| `daw/ui.blood`, `studio_style.blood`, `workspace.blood`, `finder.blood` | Native views, [shared controls](docs/VERIFY.md#studio-control-styles), shortcuts and search. Use `ui.Window` and `ui.Session` to retain the OS key-repeat flag through focus routing. Normalize window-relative drag coordinates once. Pointer input is already local. Test presented hit boxes at 1024×720 and 1320×820. |
 | `daw/note_tools.blood`, `note_inspector.blood` | [Piano Roll Transform and Generate](docs/MIDI_FX.md#piano-roll-tools) share a validated edit with MCP and Ask. Preserve selection IDs and exact brace ticks. Only explicit native previews switch to B automatically. |
 | `daw/automation.blood`, `automation_shapes.blood`, `touch.blood`, `recording.blood` | [Up to 52 targets](docs/AUTOMATION.md), region splices, Touch and Latch, note and CC takes. Apply transient controls without modifying stored patches. |
 | `daw/insights.blood`, `chords.blood`, `parts.blood`, `groove.blood` | Analysis, [artist chord pins](docs/CHORDS.md), generated parts and [timing transfer](docs/MIDI_FX.md#groove-transfer). Protect explicit rests and note IDs. |
