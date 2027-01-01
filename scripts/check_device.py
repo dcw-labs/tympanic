@@ -2,7 +2,6 @@
 """Check numeric Device entry against live Studio values in an isolated native window."""
 from __future__ import annotations
 
-import os
 import subprocess
 import time
 
@@ -34,9 +33,9 @@ def exercise(binary, work):
             send("windowfocus", "--sync", wid, "windowsize", wid, 1024, 720)
             time.sleep(0.3)
             initial = position()
-            click(30, 542)  # Edit the selected lead from Piano Roll
+            click(365, 542)  # Synth beside the Piano Roll patch selector
             click(302, 92)  # Focus
-            click(465, 92)  # Type value
+            click(526, 92)  # Type value
             click(115, 405)
             assert unchanged()
             send("type", "--delay", 15, "103")
@@ -56,5 +55,4 @@ def exercise(binary, work):
 
 
 if __name__ == "__main__":
-    os.environ["TYMPANIC_NO_AUDIO"] = "1"
     run_isolated(__file__, __doc__, exercise)

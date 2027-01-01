@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Exercise Quick Find by keyboard in an isolated Studio window."""
-import os
 import subprocess
 import time
 
@@ -56,5 +55,4 @@ def exercise(binary, work):
 
 
 if __name__ == "__main__":
-    os.environ["TYMPANIC_NO_AUDIO"] = "1"
     run_isolated(__file__, __doc__, exercise)

@@ -42,7 +42,7 @@ Tympanic Studio is a native MIDI workstation written in [Blood](https://github.c
 ## Requirements
 
 - **Blood toolchain `0.0.28+`** (`blood` + Clang 16+ / LLD)
-- **For `Tympanic Studio` GPU UI on Linux:** `wgpu-native` installed in `/usr/local/{include/webgpu,lib}` (`libwgpu_native.so`) + PipeWire/PulseAudio (`libpulse-simple.so.0`, optional — falls back gracefully when headless).
+- **Tympanic Studio on Linux** uses `wgpu-native` installed in `/usr/local/{include/webgpu,lib}` (`libwgpu_native.so`). Live audio tries PipeWire and the default PCM through ALSA (`libasound.so.2`), then PulseAudio (`libpulse-simple.so.0`). Studio can also run silently.
 - **Optional Studio inputs** use the Linux ALSA sequencer for hardware MIDI and `/usr/bin/curl` for a configured loopback chat service.
 - **For opening `.RPP` sessions (optional):** REAPER 7 + open-source CLAP plugins:
   - [Surge XT](https://surge-synthesizer.github.io/) (`org.surge-synth-team.surge-xt`)
@@ -68,6 +68,9 @@ blood check && blood lint && BLOOD_TEST_TIMEOUT_MS=120000 blood test
 mkdir -p out
 blood build --release -o out/tympanic-studio
 ./out/tympanic-studio studio
+
+# Optional for live recording. Request 8 ms for this launch. The shared playback default is 24 ms.
+./out/tympanic-studio studio --low-latency
 
 # Open a MIDI sketch or a Studio JSON file, with a live MCP connection
 ./out/tympanic-studio studio --open sketch.mid --mcp-review "$XDG_RUNTIME_DIR/tympanic.sock"

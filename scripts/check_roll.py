@@ -2,7 +2,6 @@
 """Check mouse placement, zoom, drawing and history in a native Studio window."""
 from __future__ import annotations
 
-import os
 import subprocess
 import time
 
@@ -99,5 +98,4 @@ def exercise(binary, work):
 
 
 if __name__ == "__main__":
-    os.environ["TYMPANIC_NO_AUDIO"] = "1"
     run_isolated(__file__, __doc__, exercise)

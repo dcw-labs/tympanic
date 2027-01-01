@@ -7,13 +7,14 @@ pub struct StudioLaunch {
     pub review_only: bool = false
     pub open: str = ""
     pub midi: bool = false
+    pub low_latency: bool = false
     pub recovery: bool = true
     pub model: str = ""
     pub port: u16 = 11434
 }
 
 priv fn studio_usage() -> std.sys.IoError {
-    std.sys.IoError { kind: .Invalid, path: "studio [--open FILE] [--midi] [--no-recovery] [--mcp SOCKET | --mcp-review SOCKET] [--model LOCAL_NAME [--port PORT]]" }
+    std.sys.IoError { kind: .Invalid, path: "studio [--open FILE] [--midi] [--low-latency] [--no-recovery] [--mcp SOCKET | --mcp-review SOCKET] [--model LOCAL_NAME [--port PORT]]" }
 }
 
 pub fn studio_launch(args: [str]) -> StudioLaunch fails { std.sys.IoError } {
@@ -30,6 +31,12 @@ pub fn studio_launch(args: [str]) -> StudioLaunch fails { std.sys.IoError } {
         if args[i] == "--midi" {
             if opts.midi { fail studio_usage() }
             opts.midi = true
+            i += 1
+            continue
+        }
+        if args[i] == "--low-latency" {
+            if opts.low_latency { fail studio_usage() }
+            opts.low_latency = true
             i += 1
             continue
         }
@@ -77,6 +84,14 @@ priv fn launch_project(mut s: StudioState, path: str) needs { LiveAudio, std.sys
         _ => ?
     }
     adopt_project(mut s, move project, if midi { "" } else { path }, midi)
+}
+
+test "Studio requests low latency only when explicitly launched for it" {
+    assert !studio_launch([])?.low_latency
+    assert !studio_launch(["--midi"])?.low_latency
+    let opts = studio_launch(["--midi", "--low-latency", "--open", "take.mid"])?
+    assert opts.midi && opts.low_latency && opts.open == "take.mid"
+    assert (try studio_launch(["--low-latency", "--low-latency"])).is_err()
 }
 
 test "Studio launch enables model access only by explicit name and numeric loopback port" {

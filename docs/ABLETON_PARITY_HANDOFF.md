@@ -23,7 +23,7 @@ Live 12 manual pages 300–302 show the Transform and Generate panels beside the
   - **Starter beat retired to real MIDI (`d81ae8f`):** Track 6 `Circuit drums` (`DeepCircuit`) is an editable MIDI drum track; `DRUMS ON` removed from transport (legacy saved projects with `drums_on: true` remain compatible).
   - **5-workspace navigation + compact parity (`d81ae8f`):** `Compose | Sound | Mix | Co-producer | Project` with remembered sub-views; `1024×720` keeps `Ghosts`, `EXPORT`, and sidebar clip tools intact.
   - **Local LLM JSON hardening + track-name/undo cleanup (`d81ae8f`):** Strips `<think>` blocks, fences, and prose in `daw/model.blood`; preserves custom track names on preset swap; removed dead per-track undo stacks.
-  - **PipeWire low-latency bridge + playhead sync (`fb22f7a`):** `native/live_audio.c` opens PipeWire's native ALSA PCM (`libasound.so.2`, 128-frame chunks, 8 ms default via `TYMPANIC_AUDIO_LATENCY_MS`, `libpulse-simple` fallback) and reports live `ring + snd_pcm_delay` frames; all views render `visual_playhead_tick()`.
+  - **PipeWire bridge and playhead sync (`fb22f7a`)**. `native/live_audio.c` opens PipeWire's ALSA PCM in 128-frame chunks with a `libpulse-simple` fallback. [Output buffering](STUDIO.md#sharing-audio-with-other-apps) defaults to 24 ms, with 8 ms available through `--low-latency`. Views use `visual_playhead_tick()` with the ring and backend delay.
   - **Ableton-style Loop Brace + `LOOP` toggle (`e8018b5`, `a1e70ed`):** Draggable left/right handles, middle slide, sweep, click-to-toggle, sub-bar tick-accurate looping, transport `LOOP` button, `Ctrl+L` loop-selection in Roll, smooth glitch-free live dragging during playback, and `.tympanic.json` persistence.
 
 ---

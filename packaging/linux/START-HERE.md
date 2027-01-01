@@ -2,7 +2,9 @@
 
 This is a Linux x86-64 test build. Extract the entire archive to a writable location and run **Tympanic-Studio**. You can also pass it one Studio project or MIDI file. For a menu entry, run `python3 install-menu.py` after choosing the final folder. Move the whole folder together and rerun the installer if its location changes.
 
-The build includes the native GPU library and runs without the Blood compiler. It needs a modern Linux desktop with glibc 2.38 or newer, Vulkan, XCB, Wayland client, xkbcommon, HarfBuzz, FreeType and Fontconfig. Audio uses PulseAudio or PipeWire with Pulse support. Hardware MIDI uses ALSA Sequencer. Local chat needs /usr/bin/curl and a separately installed model service. The bundled starter song and instruments work offline.
+The build includes the native GPU library and runs without the Blood compiler. It needs a modern Linux desktop with glibc 2.38 or newer, Vulkan, XCB, Wayland client, xkbcommon, HarfBuzz, FreeType and Fontconfig. Audio uses ALSA through PipeWire or the default PCM, with PulseAudio as a fallback. Hardware MIDI uses ALSA Sequencer. Local chat needs /usr/bin/curl and a separately installed model service. The bundled starter song and instruments work offline.
+
+Studio requests a 24 ms buffer for everyday playback. For live recording, `./Tympanic-Studio --low-latency` requests 8 ms. If [other apps crackle](docs/STUDIO.md#sharing-audio-with-other-apps), relaunch without the flag.
 
 ## First session
 

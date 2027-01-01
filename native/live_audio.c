@@ -191,18 +191,22 @@ static void *tymp_audio_thread(void *arg) {
 }
 
 static unsigned int tymp_target_latency_us(void) {
+    /* PipeWire can apply the shortest requested period to the whole graph.
+     * Keep the desktop default even when the override is malformed. */
     const char *env = getenv("TYMPANIC_AUDIO_LATENCY_MS");
     if (env && env[0] != '\0') {
-        long ms = strtol(env, NULL, 10);
-        if (ms < 4L) ms = 4L;
-        if (ms > 40L) ms = 40L;
-        return (unsigned int)(ms * 1000L);
+        char *end;
+        long ms = strtol(env, &end, 10);
+        if (*end == '\0' && ms > 0) {
+            if (ms < 4L) ms = 4L;
+            if (ms > 40L) ms = 40L;
+            return (unsigned int)(ms * 1000L);
+        }
     }
-    /* Default 8 ms target (~384-frame buffer, 96-frame period on PipeWire ALSA). */
-    return 8000u;
+    return 24000u;
 }
 
-static int tymp_open_alsa(uint32_t sample_rate) {
+static int tymp_open_alsa(uint32_t sample_rate, unsigned int latency_us) {
     const char *pref = getenv("TYMPANIC_AUDIO_BACKEND");
     if (pref && strcmp(pref, "pulse") == 0) {
         return 0;
@@ -226,7 +230,6 @@ static int tymp_open_alsa(uint32_t sample_rate) {
         }
     }
     const char *devices[2] = { "pipewire", "default" };
-    unsigned int latency_us = tymp_target_latency_us();
     for (int i = 0; i < 2; ++i) {
         void *pcm = NULL;
         if (g_alsa_open(&pcm, devices[i], TYMP_SND_PCM_STREAM_PLAYBACK, 0) != 0 || !pcm) {
@@ -236,8 +239,6 @@ static int tymp_open_alsa(uint32_t sample_rate) {
                               TYMP_SND_PCM_ACCESS_RW_INTERLEAVED,
                               2u, sample_rate, 1, latency_us) == 0) {
             g_alsa = pcm;
-            uint32_t est = (uint32_t)(((uint64_t)latency_us * (uint64_t)sample_rate) / 1000000ull);
-            atomic_store_explicit(&g_backend_delay, est, memory_order_relaxed);
             atomic_store_explicit(&g_backend_kind, TYMP_BACKEND_ALSA, memory_order_release);
             return 1;
         }
@@ -246,7 +247,7 @@ static int tymp_open_alsa(uint32_t sample_rate) {
     return 0;
 }
 
-static int tymp_open_pulse(uint32_t sample_rate) {
+static int tymp_open_pulse(uint32_t sample_rate, uint32_t target_frames) {
     if (!g_dl) {
         g_dl = dlopen("libpulse-simple.so.0", RTLD_LAZY | RTLD_LOCAL);
         if (!g_dl) g_dl = dlopen("libpulse-simple.so", RTLD_LAZY | RTLD_LOCAL);
@@ -266,24 +267,23 @@ static int tymp_open_pulse(uint32_t sample_rate) {
     ss.rate     = sample_rate;
     ss.channels = 2u;
 
-    /* ~10.6 ms target PulseAudio playback buffer (512 stereo f32 frames = 4096 bytes). */
+    /* PulseAudio expresses the buffer and refill request in bytes. */
     tymp_pa_buffer_attr attr;
     attr.maxlength = (uint32_t)-1;
-    attr.tlength   = 512u * 8u;
+    attr.tlength   = target_frames * 2u * sizeof(float);
     attr.prebuf    = (uint32_t)-1;
-    attr.minreq    = 128u * 8u;
+    attr.minreq    = (target_frames / 4u) * 2u * sizeof(float);
     attr.fragsize  = (uint32_t)-1;
 
     int err = 0;
     g_pa = g_pa_new(NULL, "Tympanic Studio", 1 /* PA_STREAM_PLAYBACK */, NULL,
                     "Live Synth Output", &ss, NULL, &attr, &err);
     if (!g_pa) return 0;
-    atomic_store_explicit(&g_backend_delay, 1024u, memory_order_relaxed);
     atomic_store_explicit(&g_backend_kind, TYMP_BACKEND_PULSE, memory_order_release);
     return 1;
 }
 
-int32_t tymp_audio_open(uint32_t sample_rate) {
+static int32_t tymp_open_output(uint32_t sample_rate, unsigned int latency_us) {
     if (atomic_load_explicit(&g_running, memory_order_acquire)) {
         return 1;
     }
@@ -293,10 +293,12 @@ int32_t tymp_audio_open(uint32_t sample_rate) {
     }
     g_sample_rate = sample_rate ? sample_rate : 48000u;
 
-    if (!tymp_open_alsa(g_sample_rate) && !tymp_open_pulse(g_sample_rate)) {
+    uint32_t target_frames = (uint32_t)(((uint64_t)latency_us * g_sample_rate) / 1000000u);
+    if (!tymp_open_alsa(g_sample_rate, latency_us) && !tymp_open_pulse(g_sample_rate, target_frames)) {
         return 0;
     }
 
+    atomic_store_explicit(&g_backend_delay, target_frames, memory_order_relaxed);
     memset(g_ring, 0, sizeof(g_ring));
     atomic_store_explicit(&g_rpos, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_wpos, 0u, memory_order_relaxed);
@@ -318,6 +320,14 @@ int32_t tymp_audio_open(uint32_t sample_rate) {
         return 0;
     }
     return 1;
+}
+
+int32_t tymp_audio_open(uint32_t sample_rate) {
+    return tymp_open_output(sample_rate, tymp_target_latency_us());
+}
+
+int32_t tymp_audio_open_low_latency(uint32_t sample_rate) {
+    return tymp_open_output(sample_rate, 8000u);
 }
 
 void tymp_audio_close(void) {

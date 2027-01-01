@@ -34,7 +34,9 @@ python3 -B scripts/check_delivery.py out/tympanic-studio
 
 ## Exercise the desktop
 
-Install Xvfb, xauth, xdotool and a Vulkan driver such as Mesa lavapipe. The local model check needs `/usr/bin/curl` and runs a loopback stub. Each check opens a private X display and temporary Studio data directories with PulseAudio disconnected.
+Install Xvfb, xauth, xdotool and a Vulkan driver such as Mesa lavapipe. The local model check needs `/usr/bin/curl` and runs a loopback stub. The shared `run_isolated` helper uses a private X display, temporary Studio data directories and `TYMPANIC_NO_AUDIO=1`. The silent transport keeps running without opening ALSA or PulseAudio. Redirecting `PULSE_SERVER` alone leaves the PipeWire ALSA path active.
+
+To check [shared playback](STUDIO.md#sharing-audio-with-other-apps), run `pw-top` with another stream playing. The GUI checks below should never add a Studio playback stream. Separately, launch Studio normally and then with `--low-latency`, closing it between runs. Compare the output's QUANT and changes in the other stream's ERR counter during each run. The 24 ms and 8 ms settings are buffer requests. The actual processing interval depends on the server and other clients.
 
 ```sh
 for check in live_studio subscriptions roll device console finder recording local_model recovery

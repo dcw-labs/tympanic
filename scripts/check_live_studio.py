@@ -482,6 +482,9 @@ def run_isolated(script, description, check):
     parser.add_argument("binary", type=Path)
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    # The ALSA PipeWire PCM bypasses PULSE_SERVER. Keep every GUI check on
+    # Studio's silent clock, even when invoked directly with --isolated.
+    os.environ["TYMPANIC_NO_AUDIO"] = "1"
     if not args.isolated:
         env = dict(os.environ, XDG_SESSION_TYPE="x11", PULSE_SERVER="unix:/nonexistent/tympanic-test")
         env.pop("WAYLAND_DISPLAY", None)

@@ -16,6 +16,14 @@ Press **Space** to hear the example. **Ctrl+N** starts with a blank eight-bar pi
 
 **Ctrl+P** or **F1** opens **Quick Find**. Try `bar 3`, `expression`, `Rose Marimba`, a marker name or a track name. Choose with ↑ and ↓, then press Enter. Esc returns to your previous view. A sound opens in the browser for audition. **Load on track** changes the track.
 
+## Sharing audio with other apps
+
+Studio requests a 24 ms output buffer at launch. Keep this setting when listening in a browser or playing audio from another app. PipeWire can shorten the processing interval for every stream on the same output when one asks for a small buffer.
+
+For a more responsive keyboard while recording, start `out/tympanic-studio studio --low-latency` or use `./Tympanic-Studio --low-latency` in the Linux bundle. This requests 8 ms for that launch, including while stopped. If you hear crackling, close Studio and reopen it without the flag. Opening MIDI with `--midi` and pressing **Record** both leave the buffer setting alone.
+
+The buffer request is only part of the delay you hear. For a custom target, set `TYMPANIC_AUDIO_LATENCY_MS` to a positive whole number of milliseconds, limited to 4–40. The launch flag takes precedence. `TYMPANIC_NO_AUDIO=1` disables both output backends even in low-latency mode. The silent transport, MIDI input and offline exports still work.
+
 ## Build a phrase
 
 **Arrange → MIDI** opens the piano roll under the arrangement. Drag across bars on an instrument track to frame them below. Drag the horizontal divider to resize the editor or press **X** to switch heights. **Full roll** opens the full editor with the Transform and Generate panels.
