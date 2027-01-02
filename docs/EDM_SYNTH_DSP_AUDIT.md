@@ -51,7 +51,7 @@ blood check && blood lint && BLOOD_TEST_TIMEOUT_MS=120000 blood test
 BLOOD_TEST_TIMEOUT_MS=120000 blood test --release --guard --show-output
 blood build --release -o out/tympanic-studio
 taskset -c 3 out/tympanic-studio edm-bench
-taskset -c 3 out/tympanic-studio wt-bench
+for run in 1 2 3 4 5; do taskset -c 3 out/tympanic-studio wt-bench; done
 out/tympanic-studio edm-demo out/edm
 ```
 
@@ -60,15 +60,24 @@ out/tympanic-studio edm-demo out/edm
 - The worst warped ratio was about 0.0471 of the 1× result (Bend, limit 0.10). Sync fell from 1.7364 to 0.0312 across four tones. Its octave partial stayed within 2% of the midrange reference from 12 to 20 kHz.
 - The worst Crunch ratio was 0.00000784 (HardClip, limit 0.001). An undriven 0.25-peak sine stayed between −15.75 and −14.95 dB RMS across 12–20 kHz. OTT's neutral partial-depth sum stayed within 0.05 dB across seven tones including both crossover regions.
 
-The release benchmark renders 48,000 stereo frames in 256-frame blocks on a single logical CPU of a Ryzen 7 5800X. Each median covers five fresh runs of four notes × eight unison lanes, FM from B, sub, noise, SineFold, OTT, Hyper, EQ and Glue. Note-on and rendering are timed and allocation-counted. Setup and analysis are excluded. Each mode must take at most 100 ms and allocate nothing. The first measurement below was taken at `8ab3f39`, before the review fixes. Concurrent workloads can push this machine below the threshold.
+### Quiet-core release benchmark
+
+On 2027-01-02, the standard Blood 0.0.28 release build at `9c6784e` (rebased onto `bddd2c4`) ran on logical CPU 3 of a Ryzen 7 5800X. The two benchmarks ran sequentially. Process sampling detected no concurrent builds or tests. CPU 3 and its SMT sibling 11 were 3.02% and 3.98% busy in the preceding two seconds. The sibling recorded no busy ticks during the run.
+
+Each pass renders 48,000 stereo frames in blocks of up to 256 frames with four notes × eight unison lanes, FM from B, sub, noise, SineFold, OTT, Hyper, EQ and Glue. [`edm-bench`](../synth/edm_bench.blood) takes the median of five fresh instruments per circuit. It times and counts allocations from note-on through the last block, excluding setup and analysis. Each new mode must take at most 100 ms and allocate nothing.
 
 | Circuit | Median ms | Real time | Heap allocations across five runs |
 |---|---:|---:|---:|
-| Vintage ladder | 83.11 | 12.03× | 0 |
-| OB-Xd 12 | 74.33 | 13.45× | 0 |
-| OB-Xd 24 | 90.93 | 11.00× | 0 |
-| K35 | 80.07 | 12.49× | 0 |
-| Diode Acid | 86.78 | 11.52× | 0 |
+| VintageLadder | 82.97 | 12.05× | 0 |
+| ObXd12 | 73.28 | 13.65× | 0 |
+| ObXd24 | 88.95 | 11.24× | 0 |
+| K35 | 79.62 | 12.56× | 0 |
+| DiodeAcid | 88.75 | 11.27× | 0 |
+| Ladder2x (legacy) | 138.02 | 7.25× | 0 |
+
+All five new circuits cleared 10× on this workload. [`wt-bench`](../synth/preset.blood) uses the legacy ladder and the default effect order. Its timer starts after note-on. The five separate invocations took 137.74, 138.01, 138.32, 138.02 and 138.14 ms. The table gives 1,000 divided by the median in milliseconds. This forced polyphonic bass chord reached +1.18 dBTP before limiting. The different rack order and timing boundaries limit direct comparisons of filter cost.
+
+### Earlier measurements under load
 
 The review added continuous dry decimation, fresh 2× noise and finite-input checks. To measure their cost, I rebuilt `8ab3f39` and the revised code with `blood build --release` and ran them consecutively on logical CPU 3. All logical CPUs were about 80% busy before and after the comparison. Both builds missed 10× under this load, with zero heap allocations. The paired runs give a local comparison under contention.
 
@@ -80,9 +89,9 @@ The review added continuous dry decimation, fresh 2× noise and finite-input che
 | K35 | 8.78× | 8.66× |
 | Diode Acid | 8.29× | 8.03× |
 
-A separate native-CPU build with `--opt 3 --lto thin` and profile feedback from the seven `edm-demo` renders measured 8.95×–10.55× under similar load. Only OB-Xd 12 cleared 10× in that run. The revised code still needs a quiet-core recheck.
+A separate native-CPU build with `--opt 3 --lto thin` and profile feedback from the seven `edm-demo` renders measured 8.95×–10.55× under similar load. Only OB-Xd 12 cleared 10× in that run.
 
-The separate legacy `wt-bench` with `audio.Ladder2x` and default effect order took 141.07 ms (7.1×, zero allocations) in the first measurement and 176.51 ms (5.7×, zero allocations) during the loaded recheck. Its forced polyphonic bass chord reached +1.18 dBTP before limiting. The 10× result applies to the five measured modes on this FM workload. It does not establish a floor for all combinations of polyphony, 4× Sync and effects.
+The legacy benchmark took 141.07 ms (7.1×) before review and 176.51 ms (5.7×) during the loaded recheck, both with zero allocations. Other polyphony, 4× Sync and effect combinations need separate measurements.
 
 ### Listening sheet
 
