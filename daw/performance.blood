@@ -16,6 +16,7 @@ pub enum PerformAction {
     Computer { offset: u8, down: bool }
     Point { pitch: Option<u8>, velocity: u8, start: bool }
     Lift, Blur, Pedal
+    HumToggle, HumGate { up: bool }, HumSensitivity { up: bool }, HumScaleSnap, HumExpressionMode
 }
 
 priv struct PerformPanel {
@@ -45,6 +46,7 @@ priv struct PerformPanel {
     silent_clock: u64 = 0
     silent_playing: bool = false
     silent_budget: u64 = 0
+    hum: HumPanel = HumPanel {}
 }
 
 priv fn input_latency(s: StudioState) -> u64 needs { LiveAudio } {
@@ -150,6 +152,10 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
         .Panic => {
             s.keys.learn = .None
             release_controller(mut s.session, latency)
+            HumEngine.reset(mut s.keys.hum.engine)
+            s.keys.hum.controls_sent = false
+            s.keys.hum.bend_sent = 0.5f32
+            s.keys.hum.expression_sent = 1.0f32
             s.keys.pointer = .None
             s.keys.pointing = false
             for tr in mut s.session.tracks {
@@ -214,6 +220,47 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
             let down = s.session.tracks[s.session.selected_track].live.pedal == .Some(true)
             live_control(mut s.session, .Sustain, if down { 0.0 } else { 1.0 }, latency)
         }
+        .HumToggle => {
+            if s.keys.hum.enabled {
+                hum_stop(mut s.session, mut s.keys.hum, latency)
+                s.keys.hum.enabled = false
+                s.keys.hum.error = 0
+                s.session.status_msg = "Hum-to-MIDI off"
+            } else {
+                hum_enable(mut s.keys.hum)
+                s.session.status_msg = "Hum-to-MIDI on  •  Opening microphone…"
+            }
+        }
+        .HumGate { up } => {
+            let step = if up { 0.05f32 } else { -0.05f32 }
+            let next = s.keys.hum.settings.noise_gate + step
+            s.keys.hum.settings.noise_gate =
+                std.f32.round(audio.clamp_f32(next, 0.0, 1.0) * 100.0f32) / 100.0f32
+            s.session.status_msg = "Hum noise gate  ${std.f32.round(s.keys.hum.settings.noise_gate * 100.0f32).to_u32()}%"
+        }
+        .HumSensitivity { up } => {
+            let step = if up { 0.05f32 } else { -0.05f32 }
+            let next = s.keys.hum.settings.sensitivity + step
+            s.keys.hum.settings.sensitivity =
+                std.f32.round(audio.clamp_f32(next, 0.0, 1.0) * 100.0f32) / 100.0f32
+            s.session.status_msg = "Hum sensitivity  ${std.f32.round(s.keys.hum.settings.sensitivity * 100.0f32).to_u32()}%"
+        }
+        .HumScaleSnap => {
+            s.keys.hum.settings.scale_snap = !s.keys.hum.settings.scale_snap
+            s.session.status_msg = if s.keys.hum.settings.scale_snap {
+                "Hum scale snap on  •  ${tympanic.theory.pitch_name(s.session.root_pc)} ${s.session.mode.label()}"
+            } else { "Hum scale snap off  •  All semitones" }
+        }
+        .HumExpressionMode => {
+            let expressive = s.keys.hum.settings.expression == .Expressive
+            s.keys.hum.settings.expression = if expressive { .Notes } else { .Expressive }
+            if expressive {
+                hum_reset_controls(mut s.session, mut s.keys.hum, latency)
+                s.session.status_msg = "Hum expression  •  Notes only"
+            } else {
+                s.session.status_msg = "Hum expression  •  Notes + bend + CC11"
+            }
+        }
     }
 }
 
@@ -265,6 +312,64 @@ priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
     }
 }
 
+priv fn hum_latency(s: StudioState) -> u64 needs { LiveAudio } {
+    input_latency(s) + hum_analysis_frames(s.keys.hum, s.keys.hum.settings)
+}
+
+// Opt-in microphone capture. The device is opened only while enabled, and a
+// disconnect releases every held hum note before reporting the error.
+priv fn pump_hum(mut s: StudioState) needs { LiveMic, LiveAudio } {
+    let h = s.keys.hum
+    if !h.enabled {
+        if h.opened {
+            LiveMic.close()
+            s.keys.hum.opened = false
+            s.keys.hum.backend = 0
+            s.keys.hum.dropped = 0
+        }
+        return
+    }
+    if !s.keys.hum.opened {
+        if LiveMic.open(HUM_CAPTURE_RATE) != 0i32 {
+            s.keys.hum.opened = true
+            s.keys.hum.backend = LiveMic.backend_kind()
+            s.keys.hum.error = 0
+            s.keys.hum.dropped = LiveMic.dropped_frames()
+            let name = if s.keys.hum.backend == 1 { "PipeWire/ALSA" } else { "PulseAudio" }
+            s.session.status_msg = "Hum-to-MIDI live  •  $name"
+        } else {
+            let err = LiveMic.last_error()
+            s.keys.hum.error = err
+            s.keys.hum.enabled = false
+            s.keys.hum.opened = false
+            s.keys.hum.backend = 0
+            hum_stop(mut s.session, mut s.keys.hum, 0)
+            s.keys.hum.error = err
+            s.session.status_msg = "Microphone unavailable ($err)  •  Check PipeWire/ALSA or PulseAudio capture"
+            return
+        }
+    }
+    if LiveMic.is_open() == 0i32 {
+        let err = LiveMic.last_error()
+        let latency = hum_latency(s)
+        hum_stop(mut s.session, mut s.keys.hum, latency)
+        LiveMic.close()
+        s.keys.hum.enabled = false
+        s.keys.hum.opened = false
+        s.keys.hum.backend = 0
+        s.keys.hum.error = err
+        s.session.status_msg = "Microphone disconnected ($err)  •  Held notes released"
+        return
+    }
+    let buf: [f32; 512] = [0.0; 512]
+    let count = LiveMic.read(mut buf)
+    if count > 0 {
+        s.keys.hum.dropped = LiveMic.dropped_frames()
+        let latency = hum_latency(s)
+        hum_process_block(mut s.keys.hum, mut s.session, buf[0..count.to_u64()], latency)
+    }
+}
+
 // A silent desktop still needs a running transport for editing and external
 // MIDI capture. Limit catch-up after a suspended or stalled window.
 priv fn pump_silent(mut s: StudioState, now: u64) {
@@ -291,17 +396,19 @@ priv fn pump_silent(mut s: StudioState, now: u64) {
 }
 
 priv fn live_update(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>)
-    needs { LiveAudio, MidiPort, std.sys.Fs, std.sys.Clock }
+    needs { LiveAudio, LiveMic, MidiPort, std.sys.Fs, std.sys.Clock }
 {
     let running = msg == .AudioTick && s.session.playing
     s.keys.now = std.sys.Clock.now()
     s.session.recent.now = s.keys.now
     if msg == .AudioTick {
         pump_midi(mut s)
+        pump_hum(mut s)
         if !s.audio_live { pump_silent(mut s, s.keys.now) }
         release_typing(mut s)
     }
     update_studio(mut s, move msg, mut cmds)
+    hum_sync_held(mut s.keys.hum, s.session)
     if s.session.take.done {
         end_take(mut s, false) catch { StudioError { detail } => s.session.status_msg = detail }
     } else if running && !s.session.playing {

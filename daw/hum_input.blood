@@ -1,0 +1,555 @@
+/// Opt-in live microphone Hum-to-MIDI input. The capture bridge stays closed
+/// until the desktop user enables it; the streaming engine never allocates.
+namespace tympanic.daw
+
+pub const HUM_CHANNEL: u8 = 18u8
+pub const HUM_CAPTURE_RATE: u32 = 48000u32
+priv const HUM_WINDOW: u64 = 256u64
+
+pub extern service LiveMic {
+    pub fn open(sample_rate: u32) -> i32 = "tymp_audio_in_open"
+    pub fn close() = "tymp_audio_in_close"
+    pub fn is_open() -> i32 = "tymp_audio_in_is_open"
+    pub fn backend_kind() -> i32 = "tymp_audio_in_backend_kind"
+    pub fn last_error() -> i32 = "tymp_audio_in_error"
+    pub fn dropped_frames() -> u64 = "tymp_audio_in_dropped_frames"
+    pub fn read(mut samples: [f32]) -> u32 = "tymp_audio_in_read"
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum HumExpression { Notes, Expressive }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct HumSettings {
+    /// Normalized noise gate, 0 (quiet room) to 1 (loud room).
+    pub noise_gate: f32 = 0.25
+    /// Normalized onset sensitivity, 0 (strict) to 1 (easy).
+    pub sensitivity: f32 = 0.5
+    /// Snap tracked notes to the project tonic and mode.
+    pub scale_snap: bool = false
+    /// Discrete notes only, or pitch bend and CC11 expression from the voice.
+    pub expression: HumExpression = .Notes
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct HumUpdate {
+    pub noise_gate: Option<f32> = .None
+    pub sensitivity: Option<f32> = .None
+    pub scale_snap: Option<bool> = .None
+    pub expression: Option<HumExpression> = .None
+}
+
+pub fn HumSettings.sanitized(s: HumSettings) -> HumSettings {
+    HumSettings {
+        noise_gate: audio.clamp_f32(s.noise_gate, 0.0, 1.0),
+        sensitivity: audio.clamp_f32(s.sensitivity, 0.0, 1.0),
+        scale_snap: s.scale_snap,
+        expression: s.expression,
+    }
+}
+
+@derive(Copy)
+pub struct HumReading {
+    /// Smoothed meter, 0..1.
+    pub level: f32 = 0.0
+    /// Fractional MIDI pitch of the current voiced frame, zero when unvoiced.
+    pub raw_pitch: f32 = 0.0
+    /// Nearest semitone to the detected voice pitch.
+    pub pitch: Option<u8> = .None
+    /// Signed cents from that semitone, -50..50.
+    pub cents: i32 = 0
+    pub clarity: f32 = 0.0
+    /// Snapped note that will sound (or is sounding).
+    pub target: Option<u8> = .None
+    pub gated: bool = false
+    pub sounding: bool = false
+}
+
+@derive(Copy)
+pub struct HumStep {
+    pub reading: HumReading = HumReading {}
+    pub release: Option<u8> = .None
+    pub start: Option<u8> = .None
+    pub velocity: u8 = 0
+    pub bend: f32 = 0.5
+    pub expression: f32 = 1.0
+    pub send_bend: bool = false
+    pub send_expression: bool = false
+}
+
+priv fn hum_mono_config() -> MonoConfig {
+    let c = MonoConfig.hum()
+    // The engine applies the user's gate and clarity thresholds; the tracker
+    // keeps only a low safety floor so settings changes never reallocate.
+    c.gate_on = 0.0005f32
+    c.gate_off = 0.0002f32
+    c.clarity = 0.45f32
+    c.min_hz = 70.0f32
+    c.max_hz = 1200.0f32
+    c.attack_ratio = 2.5f32
+    c.attack_flux = 0.28f32
+    c.onset_frames = 1
+    c.glides = true
+    c
+}
+
+priv fn hum_gate_on(settings: HumSettings) -> f32 { 0.0005f32 + settings.noise_gate * 0.020f32 }
+priv fn hum_clarity_min(settings: HumSettings) -> f32 { 0.94f32 - 0.28f32 * settings.sensitivity }
+priv fn hum_confirm_hops(settings: HumSettings) -> u64 {
+    if settings.sensitivity >= 0.8f32 { 1u64 } else if settings.sensitivity >= 0.3f32 { 2u64 } else { 3u64 }
+}
+priv fn hum_release_hops(settings: HumSettings) -> u64 {
+    if settings.sensitivity >= 0.8f32 { 2u64 } else { 3u64 }
+}
+
+priv fn hum_nearest_note(raw: f32) -> u8 {
+    std.num.clamp(std.f32.round(raw).to_i32(), 24, 108).to_u8()
+}
+
+priv fn hum_map_note(raw: f32, settings: HumSettings, root_pc: u8, mode: tympanic.theory.Mode) -> u8 {
+    if !settings.scale_snap {
+        return hum_nearest_note(raw)
+    }
+    let allowed: [bool; 12] = [false; 12]
+    for degree in tympanic.theory.scale(root_pc, mode) {
+        allowed[(degree % 12u8).to_u64()] = true
+    }
+    let best = std.num.clamp(std.f32.round(raw).to_i32(), 24, 108)
+    let best_distance = 1000.0f32
+    for p in 24i32..=108i32 {
+        if !allowed[(p % 12).to_u64()] { continue }
+        let distance = (p.to_f32() - raw).abs()
+        if distance < best_distance {
+            best_distance = distance
+            best = p
+        }
+    }
+    best.to_u8()
+}
+
+priv fn hum_velocity(rms: f32) -> u8 {
+    let scaled = std.f32.round(127.0f32 * std.f32.sqrt(std.num.max(0.0f32, rms * 1.4f32)))
+    std.num.clamp(scaled.to_i32(), 24, 127).to_u8()
+}
+
+priv fn hum_expression(rms: f32) -> f32 {
+    audio.clamp_f32(rms / 0.30f32, 0.05f32, 1.0f32)
+}
+
+priv fn hum_meter(rms: f32) -> f32 {
+    std.f32.sqrt(audio.clamp_f32(rms * 2.5f32, 0.0, 1.0f32))
+}
+
+priv struct HumEngine {
+    tracker: MonoTracker = MonoTracker.configured(hum_mono_config())
+    gate: bool = false
+    pending_pitch: f32 = 0.0
+    pending_hops: u64 = 0
+    missing_hops: u64 = 0
+    change_note: u8 = 0
+    change_hops: u64 = 0
+    sounding: Option<u8> = .None
+    anchor: f32 = 0.0
+    velocity: u8 = 0
+    level: f32 = 0.0
+    bend: f32 = 0.5
+    expression: f32 = 1.0
+}
+
+pub fn HumEngine.span(e: HumEngine) -> u64 { e.tracker.span() }
+pub fn HumEngine.lead(e: HumEngine) -> u64 { e.tracker.lead() }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn HumEngine.reset(mut e: HumEngine) {
+    e.tracker.reset()
+    e.gate = false
+    e.pending_pitch = 0.0
+    e.pending_hops = 0
+    e.missing_hops = 0
+    e.change_note = 0
+    e.change_hops = 0
+    e.sounding = .None
+    e.anchor = 0.0
+    e.velocity = 0
+    e.level = 0.0
+    e.bend = 0.5
+    e.expression = 1.0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn HumEngine.step(mut e: HumEngine, x: [f32], settings: HumSettings,
+    root_pc: u8, mode: tympanic.theory.Mode) -> HumStep
+{
+    let span = e.tracker.span()
+    let step = HumStep {}
+    if x.len() < span { return step }
+    let cfg = settings.sanitized()
+    let frame = e.tracker.frame(x[0..span])
+    let gate_on = hum_gate_on(cfg)
+    let gate_off = gate_on * 0.55f32
+    if e.gate {
+        if frame.rms < gate_off { e.gate = false }
+    } else if frame.rms >= gate_on {
+        e.gate = true
+    }
+    let voiced = e.gate && frame.pitch > 0.0f32 && frame.clarity >= hum_clarity_min(cfg)
+    let target_level = hum_meter(frame.rms)
+    if target_level > e.level {
+        e.level = target_level
+    } else {
+        e.level = e.level * 0.72f32 + target_level * 0.28f32
+        if e.level < 0.002f32 && target_level == 0.0f32 { e.level = 0.0f32 }
+    }
+    let reading = HumReading { level: e.level, clarity: frame.clarity, gated: e.gate }
+    let raw = if voiced { frame.pitch } else { 0.0f32 }
+    if voiced {
+        let nearest = hum_nearest_note(raw)
+        reading.raw_pitch = raw
+        reading.pitch = .Some(nearest)
+        let frac = (raw - std.f32.round(raw)) * 100.0f32
+        reading.cents = std.num.clamp(std.f32.round(frac).to_i32(), -50, 50)
+    }
+    let target = if voiced { hum_map_note(raw, cfg, root_pc, mode) } else { 0u8 }
+    let confirm = hum_confirm_hops(cfg)
+    let release = hum_release_hops(cfg)
+    if e.sounding is .None {
+        if voiced {
+            if e.pending_hops == 0 || (raw - e.pending_pitch).abs() > 0.75f32 {
+                e.pending_pitch = raw
+                e.pending_hops = 1
+            } else {
+                e.pending_pitch = (e.pending_pitch * e.pending_hops.to_f32() + raw) / (e.pending_hops + 1).to_f32()
+                e.pending_hops += 1
+            }
+            if e.pending_hops >= confirm {
+                let note = hum_map_note(raw, cfg, root_pc, mode)
+                e.sounding = .Some(note)
+                e.anchor = e.pending_pitch
+                e.velocity = hum_velocity(frame.rms)
+                e.pending_hops = 0
+                e.missing_hops = 0
+                e.change_hops = 0
+                e.change_note = 0
+                e.bend = 0.5f32
+                e.expression = hum_expression(frame.rms)
+                step.start = .Some(note)
+                step.velocity = e.velocity
+                step.bend = e.bend
+                step.expression = e.expression
+                step.send_bend = true
+                step.send_expression = true
+            }
+        } else {
+            e.pending_hops = 0
+            if !e.gate { e.tracker.reset() }
+        }
+    } else {
+        let old = e.sounding ?? 0u8
+        if voiced {
+            e.missing_hops = 0
+            let changed = false
+            if target != old {
+                if e.change_hops > 0 && e.change_note == target {
+                    e.change_hops += 1
+                } else {
+                    e.change_note = target
+                    e.change_hops = 1
+                }
+                if e.change_hops >= 2 || (raw - e.anchor).abs() >= 1.5f32 {
+                    step.release = .Some(old)
+                    e.sounding = .Some(target)
+                    e.anchor = raw
+                    e.velocity = hum_velocity(frame.rms)
+                    e.change_hops = 0
+                    e.bend = 0.5f32
+                    e.expression = hum_expression(frame.rms)
+                    step.start = .Some(target)
+                    step.velocity = e.velocity
+                    step.bend = e.bend
+                    step.expression = e.expression
+                    step.send_bend = true
+                    step.send_expression = true
+                    changed = true
+                }
+            } else {
+                e.change_hops = 0
+            }
+            if !changed {
+                let bend = audio.clamp_f32(0.5f32 + (raw - e.anchor) * 0.25f32, 0.0, 1.0)
+                let expression = hum_expression(frame.rms)
+                let bend_q = std.f32.round(bend * 512.0f32) / 512.0f32
+                let expression_q = std.f32.round(expression * 127.0f32) / 127.0f32
+                step.bend = bend
+                step.expression = expression
+                if (bend_q - e.bend).abs() >= 1.0f32 / 512.0f32 {
+                    step.send_bend = true
+                    e.bend = bend_q
+                }
+                if (expression_q - e.expression).abs() >= 1.0f32 / 127.0f32 {
+                    step.send_expression = true
+                    e.expression = expression_q
+                }
+            }
+        } else {
+            e.change_hops = 0
+            e.missing_hops += 1
+            if frame.offset || e.missing_hops >= release {
+                step.release = .Some(old)
+                e.sounding = .None
+                e.missing_hops = 0
+                e.anchor = 0.0
+                e.velocity = 0
+                e.tracker.reset()
+            }
+        }
+    }
+    let sounding = e.sounding
+    if sounding is .Some(note) {
+        reading.sounding = true
+        reading.target = .Some(note)
+    } else if voiced {
+        reading.target = .Some(target)
+    } else {
+        reading.target = .None
+    }
+    step.reading = reading
+    step
+}
+
+priv struct HumPanel {
+    enabled: bool = false
+    opened: bool = false
+    settings: HumSettings = HumSettings {}
+    engine: HumEngine = HumEngine {}
+    buffer: [f32; 256] = [0.0; 256]
+    buffered: u64 = 0
+    reading: HumReading = HumReading {}
+    backend: i32 = 0
+    error: i32 = 0
+    dropped: u64 = 0
+    controls_sent: bool = false
+    bend_sent: f32 = 0.5
+    expression_sent: f32 = 1.0
+}
+
+priv fn hum_reset_controls(mut s: DawSession, mut panel: HumPanel, latency: u64) {
+    if !panel.controls_sent { return }
+    if panel.bend_sent != 0.5f32 { live_control(mut s, .PitchBend, 0.5f32, latency) }
+    if panel.expression_sent != 1.0f32 { live_control(mut s, .Expression, 1.0f32, latency) }
+    panel.controls_sent = false
+    panel.bend_sent = 0.5f32
+    panel.expression_sent = 1.0f32
+}
+
+priv fn hum_forget_panel(mut panel: HumPanel) {
+    panel.engine.reset()
+    for i in 0..HUM_WINDOW { panel.buffer[i] = 0.0f32 }
+    panel.buffered = 0
+    panel.reading = HumReading {}
+    panel.dropped = 0
+    panel.controls_sent = false
+    panel.bend_sent = 0.5f32
+    panel.expression_sent = 1.0f32
+}
+
+priv fn hum_stop(mut s: DawSession, mut panel: HumPanel, latency: u64) {
+    if panel.engine.sounding is .Some(note) {
+        live_key(mut s, HUM_CHANNEL, note, 0, latency)
+    }
+    hum_reset_controls(mut s, mut panel, latency)
+    hum_forget_panel(mut panel)
+}
+
+priv fn hum_enable(mut panel: HumPanel) {
+    hum_forget_panel(mut panel)
+    panel.enabled = true
+    panel.opened = false
+    panel.backend = 0
+    panel.error = 0
+}
+
+priv fn hum_sync_held(mut panel: HumPanel, s: DawSession) {
+    if panel.engine.sounding is .None { return }
+    let note = panel.engine.sounding ?? 0u8
+    let ti = if s.take.active { s.take.track } else { s.selected_track }
+    let held = ti < s.tracks.len() &&
+        (s.tracks[ti].live.held[note.to_u64()] & (1u32 << HUM_CHANNEL.to_u32())) != 0
+    if !held {
+        panel.engine.reset()
+        panel.controls_sent = false
+        panel.bend_sent = 0.5f32
+        panel.expression_sent = 1.0f32
+    }
+}
+
+priv fn hum_route_step(mut s: DawSession, mut panel: HumPanel, step: HumStep,
+    settings: HumSettings, latency: u64)
+{
+    if step.release is .Some(note) { live_key(mut s, HUM_CHANNEL, note, 0, latency) }
+    if step.start is .Some(note) { live_key(mut s, HUM_CHANNEL, note, step.velocity, latency) }
+    if settings.expression == .Expressive {
+        if step.reading.sounding {
+            let first = !panel.controls_sent || step.start.is_some()
+            if first || step.send_bend {
+                live_control(mut s, .PitchBend, step.bend, latency)
+                panel.bend_sent = step.bend
+                panel.controls_sent = true
+            }
+            if first || step.send_expression {
+                live_control(mut s, .Expression, step.expression, latency)
+                panel.expression_sent = step.expression
+                panel.controls_sent = true
+            }
+        } else if panel.controls_sent {
+            hum_reset_controls(mut s, mut panel, latency)
+        }
+    } else if panel.controls_sent {
+        hum_reset_controls(mut s, mut panel, latency)
+    }
+}
+
+priv fn hum_process_block(mut panel: HumPanel, mut s: DawSession, samples: [f32], latency: u64) {
+    hum_sync_held(mut panel, s)
+    let span = panel.engine.span()
+    let offset = 0u64
+    while offset < samples.len() {
+        let room = span - panel.buffered
+        let take = std.num.min(room, samples.len() - offset)
+        for i in 0..take {
+            panel.buffer[panel.buffered + i] = samples[offset + i]
+        }
+        panel.buffered += take
+        offset += take
+        if panel.buffered == span {
+            let settings = panel.settings
+            let step = panel.engine.step(panel.buffer[0..span], settings, s.root_pc, s.mode)
+            panel.reading = step.reading
+            hum_route_step(mut s, mut panel, step, settings, latency)
+            for i in 0..(span - MONO_HOP) {
+                panel.buffer[i] = panel.buffer[i + MONO_HOP]
+            }
+            panel.buffered = span - MONO_HOP
+        }
+    }
+}
+
+priv fn hum_analysis_frames(panel: HumPanel, settings: HumSettings) -> u64 {
+    let span = panel.engine.span()
+    let lead = panel.engine.lead()
+    let confirm = hum_confirm_hops(settings.sanitized())
+    let extra = if confirm > 1 { (confirm - 1) * MONO_HOP } else { 0u64 }
+    (span - lead + extra) * (audio.SR.to_u64() / MONO_RATE.to_u64())
+}
+
+priv fn apply_hum_update(mut settings: HumSettings, update: HumUpdate) fails { StudioError } {
+    if update.noise_gate is .Some(value) {
+        if !std.f32.is_finite(value) || value < 0.0f32 || value > 1.0f32 {
+            fail StudioError { detail: "Hum noise gate must be between 0 and 1" }
+        }
+        settings.noise_gate = value
+    }
+    if update.sensitivity is .Some(value) {
+        if !std.f32.is_finite(value) || value < 0.0f32 || value > 1.0f32 {
+            fail StudioError { detail: "Hum sensitivity must be between 0 and 1" }
+        }
+        settings.sensitivity = value
+    }
+    if update.scale_snap is .Some(value) { settings.scale_snap = value }
+    if update.expression is .Some(value) { settings.expression = value }
+}
+
+priv fn hum_note_name(p: u8) -> str {
+    "${tympanic.theory.pitch_name(p % 12u8)}${(p / 12u8).to_i32() - 1i32}"
+}
+
+priv fn hum_backend_name(kind: i32) -> str {
+    match kind {
+        1 => "alsa"
+        2 => "pulse"
+        _ => "none"
+    }
+}
+
+@derive(std.Json)
+priv struct HumStatus {
+    desktop: bool
+    enabled: bool
+    microphone_open: bool
+    state: str
+    backend: str
+    error: i32
+    dropped_frames: u64
+    level: f32
+    detected_note: Option<u8>
+    detected_name: Option<str>
+    cents: i32
+    sounding_note: Option<u8>
+    sounding_name: Option<str>
+    settings: HumSettings
+}
+
+priv fn hum_status_json(desktop: bool, enabled: bool, opened: bool, backend: i32, error: i32,
+    dropped: u64, reading: HumReading, settings: HumSettings) -> str
+{
+    let state = if !enabled {
+        if error != 0 { "unavailable" } else { "off" }
+    } else if opened {
+        "live"
+    } else if error != 0 {
+        "unavailable"
+    } else {
+        "opening"
+    }
+    let detected: Option<u8> = .None
+    let detected_name: Option<str> = .None
+    if reading.pitch is .Some(p) {
+        detected = .Some(p)
+        detected_name = .Some(hum_note_name(p))
+    }
+    let sounding: Option<u8> = .None
+    let sounding_name: Option<str> = .None
+    if reading.sounding && reading.target is .Some(p) {
+        sounding = .Some(p)
+        sounding_name = .Some(hum_note_name(p))
+    }
+    std.json.encode(HumStatus {
+        desktop, enabled, microphone_open: opened, state, backend: hum_backend_name(backend),
+        error, dropped_frames: dropped, level: reading.level,
+        detected_note: detected, detected_name, cents: reading.cents,
+        sounding_note: sounding, sounding_name, settings,
+    })
+}
+
+priv fn live_hum_status(s: StudioState) -> str {
+    let h = s.keys.hum
+    hum_status_json(true, h.enabled, h.opened, h.backend, h.error, h.dropped, h.reading, h.settings)
+}
+
+priv fn offline_hum_status() -> str {
+    hum_status_json(false, false, false, 0, 0, 0, HumReading {}, HumSettings {})
+}
+
+priv fn remote_hum(mut state: StudioState, tool: str, json: str) -> str
+    fails { StudioError, std.json.Bad }
+{
+    if tool == "get_hum_input" {
+        let _ = std.json.decode<NoArgs>(json)?
+        return live_hum_status(state)
+    }
+    if tool == "set_hum_input" {
+        let update: HumUpdate = std.json.decode(json)?
+        let before = state.keys.hum.settings
+        let next = before
+        apply_hum_update(mut next, update)?
+        state.keys.hum.settings = next
+        if next.expression == .Notes && before.expression != .Notes {
+            hum_reset_controls(mut state.session, mut state.keys.hum, 0)
+        }
+        state.session.status_msg = "Hum-to-MIDI settings updated"
+        return live_hum_status(state)
+    }
+    fail StudioError { detail: "Unknown Hum-to-MIDI tool" }
+}

@@ -11,9 +11,11 @@ export BLOOD_TEST_TIMEOUT_MS=120000
 blood check && blood lint && blood test
 blood test --release --guard
 python3 -B -m unittest discover -s scripts
-cc -std=c11 -Wall -Wextra -Werror -fsyntax-only native/live_audio.c native/midi_input.c native/file_drop.c scripts/_mix.c scripts/check_audio_ring.c
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only native/live_audio.c native/live_audio_in.c native/midi_input.c native/file_drop.c scripts/_mix.c scripts/check_audio_ring.c scripts/check_audio_in_ring.c
 cc -std=c11 -O2 -pthread scripts/check_audio_ring.c -ldl -o out/check_audio_ring
 out/check_audio_ring
+cc -std=c11 -O2 -pthread scripts/check_audio_in_ring.c -ldl -o out/check_audio_in_ring
+out/check_audio_in_ring
 blood build --release -o out/tympanic-studio
 out/tympanic-studio wt-bench
 out/tympanic-studio edm-bench

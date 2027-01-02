@@ -20,7 +20,7 @@ priv struct RecentPerformance {
     track: u64 = 0
     rolling: bool = false
     first: u64 = 0
-    keys: Vec<PlayedKey> = []
+    keys: Vec<PlayedKey> = Vec.with_capacity(MEMORY_NOTES)
 }
 
 @derive(Copy, std.Json, std.JsonSchema)
@@ -40,7 +40,11 @@ priv fn remember_key(mut s: DawSession, ti: u64, pitch: u8, velocity: u8, latenc
     let tick = if s.playing { s.conductor.next_tick(frame+1)-1 } else { s.playhead_tick.to_u32() }
     if ti != s.recent.track || s.recent.rolling != s.playing {
         if velocity == 0 { return }
-        s.recent = RecentPerformance { now, track: ti, rolling: s.playing }
+        s.recent.now = now
+        s.recent.track = ti
+        s.recent.rolling = s.playing
+        s.recent.first = 0
+        s.recent.keys.clear()
     }
     for k in mut s.recent.keys {
         if k.off.is_none() && k.pitch == pitch { k.off = .Some(now); k.end_tick = .Some(tick) }

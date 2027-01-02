@@ -1,0 +1,364 @@
+namespace tympanic.daw
+
+priv fn hum_test_hz(note: f32) -> f64 {
+    440.0f64 * std.f64.pow(2.0, (note.to_f64() - 69.0) / 12.0)
+}
+
+priv fn hum_test_tone(mut out: Vec<f32>, hz: f64, ms: u64, level: f64 = 0.5,
+    vibrato: f64 = 0.0, swell: f64 = 0.0)
+{
+    let n = ms * MONO_RATE.to_u64() / 1000u64
+    let phase = 0.0f64
+    for i in 0..n {
+        let t = i.to_f64() / MONO_RATE.to_f64()
+        let x = i.to_f64() / n.to_f64()
+        let semis = vibrato * std.f64.sin(2.0 * std.f64.PI * 5.0 * t)
+        let amp = level + x * swell
+        out.push((amp * std.f64.sin(phase)).to_f32())
+        phase += 2.0 * std.f64.PI * hz * std.f64.pow(2.0, semis / 12.0) / MONO_RATE.to_f64()
+    }
+}
+
+priv fn hum_test_silence(mut out: Vec<f32>, ms: u64) {
+    let n = ms * MONO_RATE.to_u64() / 1000u64
+    for _ in 0..n { out.push(0.0f32) }
+}
+
+priv fn hum_test_noise(mut out: Vec<f32>, ms: u64, level: f64) {
+    let n = ms * MONO_RATE.to_u64() / 1000u64
+    let seed = 42u64
+    for _ in 0..n {
+        seed = (seed * 48271u64) % 2147483647u64
+        let x = (seed.to_f64() / 2147483647.0f64 - 0.5) * 2.0 * level
+        out.push(x.to_f32())
+    }
+}
+
+// Advance the studio clock while feeding 8 kHz frames at 80-sample hops.
+priv fn hum_test_feed(mut s: StudioState, samples: [f32], latency: u64 = 0) {
+    let offset = 0u64
+    while offset < samples.len() {
+        let take = std.num.min(80u64, samples.len() - offset)
+        let frames = take * (audio.SR.to_u64() / MONO_RATE.to_u64())
+        s.session.playhead_frames += frames
+        s.session.playhead_tick = s.session.conductor.tick_at(s.session.playhead_frames).to_f32()
+        s.session.recent.now += take * 1_000_000_000u64 / MONO_RATE.to_u64()
+        s.keys.now = s.session.recent.now
+        hum_process_block(mut s.keys.hum, mut s.session, samples[offset..offset + take], latency)
+        offset += take
+    }
+}
+
+priv fn hum_test_state(settings: HumSettings) -> StudioState {
+    let s = StudioState.new(false)
+    s.session = DawSession.new_project()
+    s.session.root_pc = 0
+    s.session.mode = .Ionian
+    s.keys.hum.settings = settings
+    hum_enable(mut s.keys.hum)
+    s
+}
+
+priv fn hum_test_held(s: DawSession, note: u8) -> bool {
+    let ti = if s.take.active { s.take.track } else { s.selected_track }
+    (s.tracks[ti].live.held[note.to_u64()] & (1u32 << HUM_CHANNEL.to_u32())) != 0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hum_budget_step(mut e: HumEngine, x: [f32], settings: HumSettings,
+    root: u8, mode: tympanic.theory.Mode) -> HumStep
+{
+    HumEngine.step(mut e, x, settings, root, mode)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hum_budget_tick(s: StudioState) -> u64 {
+    tick_display(s).hum
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hum_budget_route(mut panel: HumPanel, mut session: DawSession, samples: [f32]) {
+    hum_process_block(mut panel, mut session, samples, 0)
+}
+
+test "Hum live phrase triggers scale-snapped notes, releases cleanly and feeds Capture MIDI" {
+    provide { LiveAudio } {
+        let s = hum_test_state(HumSettings { scale_snap: true, expression: .Notes })
+        let samples: Vec<f32> = []
+        hum_test_silence(mut samples, 80)
+        hum_test_tone(mut samples, hum_test_hz(61.0), 320, 0.5)
+        let first = samples.len()
+        hum_test_silence(mut samples, 180)
+        hum_test_feed(mut s, samples[0..first])
+        assert hum_test_held(s.session, 60)
+        assert !hum_test_held(s.session, 61)
+        assert s.keys.hum.reading.pitch == .Some(61u8)
+        assert s.keys.hum.reading.target == .Some(60u8)
+        hum_test_feed(mut s, samples[first..])
+        assert !hum_test_held(s.session, 60)
+        assert s.keys.hum.engine.sounding.is_none()
+        let before = s.session.tracks[0].notes.len()
+        perform_action(mut s, .Capture)?
+        assert s.session.tracks[0].notes.len() == before + 1
+        let captured = s.session.tracks[0].notes[before]
+        assert captured.pitch == 60 && captured.velocity >= 24 && captured.dur_tick > 0
+    }
+}
+
+test "Hum expressive phrase records pitch bend and CC11 lanes with a clean reset" {
+    let s = hum_test_state(HumSettings { expression: .Expressive })
+    let result = hum_test_record_phrase(mut s, true)?
+    assert result.notes == 1 && result.pitch == 57 && result.duration > 100
+    assert result.lanes == 2 && result.bend_range > 0.01f32 && result.expression_range > 0.15f32
+    assert result.bend_end == 0.5f32 && result.expression_end == 1.0f32
+    let notes_only = hum_test_state(HumSettings { expression: .Notes })
+    let plain = hum_test_record_phrase(mut notes_only, false)?
+    assert plain.notes == 1 && plain.pitch == 57 && plain.lanes == 0
+}
+
+@derive(Copy)
+priv struct HumRecordResult {
+    notes: u64 = 0
+    pitch: u8 = 0
+    duration: u32 = 0
+    lanes: u64 = 0
+    bend_range: f32 = 0.0
+    expression_range: f32 = 0.0
+    bend_end: f32 = 0.0
+    expression_end: f32 = 0.0
+}
+
+priv fn hum_test_range(lane: AutomationLane) -> f32 {
+    if lane.points.is_empty() { return 0.0f32 }
+    let lo = lane.points[0].value
+    let hi = lo
+    for p in lane.points {
+        lo = std.num.min(lo, p.value)
+        hi = std.num.max(hi, p.value)
+    }
+    hi - lo
+}
+
+priv fn hum_test_record_phrase(mut s: StudioState, expressive: bool) -> HumRecordResult fails { StudioError } {
+    begin_recording(mut s.session, TakeSettings { count_in: false })?
+    let samples: Vec<f32> = []
+    hum_test_silence(mut samples, 80)
+    if expressive {
+        hum_test_tone(mut samples, hum_test_hz(57.0), 600, 0.15, 0.45, 0.55)
+    } else {
+        hum_test_tone(mut samples, hum_test_hz(57.0), 400, 0.5)
+    }
+    hum_test_silence(mut samples, 200)
+    hum_test_feed(mut s, samples)
+    finish_recording(mut s.session, false)?
+    let out = HumRecordResult {}
+    let track = s.session.tracks[0]
+    out.notes = track.notes.len()
+    if out.notes > 0 {
+        out.pitch = track.notes[0].pitch
+        out.duration = track.notes[0].dur_tick
+    }
+    out.lanes = track.automation.len()
+    if expressive {
+        let bend = for lane in track.automation {
+            if lane.target.control == .PitchBend { break lane }
+        } else { AutomationLane { target: LaneId { control: .PitchBend } } }
+        let expr = for lane in track.automation {
+            if lane.target.control == .Expression { break lane }
+        } else { AutomationLane { target: LaneId { control: .Expression } } }
+        out.bend_range = hum_test_range(bend)
+        out.expression_range = hum_test_range(expr)
+        if !bend.points.is_empty() { out.bend_end = bend.points[bend.points.len() - 1].value }
+        if !expr.points.is_empty() { out.expression_end = expr.points[expr.points.len() - 1].value }
+    }
+    out
+}
+
+test "Hum noise gate and transient rejection avoid phantom notes" {
+    let loud_room = hum_test_state(HumSettings { noise_gate: 1.0 })
+    let quiet: Vec<f32> = []
+    hum_test_tone(mut quiet, hum_test_hz(57.0), 350, 0.02)
+    hum_test_feed(mut loud_room, quiet)
+    assert !hum_test_held(loud_room.session, 57) && loud_room.session.recent.keys.is_empty()
+
+    let quiet_room = hum_test_state(HumSettings { noise_gate: 0.0 })
+    hum_test_feed(mut quiet_room, quiet)
+    assert hum_test_held(quiet_room.session, 57)
+
+    let transients = hum_test_state(HumSettings { sensitivity: 0.5 })
+    let noise: Vec<f32> = []
+    hum_test_noise(mut noise, 220, 0.4)
+    hum_test_tone(mut noise, hum_test_hz(57.0), 8, 0.6)
+    hum_test_silence(mut noise, 200)
+    hum_test_feed(mut transients, noise)
+    assert !hum_test_held(transients.session, 57) && transients.session.recent.keys.is_empty()
+}
+
+test "Hum engine frame step and redraw stay within zero-allocation budgets" {
+    let samples: Vec<f32> = []
+    hum_test_tone(mut samples, hum_test_hz(57.0), 400, 0.5)
+    let settings = HumSettings { sensitivity: 0.5 }
+    let engine = HumEngine {}
+    assert HumEngine.span(engine) - HumEngine.lead(engine) <= MONO_RATE.to_u64() / 40u64
+    let first = hum_budget_step(mut engine, samples[0..256], settings, 0, .Ionian)
+    let second = hum_budget_step(mut engine, samples[80..336], settings, 0, .Ionian)
+    assert first.start.is_none()
+    assert second.start == .Some(57u8)
+
+    let routed = hum_test_state(HumSettings { expression: .Expressive })
+    hum_budget_route(mut routed.keys.hum, mut routed.session, samples[0..480])
+    assert hum_test_held(routed.session, 57)
+
+    let s = hum_test_state(HumSettings {})
+    open_page(mut s, .Perform)
+    assert hum_budget_tick(s) > 0u64
+    s.keys.hum.enabled = false
+    assert hum_budget_tick(s) == 0u64
+}
+
+test "Hum stays opt-in, releases held notes on toggle off and closes cleanly" {
+    provide { LiveAudio, LiveMic, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        s.session = DawSession.new_project()
+        assert !s.keys.hum.enabled
+        assert LiveMic.is_open() == 0i32
+        LiveMic.close()
+        LiveMic.close()
+        let empty: [f32; 8] = [0.0; 8]
+        assert LiveMic.read(mut empty) == 0u32
+        pump_hum(mut s)
+        assert !s.keys.hum.enabled && LiveMic.is_open() == 0i32
+        perform_action(mut s, .HumToggle)?
+        assert s.keys.hum.enabled && !s.keys.hum.opened && LiveMic.is_open() == 0i32
+        s.keys.hum.settings = HumSettings { expression: .Expressive }
+        let samples: Vec<f32> = []
+        hum_test_tone(mut samples, hum_test_hz(57.0), 350, 0.5)
+        hum_test_feed(mut s, samples)
+        assert hum_test_held(s.session, 57)
+        assert s.session.tracks[0].live.expression.is_some()
+        perform_action(mut s, .HumToggle)?
+        assert !s.keys.hum.enabled
+        assert !hum_test_held(s.session, 57)
+        assert s.keys.hum.engine.sounding.is_none()
+        assert s.session.tracks[0].live.bend == .Some(0.0f32)
+        assert s.session.tracks[0].live.expression == .Some(1.0f32)
+        s.keys.hum.opened = true
+        s.keys.hum.backend = 1
+        pump_hum(mut s)
+        assert !s.keys.hum.opened && s.keys.hum.backend == 0 && LiveMic.is_open() == 0i32
+    }
+}
+
+test "Hum UI fits Perform at both window sizes with all controls" {
+    provide { std.sys.MemFs } {
+        let s = hum_test_state(HumSettings { scale_snap: true, expression: .Expressive })
+        s.keys.hum.opened = true
+        s.keys.hum.backend = 1
+        s.keys.hum.reading = HumReading {
+            level: 0.7, raw_pitch: 60.8, pitch: .Some(61), cents: -20,
+            clarity: 0.95, target: .Some(60), gated: true, sounding: true,
+        }
+        open_page(mut s, .Perform)
+        for size in [ui.Size.new(1320.0, 820.0), ui.Size.new(1024.0, 720.0)] {
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(s, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            let hum = ui.Id.root().child("root").child("perform").child("panels").child("input").child("hum")
+            for id in [hum.child("hum_head").child("hum_toggle"), hum.child("hum_controls").child("hum_gate_dn"),
+                hum.child("hum_controls").child("hum_sens_up"), hum.child("hum_modes").child("hum_snap"),
+                hum.child("hum_modes").child("hum_expr")] {
+                let .Some(rect) = scene.rect_of(id) else { assert false; return }
+                assert rect.x >= 0.0 && rect.x + rect.w <= size.w && rect.y >= 0.0 && rect.y + rect.h <= size.h
+            }
+        }
+    }
+}
+
+test "Hum redraw sleeps when disabled and tracks live meter, note and settings when enabled" {
+    let s = hum_test_state(HumSettings {})
+    open_page(mut s, .Perform)
+    s.keys.hum.enabled = false
+    assert hum_stamp(s) == 0u64
+    assert tick_redraw(mut s) && !tick_redraw(mut s)
+    s.keys.hum.enabled = true
+    assert tick_redraw(mut s) && !tick_redraw(mut s)
+    s.keys.hum.reading = HumReading {
+        level: 0.4, pitch: .Some(57), cents: -5, target: .Some(57), gated: true, sounding: true,
+    }
+    assert tick_redraw(mut s) && !tick_redraw(mut s)
+    s.keys.hum.reading.level = 0.8
+    assert tick_redraw(mut s) && !tick_redraw(mut s)
+    s.keys.hum.reading.pitch = .Some(60)
+    assert tick_redraw(mut s) && !tick_redraw(mut s)
+    s.keys.hum.settings.noise_gate = 0.6
+    assert tick_redraw(mut s) && !tick_redraw(mut s)
+    s.keys.hum.enabled = false
+    assert tick_redraw(mut s) && !tick_redraw(mut s) && hum_stamp(s) == 0u64
+}
+
+test "Hum MCP status and settings keep Review read-only and project history untouched" {
+    provide { LiveAudio, LiveMic, std.sys.MemFs } {
+        let s = light_test_state()
+        set_hum_review_probe(mut s)?
+    }
+}
+
+priv fn set_hum_review_probe(mut s: StudioState) needs { LiveAudio, LiveMic, std.sys.Fs } fails { StudioError, std.json.Bad } {
+    let original = std.json.encode(StudioSessionDoc.from_session(s.session))
+    let revision = s.session.revision()
+    s.review_only = true
+    let get = std.bytes.Bytes.new()
+    get.push_str(std.json.encode(LinkCall { tool: "get_hum_input", arguments: "{}" }))
+    let .Some(read) = link_result(mut s, get) else { fail StudioError { detail: "Hum read failed" } }
+    assert read.ok
+    let status: HumStatus = std.json.decode(read.text)?
+    assert status.desktop && !status.enabled && status.state == "off" && LiveMic.is_open() == 0i32
+    let set = std.bytes.Bytes.new()
+    set.push_str(std.json.encode(LinkCall { tool: "set_hum_input", arguments: r#"{"noise_gate":0.6}"# }))
+    let .Some(denied) = link_result(mut s, set) else { fail StudioError { detail: "Hum write failed" } }
+    assert !denied.ok && denied.text == REVIEW_DENIED
+    assert s.keys.hum.settings.noise_gate == 0.25f32 && s.keys.hum.settings.scale_snap == false
+    assert s.session.revision() == revision
+    assert std.json.encode(StudioSessionDoc.from_session(s.session)) == original
+    assert handle_session_tool(mut s.session, "set_hum_input", r#"{"noise_gate":0.6}"#, true) is .Err(_)
+    let .Ok(offline) = handle_session_tool(mut s.session, "get_hum_input", "{}", true) else {
+        fail StudioError { detail: "Offline hum read failed" }
+    }
+    let offline_status: HumStatus = std.json.decode(offline)?
+    assert !offline_status.desktop
+
+    s.review_only = false
+    let update = std.bytes.Bytes.new()
+    update.push_str(std.json.encode(LinkCall { tool: "set_hum_input",
+        arguments: r#"{"noise_gate":0.6,"sensitivity":0.4,"scale_snap":true,"expression":"expressive"}"# }))
+    let .Some(changed) = link_result(mut s, update) else { fail StudioError { detail: "Hum update failed" } }
+    assert changed.ok
+    let live: HumStatus = std.json.decode(changed.text)?
+    assert (live.settings.noise_gate - 0.6f32).abs() < 0.001f32
+    assert (live.settings.sensitivity - 0.4f32).abs() < 0.001f32
+    assert live.settings.scale_snap && live.settings.expression == .Expressive
+    assert !s.keys.hum.enabled && !s.keys.hum.opened && LiveMic.is_open() == 0i32
+    assert s.session.revision() == revision && !s.session.can_undo()
+    assert std.json.encode(StudioSessionDoc.from_session(s.session)) == original
+    assert !original.contains("noise_gate") && !original.contains("scale_snap")
+    let bad = std.bytes.Bytes.new()
+    bad.push_str(std.json.encode(LinkCall { tool: "set_hum_input", arguments: r#"{"enabled":true}"# }))
+    let .Some(rejected) = link_result(mut s, bad) else { fail StudioError { detail: "Bad update failed" } }
+    assert !rejected.ok && !s.keys.hum.enabled && LiveMic.is_open() == 0i32
+    let range = std.bytes.Bytes.new()
+    range.push_str(std.json.encode(LinkCall { tool: "set_hum_input", arguments: r#"{"sensitivity":2.0}"# }))
+    let .Some(out) = link_result(mut s, range) else { fail StudioError { detail: "Range update failed" } }
+    assert !out.ok && (s.keys.hum.settings.sensitivity - 0.4f32).abs() < 0.001f32
+    assert handle_session_tool(mut s.session, "set_hum_input", r#"{"noise_gate":0.5}"#) is .Err(_)
+}
+
+test "Hum capture service and headless backend stay closed and error safely" {
+    provide { LiveMic } {
+        LiveMic.close()
+        assert LiveMic.is_open() == 0i32 && LiveMic.backend_kind() == 0i32
+        let out: [f32; 8] = [0.0; 8]
+        assert LiveMic.read(mut out) == 0u32
+        assert LiveMic.dropped_frames() == 0u64
+    }
+}
