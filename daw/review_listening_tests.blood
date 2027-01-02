@@ -7,7 +7,7 @@ test "UX9A listening on both sides preserves a request and keeps preview content
     provide { std.sys.MemFs, LiveAudio } {
         for review_only in [true, false] {
             for accept in [true, false] {
-                let state = StudioState.new(false)
+                let state = light_test_state()
                 let cmds = ui.Cmds.new<StudioMsg>()
                 let pan = state.session.tracks[0].pan
                 let grid = state.session.grid_ticks
@@ -62,7 +62,7 @@ test "UX9A listening on both sides preserves a request and keeps preview content
 test "UX9A conflicting settings and musical edits withdraw with a subscribed reason and no preview leakage" {
     provide { std.sys.MemFs, LiveAudio } {
         for preview in [false, true] {
-            let state = StudioState.new(false)
+            let state = light_test_state()
             let cmds = ui.Cmds.new<StudioMsg>()
             post_brief(mut state.session, "Try panning", MusicRange {})?
             let request = PAN_REVIEW.replace("\"pan\":0.32", "\"pan\":0.32,\"soloed\":true")
@@ -80,7 +80,7 @@ test "UX9A conflicting settings and musical edits withdraw with a subscribed rea
             assert receipt.last_review is .Some(r) && r.action == .Superseded && r.revision == state.session.revision() && r.id == 1
             assert (try state.session.review(1, .Apply)).is_err()
         }
-        let s = starter_session()
+        let s = light_test_session()
         let _ = session_call(mut s, "propose_edits", PAN_REVIEW)?
         let _ = session_call(mut s, "set_session", r#"{"grid_ticks":60,"bpm":143}"#)?
         assert s.proposal.is_none() && s.last_review is .Some(r) && r.action == .Superseded
@@ -90,7 +90,7 @@ test "UX9A conflicting settings and musical edits withdraw with a subscribed rea
 
 test "UX9A full MCP preview listening follows moved tracks without copying a new track onto A" {
     provide { std.sys.MemFs } {
-        let s = starter_session()
+        let s = light_test_session()
         let batch = r#"{"title":"Reorder","reason":"Bring bass forward","expected_revision":0,"edits":[
             {"tool":"edit_track","arguments":{"action":"move","track_idx":1,"position":0}},
             {"tool":"edit_track","arguments":{"action":"duplicate","track_idx":0}}]}"#
@@ -104,15 +104,15 @@ test "UX9A full MCP preview listening follows moved tracks without copying a new
         let _ = session_call(mut s, "set_track_mix", r#"{"track_idx":0,"soloed":true}"#)?
         let _ = session_call(mut s, "set_session", r#"{"loop_enabled":false,"grid_ticks":60}"#)?
         s.review(1, .Original)?
-        assert s.tracks.len() == 6 && !s.tracks[0].soloed && s.tracks[1].soloed && !s.tracks[1].muted
+        assert s.tracks.len() == 4 && !s.tracks[0].soloed && s.tracks[1].soloed && !s.tracks[1].muted
         s.review(1, .Preview)?
         assert s.tracks[0].soloed && s.tracks[1].muted
         s.review(1, .Reject)?
-        assert s.tracks.len() == 6 && !s.tracks[1].muted && s.tracks[1].soloed && !s.loop_enabled && s.grid_ticks == 60
+        assert s.tracks.len() == 4 && !s.tracks[1].muted && s.tracks[1].soloed && !s.loop_enabled && s.grid_ticks == 60
         assert s.history_step(false) && s.history_step(false) && !s.tracks[1].soloed && !s.can_undo()
 
         // A conflict can move the live target back to a different index.
-        let t = starter_session()
+        let t = light_test_session()
         let conflict = batch.replace(r#"{"tool":"edit_track","arguments":{"action":"duplicate","track_idx":0}}"#,
             r#"{"tool":"set_track_mix","arguments":{"track_idx":0,"muted":true,"pan":0.72}}"#)
         let _ = session_call(mut t, "propose_edits", conflict)?
@@ -127,7 +127,7 @@ test "UX9A full MCP preview listening follows moved tracks without copying a new
 test "UX9A review strip fits every workspace, retains transport positions and dispatches the proposal ID" {
     provide { std.sys.MemFs, LiveAudio } {
         for size in [ui.Size.new(1024.0,720.0), ui.Size.new(1320.0,820.0)] {
-            let p = StudioProbe { state: StudioState.new(false) }
+            let p = StudioProbe { state: light_test_state() }
             let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
             let shell = ui.FakeShell {}
             let root = ui.Id.root().child("root")
@@ -179,7 +179,7 @@ test "UX9A review strip fits every workspace, retains transport positions and di
 
 test "UX9A replacement songs keep preview listening separate and never lose the replacement warning" {
     provide { std.sys.MemFs, LiveAudio } {
-        let p = StudioProbe { state: StudioState.new(false) }
+        let p = StudioProbe { state: light_test_state() }
         let original = StudioSessionDoc.from_session(p.state.session)
         let info = suggest_game(mut p.state.session, GameRequest { style: .Boss, expected_revision: 0, track_idx: .Some(3) })?
         let scene = ui.Scene.open<StudioMsg>(2048, 1024.0, 720.0)
@@ -198,13 +198,13 @@ test "UX9A replacement songs keep preview listening separate and never lose the 
         click_studio_control(mut scene, mut p, strip.child("apply"), size)
         assert p.state.session.tracks.len() == 16 && p.state.session.tracks[0].soloed
         assert p.state.session.history_step(false) && !p.state.session.can_undo()
-        assert !p.state.session.tracks[0].soloed && p.state.session.tracks.len() == 6
+        assert !p.state.session.tracks[0].soloed && p.state.session.tracks.len() == 4
     }
 }
 
 test "UX9A precise loop edges and requests advance together while grid and range conflicts withdraw" {
     provide { std.sys.MemFs } {
-        let s = starter_session()
+        let s = light_test_session()
         post_brief(mut s, "Keep the rhythm", MusicRange {})?
         let _ = session_call(mut s, "set_track_mix", r#"{"track_idx":1,"muted":true}"#)?
         require_brief(s, 1, 1)?
@@ -218,7 +218,7 @@ test "UX9A precise loop edges and requests advance together while grid and range
         assert s.loop_begin_tick() == 111 && s.loop_finish_tick() == 1333
         assert s.history_step(false) && s.loop_begin_tick() == 0
         for settings in [r#"{"grid_ticks":80}"#, r#"{"loop_enabled":false}"#, r#"{"loop_start_bar":1}"#] {
-            let t = starter_session()
+            let t = light_test_session()
             let request = PAN_REVIEW.replace("set_track_mix", "set_session").replace(r#"{"track_idx":0,"pan":0.32}"#, settings)
             let _ = session_call(mut t, "propose_edits", request)?
             let _ = session_call(mut t, "set_session", settings)?

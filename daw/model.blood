@@ -421,6 +421,154 @@ priv fn stage_model_plan(mut s: DawSession, brief: ArtistBrief, plan: ModelPlan,
     let _ = publish_draft(mut s, move draft)?
 }
 
+priv fn model_doc_track(doc: StudioSessionDoc, idx: u64) -> u64 fails { StudioError } {
+    if idx >= doc.tracks.len() { fail StudioError { detail: "track_idx $idx out of range" } }
+    idx
+}
+
+priv fn model_track_preset(tr: StudioTrackDoc) -> DawPresetId {
+    tr.daw_preset ?? DawPresetId.Wt { kind: tr.preset }
+}
+
+priv fn model_track_has_macros(tr: StudioTrackDoc) -> bool {
+    match model_track_preset(tr) {
+        .Wt { .. } | .Fm { .. } | .Va { .. } => true
+        _ => false
+    }
+}
+
+priv fn model_track_insert_off(tr: StudioTrackDoc, slot: u64) -> bool {
+    if slot >= tr.inserts.len() { return true }
+    tr.inserts[slot].kind == .Off
+}
+
+// Reject malformed or out-of-range model plans against the immutable document
+// before paying to rebuild every track synth for a private trial session.
+priv fn validate_model_plan(mut doc: StudioSessionDoc, plan: ModelPlan, brief: ArtistBrief, b: TickRange) fails { StudioError } {
+    if plan.tempos.len() > 32u64 { fail StudioError { detail: "Use 1–32 model tempo changes" } }
+    for i in 0..plan.tempos.len() {
+        let pt = plan.tempos[i]
+        if pt.tick < b.start || pt.tick >= b.end || (i > 0 && pt.tick <= plan.tempos[i - 1].tick) {
+            fail StudioError { detail: "Expected increasing tempo ticks within the chosen range" }
+        }
+        if !(pt.bpm >= 50.0f32 && pt.bpm <= 220.0f32) {
+            fail StudioError { detail: "Tempo must be 50–220 BPM" }
+        }
+    }
+    if model_loop(plan) {
+        if (plan.loop_start_tick ?? b.start) < b.start || (plan.loop_end_tick ?? b.end) > b.end {
+            fail StudioError { detail: "Loop outside request range" }
+        }
+    }
+    for m in plan.mix {
+        let i = model_doc_track(doc, m.track_idx)?
+        check_mix(m.volume ?? doc.tracks[i].volume, m.pan ?? doc.tracks[i].pan)?
+        let room = m.send_room ?? doc.tracks[i].send_room
+        let echo = m.send_echo ?? doc.tracks[i].send_echo
+        if !(room >= 0.0f32 && room <= 1.0f32 && echo >= 0.0f32 && echo <= 1.0f32) {
+            fail StudioError { detail: "Send amounts must be in [0, 1]" }
+        }
+    }
+    for knob in plan.knobs {
+        let i = model_doc_track(doc, knob.track_idx)?
+        let target = knob.target
+        if doc.tracks[i].bus || (target.control != .Synth && target.control != .Macro && target.control != .Fx) {
+            fail StudioError { detail: "Choose an instrument synth, macro or FX control" }
+        }
+        if !target.valid() || !(knob.value >= 0.0f32 && knob.value <= 1.0f32) {
+            fail StudioError { detail: "Invalid target or value" }
+        }
+        if target.control == .Macro && !model_track_has_macros(doc.tracks[i]) {
+            fail StudioError { detail: "Use WT, FM, DX7 or VA for macros" }
+        }
+    }
+    for arp in plan.arpeggiators {
+        let i = model_doc_track(doc, arp.track_idx)?
+        if !arp.config.valid() { fail StudioError { detail: "Invalid arpeggiator settings" } }
+        if arp.config.enabled && doc.tracks[i].midi_chain.len() == 8 &&
+            !(for d in doc.tracks[i].midi_chain { if d.kind == .Arp { break true } } else { false }) {
+            fail StudioError { detail: "Free a MIDI device slot for Arp" }
+        }
+    }
+    for device in plan.inserts {
+        let i = model_doc_track(doc, device.track_idx)?
+        if device.slot >= 4 || device.swap_with.is_some() {
+            fail StudioError { detail: "Use a single insert slot in 0–3" }
+        }
+        let off = model_track_insert_off(doc.tracks[i], device.slot)
+        if device.kind is .Some(kind) {
+            if kind == .Off || !off { fail StudioError { detail: "Add the effect to a free slot" } }
+        } else if off || (device.params.is_none() && device.bypass.is_none()) {
+            fail StudioError { detail: "Choose a device or adjust an existing insert" }
+        }
+        if device.params is .Some(params) {
+            if params.len() != 4 { fail StudioError { detail: "Expected four normalized controls" } }
+            for x in params { if !(x >= 0.0f32 && x <= 1.0f32) { fail StudioError { detail: "Insert parameters must be in [0, 1]" } } }
+        }
+        if device.kind is .Some(kind) { doc.tracks[i].inserts[device.slot].kind = kind }
+    }
+    for shape in plan.shapes {
+        let i = model_doc_track(doc, shape.track_idx)?
+        if shape.start_tick < b.start || shape.end_tick > b.end { fail StudioError { detail: "Model shape outside the chosen range" } }
+        if !shape.target.valid() || shape.start_tick >= shape.end_tick || shape.cycles == 0 || shape.cycles > 64 ||
+            !(shape.from_value >= 0.0f32 && shape.from_value <= 1.0f32 && shape.to_value >= 0.0f32 && shape.to_value <= 1.0f32) {
+            fail StudioError { detail: "Choose a range inside the song, values 0–1 and 1–64 cycles" }
+        }
+        if shape.target.control == .Insert && model_track_insert_off(doc.tracks[i], shape.target.slot.to_u64() / 4) {
+            fail StudioError { detail: "Choose an active insert slot" }
+        }
+        if shape.target.control == .Macro && !model_track_has_macros(doc.tracks[i]) {
+            fail StudioError { detail: "Choose an instrument with macros" }
+        }
+    }
+    for lane in plan.automation {
+        let i = model_doc_track(doc, lane.track_idx)?
+        let source = AutomationLane { target: lane.target, points: lane.points.clone() }
+        if source.points.is_empty() || source.points.len() > 64 || !source.valid() {
+            fail StudioError { detail: "Expected 1–64 increasing model points per control" }
+        }
+        if source.points[0].tick < b.start || source.points[source.points.len() - 1].tick >= b.end {
+            fail StudioError { detail: "Model point outside the chosen range" }
+        }
+        if lane.target.control == .Macro && !model_track_has_macros(doc.tracks[i]) {
+            fail StudioError { detail: "This instrument has no macros" }
+        }
+        if lane.target.control == .Insert && model_track_insert_off(doc.tracks[i], lane.target.slot.to_u64() / 4) {
+            fail StudioError { detail: "Choose a populated insert for automation" }
+        }
+    }
+    for row in plan.beats {
+        let i = model_doc_track(doc, row.track_idx)?
+        if !(model_track_preset(doc.tracks[i]) is .Drums { .. }) { fail StudioError { detail: "Select a drum kit" } }
+        if !beat_grid_ticks(row.step_ticks) || row.pitch < 35 || row.pitch > 81 || row.bar >= doc.loop_bars ||
+            row.swing < 50 || row.swing > 75 || row.hits.len() > 64 {
+            fail StudioError { detail: "Choose a bar in the song, GM pitch 35–81, swing 50–75 and step_ticks 60, 80, 120, 160, 240, 320 or 480" }
+        }
+        let seen = [false; 64]
+        for hit in row.hits {
+            if hit.step >= 64 || seen[hit.step.to_u64()] || hit.velocity > 127 || hit.repeat < 1 || hit.repeat > 4 {
+                fail StudioError { detail: "Choose distinct steps, velocity 0–127, and 1–4 repeats" }
+            }
+            seen[hit.step.to_u64()] = true
+        }
+    }
+    if !plan.notes.is_empty() {
+        let i = model_doc_track(doc, brief.track_idx)?
+        if plan.notes.len() + doc.tracks[i].notes.len() > STUDIO_MAX_NOTES {
+            fail StudioError { detail: "A track can hold up to $STUDIO_MAX_NOTES notes" }
+        }
+        for n in plan.notes {
+            if n.start_tick < b.start || n.start_tick >= b.end || n.dur_tick == 0 || n.dur_tick > b.end - n.start_tick {
+                fail StudioError { detail: "Model note outside the chosen range" }
+            }
+            if n.pitch < 24 || n.pitch > 108 || n.velocity == 0 || n.velocity > 127 {
+                fail StudioError { detail: "Use pitch 24 to 108 and velocity 1 to 127" }
+            }
+        }
+    }
+    if plan.fx is .Some(_) && plan.groove is .Some(_) { fail StudioError { detail: "Review groove and MIDI effects separately" } }
+}
+
 priv fn prepare_model_batch(move original: StudioSessionDoc, brief: ArtistBrief, plan: ModelPlan, b: TickRange, recent: RecentPerformance)
     -> EditDraft fails { StudioError }
 {
@@ -438,6 +586,8 @@ priv fn prepare_model_batch(move original: StudioSessionDoc, brief: ArtistBrief,
             fail StudioError { detail: "Model chord outside the chosen bars" }
         }
     }
+    let check = original.clone()
+    validate_model_plan(mut check, plan, brief, b)?
     let trial = original.to_session()?
     let before = patch_snapshot(trial)
     trial.recent = recent.clone()

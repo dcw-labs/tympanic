@@ -118,9 +118,7 @@ priv fn append_chain(mut r: ParallelRack, move chain: RackChain) {
     r.chains.push(move chain)
 }
 
-priv fn rack_edit(mut s: DawSession, name: str, json: str) -> str fails { StudioError, std.json.Bad } {
-    let i = checked_track(s, std.json.Cursor.new(json).field("track_idx")?.as_u64()?)?
-    let r = s.tracks[i].parallel.clone()
+priv fn rack_edit_value(mut r: ParallelRack, name: str, json: str) fails { StudioError, std.json.Bad } {
     match name {
         "set_rack" => r = std.json.decode<SetRackArgs>(json)?.rack
         "add_rack_chain" => append_chain(mut r, std.json.decode<AddChainArgs>(json)?.chain.clone())
@@ -159,6 +157,12 @@ priv fn rack_edit(mut s: DawSession, name: str, json: str) -> str fails { Studio
         _ => fail StudioError { detail: "Expected a rack edit" }
     }
     validate_rack(r)?
+}
+
+priv fn rack_edit(mut s: DawSession, name: str, json: str) -> str fails { StudioError, std.json.Bad } {
+    let i = checked_track(s, std.json.Cursor.new(json).field("track_idx")?.as_u64()?)?
+    let r = s.tracks[i].parallel.clone()
+    rack_edit_value(mut r, name, json)?
     install_rack(mut s.tracks[i], move r)
     std.json.encode(s.tracks[i].parallel)
 }

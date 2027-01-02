@@ -9,7 +9,7 @@ priv fn mock_model(text: str) -> std.bytes.Bytes {
 }
 
 test "Local model request is explicit, scoped, ephemeral and limited to six notes" {
-    let s = StudioState.new(false)
+    let s = light_test_state()
     s.co.request = "What should I develop?"
     s.files.path = "/HOME/PRIVATE/STUDIO"
     s.session.title = "Secret project"
@@ -37,7 +37,7 @@ test "Local model request is explicit, scoped, ephemeral and limited to six note
 }
 
 test "Local model uses a bounded, atomic proposal with exact undo and no external commands" {
-    let s = starter_session()
+    let s = light_test_session()
     let before = std.json.encode(StudioSessionDoc.from_session(s))
     post_brief(mut s, "Wide but gentle", MusicRange { bars: .Some(1) })?
     let invalid: Vec<str> = [
@@ -75,7 +75,7 @@ test "Local model uses a bounded, atomic proposal with exact undo and no externa
 }
 
 test "Local model advice is read-only, late responses cannot supersede a new brief or selected track" {
-    let s = starter_session()
+    let s = light_test_session()
     let advice = mock_model(r#"{"reply":"Leave some space."}"#)
     let part = mock_model(r#"{"reply":"Answer the call.","part":"answer"}"#)
     post_brief(mut s, "Feedback?", MusicRange {})?
@@ -84,7 +84,7 @@ test "Local model advice is read-only, late responses cannot supersede a new bri
     assert (try accept_model_reply(mut s, 1, 0, part.view_of())).is_err()
     post_brief(mut s, "Reply in the gaps", MusicRange {})?
     assert (try accept_model_reply(mut s, 1, 0, part.view_of())).is_err()
-    s.selected_track = 4
+    s.selected_track = 2
     accept_model_reply(mut s, 2, 0, part.view_of())?
     assert s.proposal.is_some() && !s.modified()
     s.review(1, .Reject)?
@@ -96,7 +96,7 @@ test "Local model advice is read-only, late responses cannot supersede a new bri
 }
 
 test "Local model receives only revision-matched mastering measurements" {
-    let s = starter_session()
+    let s = light_test_session()
     let a = analyze_doc(StudioSessionDoc.from_session(s), s.revision(), AnalyzeArgs { bars: .Some(1) })?
     let result = a.report.after.lufs_i
     s.analysis = .Some(move a)
@@ -113,8 +113,8 @@ test "Local model receives only revision-matched mastering measurements" {
 }
 
 test "Local model places kit rows, inserts, automation and tempo in a mixed-meter loop as one reversible proposal" {
-    let s = starter_session()
-    s.tracks[5].notes.clear()
+    let s = light_test_session()
+    s.tracks[2].notes.clear()
     s.edit_conductor(ConductorEdit {
         tempos: .Some([TempoPoint { tick: 960, bpm: 118.0 }, TempoPoint { tick: 4700, bpm: 137.0 }]),
         meters: .Some([MeterPoint { bar: 1, num: 7, den: 8 }]) })?
@@ -123,14 +123,14 @@ test "Local model places kit rows, inserts, automation and tempo in a mixed-mete
     post_brief(mut s, "A stuttering snare and spinning keys with a little push", range)?
     let body: ModelRequest = std.json.decode(model_request(s, "stub", range)?)?
     let ctx: ModelInput = std.json.decode(body.messages[1].content)?
-    assert insert_catalog().len() == 23 && !body.messages[1].content.contains("insert_catalog") && ctx.channels[5].percussion && ctx.tempo_points.is_empty()
+    assert insert_catalog().len() == 23 && !body.messages[1].content.contains("insert_catalog") && ctx.channels[2].percussion && ctx.tempo_points.is_empty()
     assert ctx.timeline[0].bar == 1 && ctx.start_tick == 1920 && ctx.end_tick == 3600
-    let reply = mock_model(r#"{"reply":"Accent three and seven.","beats":[{"track_idx":5,"pitch":38,"bar":1,"hits":[{"step":4,"velocity":90},{"step":12,"velocity":88,"repeat":3}]}],"tempos":[{"tick":1920,"bpm":121}],"inserts":[{"track_idx":3,"slot":3,"kind":"Rotary"}],"automation":[{"track_idx":3,"target":{"control":"insert","slot":15},"points":[{"tick":1920,"value":0.1},{"tick":2400,"value":0.4}]}]}"#)
+    let reply = mock_model(r#"{"reply":"Accent three and seven.","beats":[{"track_idx":2,"pitch":38,"bar":1,"hits":[{"step":4,"velocity":90},{"step":12,"velocity":88,"repeat":3}]}],"tempos":[{"tick":1920,"bpm":121}],"inserts":[{"track_idx":3,"slot":3,"kind":"Rotary"}],"automation":[{"track_idx":3,"target":{"control":"insert","slot":15},"points":[{"tick":1920,"value":0.1},{"tick":2400,"value":0.4}]}]}"#)
     accept_model_reply(mut s, 1, 0, reply.view_of())?
     assert s.proposal_info() is .Some(p) && p.steps.len() == 4
     assert std.json.encode(StudioSessionDoc.from_session(s)) == before && !s.modified()
     s.review(1, .Preview)?
-    assert s.tracks[5].notes.len() == 4 && s.tracks[5].notes[0].start_tick == 2400
+    assert s.tracks[2].notes.len() == 4 && s.tracks[2].notes[0].start_tick == 2400
     assert s.tracks[3].inserts[3].kind == .Rotary
     let base = s.tracks[3].inserts[3].params[3]
     let lane = s.tracks[3].automation[0]
@@ -141,12 +141,12 @@ test "Local model places kit rows, inserts, automation and tempo in a mixed-mete
     s.review(1, .Original)?
     assert std.json.encode(StudioSessionDoc.from_session(s)) == before
     s.review(1, .Apply)?
-    assert s.history_step(false) && !s.modified() && s.tracks[5].notes.is_empty()
-    assert s.history_step(true) && s.tracks[5].notes.len() == 4 && s.tracks[3].inserts[3].kind == .Rotary
+    assert s.history_step(false) && !s.modified() && s.tracks[2].notes.is_empty()
+    assert s.history_step(true) && s.tracks[2].notes.len() == 4 && s.tracks[3].inserts[3].kind == .Rotary
 }
 
 test "Local model rejects unscoped rows, invalid slot reuse and out-of-range curves without partial edits" {
-    let s = starter_session()
+    let s = light_test_session()
     let _ = s.add_track(.Drums { kind: .DeepCircuit }, "Kit")?
     s.tracks[3].inserts[1] = tympanic.synth.InsertKind.RingMod.defaults()
     let before = std.json.encode(StudioSessionDoc.from_session(s))
@@ -183,7 +183,7 @@ test "Local model rejects unscoped rows, invalid slot reuse and out-of-range cur
 }
 
 test "Local model can stage only the current measured whole-song chain and cannot author master parameters" {
-    let ui = StudioState.new(false)
+    let ui = light_test_state()
     ui.model.name = "local"
     ui.co.request = "Let me compare the measured master"
     let a = analyze_doc(StudioSessionDoc.from_session(ui.session), 0, AnalyzeArgs {})?
@@ -217,7 +217,7 @@ test "Local model can stage only the current measured whole-song chain and canno
     assert ui.session.master == chain && ui.session.history_step(false) && !ui.session.master.enabled
 }
 test "Local model extracts JSON through think blocks, fences and chatter while ignoring harmless top-level keys" {
-    let s = starter_session()
+    let s = light_test_session()
     let fenced = "```json\n{\"reply\":\"Fenced and safe.\",\"title\":\"Fence\"}\n```"
     let chatter = "Sure, here is the plan: {\"reply\":\"Balanced \\\"quotes\\\" and } braces.\",\"extra\":true} Hope that helps!"
     let samples: [str; 4] = [
@@ -259,12 +259,12 @@ test "Streaming JSON accepts fragmented UTF8 and rejects incomplete or truncated
 }
 
 test "Local read requests are bounded, revision matched and can continue from worker spectra" {
-    let s = StudioState.new(false)
+    let s = light_test_state()
     s.model.name = "test"
     s.co.request = "Which bands dominate?"
     ask_model(mut s)?
     let bad = mock_model(r#"{"read":"set_session"}"#)
-    let invalid = StudioState.new(false)
+    let invalid = light_test_state()
     invalid.model.name = "test"
     invalid.co.request = "Which bands dominate?"
     ask_model(mut invalid)?
@@ -290,7 +290,7 @@ test "Local read requests are bounded, revision matched and can continue from wo
 }
 
 test "In-app model picker filters remote names, respects the port and clears chat on change" {
-    let s = StudioState.new(false)
+    let s = light_test_state()
     edit_field(mut s,.ModelPort,"12479")
     scan_models(mut s)?
     assert s.model.port == 12479 && !s.model.busy && s.model.discovering

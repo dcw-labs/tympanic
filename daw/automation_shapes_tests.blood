@@ -1,7 +1,7 @@
 namespace tympanic.daw
 
 test "Shape editor draws all seven forms inside a mixed meter and preserves the surrounding nonlinear envelope" {
-    let s = starter_session()
+    let s = light_test_session()
     let id = LaneId { control: .Expression }
     s.edit_conductor(ConductorEdit { meters: .Some([MeterPoint { bar: 1, num: 7, den: 8 }]) })?
     let before = AutomationLane { target: id, enabled: false, points: [
@@ -32,7 +32,7 @@ test "Shape editor draws all seven forms inside a mixed meter and preserves the 
 }
 
 test "Shape editor reverses steps on exact ticks, copies across targets and preserves original state on invalid paste" {
-    let s = StudioState.new(false)
+    let s = light_test_state()
     let id = LaneId { control: .Pan }
     let prior = AutomationLane { target: id, points: [
         ControlPoint { tick: 0, value: 0.11, curve: .Hold }
@@ -72,7 +72,7 @@ test "Shape editor reverses steps on exact ticks, copies across targets and pres
 }
 
 test "Shape editor guards capacity and invalid ranges, including a maximum-resolution gesture" {
-    let s = starter_session()
+    let s = light_test_session()
     let id = LaneId { control: .Volume }
     let d = DrawEnvelope { track_idx: 2, target: id, form: .Sine, start_tick: 0, end_tick: s.song_ticks(), cycles: 64,
         from_value: 0.2, to_value: 0.7 }
@@ -102,7 +102,7 @@ test "Shape editor guards capacity and invalid ranges, including a maximum-resol
 test "Shape editor native toolbar and real pointer gestures keep a single undo frame even after shortening a drag" {
     provide { LiveAudio, std.sys.MemFs } {
         for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
-            let p = StudioProbe { state: StudioState.new(false) }
+            let p = StudioProbe { state: light_test_state() }
             let id = LaneId { control: .Expression }
             choose_lane(mut p.state, .Some(id))
             let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
@@ -149,7 +149,7 @@ test "Shape editor native toolbar and real pointer gestures keep a single undo f
 
 test "Shape editor MCP and local model share draw commands and proposal checks" {
     provide { std.sys.MemFs } {
-        let studio = McpStudio.new()
+        let studio = McpStudio { session: light_test_session() }
         let command = r#"{"track_idx":0,"target":{"control":"expression"},"form":"smooth","start_tick":0,"end_tick":1920,"from_value":0.2,"to_value":1}"#
         let _ = call_studio(mut studio, "draw_automation", command)?
         let reference = studio.session.tracks[0].automation.clone()
