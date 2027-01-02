@@ -848,6 +848,21 @@ pub fn InsertRack.reduction_db(rack: InsertRack, slot: u64) -> f32 {
     -audio.lin_to_db((1.0 - wet + gain * wet).to_f64())
 }
 
+/// Whether rendering silence can still change a dynamics meter. A gate
+/// rests at its closed gain (including partial wet mixes), not at unity.
+pub fn InsertRack.releasing(rack: InsertRack) -> bool {
+    for slot in rack.slots {
+        let s = slot.state
+        if s.knobs.value[3] == 0.0 { continue }
+        if s.kind == .Gate {
+            if s.dyn.open || s.dyn.gain > 1.0e-6 { return true }
+        } else if s.kind == .Compressor || s.kind == .Transient {
+            if s.dyn.gain < 0.9999 { return true }
+        }
+    }
+    false
+}
+
 /// In-place stereo. Each compressor reads the supplied stereo key, falling
 /// back to its own input where either sidechain channel is missing.
 pub fn InsertRack.process_block(mut rack: InsertRack, mut l: [f32], mut r: [f32],

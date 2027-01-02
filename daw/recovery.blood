@@ -180,13 +180,15 @@ priv fn recovery_due(mut log: RecoveryLog, s: DawSession, now: u64) -> bool {
     now - log.changed_at >= RECOVERY_IDLE || now - first >= RECOVERY_LIMIT
 }
 
-priv fn pump_recovery(mut log: RecoveryLog, mut s: StudioState)
+priv fn pump_recovery(mut log: RecoveryLog, mut s: StudioState) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Threads }
 {
-    if log.path.is_empty() { return }
+    if log.path.is_empty() { return false }
+    let changed = false
     let now = std.sys.Clock.now()
     if log.worker is .Some(task) {
-        if !task.is_finished() { return }
+        if !task.is_finished() { return false }
+        changed = true
         let done = std.mem.replace(mut log.worker, .None)
         if move done is .Some(thread) {
             let result = thread.join()
@@ -196,12 +198,12 @@ priv fn pump_recovery(mut log: RecoveryLog, mut s: StudioState)
                 log.retry_at = now + RECOVERY_LIMIT
                 log.observed = std.u64.MAX
                 s.recovery.status = "Recovery failed"
-                return
+                return true
             }
             s.recovery.status = if log.stamp.is_some() { "Recovery saved" } else { "Recovery on" }
         }
     }
-    if !recovery_due(mut log, s.session, now) { return }
+    if !recovery_due(mut log, s.session, now) { return changed }
     let doc: Option<StudioSessionDoc> = if s.session.modified() { .Some(StudioSessionDoc.from_session(s.session)) } else { .None }
     let job = SnapshotJob { path: log.path.clone(), stamp: log.stamp, doc }
     let opts = std.sys.Thread.Options { name: .Some("Tympanic save") }
@@ -217,6 +219,7 @@ priv fn pump_recovery(mut log: RecoveryLog, mut s: StudioState)
             log.retry_at = now + RECOVERY_LIMIT
         }
     }
+    true
 }
 
 // A clean exit follows Save, Discard or an untouched session. Only remove

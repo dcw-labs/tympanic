@@ -43,6 +43,7 @@ priv struct PerformPanel {
     received: u64 = 0
     last: i32 = 0
     silent_clock: u64 = 0
+    silent_playing: bool = false
     silent_budget: u64 = 0
 }
 
@@ -216,6 +217,21 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
     }
 }
 
+priv fn midi_error(mut s: StudioState, event: i32, latency: u64) needs { MidiPort } {
+    // An identical disconnect or overrun can clear newly held CCs again.
+    s.keys.received += 1
+    s.keys.learn = .None
+    release_controller(mut s.session, latency)
+    if event == -107 || event == -28 {
+        s.session.status_msg = if event == -107 { "MIDI disconnected  •  Held notes released" } else { "MIDI overrun  •  Held notes released" }
+    } else {
+        MidiPort.close()
+        s.keys.want_port = false
+        s.keys.port_id = -1
+        s.session.status_msg = "MIDI input stopped ($event)"
+    }
+}
+
 priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
     if !s.keys.want_port {
         s.keys.learn = .None
@@ -242,16 +258,7 @@ priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
         let event = MidiPort.read_event()
         if event == 0 { break }
         if event < 0 {
-            s.keys.learn = .None
-            release_controller(mut s.session, latency)
-            if event == -107 || event == -28 {
-                s.session.status_msg = if event == -107 { "MIDI disconnected  •  Held notes released" } else { "MIDI overrun  •  Held notes released" }
-            } else {
-                MidiPort.close()
-                s.keys.want_port = false
-                s.keys.port_id = -1
-                s.session.status_msg = "MIDI input stopped ($event)"
-            }
+            midi_error(mut s, event, latency)
             break
         }
         accept_midi(mut s, event, latency)
@@ -263,10 +270,21 @@ priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
 priv fn pump_silent(mut s: StudioState, now: u64) {
     let old = s.keys.silent_clock
     s.keys.silent_clock = now
-    if old == 0 || now <= old || !s.session.playing { s.keys.silent_budget = 0; return }
+    // With no output device, keep servicing previews and release tails
+    // through the last meter hop, without advancing the stopped transport.
+    let playing = s.session.playing
+    // Never carry a partial preview block into the playback clock.
+    if s.keys.silent_playing != playing {
+        s.keys.silent_budget = 0
+        s.keys.silent_playing = playing
+    }
+    if old == 0 || now <= old || (!playing && !silent_tail(s.session)) {
+        s.keys.silent_budget = 0
+        return
+    }
     s.keys.silent_budget += std.num.min(now - old, 100_000_000u64) * audio.SR.to_u64()
     let block = 1_000_000_000u64 * DAW_BLOCK
-    while s.keys.silent_budget >= block && s.session.playing {
+    while s.keys.silent_budget >= block && s.session.playing == playing {
         s.keys.silent_budget -= block
         let _ = s.session.render_block_interleaved()
     }
