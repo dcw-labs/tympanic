@@ -37,19 +37,85 @@ pub fn DawSession.begin_edit(mut s: DawSession, label: str) {
     s.history.pending = .Some(capture_edit(s, label))
 }
 
+priv fn floats_finite(xs: [f32]) -> bool {
+    for x in xs { if !std.f32.is_finite(x) { return false } }
+    true
+}
+
+priv fn lanes_finite(lanes: [AutomationLane]) -> bool {
+    for lane in lanes {
+        for pt in lane.points { if !std.f32.is_finite(pt.value) { return false } }
+    }
+    true
+}
+
+priv fn lanes_changed(before: [AutomationLane], after: [AutomationLane], mut saw_nonfinite: bool) -> bool {
+    if before.len() != after.len() { return true }
+    for k in 0..before.len() {
+        if before[k].target != after[k].target || before[k].enabled != after[k].enabled ||
+           before[k].points.len() != after[k].points.len() { return true }
+        for p in 0..before[k].points.len() {
+            let a = before[k].points[p]
+            let b = after[k].points[p]
+            if a.tick != b.tick || a.curve != b.curve { return true }
+            if a.value != b.value {
+                if std.f32.is_finite(a.value) || std.f32.is_finite(b.value) { return true }
+                saw_nonfinite = true
+            }
+        }
+    }
+    false
+}
+
+priv fn rack_finite(r: ParallelRack) -> bool {
+    if !std.f32.is_finite(r.selector) || !floats_finite(r.macros.view_of()) { return false }
+    for ch in r.chains {
+        if !std.f32.is_finite(ch.gain) || !std.f32.is_finite(ch.pan) { return false }
+        for ins in ch.inserts { if !floats_finite(ins.params.view_of()) { return false } }
+    }
+    for m in r.mappings { if !std.f32.is_finite(m.min) || !std.f32.is_finite(m.max) { return false } }
+    for v in r.variations { if !floats_finite(v.values.view_of()) { return false } }
+    true
+}
+
+priv fn doc_scalars_finite(doc: StudioSessionDoc) -> bool {
+    if !std.f32.is_finite(doc.bpm) || !std.f32.is_finite(doc.drum_vol) ||
+       !doc.returns.valid() || !doc.master.valid() { return false }
+    for tp in doc.tempos { if !std.f32.is_finite(tp.bpm) { return false } }
+    for tr in doc.tracks {
+        if !std.f32.is_finite(tr.volume) || !std.f32.is_finite(tr.pan) ||
+           !std.f32.is_finite(tr.send_room) || !std.f32.is_finite(tr.send_echo) { return false }
+        for ins in tr.inserts { if !ins.valid() { return false } }
+        for m in tr.mappings { if !std.f32.is_finite(m.low) || !std.f32.is_finite(m.high) { return false } }
+        for p in tr.pads {
+            if !std.f32.is_finite(p.gain) || !std.f32.is_finite(p.send_room) ||
+               !std.f32.is_finite(p.send_echo) || !floats_finite(p.insert.params.view_of()) { return false }
+        }
+        if tr.parallel is .Some(r) && !rack_finite(r) { return false }
+        if (try check_patch_finite(tr.patch)).is_err() { return false }
+        for take in tr.takes { if !lanes_finite(take.controllers.view_of()) { return false } }
+    }
+    true
+}
+
 // Selection and viewport focus alone are not musical edits. Preserve them in
 // the snapshot so an actual edit still undoes to its original selection.
 priv fn content_changed(before: StudioSessionDoc, move after: StudioSessionDoc) -> bool {
     if before.tracks.len() != after.tracks.len() { return true }
     after.selected_track = before.selected_track
+    let saw_nonfinite = false
     for i in 0..before.tracks.len() {
-        if before.tracks[i].notes.len() != after.tracks[i].notes.len() { return true }
+        if before.tracks[i].notes.len() != after.tracks[i].notes.len() ||
+            lanes_changed(before.tracks[i].automation.view_of(), after.tracks[i].automation.view_of(), mut saw_nonfinite) {
+            return true
+        }
         for j in 0..after.tracks[i].notes.len() {
             after.tracks[i].notes[j].selected = before.tracks[i].notes[j].selected
             if after.tracks[i].notes[j] != before.tracks[i].notes[j] { return true }
         }
     }
     if before == after { return false }
+    if !saw_nonfinite && doc_scalars_finite(before) && doc_scalars_finite(after) { return true }
     // JSON serializes non-finite floats as null; identical invalid values must
     // not make an unchanged snapshot look dirty. Validation rejects new ones.
     std.json.encode(before) != std.json.encode(after)
