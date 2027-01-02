@@ -243,28 +243,37 @@ priv fn pump_peer(mut state: StudioState, mut p: LinkPeer) -> bool
     n > 0 && p.sent < p.output.len()
 }
 
-priv fn pump_link(mut link: StudioLink, mut state: StudioState)
+priv fn pump_link(mut link: StudioLink, mut state: StudioState) -> bool
     needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, LiveAudio }
 {
-    let .Some(listener) = link.listener else { return }
+    let .Some(listener) = link.listener else { return false }
+    let present = state.linked_clients.len()
     pump_changes(mut link, state.session)
     pump_presence(mut link, mut state)
+    let changed = present != state.linked_clients.len() || state.listeners != link.watches.len_linear()
     if link.clients.len_linear() < 8 {
         let incoming: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(listener)?) }
             catch { std.sys.IoError { .. } => .None }
         if move incoming is .Some(fd) {
             let valid = try { new_peer(fd)?; true } catch { std.sys.IoError { .. } => false }
             if valid {
+                changed = true
                 link.clients.push_linear(LinkPeer { socket: move fd, started: std.sys.Clock.now(),
                     input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new() })
             } else { close_socket(move fd) }
         }
     }
-    if link.clients.is_empty_linear() { return }
+    if link.clients.is_empty_linear() { return changed }
     let clients = std.mem.replace(mut link.clients, Vec.new_linear<LinkPeer>())
     for peer in move clients {
+        let waiting = peer.waiting
+        let empty = peer.output.is_empty()
         let keep = if !peer.waiting && std.sys.Clock.now() - peer.started > 10_000_000_000u64 { false }
             else { pump_peer(mut state, mut peer) catch { std.sys.IoError { kind, .. } => kind == .WouldBlock } }
+        // A request can publish a brief or queue work before its socket
+        // closes. A connected client waiting for bytes is otherwise idle.
+        if !keep || peer.presence || peer.watch || waiting != peer.waiting ||
+            empty != peer.output.is_empty() { changed = true }
         if peer.presence {
             let LinkPeer { socket, input, .. } = move peer
             add_presence(mut link, mut state, move socket, input)
@@ -273,6 +282,7 @@ priv fn pump_link(mut link: StudioLink, mut state: StudioState)
             add_watch(mut link, move socket, state.session)
         } else if keep { link.clients.push_linear(move peer) } else { close_peer(move peer) }
     }
+    changed
 }
 
 priv fn wait_socket(fd: std.os.Fd, events: i16, until: u64) needs { std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {

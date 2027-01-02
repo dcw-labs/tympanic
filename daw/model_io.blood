@@ -98,7 +98,7 @@ priv fn finish_model(mut s: StudioState, move call: ModelCall) needs { std.sys.P
     s.co.reply_page = 0
 }
 
-priv fn pump_model(mut s: StudioState, mut call: Option<ModelCall>) needs { std.sys.Process, std.sys.Clock } {
+priv fn pump_model(mut s: StudioState, mut call: Option<ModelCall>) -> bool needs { std.sys.Process, std.sys.Clock } {
     let prior = std.mem.replace(mut call, .None)
     if move prior is .Some(c) {
         let same = (c.id == 0 && s.model.discovering) || s.session.brief is .Some(b) && b.id == c.id && b.revision == c.revision && b.reply.is_none()
@@ -107,7 +107,7 @@ priv fn pump_model(mut s: StudioState, mut call: Option<ModelCall>) needs { std.
             if same && s.model.busy { s.session.status_msg = "Model request timed out" }
             s.model.discovering = false
             s.model.busy = s.model.pending.is_some()
-            return
+            return true
         }
         let ready = model_ready(mut c) catch {
             std.sys.IoError { .. } => {
@@ -115,13 +115,14 @@ priv fn pump_model(mut s: StudioState, mut call: Option<ModelCall>) needs { std.
                 s.model.busy = false
                 s.model.discovering = false
                 s.session.status_msg = "Could not read the local model response"
-                return
+                return true
             }
         }
+        let changed = s.model.chunks != c.stream.events
         s.model.chunks = c.stream.events
         if ready { finish_model(mut s, move c) }
         else { close_model(std.mem.replace(mut call, .Some(move c))) }
-        return
+        return ready || changed
     }
     if s.model.discovering {
         let scan = start_model(s.model.port, "", 0, 0) catch {
@@ -129,26 +130,30 @@ priv fn pump_model(mut s: StudioState, mut call: Option<ModelCall>) needs { std.
                 s.model.busy = false
                 s.model.discovering = false
                 s.session.status_msg = "Cannot start model discovery"
-                return
+                return true
             }
         }
         close_model(std.mem.replace(mut call, .Some(move scan)))
-        return
+        return true
     }
-    if s.model.measuring.is_some() { return }
-    if s.model.batch.is_some() { submit_model_batch(mut s); return }
-    if s.model.pending.is_none() && s.offline.model_id.is_some() { return }
+    if s.model.measuring.is_some() { return false }
+    if s.model.batch.is_some() {
+        submit_model_batch(mut s)
+        return s.model.batch.is_none()
+    }
+    if s.model.pending.is_none() && s.offline.model_id.is_some() { return false }
     let pending = std.mem.replace(mut s.model.pending, .None)
     if move pending is .Some(payload) && s.session.brief is .Some(b) {
         let live = start_model(s.model.port, payload, b.id, b.revision) catch {
             std.sys.IoError { .. } => {
                 s.model.busy = false
                 s.session.status_msg = "Could not start /usr/bin/curl for local chat"
-                return
+                return true
             }
         }
         close_model(std.mem.replace(mut call, .Some(move live)))
     } else { s.model.busy = false }
+    true
 }
 
 @derive(std.Json)

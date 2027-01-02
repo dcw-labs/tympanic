@@ -135,6 +135,8 @@ pub enum StudioMsg {
 }
 
 pub struct StudioState {
+    priv last_tick: Option<TickDisplay> = .None
+    priv last_status: str = ""
     // Native UI callbacks are pure. Drain each event’s messages with the desktop services bound.
     priv routed: std.VecDeque<StudioMsg> = std.VecDeque.new<StudioMsg>()
     priv popup: EditPopup = EditPopup {}
@@ -2096,8 +2098,15 @@ priv fn studio_send(mut stage: ui.Session<StudioMsg>, mut s: StudioState, move m
 {
     let floor = stage.cmd_floor()
     loop {
-        let cmds = stage.take_cmds()
+        // Session.take_cmds itself schedules a rebuild in Blood 0.0.28.
+        // A tick normally emits no commands. Keep any pending host work intact.
+        let tick = msg == .AudioTick
+        let cmds = if tick { ui.Cmds.new<StudioMsg>() } else { stage.take_cmds() }
         live_update(mut s, move msg, mut cmds)
+        if tick && cmds.is_empty() {
+            if tick_redraw(mut s) || stage.scene.is_dragging() || stage.scene.wants_frame_now() { stage.invalidate() }
+            return
+        }
         stage.queue_cmds(move cmds)
         let .Some(next) = stage.next_send(floor) else { break }
         msg = move next
@@ -2209,11 +2218,12 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
             if pump_picker(mut state, mut picker) is .Some(choice) { studio_send(mut stage, mut state, move choice) }
             if state.picker.is_none() { stage.invalidate() }
         }
-        if state.link_request.is_some() { update_link(mut link, mut state) }
+        if state.link_request.is_some() {
+            update_link(mut link, mut state)
+            stage.invalidate()
+        }
         if state.mcp_live {
-            let recording = state.session.take.active
-            pump_link(mut link, mut state)
-            if recording != state.session.take.active { stage.invalidate() }
+            if pump_link(mut link, mut state) { stage.invalidate() }
             state.peers = link.clients.len_linear()
             state.listeners = link.watches.len_linear()
         }
@@ -2224,11 +2234,17 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
                 let config = client_config(binary, state.socket_path)
                 let copied = ui.engine.host_clipboard_write(window.host_handle(), config)
                 state.session.status_msg = if copied { "MCP configuration copied" } else { "Clipboard unavailable" }
+                stage.invalidate()
             }
         }
-        if state.offline.busy { pump_offline(mut state, mut worker) }
-        if state.model.busy || state.model.discovering || call.is_some() { pump_model(mut state, mut call) }
-        pump_recovery(mut recovery, mut state)
+        if state.offline.busy {
+            pump_offline(mut state, mut worker)
+            if !state.offline.busy { stage.invalidate() }
+        }
+        if state.model.busy || state.model.discovering || call.is_some() {
+            if pump_model(mut state, mut call) { stage.invalidate() }
+        }
+        if pump_recovery(mut recovery, mut state) { stage.invalidate() }
     }
     0u8
 }

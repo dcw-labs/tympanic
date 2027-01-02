@@ -1,0 +1,167 @@
+namespace tympanic.daw
+
+// Exercise the desktop dispatcher, including Blood's own session dirty bit
+// and pending scene work. A predicate-only test misses take_cmds side effects.
+priv fn redraw_tick(mut stage: ui.Session<StudioMsg>, mut state: StudioState) -> bool
+    needs { LiveAudio, MidiPort, std.sys.Fs, std.sys.Clock }
+{
+    let shell = ui.FakeShell {}
+    if stage.has_work() {
+        let _ = stage.scene.step(state, mut shell, ui.OutlineText {})
+        stage.dirty = false
+    }
+    studio_send(mut stage, mut state, .AudioTick)
+    stage.has_work()
+}
+
+test "Studio redraw sleeps on idle AudioTicks but still services the clock, playback and status" {
+    provide { LiveAudio, MidiPort, std.sys.MemFs, std.sys.Clock.Test } {
+        let state = StudioState.new(false)
+        let stage = ui.Session.open<StudioMsg>(1024, 1320.0, 820.0)
+        let _ = redraw_tick(mut stage, mut state)
+        for _ in 0..8 {
+            std.sys.Clock.sleep(std.time.millis(4))
+            assert !redraw_tick(mut stage, mut state)
+        }
+        assert state.keys.silent_clock == 32_000_000 && state.session.recent.now == 32_000_000
+        state.session.status_msg = "Another status"
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        state.session.seek(480)
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        state.session.toggle_play()
+        let start = state.session.playhead_frames
+        for _ in 0..4 {
+            std.sys.Clock.sleep(std.time.millis(4))
+            assert redraw_tick(mut stage, mut state)
+        }
+        assert state.session.playhead_frames == start + 3 * DAW_BLOCK
+        state.session.toggle_play()
+        let stopped = state.session.playhead_frames
+        assert redraw_tick(mut stage, mut state)
+        for _ in 0..120 { std.sys.Clock.sleep(std.time.millis(100)); pump_silent(mut state, std.sys.Clock.now()) }
+        assert state.session.playhead_frames == stopped && !monitor_moving(state.session)
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        studio_send(mut stage, mut state, .Page { page: .Mixer })
+        assert stage.has_work()
+    }
+}
+
+test "Studio redraw follows each meter, scope and preview through the last frame at rest" {
+    provide { LiveAudio, MidiPort, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = StudioState.new(false)
+        let stage = ui.Session.open<StudioMsg>(1024, 1320.0, 820.0)
+        let _ = redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        state.session.master_peak_r = 0.25
+        assert redraw_tick(mut stage, mut state)
+        state.session.master_peak_r = 0.0
+        state.session.tracks[5].peak_l = 0.5
+        assert redraw_tick(mut stage, mut state)
+        state.session.tracks[5].peak_l = 0.0
+        state.session.aux.room_peak = 0.05
+        assert redraw_tick(mut stage, mut state)
+        state.session.aux.room_peak = 0.0
+        state.session.aux.echo_peak = 0.05
+        assert redraw_tick(mut stage, mut state)
+        state.session.aux.echo_peak = 0.0
+        state.session.scope[10] = -0.1
+        assert redraw_tick(mut stage, mut state)
+        state.session.scope[10] = 0.0
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        start_audition(mut state.session, state.session.tracks[0].preset, 60)
+        assert redraw_tick(mut stage, mut state)
+        for _ in 0..1200 { let _ = state.session.render_block_interleaved() }
+        assert state.session.preview is .Some(voice) && voice.frames == PREVIEW_END
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        state.session.preview_note(3, 67, 100)
+        assert redraw_tick(mut stage, mut state)
+    }
+}
+
+test "Studio redraw catches MIDI, typing gate expiry and the Perform capture timeout" {
+    provide { LiveAudio, MidiPort, std.sys.MemFs, std.sys.Clock.Test } {
+        let state = StudioState.new(false)
+        open_page(mut state, .Perform)
+        let stage = ui.Session.open<StudioMsg>(1024, 1024.0, 720.0)
+        let _ = redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        accept_midi(mut state, 0x4001B0, 0)
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        perform_action(mut state, .Computer { offset: 0, down: true })?
+        assert redraw_tick(mut stage, mut state)
+        assert redraw_tick(mut stage, mut state)
+        std.sys.Clock.sleep(std.time.millis(1000))
+        assert redraw_tick(mut stage, mut state)
+        assert state.session.tracks[state.session.selected_track].live.held[60] == 0
+        assert !redraw_tick(mut stage, mut state)
+        std.sys.Clock.sleep(std.time.millis(30000))
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+    }
+}
+
+test "Studio redraw reports an idle MCP brief, reply and worker proposal without polling static results" {
+    provide { LiveAudio, MidiPort, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = StudioState.new(false)
+        let stage = ui.Session.open<StudioMsg>(1024, 1320.0, 820.0)
+        let _ = redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        post_brief(mut state.session, "Make the lead quieter", MusicRange {})?
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        let wire = std.bytes.Bytes.new()
+        wire.push_str(std.json.encode(LinkCall { tool: "reply_to_artist",
+            arguments: r#"{"id":1,"expected_revision":0,"message":"Try 18% left."}"# }))
+        assert link_result(mut state, wire) is .Some(reply) && reply.ok
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        assert link_result(mut state, draft_request(STAGED_IDEA)).is_none()
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        let .Some(job) = std.mem.replace(mut state.offline.pending, .None) else { assert false; return }
+        offline_done(mut state, run_offline(move job))
+        assert state.session.proposal.is_some() && redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        state.session.review(1, .Reject)?
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+    }
+}
+
+test "Studio redraw watches moving scope history only at its hop rate and respects freeze" {
+    let state = StudioState.new(false)
+    open_page(mut state, .Scope)
+    assert tick_redraw(mut state)
+    assert !tick_redraw(mut state)
+    scope_test_tone(mut state.session.meter_scope, 750.0, 24000, 0.25, 0.25)
+    assert tick_redraw(mut state) && tick_redraw(mut state)
+    scope_action(mut state, .Freeze)
+    assert tick_redraw(mut state) && !tick_redraw(mut state)
+    scope_action(mut state, .Freeze)
+    for _ in 0..4800 { scope_push(mut state.session.meter_scope, 0.0, 0.0) }
+    assert tick_redraw(mut state) && !tick_redraw(mut state)
+    for _ in 0..4800 { scope_push(mut state.session.meter_scope, 0.0, 0.0) }
+    assert tick_redraw(mut state) && !tick_redraw(mut state)
+    for _ in 0..480000 { scope_push(mut state.session.meter_scope, 0.0, 0.0) }
+    assert tick_redraw(mut state) && !tick_redraw(mut state)
+    for _ in 0..4800 { scope_push(mut state.session.meter_scope, 0.0, 0.0) }
+    assert !tick_redraw(mut state)
+}
+
+test "Studio redraw keeps preview time separate from the next silent transport block" {
+    let state = StudioState.new(false)
+    pump_silent(mut state, 1)
+    state.session.preview_note(3, 64, 100)
+    pump_silent(mut state, 4_000_001)
+    state.session.toggle_play()
+    pump_silent(mut state, 8_000_001)
+    assert state.session.playhead_frames == 0
+    pump_silent(mut state, 12_000_001)
+    assert state.session.playhead_frames == DAW_BLOCK
+}

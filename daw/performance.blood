@@ -43,6 +43,7 @@ priv struct PerformPanel {
     received: u64 = 0
     last: i32 = 0
     silent_clock: u64 = 0
+    silent_playing: bool = false
     silent_budget: u64 = 0
 }
 
@@ -263,10 +264,22 @@ priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
 priv fn pump_silent(mut s: StudioState, now: u64) {
     let old = s.keys.silent_clock
     s.keys.silent_clock = now
-    if old == 0 || now <= old || !s.session.playing { s.keys.silent_budget = 0; return }
+    // With no output device, keep servicing previews and release tails
+    // through the last meter hop, without advancing the stopped transport.
+    let playing = s.session.playing
+    // Never carry a partial preview block into the playback clock.
+    if s.keys.silent_playing != playing {
+        s.keys.silent_budget = 0
+        s.keys.silent_playing = playing
+    }
+    if old == 0 || now <= old || (!playing && !monitor_moving(s.session) &&
+        s.session.loudness.short_term <= -120.0 && !scope_history_visible(s.session.meter_scope)) {
+        s.keys.silent_budget = 0
+        return
+    }
     s.keys.silent_budget += std.num.min(now - old, 100_000_000u64) * audio.SR.to_u64()
     let block = 1_000_000_000u64 * DAW_BLOCK
-    while s.keys.silent_budget >= block && s.session.playing {
+    while s.keys.silent_budget >= block && s.session.playing == playing {
         s.keys.silent_budget -= block
         let _ = s.session.render_block_interleaved()
     }

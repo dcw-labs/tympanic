@@ -1,0 +1,80 @@
+/// The audio clock runs independently of the window. Keep only scalar UI
+/// readings here, never a project snapshot or a copy of a voice or meter.
+namespace tympanic.daw
+
+@derive(Eq)
+priv struct TickDisplay {
+    session: StudioStamp
+    playhead: f32
+    midi: u64
+    port: i32
+    typing: u64
+    captured: u64
+    moving: bool
+    momentary: f32
+    short_term: f32
+    correlation: f32
+    scope_history: u64
+}
+
+// Match the -120 dBFS floor of meter_text. Held maxima, a completed
+// PreviewVoice and sticky controller overrides are not moving signals.
+priv const DISPLAY_FLOOR: f32 = 1.0e-6
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn monitor_moving(s: DawSession) -> bool {
+    if s.master_peak_l > DISPLAY_FLOOR || s.master_peak_r > DISPLAY_FLOOR ||
+        s.aux.room_peak > DISPLAY_FLOOR || s.aux.echo_peak > DISPLAY_FLOOR { return true }
+    if s.preview is .Some(voice) && voice.frames < PREVIEW_END { return true }
+    for tr in s.tracks {
+        if tr.peak_l > DISPLAY_FLOOR || tr.peak_r > DISPLAY_FLOOR ||
+            tr.preview_rem_frames > 0 || arp_has_input(tr) { return true }
+    }
+    for sample in s.scope { if sample.abs() > DISPLAY_FLOOR { return true } }
+    let m = s.meter_scope
+    m.active && !m.frozen && (m.peak_db > -120.0 || m.phase_valid ||
+        m.hop.l > DISPLAY_FLOOR || m.hop.r > DISPLAY_FLOOR ||
+        m.recent.l > DISPLAY_FLOOR || m.recent.r > DISPLAY_FLOOR)
+}
+
+// The LUFS trace advances only once per 100 ms hop. An empty history
+// rolling over and the static peak-hold trace need no new frames.
+priv fn scope_history_visible(m: StudioScope) -> bool {
+    if !m.active || m.frozen { return false }
+    for age in 0..std.num.min(m.count, 10 * m.seconds) {
+        let reading = scope_reading(m, age)
+        if reading.momentary > -120.0 || reading.short_term > -120.0 { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn tick_display(s: StudioState) -> TickDisplay {
+    let moving = s.session.playing || s.session.take.active || s.session.in_gesture() ||
+        s.keys.pointing || monitor_moving(s.session)
+    let meter = s.page == .Mixer || s.page == .Master
+    let scope = s.session.meter_scope
+    // A Note Length gate may expire before the physical typing key.
+    let typing = 0u64
+    for deadline in s.keys.typing_until { if deadline != 0 { typing += 1 } }
+    TickDisplay {
+        session: studio_stamp(s.session), playhead: s.session.playhead_tick,
+        midi: s.keys.received, port: s.keys.port_id, typing,
+        captured: if s.page == .Perform { capture_size(s.session, s.session.selected_track) } else { 0u64 },
+        moving,
+        momentary: if meter { s.session.loudness.momentary } else { -120.0f32 },
+        short_term: if s.page == .Master { s.session.loudness.short_term } else { -120.0f32 },
+        correlation: if meter { s.session.loudness.correlation } else { 0.0f32 },
+        scope_history: if !moving && scope_history_visible(scope) { scope.next + 1 } else { 0u64 }
+    }
+}
+
+priv fn tick_redraw(mut s: StudioState) -> bool {
+    let next = tick_display(s)
+    // Include the transition to silence so the final frame clears the meters.
+    let changed = next.moving || !(s.last_tick is .Some(old) && old == next)
+    s.last_tick = .Some(move next)
+    if s.last_status == s.session.status_msg { return changed }
+    s.last_status = s.session.status_msg.clone()
+    true
+}
