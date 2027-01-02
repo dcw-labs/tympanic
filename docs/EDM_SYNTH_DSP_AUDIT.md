@@ -20,7 +20,7 @@ This pass targets clean high partials, a stable bass fundamental under modulatio
 
 [Analog circuits](../synth/dsp/analog.blood) follow the trapezoidal integrator approach in [Zavalishin, The Art of VA Filter Design](https://www.native-instruments.com/fileadmin/ni_media/downloads/pdf/VAFilterDesign_2.1.0.pdf). At 2×, use a bounded cubic saturator with analytic slope, estimate the current feedback return, apply a Newton correction and commit state once. Vintage uses four saturating poles. Diode uses unequal positive and negative rails. OB 12 and 24 use one or two damped state-variable sections. K35 feeds the difference of two RC outputs back into the input. These are topology-inspired low-pass models with bounded solver work.
 
-WT evaluates each voice separately and feeds 2× oscillator pairs directly into the selected circuit. [VA](../synth/va_synth.blood) defaults to Classic. Blood's AnalogPolySynth exposes only a stereo sum, so the new VA choices open the native ladder and process that sum with the latest note's key, velocity and envelope. Chords share drive and cutoff. Independent per-note circuit selection in VA would require a pre-filter voice tap upstream.
+WT evaluates each voice separately and feeds 2× oscillator pairs with fresh noise directly into the selected circuit. Dry decimators run at full wet so a mix change has continuous history. [VA](../synth/va_synth.blood) defaults to Classic. Blood's AnalogPolySynth exposes only a stereo sum, so the new VA choices open the native ladder and process that sum with the latest note's key, velocity and envelope. Cutoff also follows both LFOs of the newest active voice, including delay and held values. Chords share drive and cutoff. Independent per-note circuit selection in VA would require a pre-filter voice tap upstream.
 
 [Crunch](../synth/fx.blood) replaces ramp interpolation, one-pole smoothing and boxcar decimation with [polyphase allpass stages](../synth/dsp/oversampling.blood) and [first-order ADAA](../synth/dsp/adaa.blood), following [Parker, Zavalishin and Le Bivic](https://dafx.de/paper-archive/2016/dafxpapers/20-DAFx-16_paper_41-PN.pdf). At 4×, difference successive antiderivatives and divide by the input increment. Use the midpoint transfer near zero increment. The four primitives are log-cosh, piecewise quadratic/linear, integrated sine and asymmetric scaled log-cosh. Dry and wet share the IIR phase response. ADAA adds half an internal sample. The outer halfband coefficients fit a half-sample branch phase difference by least squares at 450 frequencies through 0.958π. Tube and Bitcrush retain their own paths.
 
@@ -30,7 +30,7 @@ OTT splits at 125 Hz and 2.5 kHz. Summing another high crossover's two outputs o
 
 [FM](../synth/fm_synth.blood) evaluates feed-forward edges with the current sample and self or imported stack feedback with the last two completed samples averaged. For feedback 1–7 the return depth is `2^(feedback−8)` cycles. Zero disconnects it. User-authored reverse edges retain one sample of delay.
 
-The imported rate index is `floor(41 × rate / 64)`. Four mantissas per octave set the reference time for an eight-octave decay at 44.1 kHz. The keyboard offset uses `floor(clamp(floor(note/3)−7, 0, 31) × sensitivity / 8)` quarter-octaves. Imported breakpoint, depth and curve fields control left/right level scaling. Above the low-level knee, eight level units double amplitude. LFO speed follows the segmented MSFA rate curve. Low-level and exponential curves, segment duration caps, the triangle LFO, velocity and the 32-frame modulation clock remain approximations. All 64 original cartridge voices are imported and rendered under the allocation budget.
+The imported rate index is `floor(41 × rate / 64)`. Four mantissas per octave set the reference time for an eight-octave decay at 44.1 kHz. The keyboard offset uses `floor(clamp(floor(note/3)−7, 0, 31) × sensitivity / 8)` quarter-octaves. The breakpoint counts semitones from MIDI 21. Depth and curve fields control left/right level scaling. Keyboard boosts stop at unity or the edited operator gain, whichever is greater. Rate scaling preserves shorter user-edited durations. Above the low-level knee, eight level units double amplitude. LFO speed follows the segmented MSFA rate curve. Low-level and exponential curves, segment duration caps, the triangle LFO, velocity and the 32-frame modulation clock remain approximations. All 64 original cartridge voices are imported and rendered under the allocation budget.
 
 ## Ownership and compatibility
 
@@ -40,7 +40,7 @@ The imported rate index is `floor(41 × rate / 64)`. Four mantissas per octave s
 | Local `synth/dsp` | Steep cascaded halfbands, ADAA state and saturating TPT circuits. Candidates for upstream reuse after separating patch enums and testing more sample rates |
 | Synth and Studio | Warp clocks, mip and unison policy, WT file validation, DX mapping, detector tuning, rack order, preset identity, editor and history |
 
-The `tympanic.studio.v1`, `tympanic.wt.v1` and `tympanic.va.v1` readers accept older documents. New fields have defaults. Recall keeps explicit parameter values. Updated DSP changes the sound of affected modes. Cyber Comb Pluck's factory gain fell from 0.76 to 0.32 after a headroom failure. [Factory indices](SOUND_BANK.md#edm-and-modern-analog) 0–127 remain fixed. New patches occupy 128–134. Incoming GM programs 34, 51, 59, 85, 95, 101 and 104 now select the new voices so each has a distinct MIDI round trip.
+The `tympanic.studio.v1`, `tympanic.wt.v1` and `tympanic.va.v1` readers accept older documents. New fields have defaults. Recall keeps explicit parameter values. Updated DSP changes the sound of affected modes. Cyber Comb Pluck's factory gain fell from 0.76 to 0.32 after a headroom failure. [Factory indices](SOUND_BANK.md#edm-and-modern-analog) 0–127 remain fixed. New patches occupy 128–134. Incoming GM programs 34, 51, 59, 85 and 95 select new voices. Undercurrent and Steel Cable share bass programs 39 and 37 on export, preserving polyphony for incoming Goblins and Sitar parts.
 
 ## Reproduction and limits
 
@@ -60,7 +60,7 @@ out/tympanic-studio edm-demo out/edm
 - The worst warped ratio was about 0.0471 of the 1× result (Bend, limit 0.10). Sync fell from 1.7364 to 0.0312 across four tones. Its octave partial stayed within 2% of the midrange reference from 12 to 20 kHz.
 - The worst Crunch ratio was 0.00000784 (HardClip, limit 0.001). An undriven 0.25-peak sine stayed between −15.75 and −14.95 dB RMS across 12–20 kHz. OTT's neutral partial-depth sum stayed within 0.05 dB across seven tones including both crossover regions.
 
-The release benchmark renders 48,000 stereo frames in 256-frame blocks on a single logical CPU of a Ryzen 7 5800X. Each median covers five fresh runs of four notes × eight unison lanes, FM from B, sub, noise, SineFold, OTT, Hyper, EQ and Glue. Note-on and rendering are timed and allocation-counted. Setup and analysis are excluded. Each mode must take at most 100 ms and allocate nothing. Concurrent builds can push this machine below the threshold.
+The release benchmark renders 48,000 stereo frames in 256-frame blocks on a single logical CPU of a Ryzen 7 5800X. Each median covers five fresh runs of four notes × eight unison lanes, FM from B, sub, noise, SineFold, OTT, Hyper, EQ and Glue. Note-on and rendering are timed and allocation-counted. Setup and analysis are excluded. Each mode must take at most 100 ms and allocate nothing. The first measurement below was taken at `8ab3f39`, before the review fixes. Concurrent workloads can push this machine below the threshold.
 
 | Circuit | Median ms | Real time | Heap allocations across five runs |
 |---|---:|---:|---:|
@@ -70,7 +70,19 @@ The release benchmark renders 48,000 stereo frames in 256-frame blocks on a sing
 | K35 | 80.07 | 12.49× | 0 |
 | Diode Acid | 86.78 | 11.52× | 0 |
 
-The separate legacy `wt-bench` with `audio.Ladder2x` and default effect order took 141.07 ms (7.1×, zero allocations). Its forced polyphonic bass chord reached +1.18 dBTP before limiting. The 10× result applies to the five measured modes on this FM workload. It does not establish a floor for all combinations of polyphony, 4× Sync and effects.
+The review added continuous dry decimation, fresh 2× noise and finite-input checks. To measure their cost, I rebuilt `8ab3f39` and the revised code with `blood build --release` and ran them consecutively on logical CPU 3. All logical CPUs were about 80% busy before and after the comparison. Both builds missed 10× under this load, with zero heap allocations. The paired runs give a local comparison under contention.
+
+| Circuit | Before review | After review |
+|---|---:|---:|
+| Vintage ladder | 8.60× | 8.34× |
+| OB-Xd 12 | 9.79× | 9.32× |
+| OB-Xd 24 | 8.21× | 8.02× |
+| K35 | 8.78× | 8.66× |
+| Diode Acid | 8.29× | 8.03× |
+
+A separate native-CPU build with `--opt 3 --lto thin` and profile feedback from the seven `edm-demo` renders measured 8.95×–10.55× under similar load. Only OB-Xd 12 cleared 10× in that run. The revised code still needs a quiet-core recheck.
+
+The separate legacy `wt-bench` with `audio.Ladder2x` and default effect order took 141.07 ms (7.1×, zero allocations) in the first measurement and 176.51 ms (5.7×, zero allocations) during the loaded recheck. Its forced polyphonic bass chord reached +1.18 dBTP before limiting. The 10× result applies to the five measured modes on this FM workload. It does not establish a floor for all combinations of polyphony, 4× Sync and effects.
 
 ### Listening sheet
 

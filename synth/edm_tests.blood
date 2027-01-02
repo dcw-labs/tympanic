@@ -265,3 +265,49 @@ test "EDM OTT allpass sum is flat at both crossovers at partial depth" {
         assert l == r
     }
 }
+
+test "EDM nonfinite inputs cannot poison recursive halfbands or the ADAA history" {
+    let f = AnalogStereo { params: AnalogParams.new(.K35, 3500.0, 0.5, 1.0, 48000.0) }
+    let ch = AdaaChannel {}
+    let _ = f.step(std.f32.NAN, std.f32.INFINITY)
+    let _ = f.step_pair(std.f32.NAN, 0.0, 0.0, -std.f32.INFINITY)
+    let _ = ch.step(std.f32.NAN, .Diode, 2.0)
+    let _ = ch.step(0.0, .Diode, std.f32.INFINITY)
+    for _ in 0..32u64 {
+        let (l, r) = f.step(0.0, 0.0)
+        let (dry, wet) = ch.step(0.0, .Diode, 2.0)
+        assert l == 0.0 && r == 0.0 && dry == 0.0 && wet == 0.0
+    }
+}
+
+test "EDM WT 2x dry path stays primed at full wet and clocks fresh noise each substep" {
+    let p = WtCorePatch {
+        osc_a: WtOscConfig { warp_mode: .BendPlus, warp_amt: 0.42 }
+        filter: WtFilterConfig { mode: .ObXd24 }
+        noise: NoiseConfig { kind: .AttackClick }
+    }
+    let wet = TympWtSynth.from_patch(p.clone(), 1, 1, 48000.0)
+    p.filter.mix = 0.0
+    let dry = TympWtSynth.from_patch(move p, 1, 1, 48000.0)
+    wet.note_on(60, 1.0)
+    dry.note_on(60, 1.0)
+    let rng = wet.voices[0].noise_rng
+    let a = [0.0f32; 128]
+    let b = a
+    wet.render_block_add(mut a, mut b, 128)
+    dry.render_block_add(mut a, mut b, 128)
+    for _ in 0..256u64 { let _ = audio.rng_bipolar(mut rng) }
+    assert wet.voices[0].noise_rng == rng && wet.voices[0].attack_frames == 592
+    assert dry.voices[0].filt.analog.left.z == [0.0f32; 4]
+    wet.patch.filter.mix = 0.0
+    let wl = [0.0f32; 32]
+    let wr = wl
+    let dl = wl
+    let dr = wl
+    wet.render_block_add(mut wl, mut wr, 32)
+    dry.render_block_add(mut dl, mut dr, 32)
+    assert wl == dl && wr == dr && wl[0] != 0.0
+    wet.patch.filter.mode = .K35
+    wet.render_block_add(mut wl, mut wr, 32)
+    assert wet.voices[0].filt.analog.left.z == [0.0f32; 4]
+}

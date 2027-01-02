@@ -341,11 +341,19 @@ priv fn WtStereoFilter.reset(mut f: WtStereoFilter, sr_hz: f32) {
     f.comb_r.reset()
 }
 
+priv fn analog_filter(mode: WtFilterMode) -> bool {
+    match mode {
+        .VintageLadder | .ObXd12 | .ObXd24 | .K35 | .DiodeAcid => true
+        _ => false
+    }
+}
+
 priv fn WtStereoFilter.update(mut f: WtStereoFilter, mode: WtFilterMode, cutoff_hz: f32, res: f32, drive: f32, sr_hz: f32) {
     let hz = audio.clamp_f32(cutoff_hz, 24.0f32, sr_hz * 0.44f32)
     let r = audio.clamp_f32(res, 0.0f32, 0.96f32)
     let d = audio.clamp_f32(drive, 0.5f32, 8.0f32)
     f.drive = d
+    if f.analog.params.mode != .Classic && !analog_filter(mode) { f.analog = AnalogStereo {} }
     match mode {
         .Off => ()
         .VintageLadder | .ObXd12 | .ObXd24 | .K35 | .DiodeAcid => {
@@ -356,7 +364,7 @@ priv fn WtStereoFilter.update(mut f: WtStereoFilter, mode: WtFilterMode, cutoff_
                 .K35 => .K35
                 _ => .DiodeAcid
             }
-            f.analog.params = AnalogParams.new(circuit, hz, r, d, sr_hz)
+            f.analog.configure(AnalogParams.new(circuit, hz, r, d, sr_hz))
         }
         .LadderLP24 | .LadderLP12 => {
             let dr = d
@@ -627,7 +635,7 @@ priv fn step_sub(ph: f32, dt: f32, shape: SubShape) -> (f32, f32) {
 }
 
 @inline(always)
-priv fn step_noise(mut v: WtVoice, kind: NoiseKind) -> f32 {
+priv fn step_noise(mut v: WtVoice, kind: NoiseKind, end_frame: bool) -> f32 {
     if kind == .Off { return 0.0f32 }
     let w = audio.rng_bipolar(mut v.noise_rng)
     match kind {
@@ -642,7 +650,7 @@ priv fn step_noise(mut v: WtVoice, kind: NoiseKind) -> f32 {
         .AttackClick => {
             if v.attack_frames == 0u64 { return 0.0f32 }
             let env = v.attack_frames.to_f32() / 720.0f32
-            v.attack_frames -= 1u64
+            if end_frame { v.attack_frames -= 1u64 }
             w * env * env
         }
     }
@@ -666,6 +674,7 @@ pub struct TympWtSynth {
     priv age_counter: u64 = 0u64
     priv rng: u64 = 0x796D_7061_6E69_6301u64
     priv q_rem: u64 = 0u64
+    priv q_filter_mode: WtFilterMode = .Off
     priv last_midi: f32 = 60.0f32
 }
 
@@ -924,6 +933,8 @@ pub fn TympWtSynth.render_block_add(mut s: TympWtSynth, mut out_l: [f32], mut ou
                     )
                 }
             }
+            // Switch the signal path and its coefficients on the same control tick.
+            s.q_filter_mode = s.patch.filter.mode
             s.q_rem = SYNTH_QUANTUM
         }
         let chunk = std.num.min(s.q_rem, n - pos)
@@ -935,7 +946,7 @@ pub fn TympWtSynth.render_block_add(mut s: TympWtSynth, mut out_l: [f32], mut ou
         let sub_shape = s.patch.sub.shape
         let warp_a = s.patch.osc_a.warp_mode
         let warp_b = s.patch.osc_b.warp_mode
-        let filt_mode = s.patch.filter.mode
+        let filt_mode = s.q_filter_mode
         // Run B and sub on the carrier clock too. Holding the modulator
         // between substeps injects images directly into the phase input.
         // Preserve the intentional sample-and-hold grit of Quantize.
@@ -945,10 +956,7 @@ pub fn TympWtSynth.render_block_add(mut s: TympWtSynth, mut out_l: [f32], mut ou
             || ((osc_b_on || need_osc_b_mod) && (warp_b == .Sync || warp_b == .Mirror))
         let steps = if steep { 4u64 } else if warped { 2u64 } else { 1u64 }
         let rate = 1.0f32 / steps.to_f32()
-        let filter_pair = steps == 2 && match filt_mode {
-            .VintageLadder | .ObXd12 | .ObXd24 | .K35 | .DiodeAcid => true
-            _ => false
-        }
+        let filter_pair = steps == 2 && analog_filter(filt_mode)
 
         for v in mut s.voices {
             if !v.active { continue }
@@ -1008,7 +1016,9 @@ pub fn TympWtSynth.render_block_add(mut s: TympWtSynth, mut out_l: [f32], mut ou
                     right[j] = ar + br
                     sub[j] = sub_s
                 }
-                let ns = if noise_on { step_noise(mut v, noise_kind) * noise_lvl } else { 0.0f32 }
+                let ns = if noise_on && (!filter_pair || noise_direct) {
+                    step_noise(mut v, noise_kind, true) * noise_lvl
+                } else { 0.0f32 }
                 let sub_s = if filter_pair && !sub_direct { 0.0f32 }
                     else if steep && sub_on { v.sync_sub.down(sub) }
                     else if warped && sub_on { v.down_sub.downsample(sub[0], sub[1]) } else { sub[0] }
@@ -1020,17 +1030,24 @@ pub fn TympWtSynth.render_block_add(mut s: TympWtSynth, mut out_l: [f32], mut ou
                 }
                 let (fl_out, fr_out) = if filter_pair {
                     for j in 0..2u64 {
-                        if !noise_direct { left[j] += ns; right[j] += ns }
+                        if noise_on && !noise_direct {
+                            let sample = step_noise(mut v, noise_kind, j == 1) * noise_lvl
+                            left[j] += sample
+                            right[j] += sample
+                        }
                         if sub_on && !sub_direct {
                             left[j] += sub[j] * sub_lvl * sub_pl
                             right[j] += sub[j] * sub_lvl * sub_pr
                         }
                     }
-                    let (wl, wr) = v.filt.analog.step_pair(left[0], right[0], left[1], right[1])
-                    if filt_mix >= 1.0f32 { (wl, wr) } else {
-                        let dl = v.down_l.downsample(left[0], left[1])
-                        let dr = v.down_r.downsample(right[0], right[1])
-                        (dl + (wl - dl) * filt_mix, dr + (wr - dr) * filt_mix)
+                    // Keep dry decimators warm across full-wet automation.
+                    let dl = v.down_l.downsample(left[0], left[1])
+                    let dr = v.down_r.downsample(right[0], right[1])
+                    if filt_mix < 0.001f32 { (dl, dr) } else {
+                        let (wl, wr) = v.filt.analog.step_pair(left[0], right[0], left[1], right[1])
+                        if filt_mix >= 1.0f32 { (wl, wr) } else {
+                            (dl + (wl - dl) * filt_mix, dr + (wr - dr) * filt_mix)
+                        }
                     }
                 } else {
                     let fl_in = if steep { v.sync_l.down(left) }

@@ -4,7 +4,7 @@ Search the Library by name or filter by WT, FM or VA. The rack arrows wrap
 within each engine. The original 104 Library positions stay in place.
 
 **Index** is the zero-based Studio and MCP index. The Library displays one
-higher. **GM** is the zero-based MIDI program for export and reimport.
+higher. **GM** is the zero-based MIDI program for export.
 **Try** gives a single MIDI note in the instrument’s intended register.
 All sounds use native synthesis. Unmarked instruments are polyphonic.
 
@@ -57,14 +57,14 @@ Macro 1 and pressure open the low-pass filter. Macro 2 raises the reverb mix.
 | Index | Instrument | GM | Try | Playing notes |
 |---:|---|---:|---:|---|
 | 128 | Horizon Hypersaw · WT | 51 | 67 | Raise the wheel to spread the 16 saws over a centered lower octave. |
-| 129 | Undercurrent Neuro Bass · WT mono | 101 | 38 | Connect two low notes to glide. Listen for the sine sub underneath the moving FM partials. |
-| 130 | Steel Cable Bass · WT mono | 104 | 40 | Play short notes to expose the metallic attack and pitched comb decay. |
+| 129 | Undercurrent Neuro Bass · WT mono | 39 | 38 | Connect two low notes to glide. Listen for the sine sub underneath the moving FM partials. |
+| 130 | Steel Cable Bass · WT mono | 37 | 40 | Play short notes to expose the metallic attack and pitched comb decay. |
 | 131 | Prism OTT Pluck · WT | 85 | 69 | Leave gaps for the sync sweep and stereo repeats. Lower OTT depth to compare the tail. |
 | 132 | Furnace Ladder Bass · VA mono | 34 | 36 | Play softly, then hard, to open the resonant ladder. |
 | 133 | Flare Brass · VA | 59 | 60 | Hold a chord past the opening swell. Add wheel vibrato as it settles. |
 | 134 | Night Tide Pad · VA | 95 | 65 | Sustain for two seconds for the pulse-width drift and four-pole sweep. |
 
-These seven programs previously shared their incoming GM mappings with other programs. Existing factory keys and DX7 cartridge slots stay in place. See the [DSP audit](EDM_SYNTH_DSP_AUDIT.md) for the measurements and listening procedure.
+General MIDI has eight bass programs. On MIDI reimport, Undercurrent selects Neuro Growl Bass and Steel Cable selects Ricochet Bass. Save a Studio project to keep the exact patches. GM 101 (Goblins) and 104 (Sitar) retain their polyphonic parts. Existing factory keys and DX7 cartridge slots stay in place. See the [DSP audit](EDM_SYNTH_DSP_AUDIT.md) for the measurements and listening procedure.
 
 ## Recall and measurement
 

@@ -179,7 +179,16 @@ test "MIDI import GM program selection covers the complete factory library" {
         let .Some(program) = gm else { assert false; return }
         assert program < 128
         if entry.preset is .Dx7 { .. } { continue }
-        assert gm_preset(program) == entry.preset
+        let expected = match entry.preset {
+            .Wt { kind: .SteelCable } => DawPresetId.Wt { kind: .RicochetBass }
+            .Wt { kind: .UndercurrentBass } => DawPresetId.Wt { kind: .NeuroGrowlBass }
+            _ => entry.preset
+        }
+        assert gm_preset(program) == expected
+    }
+    for program in [101u8, 104u8] {
+        let .Wt { kind } = gm_preset(program) else { assert false; return }
+        assert !tympanic.synth.factory_patch(kind).core.mono
     }
     for p in 0..128u64 {
         let preset = gm_preset(p.to_u8())

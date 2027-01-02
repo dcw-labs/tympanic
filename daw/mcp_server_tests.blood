@@ -353,6 +353,25 @@ test "MCP quantize keeps hidden bars and clips a rounded onset at the loop bound
     }
 }
 
+test "MCP rejects a patch that would push the saved session over 16 MiB" {
+    let studio = McpStudio.new()
+    let before = track_patch(studio.session.tracks[0])
+    let patch = before.clone()
+    patch.name.push(" extended")
+    let size = std.json.encode(StudioSessionDoc.from_session(studio.session)).len()
+    let padding = Vec.filled(STUDIO_JSON_BYTES - size, 65u8)
+    studio.session.title.push(std.text.from_utf8_slice(padding.view_of())?)
+    let args = PatchArgs { track_idx: 0, patch_json: .Str(std.json.encode(patch)) }
+    let _ = update_patch(mut studio.session, args) catch {
+        std.json.Bad { .. } => { assert false; return }
+        StudioError { detail } => {
+            assert detail.contains("16 MiB") && track_patch(studio.session.tracks[0]).name == before.name
+            return
+        }
+    }
+    assert false
+}
+
 test "MCP accepts object patches and default preview length honors solo, mute and drums" {
     provide { std.sys.MemFs } {
         let wt = DawTrack.new("Neuro Growl Bass", 0xE85D75u32, .NeuroGrowlBass, 0.39f32, 126.0f32, 4u64)

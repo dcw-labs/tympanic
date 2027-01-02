@@ -3,7 +3,7 @@
 namespace tympanic.daw
 
 @derive(Copy, Eq)
-priv enum OscField { Enabled, Position, WarpMode, Warp, Level, Pan, Octave, Semi, Fine, Unison, Detune, Blend, Width, Stack, Random }
+priv enum OscField { Enabled, Position, WarpMode, Spectral, Warp, Level, Pan, Octave, Semi, Fine, Unison, Detune, Blend, Width, Stack, Random }
 
 @derive(Copy, Eq)
 priv enum WtField {
@@ -16,16 +16,20 @@ priv fn next_table(current: tympanic.synth.WtPreset, back: bool) -> tympanic.syn
         .MetallicBell, .DigitalCrunch, .PwmSuper, .OrganDrawbar, .SubHarmonic], back)
 }
 
+priv fn rebuild_wt_table(mut s: tympanic.synth.TympWtSynth, b: bool) {
+    if b { s.wt_b = tympanic.synth.oscillator_table(s.patch.osc_b, s.patch.table_b, DAW_WT_FRAMES) }
+    else { s.wt_a = tympanic.synth.oscillator_table(s.patch.osc_a, s.patch.table_a, DAW_WT_FRAMES) }
+}
+
 priv fn set_wt_table(mut s: tympanic.synth.TympWtSynth, b: bool, wt: tympanic.synth.WtPreset) {
     if b {
         s.patch.osc_b.wt = wt
         s.patch.table_b = ""
-        s.wt_b = tympanic.synth.oscillator_table(s.patch.osc_b, "", DAW_WT_FRAMES)
     } else {
         s.patch.osc_a.wt = wt
         s.patch.table_a = ""
-        s.wt_a = tympanic.synth.oscillator_table(s.patch.osc_a, "", DAW_WT_FRAMES)
     }
+    rebuild_wt_table(mut s, b)
 }
 
 priv fn switch_table(mut s: tympanic.synth.TympWtSynth, b: bool, back: bool) {
@@ -37,6 +41,10 @@ priv fn edit_osc(mut p: tympanic.synth.WtOscConfig, id: OscField, x: f32, back: 
     match id {
         .Enabled => p.enabled = !p.enabled
         .Position => p.wt_pos = x
+        .Spectral => {
+            p.spectral = device_cycle(p.spectral, [.Off, .Stretch, .Formant, .RandomPhase], back)
+            if p.spectral_amount == 0.0f32 { p.spectral_amount = 0.5f32 }
+        }
         .WarpMode => {
             let choices: Vec<tympanic.synth.WarpMode> = [.None, .Sync, .BendPlus, .BendMinus, .BendBoth,
                 .Pwm, .Asym, .Mirror, .Quantize, .PhaseDistort, .FmFromSub]
@@ -144,6 +152,8 @@ priv fn wt_oscillator(mut v: ui.View<StudioMsg>, g: DeviceSize, p: tympanic.synt
     }
     v.row("stack", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
         device_steps(mut v, "type", "Stack   ${device_label(p.unison_stack)}", .Osc { b, id: .Stack }, g.color)
+        let mode = if p.spectral == .RandomPhase { "Phase" } else { device_label(p.spectral) }
+        device_pick(mut v, "spectral", "FFT  $mode", .Osc { b, id: .Spectral }, g.color, p.spectral != .Off)
         device_button(mut v, "more", if aux { "Show tuning" } else { "Blend / width / phase" }, aux, g.color,
             .Focus { target: .Aux { index: if b { 1u64 } else { 0u64 } } })
     }

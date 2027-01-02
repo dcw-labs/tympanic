@@ -410,6 +410,9 @@ priv fn FmVoice.start(
             let group = std.num.clamp(note.to_i32() / 3 - 7, 0i32, 31i32)
             let q = group * (dx.rate_scale & 7).to_i32() / 8
             v.rate_factor[i] = audio.fast_exp2(-0.25f32 * q.to_f32())
+        } else {
+            v.key_gain[i] = 1.0f32
+            v.rate_factor[i] = 1.0f32
         }
     }
     v.finishing = false
@@ -457,16 +460,21 @@ pub fn TympFmSynth.note_off(mut s: TympFmSynth, midi_note: u8) {
     }
 }
 
+// The DX rate ceiling must never lengthen a shorter hand-edited segment.
+priv fn scaled_dx_time(ms: f32, rate: f32, fastest: f32) -> f32 {
+    std.num.max(std.num.min(ms, fastest), ms * rate)
+}
+
 // Reuse the shared DAHDSR clock and curves. A DX7's second segment can rise
 // or fall. Mapping by stage also preserves an early key-up during any segment.
 priv fn advance_fm_env(mut env: DahdsrEnv, op: FmOpConfig, sr: f32, rate_factor: f32) -> f32 {
     let cfg = op.env
     if rate_factor < 1.0f32 {
         let fastest = dx_time(99)
-        cfg.attack_ms = std.num.max(fastest * 0.25f32, cfg.attack_ms * rate_factor)
-        cfg.hold_ms = std.num.max(fastest, cfg.hold_ms * rate_factor)
-        cfg.decay_ms = std.num.max(fastest, cfg.decay_ms * rate_factor)
-        cfg.release_ms = std.num.max(fastest, cfg.release_ms * rate_factor)
+        cfg.attack_ms = scaled_dx_time(cfg.attack_ms, rate_factor, fastest * 0.25f32)
+        cfg.hold_ms = scaled_dx_time(cfg.hold_ms, rate_factor, fastest)
+        cfg.decay_ms = scaled_dx_time(cfg.decay_ms, rate_factor, fastest)
+        cfg.release_ms = scaled_dx_time(cfg.release_ms, rate_factor, fastest)
     }
     let value = env.advance(cfg, sr, SYNTH_QUANTUM)
     let .Some(dx) = op.dx_levels else { return value }
@@ -519,7 +527,8 @@ priv fn FmVoice.update(
         let vel = 1.0f32 - audio.clamp_f32(op.vel_sens, 0.0f32, 1.0f32) * (1.0f32 - v.velocity)
         // Roll off operators nearing Nyquist instead of folding a high ratio down.
         let band = audio.clamp_f32((0.49f32 - dt) * 20.0f32, 0.0f32, 1.0f32)
-        let level = if op.dx_levels.is_some() { std.num.min(1.0f32, op.level * v.key_gain[i]) } else { op.level }
+        // Cap positive keyboard scaling while retaining the panel's 100–200% range.
+        let level = std.num.min(std.num.max(1.0f32, op.level), op.level * v.key_gain[i])
         let target = audio.clamp_f32(level + trim, 0.0f32, 4.0f32) * vel * v.envs[i].value * band
         v.gain_step[i] = (target - v.gain[i]) / frames
     }
@@ -717,7 +726,7 @@ priv fn dx_level(level: u8) -> f32 {
 }
 
 priv fn dx_key_gain(dx: Dx7Levels, note: u8) -> f32 {
-    let offset = note.to_i32() - dx.breakpoint.to_i32() - 17
+    let offset = note.to_i32() - dx.breakpoint.to_i32() - 21
     let depth = if offset < 0 { dx.left_depth } else { dx.right_depth }
     if depth == 0 { return 1.0f32 }
     let curve = if offset < 0 { dx.curves & 3 } else { (dx.curves >> 2) & 3 }
@@ -1220,7 +1229,7 @@ test "EDM DX7 uses two completed feedback samples and keyboard-dependent rates a
     let bytes = [0u8; 17]
     bytes[0] = 64
     bytes[4] = 99
-    bytes[8] = 43
+    bytes[8] = 39
     bytes[10] = 50
     bytes[12] = 7
     bytes[14] = 99
@@ -1230,6 +1239,22 @@ test "EDM DX7 uses two completed feedback samples and keyboard-dependent rates a
     s.note_on(81, 1.0)
     assert s.voices[0].rate_factor[0] == 1.0 && s.voices[0].key_gain[0] == 1.0
     assert s.voices[1].rate_factor[0] < 0.1 && s.voices[1].key_gain[0] < 0.2
+    let v = FmVoice {}
+    let seed = 123u64
+    let previous = 0.0f32
+    for level in [1.0f32, 1.5f32, 2.0f32] {
+        s.patch.ops[0].level = level
+        v.start(s.patch, 60, 1.0, 1, mut seed)
+        v.update(s.patch, 48000.0, 120.0, 0.0, 0.0, 0.0)
+        assert v.key_gain[0] == 1.0 && v.gain_step[0] > previous
+        previous = v.gain_step[0]
+    }
+    v.start(s.patch, 63, 1.0, 2, mut seed)
+    assert v.key_gain[0] < 1.0 && v.rate_factor[0] < 1.0
+    s.patch.ops[0].dx_levels = .None
+    v.start(s.patch, 63, 1.0, 3, mut seed)
+    assert v.key_gain[0] == 1.0 && v.rate_factor[0] == 1.0
+    assert scaled_dx_time(0.3, 0.1, dx_time(99)) == 0.3f32
     assert (dx_time(99) - 3.32f32).abs() < 0.01
     assert dx_level(99) == 1.0 && dx_level(91) == 0.5 && dx_level(0) == 0.0
 }

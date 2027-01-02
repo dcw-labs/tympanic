@@ -2,6 +2,12 @@
 /// current-sample state estimates and commit the integrators only once.
 namespace tympanic.synth
 
+// Reject invalid samples before they reach a recursive filter.
+@inline(always)
+fn finite_sample(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
 @derive(Copy, Eq, Show, std.Json)
 pub enum AnalogMode { Classic, VintageLadder, ObXd12, ObXd24, K35, DiodeAcid }
 
@@ -17,8 +23,8 @@ pub struct AnalogParams {
 }
 
 pub fn AnalogParams.new(mode: AnalogMode, hz: f32, res: f32, drive: f32, sr: f32) -> AnalogParams {
-    let g = std.f32.tan(1.57079633f32 * audio.clamp_f32(hz / sr, 0.0001f32, 0.44f32))
-    let r = audio.clamp_f32(res, 0.0f32, 0.97f32)
+    let g = std.f32.tan(1.57079633f32 * audio.clamp_f32(finite_sample(hz / sr), 0.0001f32, 0.44f32))
+    let r = audio.clamp_f32(finite_sample(res), 0.0f32, 0.97f32)
     let d1 = if mode == .ObXd12 { 1.5f32 - 1.45f32 * r } else { 1.85f32 - 1.1f32 * r }
     let d2 = 0.77f32 - 0.65f32 * r
     AnalogParams {
@@ -26,7 +32,7 @@ pub fn AnalogParams.new(mode: AnalogMode, hz: f32, res: f32, drive: f32, sr: f32
         // The linear predictors depend only on cutoff and damping.
         norm1: 1.0f32 / (1.0f32 + g * (g + d1))
         norm2: 1.0f32 / (1.0f32 + g * (g + d2))
-        drive: audio.clamp_f32(drive, 0.5f32, 8.0f32)
+        drive: audio.clamp_f32(finite_sample(drive), 0.5f32, 8.0f32)
     }
 }
 
@@ -101,13 +107,16 @@ priv fn sallen_key(mut c: Circuit, x: f32, p: AnalogParams) -> f32 {
     let u = x
     let y1 = 0.0f32
     let y2 = 0.0f32
-    for _ in 0..2u64 {
+    for i in 0..2u64 {
         let (v, dv) = rail(u, false)
         y1 = c.z[0] + a * (v - c.z[0])
         let (w, dw) = rail(y1, false)
         y2 = c.z[1] + a * (w - c.z[1])
-        let (ret, dr) = rail(k * (y1 - y2), false)
-        u -= (u - x - ret) / std.num.max(0.2f32, 1.0f32 - k * dr * a * dv * (1.0f32 - a * dw))
+        // Predict once, then evaluate the corrected input before committing.
+        if i == 0 {
+            let (ret, dr) = rail(k * (y1 - y2), false)
+            u -= (u - x - ret) / std.num.max(0.2f32, 1.0f32 - k * dr * a * dv * (1.0f32 - a * dw))
+        }
     }
     commit(mut c, 0, y1)
     commit(mut c, 1, y2)
@@ -130,7 +139,7 @@ priv fn process_circuit(mut c: Circuit, x: f32, p: AnalogParams) -> f32 {
 
 @inline(always)
 priv fn process_analog(mut c: Circuit, x: f32, p: AnalogParams) -> f32 {
-    let (a, b) = c.up.upsample(x * p.drive)
+    let (a, b) = c.up.upsample(finite_sample(x) * p.drive)
     let first = process_circuit(mut c, a, p)
     let second = process_circuit(mut c, b, p)
     c.down.downsample(first, second)
@@ -142,6 +151,11 @@ pub struct AnalogStereo {
     right: Circuit = Circuit {}
 }
 
+fn AnalogStereo.configure(mut f: AnalogStereo, params: AnalogParams) {
+    if f.params.mode != params.mode { f = AnalogStereo {} }
+    f.params = params
+}
+
 pub fn AnalogStereo.step(mut f: AnalogStereo, l: f32, r: f32) -> (f32, f32) {
     (process_analog(mut f.left, l, f.params), process_analog(mut f.right, r, f.params))
 }
@@ -150,9 +164,9 @@ pub fn AnalogStereo.step(mut f: AnalogStereo, l: f32, r: f32) -> (f32, f32) {
 /// the circuit directly to avoid decimating then interpolating again.
 pub fn AnalogStereo.step_pair(mut f: AnalogStereo, l0: f32, r0: f32, l1: f32, r1: f32) -> (f32, f32) {
     let p = f.params
-    let a = process_circuit(mut f.left, l0 * p.drive, p)
-    let b = process_circuit(mut f.right, r0 * p.drive, p)
-    let c = process_circuit(mut f.left, l1 * p.drive, p)
-    let d = process_circuit(mut f.right, r1 * p.drive, p)
+    let a = process_circuit(mut f.left, finite_sample(l0) * p.drive, p)
+    let b = process_circuit(mut f.right, finite_sample(r0) * p.drive, p)
+    let c = process_circuit(mut f.left, finite_sample(l1) * p.drive, p)
+    let d = process_circuit(mut f.right, finite_sample(r1) * p.drive, p)
     (f.left.down.downsample(a, c), f.right.down.downsample(b, d))
 }

@@ -27,6 +27,8 @@ Open [Rack](RACKS.md) to layer instruments, split notes by key or velocity, run 
 
 Each oscillator has an independent table, position, warp mode and amount, level, pan, unison, detune and tuning. The display shows the interpolated table frame before warp and effects. Use **Blend / width / phase** on either oscillator to edit its unison balance, stereo spread and phase randomization. Select a stack to add octaves or chord intervals. Play a fresh note to hear changes that initialize a stack at note-on.
 
+Click **FFT** beside Stack to cycle through Off, Stretch, Formant and Phase. Phase disperses harmonic phases with a repeatable pattern. Each click rebuilds that oscillator from its original source and updates the waveform. The first active mode uses 50% when the saved amount is zero. Preset JSON accepts a signed `spectral_amount` from −1 to 1.
+
 To load your own table, stop the transport and select a TympWT track. Drop one local **.wav** or **.wt** on Studio. Oscillator A changes to **Imported**. Undo restores the previous table. Choosing a built-in table replaces the imported data. The project embeds the cycles, so you can move the original file.
 
 Use 1–256 complete frames of 2048 samples each, up to 8 MiB per input file. Studio converts WAV to mono and accepts float and integer Surge WT tables. A full 256-frame table adds about 2.67 MiB to a project. Projects have a 16 MiB limit. The User Bank's 256 KiB patch limit fits only small tables.
@@ -45,7 +47,7 @@ DX7 patches with four-level envelopes expose T1 through T4 as times in milliseco
 
 Choose a waveform for each oscillator and tune in semitones and cents. Pulse width affects pulse waves. Oscillator 1's lower panel controls sub and noise. Oscillator 2's lower panel sets unison detune, width and pan spread. **Voice LFO 1** and **Voice LFO 2** reveal the analog engine's pitch, pulse-width and filter modulation. These work alongside the four LFOs on **Modulation**.
 
-Use the arrows next to **Low pass** to switch from Classic to Vintage Ladder, OB-Xd 12 or 24, K35 or Diode Acid. TympWT offers the same five models in its filter menu. In VA, the new models process the stereo sum and follow the most recent key. Classic keeps independent low-pass filters per voice.
+Use the arrows next to **Low pass** to switch from Classic to Vintage Ladder, OB-Xd 12 or 24, K35 or Diode Acid. TympWT offers the same five models in its filter menu. In VA, the new models process the stereo sum and follow the most recent key. Both Voice LFO cutoff controls modulate the selected circuit using the newest active voice’s clocks. Classic keeps independent low-pass filters per voice.
 
 The amp ADSR shapes loudness. The mod ADSR can move the ladder low pass, high pass and pitch. Set the high-pass cutoff to its minimum to bypass it. VA uses the preset's mono or poly voice allocation.
 
