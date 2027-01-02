@@ -29,7 +29,7 @@ Each oscillator has an independent table, position, warp mode and amount, level,
 
 Click **FFT** beside Stack to cycle through Off, Stretch, Formant and Phase. Phase disperses harmonic phases with a repeatable pattern. Each click rebuilds that oscillator from its original source and updates the waveform. The first active mode uses 50% when the saved amount is zero. Preset JSON accepts a signed `spectral_amount` from −1 to 1.
 
-To load your own table, stop the transport and select a TympWT track. Drop one local **.wav** or **.wt** on Studio. Oscillator A changes to **Imported**. Undo restores the previous table. Choosing a built-in table replaces the imported data. The project embeds the cycles, so you can move the original file.
+To load your own table, stop the transport and select a TympWT track. Drop one local **.wav** or **.wt** on Studio. For WAV files, close either transcription panel first. Oscillator A changes to **Imported**. Undo restores the previous table. Choosing a built-in table replaces the imported data. The project embeds the cycles, so you can move the original file.
 
 Use 1–256 complete frames of 2048 samples each, up to 8 MiB per input file. Studio converts WAV to mono and accepts float and integer Surge WT tables. A full 256-frame table adds about 2.67 MiB to a project. Projects have a 16 MiB limit. The User Bank's 256 KiB patch limit fits only small tables.
 

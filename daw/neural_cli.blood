@@ -1,0 +1,93 @@
+/// Headless entry points use the same offline action as the desktop. Waiting
+/// for the worker here blocks only the requesting CLI or stdio client.
+namespace tympanic.daw
+
+priv struct NeuralPanel {
+    endpoint: str = ""
+    path: str = ""
+    selection: str = ""
+    model: NeuralModel = .Dettato
+    split: NeuralSplit = .Off
+    beat_this: bool = false
+    new_project: bool = false
+}
+
+priv fn neural_args(panel: NeuralPanel, revision: u64, replace: bool) -> NeuralArgs fails { StudioError } {
+    let tracks: Vec<u64> = []
+    if !panel.selection.trim().is_empty() {
+        for part in panel.selection.split(",") {
+            let number = std.num.parse_u64(part.trim()) catch { _ => fail StudioError { detail: "Use track numbers such as 1,3 or leave blank for all" } }
+            tracks.push(number)
+        }
+    }
+    NeuralArgs { in_path: panel.path.clone(), expected_revision: revision, model: panel.model,
+        beat_this: panel.beat_this, split: panel.split, new_project: replace, tracks }
+}
+
+priv fn submit_neural(mut state: StudioState, replace: bool) fails { StudioError } {
+    let args = neural_args(state.neural, state.session.revision(), replace)?
+    queue_offline(mut state, .Neural { args, endpoint: state.neural.endpoint.clone() }, false)?
+}
+
+priv fn neural_worker(s: DawSession, move args: NeuralArgs, endpoint: str) -> EditDraft
+    needs { std.sys.Fs, std.sys.Threads, std.sys.Process } fails { StudioError }
+{
+    check_neural(s, args, endpoint)?
+    let job = OfflineJob { doc: StudioSessionDoc.from_session(s), revision: s.revision(),
+        action: .Neural { args, endpoint: endpoint.clone() } }
+    let result = match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("Tympanic MIDI") }, run_offline) {
+        .Ok(task) => task.join()
+        .Err(err) => fail StudioError { detail: "Cannot start transcription worker: ${err.error}" }
+    }
+    match move result {
+        .Draft { value } => move value
+        .Failed { message } => fail StudioError { detail: message }
+        _ => fail StudioError { detail: "Expected a transcription proposal" }
+    }
+}
+
+priv fn neural_mcp(mut s: DawSession, json: str, endpoint: str, client: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Threads, std.sys.Process } {
+    let args = std.json.decode<NeuralArgs>(json) catch { err => return .Err(err.format()) }
+    let info = try {
+        let draft = neural_worker(s, move args, endpoint)?
+        publish_draft(mut s, move draft, mcp_origin(client))?
+    } catch { StudioError { detail } => return .Err(detail) }
+    .Ok(std.json.encode(info))
+}
+
+priv fn neural_option(mut panel: NeuralPanel, key: str, value: str) fails { std.sys.IoError } {
+    match key {
+        "--audio-server" => {
+            let _ = neural_url(value) catch { StudioError { detail } => fail std.sys.IoError { kind: .Invalid, path: detail } }
+            panel.endpoint = value.clone()
+        }
+        "--transcribe" => panel.path = value.clone()
+        "--audio-tracks" => panel.selection = value.clone()
+        "--audio-model" => panel.model = std.json.decode<NeuralModel>(std.json.encode(value)) catch { _ => fail studio_usage() }
+        "--split" => panel.split = std.json.decode<NeuralSplit>(std.json.encode(value)) catch { _ => fail studio_usage() }
+        _ => fail studio_usage()
+    }
+}
+
+pub fn transcribe_audio(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Process } fails { std.sys.IoError } {
+    if args.len() < 2 || !args[1].ends_with(".tympanic.json") {
+        fail std.sys.IoError { kind: .Invalid, path: "transcribe-audio INPUT OUTPUT.tympanic.json --audio-server HOST:PORT" }
+    }
+    let launch = studio_launch(args[2..])?
+    if !launch.neural.path.is_empty() || !launch.open.is_empty() || !launch.socket.is_empty() || launch.midi ||
+        !launch.model.is_empty() || launch.low_latency || !launch.recovery { fail studio_usage() }
+    launch.neural.path = args[0].clone()
+    try {
+        check_export_destination(args[1])?
+        let session = DawSession.new_project()
+        let request = neural_args(launch.neural, session.revision(), true)?
+        let draft = neural_worker(session, move request, launch.neural.endpoint)?
+        let doc = draft.proposal.proposed
+        let json = std.json.encode(doc)
+        publish_delivery(args[1], json)?
+        std.sys.Stdio.write_out("Wrote ${args[1]} (${import_count(doc.tracks.len(), "track")}, ${import_count(doc.loop_bars.to_u64(), "bar")})\n")?
+    } catch {
+        StudioError { detail } => fail std.sys.IoError { kind: .Invalid, path: detail }
+        _ => ?
+    }
+}

@@ -1,0 +1,194 @@
+/// audio.cpp's offline task API. Only an explicitly chosen loopback listener
+/// receives audio. Never forward filenames, credentials or server-local paths.
+namespace tympanic.daw
+
+priv const NEURAL_WAV_BYTES: u64 = 67_108_864
+priv const NEURAL_REPLY_BYTES: u64 = 8_388_608
+priv const NEURAL_SPLIT_BYTES: u64 = 268_435_456
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum NeuralModel { Dettato, Muscriptor, Rosvot }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum NeuralSplit { Off, Htdemucs, @std.Json(rename: "htdemucs_6stems") HtdemucsSix, BsRoformer }
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct NeuralArgs {
+    /// Local WAV file or directory of pre-split WAV files.
+    in_path: str
+    expected_revision: u64
+    model: NeuralModel = .Dettato
+    split: NeuralSplit = .Off
+    beat_this: bool = false
+    /// One-based imported track numbers in file/channel order. Empty selects all.
+    tracks: Vec<u64> = []
+    /// Stage a replacement with a fresh save path instead of appending.
+    new_project: bool = false
+}
+
+priv fn neural_model_id(model: NeuralModel) -> str {
+    match model { .Dettato => "dettato", .Muscriptor => "muscriptor", .Rosvot => "rosvot" }
+}
+
+priv fn neural_split_id(split: NeuralSplit) -> str {
+    match split { .Off => "off", .Htdemucs => "htdemucs", .HtdemucsSix => "htdemucs_6stems", .BsRoformer => "bs_roformer" }
+}
+
+priv fn neural_url(endpoint: str) -> str fails { StudioError } {
+    let input = endpoint.trim()
+    if input.is_empty() { fail StudioError { detail: "Set a local audio server in Co-producer → Audio or use --audio-server 127.0.0.1:8080" } }
+    let address = if input.starts_with("http://") { input[7..].clone() } else { input }
+    let host = if address.starts_with("[::1]:") { "[::1]" }
+        else if address.starts_with("localhost:") { "localhost" }
+        else if address.starts_with("127.0.0.1:") { "127.0.0.1" }
+        else { fail StudioError { detail: "Use 127.0.0.1, localhost or [::1] and a port, e.g. 127.0.0.1:8080" } }
+    let port = std.num.parse_u16(address[host.len() + 1..]) ?? 0u16
+    if port == 0 { fail StudioError { detail: "Choose a local audio server port from 1 to 65535" } }
+    let ip = if host == "localhost" { "127.0.0.1" } else { host }
+    "http://$ip:$port/v1/tasks/run"
+}
+
+priv fn check_neural(s: DawSession, args: NeuralArgs, endpoint: str) fails { StudioError } {
+    check_proposal(s, args.expected_revision)?
+    let _ = neural_url(endpoint)?
+    if args.in_path.trim().is_empty() || args.in_path.len() > 4096 || args.in_path.contains("\0") {
+        fail StudioError { detail: "Choose a local WAV file or stem folder" }
+    }
+    if args.tracks.len() > STUDIO_MAX_TRACKS { fail StudioError { detail: "Select at most 16 tracks" } }
+    for i in 0..args.tracks.len() {
+        if args.tracks[i] == 0 || args.tracks.slice(0, i).contains(args.tracks[i]) {
+            fail StudioError { detail: "Choose distinct track numbers starting at 1" }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct NeuralArtifact { kind: str, payload: str }
+
+@derive(std.Json)
+priv struct NeuralStem { id: str, audio: str }
+
+@derive(std.Json)
+priv struct BeatTimes { beats: Vec<f64> = [], downbeats: Vec<f64> = [] }
+
+@derive(std.Json)
+priv struct BeatOutput { data: BeatTimes }
+
+@derive(std.Json)
+priv struct NeuralResponse {
+    artifacts: Vec<NeuralArtifact> = []
+    named_audio_outputs: Vec<NeuralStem> = []
+    audio: Option<str> = .None
+    custom_schema_output: Option<BeatOutput> = .None
+}
+
+@derive(Copy)
+priv enum NeuralFormat { Midi, Beats, Stems }
+
+// curl reads @- before sending the request. Stream the JSON envelope and
+// base64 separately to avoid another full copy of a long stem on the worker.
+priv fn audio_post(url: str, format: NeuralFormat, model: str, wav: str, limit: u64) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { std.sys.IoError, StudioError }
+{
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some([])
+    cmd.timeout_ns = 95_000_000_000
+    cmd.args = ["--disable", "--silent", "--fail", "--noproxy", "*", "--proto", "=http", "--globoff",
+        "--connect-timeout", "2", "--max-time", "90", "--max-filesize", "$limit",
+        "--header", "Content-Type: application/json", "--data-binary", "@-", "--url", url.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    let rx = std.bytes.Bytes.new()
+    try {
+        let options = match format {
+            .Midi => r#"{"output_format":"midi"}"#
+            .Beats => r#"{"output_format":"json"}"#
+            .Stems => "{}"
+        }
+        child.write_all("{\"model\":\"${model}\",\"request\":{\"options\":$options,\"audio_base64\":\"")?
+        child.write_all(wav)?
+        child.write_all("\"}}")?
+        child.close_stdin()
+        while child.read_stdout_some(mut rx)? > 0 {
+            if rx.len() > limit { fail StudioError { detail: "Audio server response too large. Try a shorter WAV." } }
+        }
+    } catch {
+        err => { child.abort(); fail err }
+    }
+    let status = child.close_exit()?
+    if status != (.Code { code: 0 }) {
+        if status == (.Code { code: 63 }) { fail StudioError { detail: "Audio server response too large. Try a shorter WAV." } }
+        fail StudioError { detail: "Check the local audio server and $model at $url. Verify the WAV and upload limit." }
+    }
+    rx
+}
+
+priv fn audio_task(url: str, format: NeuralFormat, model: str, wav: str) -> NeuralResponse
+    needs { std.sys.Process } fails { StudioError }
+{
+    let limit = if format is .Stems { NEURAL_SPLIT_BYTES } else { NEURAL_REPLY_BYTES }
+    let rx = audio_post(url, format, model, wav, limit) catch {
+        std.sys.IoError { .. } => fail StudioError { detail: "Check /usr/bin/curl and the local audio server at $url" }
+        _ => ?
+    }
+    std.json.decode_bytes<NeuralResponse>(rx.view_of()) catch {
+        std.json.Bad { .. } => fail StudioError { detail: "Invalid $model response. Use an audio.cpp /v1/tasks/run server." }
+    }
+}
+
+priv fn neural_midi(url: str, model: NeuralModel, wav: str) -> tympanic.midi.MidiFile
+    needs { std.sys.Process } fails { StudioError }
+{
+    let response = audio_task(url, .Midi, neural_model_id(model), wav)?
+    let payload: Option<str> = .None
+    for item in move response.artifacts {
+        if item.kind != "midi" { continue }
+        if payload.is_some() { fail StudioError { detail: "Expected one multi-track MIDI artifact per stem" } }
+        payload = .Some(move item.payload)
+    }
+    let .Some(data) = move payload else { fail StudioError { detail: "No MIDI artifact. Check the ${neural_model_id(model)} model registration." } }
+    let bytes = std.enc.base64_decode_vec(data, .Standard) catch {
+        std.Malformed { .. } => fail StudioError { detail: "Invalid base64 MIDI from the audio server" }
+    }
+    if bytes.len() > MIDI_IMPORT_BYTES { fail StudioError { detail: "MIDI exceeds 4 MiB. Try a shorter WAV." } }
+    tympanic.midi.decode_smf(bytes.view_of()) catch {
+        tympanic.midi.MidiError { detail } => fail StudioError { detail: "Invalid server MIDI. $detail" }
+    }
+}
+
+priv fn neural_files(path: str, split: NeuralSplit) -> (Vec<str>, bool)
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    let kind = std.sys.Fs.lstat(path)?.kind
+    if kind == .File && std.text.ascii_lower_str(path).ends_with(".wav") { return ([path.clone()], false) }
+    if kind != .Dir { fail StudioError { detail: "Choose a regular WAV file or a stem folder" } }
+    if split != .Off { fail StudioError { detail: "Turn off separation for pre-split stems" } }
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(path)? {
+        if entry.kind != .File || entry.name.starts_with(".") || !std.text.ascii_lower_str(entry.name).ends_with(".wav") { continue }
+        files.push(std.path.join(path, entry.name))
+        if files.len() > STUDIO_MAX_TRACKS { fail StudioError { detail: "Choose a folder with at most 16 WAV stems" } }
+    }
+    if files.is_empty() { fail StudioError { detail: "No WAV stems in this folder" } }
+    files.sort()
+    (files, true)
+}
+
+priv fn neural_wav_header(data: [u8]) -> bool {
+    data.len() >= 44 && data.len() <= NEURAL_WAV_BYTES &&
+        std.bytes.starts_with(data, "RIFF") && std.bytes.starts_with(data[8..], "WAVE")
+}
+
+priv fn neural_wav(path: str) -> str needs { std.sys.Fs } fails { StudioError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, NEURAL_WAV_BYTES) catch {
+        std.sys.IoError { .. } => fail StudioError { detail: "Choose a readable WAV up to 64 MiB per stem" }
+    }
+    if !neural_wav_header(bytes.view_of()) {
+        fail StudioError { detail: "Expected a RIFF WAV file. Check $path" }
+    }
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}

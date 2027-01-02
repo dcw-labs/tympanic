@@ -2,9 +2,12 @@
 /// Studio frames so a modal desktop dialog cannot block playback or MIDI.
 namespace tympanic.daw
 
+@derive(Copy, Eq)
+priv enum AudioPicker { Off, Stem, Wav, Folder }
+
 priv struct FilePicker {
+    audio: AudioPicker = .Off
     save: bool
-    stem: bool = false
     revision: u64
     proposal: Option<u64>
     saved_path: str
@@ -21,13 +24,15 @@ priv fn can_choose_file(s: StudioState) -> bool {
         s.popup.kind == .Closed && s.files.confirm.is_none()
 }
 
-priv fn request_picker(mut s: StudioState, save: bool, stem: bool = false) fails { StudioError } {
+priv fn request_picker(mut s: StudioState, save: bool, audio: AudioPicker = .Off) fails { StudioError } {
     if s.picker.is_some() { return }
     if !can_choose_file(s) { fail StudioError { detail: "Finish the current edit before choosing a file" } }
     if save && s.session.auditioning() { fail StudioError { detail: "Return to A before saving" } }
-    s.picker = .Some(FilePicker { save, stem, revision: s.session.revision(), proposal: pending_proposal_id(s.session),
+    s.picker = .Some(FilePicker { save, audio, revision: s.session.revision(), proposal: pending_proposal_id(s.session),
         saved_path: s.files.saved_path.clone() })
-    s.session.status_msg = if stem { "Choose one monophonic WAV" } else if save { "Choose where to save the project" } else { "Choose a Studio project or MIDI file" }
+    s.session.status_msg = if audio == .Stem { "Choose one monophonic WAV" }
+        else if audio != .Off { "Choose a local WAV file or stem folder" }
+        else if save { "Choose where to save the project" } else { "Choose a Studio project or MIDI file" }
 }
 
 priv fn picker_current(s: StudioState, dialog: FilePicker) -> bool {
@@ -35,9 +40,10 @@ priv fn picker_current(s: StudioState, dialog: FilePicker) -> bool {
         dialog.proposal == pending_proposal_id(s.session)
 }
 
-priv fn picker_command(kde: bool, save: bool, stem: bool, initial: str) -> std.sys.Command needs { std.sys.Env } {
-    let title = if stem { "Choose a WAV stem" } else if save { "Save Studio project" } else { "Open Studio project or MIDI" }
-    let filter = if stem { "*.wav *.WAV" } else if save { "*.tympanic.json *.json" } else { "*.tympanic.json *.json *.mid *.midi *.MID *.MIDI *.JSON" }
+priv fn picker_command(kde: bool, save: bool, initial: str, audio: AudioPicker) -> std.sys.Command needs { std.sys.Env } {
+    let wav = audio == .Stem || audio == .Wav
+    let title = if audio == .Folder { "Choose stem folder" } else if wav { "Choose WAV file" } else if save { "Save Studio project" } else { "Open Studio project or MIDI" }
+    let filter = if wav { "*.wav *.WAV" } else if save { "*.tympanic.json *.json" } else { "*.tympanic.json *.json *.mid *.midi *.MID *.MIDI *.JSON" }
     let cmd = std.sys.command(if kde { "/usr/bin/kdialog" } else { "/usr/bin/zenity" })
     // Studio forces NVIDIA EGL for its own Vulkan probe on some hosts.
     // GTK and Qt need normal desktop driver discovery in the child.
@@ -47,7 +53,10 @@ priv fn picker_command(kde: bool, save: bool, stem: bool, initial: str) -> std.s
         env.push("$key=$value")
     }
     cmd.env = .Some(env)
-    if kde {
+    if audio == .Folder {
+        cmd.args = if kde { ["--title", title.clone(), "--getexistingdirectory", initial.clone()] }
+            else { ["--file-selection", "--directory", "--title=$title", "--filename=$initial"] }
+    } else if kde {
         cmd.args = ["--title", title.clone(), if save { "--getsavefilename" } else { "--getopenfilename" },
             initial.clone(), "$title ($filter)\nAll files (*)"]
     } else {
@@ -57,7 +66,7 @@ priv fn picker_command(kde: bool, save: bool, stem: bool, initial: str) -> std.s
     cmd
 }
 
-priv fn start_picker(s: StudioState, save: bool, stem: bool) -> PickerProcess
+priv fn start_picker(s: StudioState, save: bool, audio: AudioPicker) -> PickerProcess
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
 {
     let kde = (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").contains("KDE")
@@ -71,8 +80,8 @@ priv fn start_picker(s: StudioState, save: bool, stem: bool) -> PickerProcess
     let name = if save { "${s.session.title.replace("/", "-")}.tympanic.json" } else { "" }
     let initial = if !save && !dir.ends_with("/") { "$dir/" } else { std.path.join(dir, name) }
     let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let child = std.sys.spawn_io(picker_command(kde, save, stem, initial), opts) catch {
-        std.sys.IoError { .. } => std.sys.spawn_io(picker_command(!kde, save, stem, initial), opts)?
+    let child = std.sys.spawn_io(picker_command(kde, save, initial, audio), opts) catch {
+        std.sys.IoError { .. } => std.sys.spawn_io(picker_command(!kde, save, initial, audio), opts)?
     }
     child.close_stdin()
     PickerProcess { child: move child, rx: std.bytes.Bytes.new() }
@@ -97,13 +106,17 @@ priv fn picker_ready(mut c: PickerProcess) -> bool fails { std.sys.IoError } {
     c.eof && c.child.try_wait()?.is_some()
 }
 
-priv fn picker_fallback(mut s: StudioState, save: bool, stem: bool = false) {
+priv fn picker_fallback(mut s: StudioState, save: bool, audio: AudioPicker = .Off) {
     s.picker = .None
+    if audio == .Wav || audio == .Folder {
+        s.session.status_msg = "File chooser unavailable. Enter a WAV or folder path."
+        return
+    }
     open_page(mut s, .Project)
     s.recovery.visible = false
     s.files.recent = false
-    if stem {
-        s.files.transcribe = true
+    s.files.transcribe = audio == .Stem
+    if s.files.transcribe {
         project_error(mut s, "File chooser unavailable. Enter the WAV file path.")
         return
     }
@@ -118,16 +131,20 @@ priv fn picker_result(mut s: StudioState, dialog: FilePicker, result: std.sys.Ex
         s.session.status_msg = "Studio changed while choosing a file. Choose the file again."
         return .None
     }
-    if result != (.Code { code: 0 }) { picker_fallback(mut s, dialog.save, dialog.stem); return .None }
+    if result != (.Code { code: 0 }) { picker_fallback(mut s, dialog.save, dialog.audio); return .None }
     // Preserve whitespace in filenames. Both helpers append one newline.
     let path = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
-    if !local_path(path) || path.ends_with("/") {
+    if !local_path(path) || (dialog.audio != .Folder && path.ends_with("/")) {
         project_error(mut s, "Choose one local file")
         return .None
     }
-    if dialog.stem {
+    if dialog.audio == .Stem || dialog.audio == .Wav {
         if !std.text.ascii_lower_str(path).ends_with(".wav") { project_error(mut s, "Choose a WAV file"); return .None }
-        return .Some(.Input { field: .StemInput, value: path })
+        if dialog.audio == .Stem { return .Some(.Input { field: .StemInput, value: path }) }
+    }
+    if dialog.audio != .Off {
+        s.session.status_msg = "Audio selected. Stage tracks or review a new song."
+        return .Some(.Input { field: .AudioPath, value: path })
     }
     if dialog.save {
         if is_midi_path(path) { project_error(mut s, "Use Export MIDI for MIDI files"); return .None }
@@ -144,7 +161,11 @@ priv fn pump_picker(mut s: StudioState, mut call: Option<PickerProcess>) -> Opti
         let ready = picker_ready(mut c) catch {
             std.sys.IoError { .. } => {
                 close_picker(.Some(move c))
-                if s.picker is .Some(dialog) { picker_fallback(mut s, dialog.save, dialog.stem) }
+                if s.picker is .Some(dialog) {
+                    let save = dialog.save
+                    let audio = dialog.audio
+                    picker_fallback(mut s, save, audio)
+                }
                 return .None
             }
         }
@@ -156,7 +177,11 @@ priv fn pump_picker(mut s: StudioState, mut call: Option<PickerProcess>) -> Opti
         return picker_result(mut s, dialog, result, text)
     }
     if s.picker is .Some(dialog) {
-        let child = start_picker(s, dialog.save, dialog.stem) catch { std.sys.IoError { .. } => { picker_fallback(mut s, dialog.save, dialog.stem); return .None } }
+        let save = dialog.save
+        let audio = dialog.audio
+        let child = start_picker(s, save, audio) catch {
+            std.sys.IoError { .. } => { picker_fallback(mut s, save, audio); return .None }
+        }
         close_picker(std.mem.replace(mut call, .Some(move child)))
     }
     .None

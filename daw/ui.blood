@@ -147,6 +147,7 @@ pub struct StudioState {
     priv nav_compose: StudioPage = .Roll
     priv nav_sound: StudioPage = .Library
     priv nav_mix: StudioPage = .Mixer
+    priv neural: NeuralPanel = NeuralPanel {}
     priv files: ProjectForm = ProjectForm {}
     priv recent_projects: RecentProjects = RecentProjects {}
     priv picker: Option<FilePicker> = .None
@@ -1155,7 +1156,7 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         v.key(.Escape, plain, .File { action: .CancelPicker })
         return
     }
-    if s.page == .Project || s.page == .Library || (s.page == .Assistant && s.co.tab == .Ask) {
+    if s.page == .Project || s.page == .Library || (s.page == .Assistant && (s.co.tab == .Ask || s.co.tab == .Audio)) {
         v.key(.Escape, plain, .Page { page: .Roll })
         return
     }
@@ -1906,7 +1907,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .Mixer { action } => mixer_action(mut s, action)
         .Scope { action } => scope_action(mut s, action)
         .Assist { action } => {
-            if action == (.Tab { tab: .Chords }) || action == (.Tab { tab: .Groove }) { open_page(mut s, .Assistant) }
+            if action == (.Tab { tab: .Audio }) || action == (.Tab { tab: .Chords }) || action == (.Tab { tab: .Groove }) { open_page(mut s, .Assistant) }
             if action == (.Tab { tab: .Ask }) || action is .Example { .. } {
                 open_page(mut s, .Assistant)
                 cmds.focus(ui.Id.root().child("root").child("assistant").child("body").child("local").child("request").child("brief"))
@@ -1943,7 +1944,24 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
         .File { action } => dispatch_file(mut s, action, mut cmds)
         .SelectedFile { path, save } => {
             if !can_choose_file(s) || s.picker.is_some() || !local_path(path) { return }
-            if !save && table_path(path) { load_table(mut s, path, ti); return }
+            if !save && table_path(path) {
+                // Only an open transcription panel takes WAV drops as input.
+                // Everywhere else WAVs, like WT files, still load oscillator A.
+                if std.text.ascii_lower_str(path).ends_with(".wav") {
+                    if s.page == .Assistant && s.co.tab == .Audio {
+                        edit_field(mut s, .AudioPath, move path)
+                        s.session.status_msg = "WAV selected. Stage tracks or review a new song."
+                        return
+                    }
+                    if s.page == .Project && s.files.transcribe {
+                        edit_field(mut s, .StemInput, move path)
+                        s.session.status_msg = "WAV selected. Create a proposal to transcribe it."
+                        return
+                    }
+                }
+                load_table(mut s, path, ti)
+                return
+            }
             let action = if save { FileAction.Save } else if is_midi_path(path) { FileAction.ImportMidi } else { FileAction.Open }
             dispatch_file(mut s, action, mut cmds, path)
         }
@@ -2167,6 +2185,12 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
     state.session.sounds_path = sounds_path.clone()
     let recovery = start_recovery(mut state, if opts.recovery { recovery_dir } else { "" }, opts.open.is_empty())
     defer { let _ = close_recovery(move recovery, state.recovery.clean_exit) }
+    state.neural = opts.neural.clone()
+    if !state.neural.path.is_empty() {
+        open_page(mut state, .Assistant)
+        state.co.tab = .Audio
+        submit_neural(mut state, state.neural.new_project) catch { StudioError { detail } => state.session.status_msg = detail }
+    }
     state.keys.want_port = opts.midi
     defer MidiPort.close()
     state.model = ModelPanel { name: opts.model.clone(), port: opts.port, port_text: "${opts.port}" }

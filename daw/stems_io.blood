@@ -174,3 +174,27 @@ priv fn discard_entries(entries: Vec<DeliveryEntry>) -> bool needs { std.sys.Fs 
     }
     clean
 }
+
+priv fn write_delivery_file(path: str, bytes: [u8], mut entries: Vec<DeliveryEntry>)
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    let fd = create_delivery_file(path, mut entries)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    if std.sys.Fs.size(fd)? != bytes.len() { fail StudioError { detail: "Incomplete output file" } }
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+priv fn publish_delivery(path: str, bytes: [u8]) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    let parent = delivery_parent(path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    let dest = pinned_destination(parent, path)?
+    let entries: Vec<DeliveryEntry> = []
+    try {
+        write_delivery_file(dest, bytes, mut entries)?
+        verify_destination(entries[0], path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cleanup_result(delivery_error(kind, path), discard_entries(entries), path)
+        StudioError { detail } => fail cleanup_result(StudioError { detail }, discard_entries(entries), path)
+    }
+}

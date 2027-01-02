@@ -30,6 +30,8 @@ Choose **one** socket mode at launch. The proxy discovers it on connection. Stud
 
 Run `out/tympanic-studio mcp` by itself for a separate, in-memory session with the full tool set. It never attaches to a window. Save its output before closing the client.
 
+[Local audio transcription](AUDIO_TO_MIDI.md#command-line-and-mcp) is a Full tool. Configure an audio server in Studio or launch standalone MCP with `--audio-server 127.0.0.1:8080`. Call `transcribe_audio_neural` with `in_path` and `expected_revision` to stage a single proposal from a WAV or stem folder. The tool cannot change the endpoint.
+
 ## Review a request
 
 1. Select a track and optionally select some notes. Press **Ctrl+K**, choose loop or whole song, write the brief and choose **Send to MCP**.

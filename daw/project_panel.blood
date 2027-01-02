@@ -12,7 +12,7 @@ pub enum FileAction {
 }
 
 @derive(Copy, Eq)
-pub enum StudioField { Title, Track, Path, MidiPath, WavPath, FlacPath, StemFolder, StemInput, Search, SoundName, PatchName, Request, ModelPort, VariationName }
+pub enum StudioField { Title, Track, Path, MidiPath, WavPath, FlacPath, StemFolder, StemInput, Search, SoundName, PatchName, Request, ModelPort, AudioServer, AudioPath, AudioTracks, VariationName }
 
 priv struct ProjectForm {
     saved_path: str = ""
@@ -53,6 +53,9 @@ priv fn edit_field(mut s: StudioState, field: StudioField, move value: str) {
                 s.model.history.clear()
             }
         }
+        .AudioServer => s.neural.endpoint = move value
+        .AudioPath => s.neural.path = move value
+        .AudioTracks => s.neural.selection = move value
         .Request => s.co.request = move value
         .SoundName => s.browser.sound_name = move value
         .PatchName => s.device.patch_draft = move value
@@ -306,7 +309,7 @@ priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds
             s.session.status_msg = "Exported ${s.files.midi}"
         }
         .StemPanel => s.files.transcribe = !s.files.transcribe
-        .ChooseStem => request_picker(mut s, false, true)?
+        .ChooseStem => request_picker(mut s, false, .Stem)?
         .StemNew | .StemSelected => s.files.stem.new_track = action == .StemNew
         .StemBend => s.files.stem.pitch_bend = !s.files.stem.pitch_bend
         .StemExpression => s.files.stem.expression = !s.files.stem.expression
@@ -493,6 +496,7 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                     pill_btn(mut v, "import", "Import MIDI", false, BORDER_HI, .File { action: .ImportMidi })
                     pill_btn(mut v, "export", "Export MIDI", true, ACCENT_CYAN, .File { action: .ExportMidi })
                     pill_btn(mut v, "transcribe", "Transcribe WAV", false, ACCENT_VIOLET, .File { action: .StemPanel })
+                    co_button(mut v, "audio", "Audio to MIDI…", false, ACCENT_CYAN, .Tab { tab: .Audio })
                 }
                 let stems = s.files.stems
                 let lossless = s.files.format == .Flac

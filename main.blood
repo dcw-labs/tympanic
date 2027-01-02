@@ -14,10 +14,11 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  ps1-v2     [out_dir]            Export 3 odd/mixed-meter (6/8, 7/8->4/4, E Mixolydian) PS1 projects\n")?
     std.sys.Stdio.write_out("  orchestra-rpp [out_dir]         Export 'Crown of the Horizon' 11-track orchestral .RPP\n\n")?
     std.sys.Stdio.write_out("Pure-Blood Native DAW, Synth Suite & MCP Co-Producer (Zero External Plugins):\n")?
-    std.sys.Stdio.write_out("  studio [--open FILE] [--midi] [--low-latency] [--no-recovery] [--mcp SOCKET | --mcp-review SOCKET] [--model LOCAL_NAME [--port PORT]]   Open a project or MIDI file in Studio\n")?
+    std.sys.Stdio.write_out("  studio [--open FILE] [--midi] [--low-latency] [--no-recovery] [--mcp SOCKET | --mcp-review SOCKET] [--model LOCAL_NAME [--port PORT]] [--audio-server HOST:PORT] [--transcribe WAV_OR_FOLDER [--new-project]]   Open a project or MIDI file in Studio\n")?
     std.sys.Stdio.write_out("      --low-latency              Request an 8 ms output buffer for live recording (default 24 ms)\n")?
     std.sys.Stdio.write_out("  studio-shot [out.png] [view] [compact]   Capture the native UI, e.g. automation or lanes\n")?
-    std.sys.Stdio.write_out("  mcp [--connect SOCKET]          Start a stdio co-producer or connect to an open Studio project\n")?
+    std.sys.Stdio.write_out("  transcribe-audio INPUT OUTPUT.tympanic.json --audio-server HOST:PORT [--audio-model dettato|muscriptor|rosvot] [--beat-this] [--split htdemucs|htdemucs_6stems|bs_roformer] [--audio-tracks 1,3]\n")?
+    std.sys.Stdio.write_out("  mcp [--connect SOCKET | --audio-server HOST:PORT]          Start a stdio co-producer or connect to an open Studio project\n")?
     std.sys.Stdio.write_out("  wt-demo    [out_dir]            Render 100%-pure-Blood TympWT/FM/VA showcase & JSON presets\n")?
     std.sys.Stdio.write_out("  edm-bench                       Check five 4-note x 8-unison patches at 10x real time\n")?
     std.sys.Stdio.write_out("  edm-demo   [out_dir]            Render unmastered WAV examples for factory voices 128-134\n")?
@@ -215,7 +216,7 @@ priv fn arrange_midi(args: [str])
 }
 
 pub fn main()
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Threads }
     fails { std.sys.IoError, tympanic.midi.MidiError, tympanic.sfz.SfzLoadError, tympanic.presets.PresetForgeError, audio.Error }
 {
     let args = std.os.args()
@@ -249,9 +250,13 @@ pub fn main()
         tympanic.ps1_v2.export_ps1_v2(out_dir)?
         return
     }
+    if cmd == "transcribe-audio" {
+        tympanic.daw.transcribe_audio(args[1..])?
+        return
+    }
     if cmd == "studio" {
         let launch = tympanic.daw.studio_launch(args[1..])?
-        let rc = provide { ui.WindowHost, tympanic.daw.LiveAudio, tympanic.daw.MidiPort, tympanic.daw.FileDrop, std.sys.Threads.Live, std.sys.SystemProcess } {
+        let rc = provide { ui.WindowHost, tympanic.daw.LiveAudio, tympanic.daw.MidiPort, tympanic.daw.FileDrop } {
             tympanic.daw.run_studio_app(launch, tympanic.daw.user_sounds_path(), tympanic.daw.recovery_directory())?
         }
         if rc != 0u8 {
@@ -277,9 +282,12 @@ pub fn main()
     if cmd == "mcp" {
         if args.len() == 1 {
             tympanic.daw.run_mcp_server(tympanic.daw.user_sounds_path())?
+        } else if args.len() == 3 && args[1] == "--audio-server" {
+            let _ = tympanic.daw.studio_launch(args[1..])?
+            tympanic.daw.run_mcp_server(tympanic.daw.user_sounds_path(), args[2])?
         } else if args.len() == 3 && args[1] == "--connect" && !args[2].is_empty() {
             provide { std.os.Libc, std.sys.Poll.Live } { tympanic.daw.run_mcp_proxy(args[2])? }
-        } else { fail std.sys.IoError { kind: .Invalid, path: "mcp [--connect SOCKET]" } }
+        } else { fail std.sys.IoError { kind: .Invalid, path: "mcp [--connect SOCKET | --audio-server HOST:PORT]" } }
         return
     }
     if cmd == "wt-demo" {

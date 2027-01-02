@@ -834,6 +834,7 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<GrooveGuide>("inspect_groove", "Measure MIDI timing offsets and velocities against a grid. Read 1–4 bars. Optionally isolate a pitch. Choose step_ticks 60, 80, 120, 160, 240, 320 or 480.")?
         studio_tool<GrooveArgs>("apply_groove", "Transfer the guide's measured feel to destination notes. Start at start_bar, repeat by bar. Timing and relative accents are percentages. Inspect the guide first.")?
         studio_tool<ChordEdits>("edit_chords", "Guide future parts with symbols such as Dbmaj7, Am/C, rest or auto. Omit half for a whole bar. Inspect before editing. Does not rewrite notes.")?
+        studio_tool<NeuralArgs>("transcribe_audio_neural", "Stage editable MIDI from a local WAV or stem folder. Full access and a musician-configured audio server required. Review with review_edits.")?
         studio_tool<GameRequest>("suggest_game_music", "Stage a whole-song replacement for review. Turn 1–8 bars of one or two pitched tracks into four sections and 16 native parts. Apply starts a new save path.")?
         studio_tool<PartRequest>("suggest_part", "Stage an editable bass line, chord voicings, melodic answer or backing duo based on the sounding parts. Review with review_edits.")?
         propose_tool(review_only)?
@@ -933,10 +934,14 @@ priv fn studio_protocol(review_only: bool, linked: bool = false) -> mcp.Session 
 
 /// The first-party runner owns framing, handshake, discovery, ping and EOF.
 /// Only application calls reach the mutable studio. Never log to stdout.
-pub fn run_mcp_server(sounds_path: str = "") needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_mcp_server(sounds_path: str = "", audio_server: str = "") needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Threads } fails { std.sys.IoError } {
     let studio = McpStudio.new()
     studio.session.sounds_path = sounds_path.clone()
-    serve_mcp(|name, args, client| handle_session_tool(mut studio.session, name, args, false, client))?
+    serve_mcp(|name, args, client| {
+        if name == "transcribe_audio_neural" {
+            neural_mcp(mut studio.session, args, audio_server, client)
+        } else { handle_session_tool(mut studio.session, name, args, false, client) }
+    })?
 }
 
 priv fn caller_name(protocol: mcp.Session, ev: mcp.Event) -> str {

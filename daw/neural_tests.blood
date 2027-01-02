@@ -1,0 +1,331 @@
+namespace tympanic.daw
+
+priv fn tiny_neural_wav() -> Vec<u8> fails { StudioError } {
+    let wav = float_wav_header(1)?
+    wav.push_u64_le(0)
+    wav
+}
+
+priv fn neural_fixture(poly: bool = false, drums: bool = false) -> str {
+    let tr = tympanic.midi.MidiTrack { name: "Keys", notes: [
+        tympanic.midi.MidiNote { note: if drums { 36 } else { 60 }, start_tick: 480, dur_tick: 240, velocity: 83 }
+    ] }
+    if poly { tr.notes.push(tympanic.midi.MidiNote { note: 64, start_tick: 480, dur_tick: 360 }) }
+    let file = tympanic.midi.MidiFile { tracks: [tr] }
+    if poly {
+        file.tracks.push(tympanic.midi.MidiTrack { name: "Guitar", channel: 1, program: .Some(24), notes: [
+            tympanic.midi.MidiNote { note: 55, channel: 1, start_tick: 120, dur_tick: 480 }
+        ] })
+    }
+    let bytes = tympanic.midi.encode_smf(file)
+    std.json.encode(NeuralResponse { artifacts: [NeuralArtifact { kind: "midi", payload: std.enc.base64_str(bytes.view_of(), .Standard) }] })
+}
+
+priv struct MockTask { model: str, body: str }
+
+// Serve on an ephemeral loopback port. Observe actual HTTP headers, JSON and
+// uploaded bytes from curl while Studio's real offline thread runs.
+priv fn serve_neural(listener: std.os.Fd, expected: MockTask)
+    needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, StudioError, std.Malformed }
+{
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    wait_socket(listener, std.os.POLLIN, deadline)?
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let rx = std.bytes.Bytes.new()
+    let wav = tiny_neural_wav()?
+    let encoded = std.enc.base64_str(wav.view_of(), .Standard)
+    loop {
+        wait_socket(client, std.os.POLLIN, deadline)?
+        if std.sys.Net.recv(client, mut rx)? == 0 || rx.len() > 8192 { fail StudioError { detail: "Invalid HTTP request" } }
+        let request = rx.to_str()?
+        if !request.ends_with("}}") { continue }
+        assert request.starts_with("POST /v1/tasks/run HTTP/1.1\r\n")
+        assert request.contains("Content-Type: application/json")
+        assert request.contains("\"model\":\"${expected.model}\"")
+        assert request.contains("\"audio_base64\":\"$encoded\"")
+        if expected.model == "beat_this" { assert request.contains(r#""output_format":"json""#) }
+        else if !expected.model.starts_with("htdemucs") { assert request.contains(r#""output_format":"midi""#) }
+        break
+    }
+    std.sys.Net.send(client, "HTTP/1.1 200 OK\r\nContent-Length: ${expected.body.len()}\r\nConnection: close\r\n\r\n${expected.body}")?
+}
+
+priv fn mock_neural(mut state: StudioState, args: NeuralArgs, replies: Vec<MockTask>, stale: bool = false)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Threads, std.sys.Clock, std.os.Libc, LiveAudio }
+    fails { std.sys.IoError, StudioError, std.Malformed }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    state.neural.endpoint = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let request = std.bytes.Bytes.new()
+    request.push_str(std.json.encode(LinkCall { tool: "transcribe_audio_neural", arguments: std.json.encode(args), client: "Test client" }))
+    assert link_result(mut state, request).is_none()
+    assert state.offline.busy && state.session.proposal.is_none()
+    let worker: Option<std.sys.Thread<OfflineResult>> = .None
+    pump_offline(mut state, mut worker)
+    let .Some(task) = move worker else { assert false; return }
+    errdefer { let _ = task.join() }
+    for expected in replies { serve_neural(listener, expected)? }
+    if stale {
+        state.session.begin_edit("tempo")
+        state.session.set_bpm(113.0)
+        assert state.session.finish_edit()
+    }
+    offline_done(mut state, task.join())
+}
+
+test "Neural HTTP Dettato keeps polyphony and GM programs, filters tracks, guards revision and supports single undo" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, LiveAudio } {
+        let tmp = std.r#test.TempDir.with_prefix("tympanic-midi-")?
+        defer tmp.close_quiet()
+        let path = tmp.join("keyboard.wav")?
+        std.sys.Fs.write(path, tiny_neural_wav()?)?
+        let state = StudioState.new(false)
+        state.session = DawSession.new_project()
+        let _ = state.session.add_note(0, 0, 120, 36, 90)
+        let before = state.session.tracks[0].notes.clone()
+        let args = NeuralArgs { in_path: path, expected_revision: 0 }
+        let replies: Vec<MockTask> = [MockTask { model: "dettato", body: neural_fixture(true) }]
+        mock_neural(mut state, args, replies)?
+        assert state.offline.reply is .Some(r) && r.ok
+        assert state.session.tracks.len() == 1 && !state.session.modified()
+        assert state.session.proposal is .Some(p) && p.info.source_client == "Test client" && p.info.steps.len() == 2
+        assert (try submit_neural(mut state, false)).is_err()
+        state.session.review(1, .Preview)?
+        assert state.session.tracks.len() == 3 && state.session.tracks[1].notes.len() == 2
+        assert state.session.tracks[1].notes[0].id > before[0].id && state.session.tracks[1].notes[0].velocity == 83
+        assert state.session.tracks[2].preset == gm_preset(24)
+        state.session.review(1, .Original)?
+        assert state.session.tracks.len() == 1
+        state.session.review(1, .Apply)?
+        assert state.session.history_step(false) && !state.session.can_undo() && state.session.tracks.len() == 1
+        assert state.session.tracks[0].notes == before
+        state.offline.reply = .None
+        args.expected_revision = state.session.revision()
+        args.tracks = [2]
+        mock_neural(mut state, args, replies)?
+        assert state.session.proposal is .Some(p) && p.proposed.tracks.len() == 2 && p.proposed.tracks[1].name == "Guitar"
+        state.session.review(2, .Reject)?
+        state.offline.reply = .None
+        mock_neural(mut state, args, replies, true)?
+        assert state.offline.reply is .Some(r) && !r.ok && r.text.contains("changed")
+        assert state.session.proposal.is_none() && state.session.bpm == 113.0
+    }
+}
+
+test "Neural HTTP folder maps bass, drums, chords and ROSVOT vocals to one new-song review" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, LiveAudio } {
+        let tmp = std.r#test.TempDir.with_prefix("tympanic-stems-")?
+        defer tmp.close_quiet()
+        for stem in ["vocals.wav", "drums.wav", "bass.WAV", "other.wav"] { std.sys.Fs.write(tmp.join(stem)?, tiny_neural_wav()?)? }
+        std.sys.write_text(tmp.join("ignore.json")?, "{}")?
+        let state = StudioState.new(false)
+        state.files.saved_path = "/original.tympanic.json"
+        state.session.begin_edit("unsaved title")
+        state.session.title = "Before"
+        assert state.session.finish_edit()
+        let args = NeuralArgs { in_path: tmp.path(), expected_revision: state.session.revision(), new_project: true }
+        let normal = MockTask { model: "dettato", body: neural_fixture() }
+        mock_neural(mut state, args, [normal.clone(), MockTask { model: "dettato", body: neural_fixture(false, true) },
+            normal, MockTask { model: "rosvot", body: neural_fixture() }])?
+        assert state.session.title == "Before" && state.session.proposal is .Some(p) && p.info.replaces_song
+        do_assist(mut state, .Review { id: 1, action: .Apply })?
+        assert state.files.saved_path.is_empty() && state.session.tracks.len() == 4
+        assert state.session.tracks[0].preset == gm_preset(33) && state.session.tracks[0].name == "bass"
+        assert state.session.tracks[1].inst.kind == .Drums && state.session.tracks[1].notes[0].pitch == 36
+        assert state.session.tracks[2].preset == gm_preset(0)
+        assert state.session.tracks[3].preset == gm_preset(52) && state.session.tracks[3].name == "vocals"
+        let endpoint = state.neural.endpoint.clone()
+        assert state.session.history_step(false) && state.session.title == "Before" && state.session.modified()
+        assert state.neural.endpoint == endpoint && !std.json.encode(StudioSessionDoc.from_session(state.session)).contains(endpoint)
+    }
+}
+
+test "Neural HTTP Beat This maps variable tempo and separation feeds each named output back to a transcription model" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, LiveAudio } {
+        let tmp = std.r#test.TempDir.with_prefix("tympanic-grid-")?
+        defer tmp.close_quiet()
+        let path = tmp.join("mix.wav")?
+        let wav = tiny_neural_wav()?
+        std.sys.Fs.write(path, wav)?
+        let enc = std.enc.base64_str(wav.view_of(), .Standard)
+        let split = NeuralResponse { named_audio_outputs: [
+            NeuralStem { id: "vocals", audio: enc.clone() }, NeuralStem { id: "guitar", audio: enc }
+        ] }
+        let state = StudioState.new(false)
+        let args = NeuralArgs { in_path: path, expected_revision: 0, beat_this: true, split: .HtdemucsSix, model: .Muscriptor, new_project: true }
+        mock_neural(mut state, args, [
+            MockTask { model: "beat_this", body: r#"{"custom_schema_output":{"schema":"beat_this.beats.v1","data":{"beats":[0,0.5,1.1],"downbeats":[0]}}}"# },
+            MockTask { model: "htdemucs_6stems", body: std.json.encode(split) },
+            MockTask { model: "rosvot", body: neural_fixture() }, MockTask { model: "muscriptor", body: neural_fixture() }
+        ])?
+        state.session.review(1, .Preview)?
+        assert state.session.tracks.len() == 2 && state.session.conductor.tempo_at(480) == 100.0
+        assert state.session.tracks[0].notes[0].dur_tick == 200 && state.session.tracks[1].notes[0].start_tick == 480
+    }
+}
+
+test "Neural malformed and unreachable servers never publish partial work" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, LiveAudio } {
+        let tmp = std.r#test.TempDir.with_prefix("tympanic-invalid-")?
+        defer tmp.close_quiet()
+        let path = tmp.join("vocal.wav")?
+        std.sys.Fs.write(path, tiny_neural_wav()?)?
+        let state = StudioState.new(false)
+        let args = NeuralArgs { in_path: path, expected_revision: 0, model: .Rosvot }
+        for body in ["{", "{}", r#"{"artifacts":[{"kind":"midi","payload":"!!!"}]}"#, r#"{"artifacts":[{"kind":"midi","payload":"YmFk"}]}"#] {
+            mock_neural(mut state, args, [MockTask { model: "rosvot", body: body.clone() }])?
+            assert state.offline.reply is .Some(r) && !r.ok && !r.text.is_empty()
+            assert state.session.proposal.is_none() && !state.session.modified() && !state.offline.busy
+            state.offline.reply = .None
+        }
+        // mock_neural closed its listener. Use that exact port for refusal.
+        let failure = neural_mcp(mut state.session, std.json.encode(args), state.neural.endpoint, "producer")
+        assert failure is .Err(message) && message.contains("audio server")
+        assert state.session.proposal.is_none() && state.session.revision() == 0
+        std.sys.Fs.write(tmp.join("bass.wav")?, tiny_neural_wav()?)?
+        args.in_path = tmp.path()
+        mock_neural(mut state, args, [
+            MockTask { model: "dettato", body: neural_fixture() }, MockTask { model: "rosvot", body: "{}" }
+        ])?
+        assert state.offline.reply is .Some(r) && !r.ok && state.session.proposal.is_none()
+    }
+}
+
+test "Neural launch and live permissions require musician opt-in and exact loopback hosts" {
+    provide { std.sys.MemFs, LiveAudio } {
+        assert studio_launch([])?.neural.endpoint.is_empty()
+        for bad in ["", "127.0.0.1:0", "localhost:65536", "example.com:8000", "127.0.0.1:80/x", "localhost:80@evil", "https://localhost:80"] {
+            assert (try neural_url(bad)).is_err()
+        }
+        assert neural_url("localhost:8000")? == "http://127.0.0.1:8000/v1/tasks/run"
+        assert neural_url("http://[::1]:123")? == "http://[::1]:123/v1/tasks/run"
+        for split in ["htdemucs", "htdemucs_6stems", "bs_roformer"] {
+            let opts = studio_launch(["--audio-server","localhost:9876","--transcribe","mix.wav","--audio-model","muscriptor",
+                "--beat-this","--split",split.clone(),"--new-project","--audio-tracks","1,3"])?
+            let args = neural_args(opts.neural, 12, opts.neural.new_project)?
+            assert args.expected_revision == 12 && args.beat_this && args.new_project && args.tracks.len() == 2
+            assert args.model == .Muscriptor && neural_split_id(args.split) == split
+        }
+        let state = StudioState.new(false)
+        let args = NeuralArgs { in_path: "vocals.wav", expected_revision: 0 }
+        let request = std.bytes.Bytes.new()
+        request.push_str(std.json.encode(LinkCall { tool: "transcribe_audio_neural", arguments: std.json.encode(args) }))
+        state.review_only = true
+        assert link_result(mut state, request) is .Some(r) && !r.ok && r.text == REVIEW_DENIED
+        assert !review_tool("transcribe_audio_neural") && !is_edit_command("transcribe_audio_neural", true)
+        state.review_only = false
+        assert link_result(mut state, request) is .Some(r) && !r.ok && r.text.contains("Set a local audio server")
+        assert !state.offline.busy
+        args.expected_revision = 1
+        assert (try check_neural(state.session, args, "localhost:80")).is_err()
+        args.expected_revision = 0
+        args.tracks = [1, 1]
+        assert (try check_neural(state.session, args, "localhost:80")).is_err()
+        assert (try std.json.decode<NeuralArgs>(r#"{"in_path":"x","expected_revision":0,"endpoint":"localhost:80"}"#)).is_err()
+    }
+}
+
+test "Neural Project entry, WAV and folder pickers and stage controls fit both native sizes without creating history" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            open_page(mut p.state, .Project)
+            let project = root.child("project").child("body").child("export")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            assert scene.rect_of(project.child("midi_actions").child("transcribe")).is_some()
+            click_studio_control(mut scene, mut p, project.child("midi_actions").child("audio"), size)
+            assert p.state.page == .Assistant && p.state.co.tab == .Audio
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            let tabs = root.child("assistant").child("toolbar").child("tabs")
+            click_studio_control(mut scene, mut p, tabs.child("ideas"), size)
+            assert p.state.co.tab == .Ideas
+            click_studio_control(mut scene, mut p, tabs.child("audio"), size)
+            assert p.state.co.tab == .Audio
+            let local = root.child("assistant").child("body").child("local")
+            let workflow = local.child("workflow")
+            let buttons = local.child("review").child("buttons")
+            click_studio_control(mut scene, mut p, local.child("endpoint").child("address"), size)
+            click_studio_control(mut scene, mut p, buttons.child("stage"), size)
+            assert p.state.session.status_msg.contains("Set a local audio server") && !p.state.offline.busy
+            for pick in ["wav", "folder"] {
+                click_studio_control(mut scene, mut p, local.child("source").child("pick").child(pick), size)
+                let .Some(dialog) = std.mem.replace(mut p.state.picker, .None) else { assert false; return }
+                assert dialog.audio == (if pick == "wav" { AudioPicker.Wav } else { .Folder })
+                let path = if pick == "wav" { "/tmp/take.WAV" } else { "/tmp/Audio" }
+                let .Some(msg) = picker_result(mut p.state, dialog, .Code { code: 0 }, "$path\n") else { assert false; return }
+                let cmds = ui.Cmds.new<StudioMsg>()
+                update_studio(mut p.state, move msg, mut cmds)
+                assert p.state.neural.path == path && !p.state.offline.busy
+                scene.invalidate()
+            }
+            let .Some(wav) = dropped_path("file:///tmp/song.wav") else { assert false; return }
+            let cmds = ui.Cmds.new<StudioMsg>()
+            update_studio(mut p.state, .SelectedFile { path: wav, save: false }, mut cmds)
+            assert p.state.neural.path == "/tmp/song.wav" && p.state.files.stem.in_path.is_empty() && !p.state.offline.busy
+            edit_field(mut p.state, .AudioServer, "127.0.0.1:8080")
+            edit_field(mut p.state, .AudioTracks, "1, 3")
+            click_studio_control(mut scene, mut p, workflow.child("model").child("next"), size)
+            click_studio_control(mut scene, mut p, workflow.child("model").child("beat"), size)
+            click_studio_control(mut scene, mut p, workflow.child("split").child("next"), size)
+            click_studio_control(mut scene, mut p, workflow.child("split").child("next"), size)
+            click_studio_control(mut scene, mut p, buttons.child("new"), size)
+            assert p.state.offline.pending is .Some(job) && job.action is .Neural { args, .. } &&
+                args.model == .Muscriptor && args.beat_this && args.tracks.len() == 2 && args.new_project && args.split == .HtdemucsSix
+            assert !p.state.session.modified() && !p.state.session.can_undo()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+        }
+    }
+}
+
+test "Neural and Transcribe share the worker and redraw idle Studio on start and completion" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, LiveAudio, MidiPort } {
+        let tmp = std.r#test.TempDir.with_prefix("tympanic-redraw-")?
+        defer tmp.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let state = light_test_state()
+        state.neural.endpoint = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        state.neural.path = tmp.join("take.wav")?
+        std.sys.Fs.write(state.neural.path, tiny_neural_wav()?)?
+        open_page(mut state, .Assistant)
+        state.co.tab = .Audio
+        let stage = ui.Session.open<StudioMsg>(1024, 1024.0, 720.0)
+        let _ = redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        studio_send(mut stage, mut state, .Assist { action: .Neural { action: .Stage { replace: false } } })
+        assert state.offline.busy && stage.has_work() && redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        assert (try queue_offline(mut state, .Transcribe { args: stem_args() }, true)).is_err()
+        let worker: Option<std.sys.Thread<OfflineResult>> = .None
+        pump_offline(mut state, mut worker)
+        let .Some(task) = move worker else { assert false; return }
+        serve_neural(listener, MockTask { model: "dettato", body: neural_fixture() }) catch {
+            err => { let _ = task.join(); fail err }
+        }
+        offline_done(mut state, task.join())
+        assert !state.offline.busy && state.offline.reply.is_none() && state.session.proposal.is_some()
+        assert redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        state.session.review(1, .Reject)?
+        queue_offline(mut state, .Transcribe { args: stem_args() }, true)?
+        assert (try submit_neural(mut state, false)).is_err()
+        assert state.offline.remote && state.offline.pending is .Some(job) && job.action is .Transcribe { .. }
+    }
+}
+
+test "Neural beat mapping preserves pickups and rejects unusable grids" {
+    let grid = beat_grid(BeatTimes { beats: [0.25, 0.75, 1.25], downbeats: [0.75] })?
+    let source = Conductor.new(120.0, [], [])?
+    assert neural_tick(grid, source, 720)? == BAR_TICKS
+    assert neural_tick(grid, source, 0)? < BAR_TICKS
+    assert (try beat_grid(BeatTimes { beats: [0.5, 0.5] })).is_err()
+    assert (try beat_grid(BeatTimes { beats: [0.0, 0.5], downbeats: [0.25] })).is_err()
+}

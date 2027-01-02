@@ -337,9 +337,9 @@ priv fn co_review(mut v: ui.View<StudioMsg>, s: StudioState, p: StudioProposal, 
         let ticks = std.num.max(a_ticks[a_end], b_ticks[b_end])
         let chart_h = std.num.clamp(h - 688.0f32, 32.0f32, 58.0f32)
         v.col("compare", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-            v.text("original", "A    ${short_text(a.name, 36)}    •    ${a.notes.len()} notes", before)
+            v.text("original", "A    ${short_text(a.name, 36)}    •    ${import_count(a.notes.len(), "note")}", before)
             render_note_strip(mut v, "notes_a", a.notes.view_of(), ACCENT_CYAN, ticks, a_ticks[0..a_end + 1], s.session.visual_playhead_tick(), w, chart_h)
-            v.text("proposed", "B    ${short_text(b.name, 36)}    •    ${b.notes.len()} notes", after)
+            v.text("proposed", "B    ${short_text(b.name, 36)}    •    ${import_count(b.notes.len(), "note")}", after)
             render_note_strip(mut v, "notes_b", b.notes.view_of(), ACCENT_GOLD, ticks, b_ticks[0..b_end + 1], s.session.visual_playhead_tick(), w, chart_h)
         }
     }
@@ -370,9 +370,12 @@ priv fn draw_assistant(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32
                 co_button(mut v, "chords", "Chords", tab == .Chords, ACCENT_GOLD, .Tab { tab: .Chords })
                 co_button(mut v, "groove", "Groove", tab == .Groove, ACCENT_CYAN, .Tab { tab: .Groove })
                 co_button(mut v, "midi", "MIDI FX", tab == .MidiFx, ACCENT_VIOLET, .Tab { tab: .MidiFx })
+                co_button(mut v, "audio", "Audio", tab == .Audio, ACCENT_CYAN, .Tab { tab: .Audio })
                 co_button(mut v, "ask", "Ask", tab == .Ask, ACCENT_VIOLET, .Tab { tab: .Ask })
             }
-            if tab == .Groove {
+            if tab == .Audio {
+                v.text("access", if s.neural.endpoint.trim().is_empty() { "Server off" } else { "Loopback only" }, caption)
+            } else if tab == .Groove {
                 co_button(mut v, "target", effect_scope(s.co.scope), true, ACCENT_CYAN, .Notes)
             } else if tab != .MidiFx {
                 let span = if s.co.loop_only { "Loop    ${s.session.loop_start_bar + 1}–${s.session.loop_end_bar}" } else { "Whole song" }
@@ -388,6 +391,7 @@ priv fn draw_assistant(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32
                     .Chords => chord_composer(mut v, s, inner)
                     .Groove => groove_composer(mut v, s, inner, h)
                     .MidiFx => co_midi_fx(mut v, s, inner)
+                    .Audio => co_audio(mut v, s, inner)
                     .Ask => co_ask(mut v, s, inner)
                 }
             }
