@@ -1,0 +1,291 @@
+/// Human-readable differences are derived from the actual validated documents.
+/// A model's title, rationale or command name cannot hide additional changes.
+namespace tympanic.daw
+
+@derive(std.Json)
+pub struct ProjectChange {
+    pub item: str
+    pub before: str
+    pub after: str
+}
+
+priv fn edit_line(mut rows: Vec<ProjectChange>, move item: str, move before: str, move after: str) {
+    rows.push(ProjectChange { item, before, after })
+}
+
+priv fn changes_in_notes(a: [DawNote], b: [DawNote]) -> (u64, u64, u64) {
+    let old = a.to_vec()
+    let fresh = b.to_vec()
+    old.sort_by { x, y => std.Ord.cmp(x.id, y.id) }
+    fresh.sort_by { x, y => std.Ord.cmp(x.id, y.id) }
+    let i = 0u64
+    let j = 0u64
+    let same_id = 0u64
+    let edited = 0u64
+    while i < old.len() && j < fresh.len() {
+        if old[i].id < fresh[j].id { i += 1; continue }
+        if fresh[j].id < old[i].id { j += 1; continue }
+        same_id += 1
+        if old[i].pitch != fresh[j].pitch || old[i].start_tick != fresh[j].start_tick ||
+            old[i].dur_tick != fresh[j].dur_tick || old[i].velocity != fresh[j].velocity {
+            edited += 1
+        }
+        i += 1
+        j += 1
+    }
+    (b.len() - same_id, a.len() - same_id, edited)
+}
+
+priv fn track_levels(t: StudioTrackDoc) -> str {
+    let mute = if t.muted { " M" } else { "" }
+    let solo = if t.soloed { " S" } else { "" }
+    "${audio.fmt_fixed(t.volume, 2)} / ${audio.fmt_fixed(t.pan, 2)}$mute$solo"
+}
+
+priv fn lane_totals(lanes: [AutomationLane]) -> str {
+    let points = 0u64
+    for lane in lanes { points += lane.points.len() }
+    "${lanes.len()} lanes, $points pts"
+}
+
+priv fn track_changes(mut rows: Vec<ProjectChange>, num: u64, a: StudioTrackDoc, b: StudioTrackDoc) -> bool {
+    let notes_changed = false
+    if a.color_rgb != b.color_rgb { edit_line(mut rows,"$num  Track color",ink_name(a.color_rgb),ink_name(b.color_rgb)) }
+    if a.folded != b.folded {
+        edit_line(mut rows,"$num  Group",if a.folded { "Folded" } else { "Open" },if b.folded { "Folded" } else { "Open" })
+    }
+    if a.group != b.group || a.bus != b.bus {
+        let x = if a.bus { "Group bus" } else if a.group is .Some(g) { "Bus ${g+1}" } else { "Main" }
+        let y = if b.bus { "Group bus" } else if b.group is .Some(g) { "Bus ${g+1}" } else { "Main" }
+        edit_line(mut rows,"$num  Routing",x,y)
+    }
+    if a.takes != b.takes { edit_line(mut rows,"$num  Take lanes","${a.takes.len()} saved","${b.takes.len()} saved") }
+    if a.follows != b.follows {
+        for bar in 0..64 {
+            let x = follow_label(a.follows.view_of(),bar.to_u32())
+            let y = follow_label(b.follows.view_of(),bar.to_u32())
+            if x != y { edit_line(mut rows,"$num  Clip ${bar+1}",x,y) }
+        }
+    }
+    if a.name != b.name { edit_line(mut rows, "$num  Name", a.name.clone(), b.name.clone()) }
+    if a.notes != b.notes {
+        let (added, removed, edited) = changes_in_notes(a.notes.view_of(), b.notes.view_of())
+        if added + removed + edited > 0 {
+            notes_changed = true
+            edit_line(mut rows, "$num  Notes", "${a.notes.len()} notes", "+$added  −$removed  $edited edited")
+        }
+    }
+    if a.daw_preset != b.daw_preset || a.preset != b.preset || a.custom_patch_json != b.custom_patch_json ||
+        std.json.encode(a.patch) != std.json.encode(b.patch) {
+        let x = a.daw_preset ?? DawPresetId.Wt { kind: a.preset }
+        let y = b.daw_preset ?? DawPresetId.Wt { kind: b.preset }
+        if x == y {
+            edit_line(mut rows, "$num  Instrument", "Current patch", "Edited patch")
+        } else {
+            let names = factory_library()
+            let left = for p in names { if p.preset == x { break p.name.clone() } } else { "Custom" }
+            let right = for p in names { if p.preset == y { break p.name.clone() } } else { "Custom" }
+            edit_line(mut rows, "$num  Instrument", left, right)
+        }
+    }
+    if a.volume != b.volume || a.pan != b.pan || a.muted != b.muted || a.soloed != b.soloed {
+        edit_line(mut rows, "$num  Level / Pan", track_levels(a), track_levels(b))
+    }
+    if a.send_room != b.send_room || a.send_echo != b.send_echo {
+        edit_line(mut rows, "$num  Room / Echo",
+            "${audio.fmt_fixed(a.send_room, 2)} / ${audio.fmt_fixed(a.send_echo, 2)}",
+            "${audio.fmt_fixed(b.send_room, 2)} / ${audio.fmt_fixed(b.send_echo, 2)}")
+    }
+    if a.sidechain != b.sidechain {
+        let x = if a.sidechain is .Some(i) { "Track ${i + 1}" } else { "Internal" }
+        let y = if b.sidechain is .Some(i) { "Track ${i + 1}" } else { "Internal" }
+        edit_line(mut rows, "$num  Sidechain", x, y)
+    }
+    for slot in 0..std.num.min(a.inserts.len(), b.inserts.len()) {
+        let left = a.inserts[slot]
+        let right = b.inserts[slot]
+        if left != right {
+            let off = if right.bypass { " (off)" } else if left.kind == right.kind { " (edited)" } else { "" }
+            edit_line(mut rows, "$num  Insert ${slot + 1}", left.kind.label(), "${right.kind.label()}$off")
+        }
+    }
+    if a.parallel != b.parallel {
+        describe_rack(mut rows, num, a.parallel ?? ParallelRack {}, b.parallel ?? ParallelRack {})
+    }
+    if a.midi_chain != b.midi_chain {
+        for i in 0..std.num.max(a.midi_chain.len(),b.midi_chain.len()) {
+            let x = stage_summary(a.midi_chain.view_of(),i)
+            let y = stage_summary(b.midi_chain.view_of(),i)
+            if x != y { edit_line(mut rows,"$num  MIDI FX ${i+1}",x,y) }
+        }
+    }
+    if a.pads != b.pads {
+        for pitch in 35..82 {
+            for j in 0..4u64 {
+                let before = pad_summary(a.pads.view_of(),pitch.to_u8(),j)
+                let after = pad_summary(b.pads.view_of(),pitch.to_u8(),j)
+                let label = ["voice","gain / choke","room / echo","FX"][j]
+                if before != after { edit_line(mut rows, "$num  Pad $pitch $label", before, after) }
+            }
+        }
+    }
+    if a.arp != b.arp {
+        edit_line(mut rows, "$num  Arpeggiator", std.json.encode(a.arp), std.json.encode(b.arp))
+    }
+    if a.mappings != b.mappings {
+        edit_line(mut rows, "$num  MIDI Learn", std.json.encode(a.mappings), std.json.encode(b.mappings))
+    }
+    if a.automation != b.automation {
+        edit_line(mut rows, "$num  Automation", lane_totals(a.automation.view_of()), lane_totals(b.automation.view_of()))
+    }
+    notes_changed
+}
+
+priv fn describe_master(cfg: tympanic.synth.MasterConfig) -> str {
+    if !cfg.enabled { return "Off" }
+    "${audio.fmt_fixed(cfg.trim_db, 1)} dB, ${audio.fmt_fixed(cfg.ceiling_dbtp, 1)} TP"
+}
+
+priv fn loop_description(d: StudioSessionDoc) -> str {
+    if d.loop_start_tick is .Some(a) && d.loop_end_tick is .Some(b) { "$a–$b" }
+    else { "Bars ${d.loop_start_bar + 1}–${d.loop_end_bar ?? d.loop_bars}" }
+}
+
+// Preserve the existing wire rows. The native view can identify each row's
+// track and choose a meaningful MIDI comparison without rescanning at draw time.
+priv struct ReviewMap {
+    tracks: Vec<Option<u64>> = []
+    notes: Option<u64> = .None
+}
+
+priv fn proposal_changes(a: StudioSessionDoc, b: StudioSessionDoc) -> (Vec<ProjectChange>, str, ReviewMap) {
+    let rows: Vec<ProjectChange> = []
+    if a.title != b.title { edit_line(mut rows, "Project", a.title.clone(), b.title.clone()) }
+    if a.bpm != b.bpm { edit_line(mut rows, "Tempo", "${a.bpm} BPM", "${b.bpm} BPM") }
+    if a.tempos != b.tempos { edit_line(mut rows, "Tempo map", "${a.tempos.len()} changes", "${b.tempos.len()} changes • edited") }
+    if a.meters != b.meters { edit_line(mut rows, "Meter map", "${a.meters.len()} changes", "${b.meters.len()} changes • edited") }
+    if a.mode != b.mode || a.root_pc != b.root_pc {
+        edit_line(mut rows, "Key", "${tympanic.theory.pitch_name(a.root_pc)} ${a.mode}", "${tympanic.theory.pitch_name(b.root_pc)} ${b.mode}")
+    }
+    if a.loop_bars != b.loop_bars { edit_line(mut rows, "Length", "${a.loop_bars} bars", "${b.loop_bars} bars") }
+    if a.chords != b.chords { describe_chord_changes(mut rows, a.chords.view_of(), b.chords.view_of()) }
+    if a.markers != b.markers {
+        edit_line(mut rows, "Markers", "${a.markers.len()} cues", "${b.markers.len()} cues • edited")
+    }
+    if a.loop_enabled != b.loop_enabled {
+        edit_line(mut rows, "Loop enabled", "${a.loop_enabled}", "${b.loop_enabled}")
+    }
+    if a.loop_start_tick != b.loop_start_tick || a.loop_end_tick != b.loop_end_tick {
+        edit_line(mut rows, "Loop ticks", loop_description(a), loop_description(b))
+    } else if a.loop_start_bar != b.loop_start_bar || a.loop_end_bar != b.loop_end_bar {
+        edit_line(mut rows, "Loop", "${a.loop_start_bar + 1}–${a.loop_end_bar ?? a.loop_bars}", "${b.loop_start_bar + 1}–${b.loop_end_bar ?? b.loop_bars}")
+    }
+    if a.drums_on != b.drums_on || a.drum_vol != b.drum_vol {
+        edit_line(mut rows, "Starter beat", if a.drums_on { "${a.drum_vol}" } else { "Off" }, if b.drums_on { "${b.drum_vol}" } else { "Off" })
+    }
+    if a.grid_ticks != b.grid_ticks || a.scale_fold != b.scale_fold {
+        edit_line(mut rows, "Grid / Fold", "${a.grid_ticks} / ${a.scale_fold}", "${b.grid_ticks} / ${b.scale_fold}")
+    }
+    if a.master != b.master { edit_line(mut rows, "Master chain", describe_master(a.master), describe_master(b.master)) }
+    if a.returns != b.returns { edit_line(mut rows, "FX returns", "Current", "Edited") }
+    let globals = rows.len()
+    let review = ReviewMap { tracks: Vec.filled(globals, .None) }
+    let changed = 0u64
+    let first = 0u64
+    let last = 0u64
+    for i in 0..std.num.max(a.tracks.len(), b.tracks.len()) {
+        if i >= a.tracks.len() {
+            edit_line(mut rows, if b.tracks[i].bus { "${i + 1}  New group" } else { "${i + 1}  New track" }, "–", "${b.tracks[i].name} • ${b.tracks[i].notes.len()}")
+        } else if i >= b.tracks.len() {
+            edit_line(mut rows, "${i + 1}  Remove track", a.tracks[i].name.clone(), "–")
+        } else {
+            let before = rows.len()
+            if track_changes(mut rows, i + 1, a.tracks[i], b.tracks[i]) &&
+                (review.notes.is_none() || i == b.selected_track) { review.notes = .Some(i) }
+            if rows.len() > before {
+                if changed == 0 { first = i }
+                changed += 1
+                last = i
+            }
+        }
+        while review.tracks.len() < rows.len() { review.tracks.push(.Some(i)) }
+    }
+    let summary = proposal_summary(a, b, rows.view_of(), changed, first, last, globals)
+    (move rows, move summary, move review)
+}
+
+priv fn stage_summary(list: [MidiStage], i: u64) -> str {
+    if i >= list.len() { return "—" }
+    let d = list[i]
+    let state = if d.bypass { "Off " } else { "" }
+    let param = match d.kind {
+        .Arp => ""
+        .NoteLength => "${d.amount} ticks × ${d.gate}%"
+        .CcControl => "${controller_name(d.controller ?? .ModWheel)} ${d.amount}"
+        .Scale => if d.minor { "${d.amount} minor" } else { "${d.amount} major" }
+        .Random => "±${d.amount} #${d.seed}"
+        _ => "${d.amount}"
+    }
+    "$state${stage_title(d.kind)} $param"
+}
+
+priv fn pad_summary(list: [DrumPad], pitch: u8, row: u64) -> str {
+    for pad in list {
+        if pad.pitch != pitch { continue }
+        let name = if pad.preset is .Some(i) { factory_library()[i].name } else { "Factory kit" }
+        return match row {
+            0 => "${pad.play_pitch ?? pitch}  $name"
+            1 => "${audio.fmt_fixed(pad.gain,2)}× / Group ${pad.choke}"
+            2 => "${audio.fmt_fixed(pad.send_room,2)} / ${audio.fmt_fixed(pad.send_echo,2)}"
+            _ => "${pad.insert.kind.label()} ${if pad.insert.bypass { "off" } else { std.json.encode(pad.insert.params) }}"
+        }
+    }
+    "Shared kit"
+}
+
+/// Compare the actual control values on the worker's trial engines. This also
+/// catches repeated writes and changes made through a full patch replacement.
+@derive(Copy)
+priv struct ControlDifference {
+    track: u64
+    target: LaneId
+    before: f32
+    after: f32
+}
+
+priv fn patch_target(index: u64) -> LaneId {
+    if index < 5 { return LaneId { control: .Synth, slot: index.to_u8() } }
+    if index < 13 { return LaneId { control: .Macro, slot: (index - 5).to_u8() } }
+    LaneId { control: .Fx, slot: (index - 13).to_u8() }
+}
+
+priv fn patch_snapshot(trial: DawSession) -> Vec<[f32; 17]> {
+    let tracks: Vec<[f32; 17]> = []
+    for tr in trial.tracks {
+        let values = [0.0f32; 17]
+        for i in 0..17u64 { values[i] = tr.lane_base(patch_target(i)) }
+        tracks.push(values)
+    }
+    tracks
+}
+
+priv fn compare_controls(mut proposal: StudioProposal, before: [[f32; 17]], trial: DawSession) {
+    for track in 0..std.num.min(before.len, trial.tracks.len()) {
+        let original = proposal.original.tracks[track]
+        let tr = trial.tracks[track]
+        let preset = original.daw_preset ?? DawPresetId.Wt { kind: original.preset }
+        if tr.bus || original.bus || preset != tr.preset || tr.name != original.name { continue }
+        for i in 0..17u64 {
+            let target = patch_target(i)
+            let a = before[track][i]
+            let b = tr.lane_base(target)
+            if a == b { continue }
+            let left = audio.fmt_fixed(a * 100.0, 2)
+            let right = audio.fmt_fixed(b * 100.0, 2)
+            if left == right { continue }
+            proposal.review.tracks.push(.Some(track))
+            proposal.controls.push(ControlDifference { track, target, before: a, after: b })
+            edit_line(mut proposal.info.changes, "${track + 1}  ${tr.lane_label(target)}", "$left%", "$right%")
+        }
+    }
+}

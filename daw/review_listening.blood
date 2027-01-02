@@ -1,0 +1,191 @@
+/// Listening controls belong to the project journal even while B is audible.
+/// Only the actual changed fields can cross between versions of the song.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+priv struct ReviewBrace {
+    start: u32
+    end: Option<u32>
+    from_tick: Option<u32>
+    to_tick: Option<u32>
+}
+
+@derive(Copy, Eq)
+priv struct ListeningChange {
+    track: Option<u64> = .None
+    muted: Option<bool> = .None
+    soloed: Option<bool> = .None
+    grid: Option<u32> = .None
+    looping: Option<bool> = .None
+    brace: Option<ReviewBrace> = .None
+}
+
+priv fn review_brace(d: StudioSessionDoc) -> ReviewBrace {
+    ReviewBrace { start: d.loop_start_bar, end: d.loop_end_bar, from_tick: d.loop_start_tick, to_tick: d.loop_end_tick }
+}
+
+priv fn write_brace(mut d: StudioSessionDoc, b: ReviewBrace) {
+    d.loop_start_bar = b.start
+    d.loop_end_bar = b.end
+    d.loop_start_tick = b.from_tick
+    d.loop_end_tick = b.to_tick
+}
+
+// Strip one listening operation from the temporary comparison document.
+// The normal project diff must still be empty. A mixed edit never gets through
+// by also setting mute, or by using the same command label as a safe edit.
+priv fn take_listening_change(a: StudioSessionDoc, mut b: StudioSessionDoc) -> ListeningChange {
+    let change = ListeningChange {}
+    if a.tracks.len() != b.tracks.len() { return change }
+    for i in 0..a.tracks.len() {
+        if a.tracks[i].muted == b.tracks[i].muted && a.tracks[i].soloed == b.tracks[i].soloed { continue }
+        change.track = .Some(i)
+        if a.tracks[i].muted != b.tracks[i].muted { change.muted = .Some(b.tracks[i].muted) }
+        if a.tracks[i].soloed != b.tracks[i].soloed { change.soloed = .Some(b.tracks[i].soloed) }
+        b.tracks[i].muted = a.tracks[i].muted
+        b.tracks[i].soloed = a.tracks[i].soloed
+        break
+    }
+    if a.grid_ticks != b.grid_ticks { change.grid = .Some(b.grid_ticks); b.grid_ticks = a.grid_ticks }
+    if a.loop_enabled != b.loop_enabled { change.looping = .Some(b.loop_enabled); b.loop_enabled = a.loop_enabled }
+    if review_brace(a) != review_brace(b) {
+        change.brace = .Some(review_brace(b))
+        write_brace(mut b, review_brace(a))
+    }
+    change
+}
+
+priv fn supersede_review(mut s: DawSession, reason: str) {
+    s.brief = .None
+    let pending = std.mem.replace(mut s.proposal, .None)
+    if move pending is .Some(p) {
+        s.status_msg = "Proposal withdrawn · $reason"
+        s.last_review = .Some(ReviewDecision { id: p.info.id, action: .Superseded, revision: s.revision(), title: move p.info.title })
+    }
+}
+
+// Only shared tracks have a counterpart. In particular, a generated song
+// has no relationship to the old tracks even if their names or slots match.
+priv fn original_slot(p: StudioProposal, i: u64) -> Option<u64> {
+    if p.new_song { return .None }
+    if !p.origins.is_empty() { return p.origins[i] }
+    if i < p.original.tracks.len() { .Some(i) } else { .None }
+}
+
+priv fn listening_slots(p: StudioProposal, track: Option<u64>) -> (Option<u64>, Option<u64>) {
+    let .Some(i) = track else { return (.None, .None) }
+    if p.info.previewing { return (original_slot(p, i), track) }
+    for j in 0..p.proposed.tracks.len() {
+        if original_slot(p, j) == track { return (track, .Some(j)) }
+    }
+    (track, .None)
+}
+
+priv fn listening_conflict(p: StudioProposal, c: ListeningChange, left: Option<u64>, right: Option<u64>) -> str {
+    let a = p.original
+    let b = p.proposed
+    if left is .Some(i) && right is .Some(j) {
+        if c.muted.is_some() && a.tracks[i].muted != b.tracks[j].muted { return "mute changed" }
+        if c.soloed.is_some() && a.tracks[i].soloed != b.tracks[j].soloed { return "solo changed" }
+    }
+    if c.grid.is_some() && a.grid_ticks != b.grid_ticks { return "grid changed" }
+    if c.looping.is_some() && a.loop_enabled != b.loop_enabled { return "loop changed" }
+    if c.brace.is_some() && (a.loop_bars != b.loop_bars || a.meters != b.meters || review_brace(a) != review_brace(b)) {
+        return "loop range changed"
+    }
+    ""
+}
+
+priv fn write_listening(mut d: StudioSessionDoc, c: ListeningChange, slot: Option<u64>) {
+    if slot is .Some(i) {
+        if c.muted is .Some(on) { d.tracks[i].muted = on }
+        if c.soloed is .Some(on) { d.tracks[i].soloed = on }
+    }
+    if c.grid is .Some(grid) { d.grid_ticks = grid }
+    if c.looping is .Some(on) { d.loop_enabled = on }
+    if c.brace is .Some(brace) { write_brace(mut d, brace) }
+}
+
+// Level/pan rows also carry M/S flags. Keep the worker's extra knob rows.
+priv fn refresh_comparison(mut p: StudioProposal) {
+    let (rows, summary, review) = proposal_changes(p.original, p.proposed)
+    for i in p.info.changes.len() - p.controls.len()..p.info.changes.len() {
+        rows.push(p.info.changes[i].clone())
+        review.tracks.push(p.review.tracks[i])
+    }
+    p.info.changes = move rows
+    if !p.new_song { p.info.summary = move summary }
+    p.review = move review
+}
+
+priv fn record_listening(mut s: DawSession, move before: EditFrame, c: ListeningChange) -> bool {
+    let pending = std.mem.replace(mut s.proposal, .None)
+    let journal = true
+    if move pending is .Some(p) {
+        let (left, right) = listening_slots(p, c.track)
+        let reason = listening_conflict(p, c, left, right)
+        if p.info.previewing {
+            // Never let undo/redo recall an unapproved note, patch or track.
+            before.doc = p.original.clone()
+            journal = c.track.is_none() || left.is_some()
+        }
+        write_listening(mut p.original, c, left)
+        if !reason.is_empty() {
+            if p.info.previewing {
+                // The chosen value is absolute. A B-side toggle can restore
+                // A's existing setting, requiring no empty undo step.
+                recall_edit(mut s, p.original) catch {
+                    StudioError { detail } => { s.proposal = .Some(move p); s.status_msg = detail; return false }
+                }
+                s.next_note_id = p.original.next_note_id
+                journal = content_changed(before.doc, p.original.clone())
+            }
+            s.proposal = .Some(move p)
+            if journal { push_edit(mut s, move before) }
+            supersede_review(mut s, reason)
+            return journal
+        }
+        write_listening(mut p.proposed, c, right)
+        if c.track.is_some() || c.grid.is_some() { refresh_comparison(mut p) }
+        p.info.base_revision = s.revision() + 1
+        s.proposal = .Some(move p)
+    }
+    if journal { push_edit(mut s, move before) }
+    else {
+        // A new B-only track has no project state to undo until Apply.
+        s.history.revision += 1
+        s.status_msg = "Preview track only · Dismiss restores the song"
+    }
+    let brief = std.mem.replace(mut s.brief, .None)
+    if move brief is .Some(b) { b.revision = s.revision(); s.brief = .Some(move b) }
+    true
+}
+
+// Keep B's exception closed to future MCP arguments. The regular typed
+// command handler still validates values, permissions and track bounds.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PreviewMix {
+    track_idx: u64
+    muted: Option<bool> = .None
+    soloed: Option<bool> = .None
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PreviewSettings {
+    loop_enabled: Option<bool> = .None
+    grid_ticks: Option<u32> = .None
+}
+
+priv fn preview_listening_call(name: str, json: str) -> bool {
+    if name == "set_track_mix" {
+        let args = std.json.decode<PreviewMix>(json) catch { std.json.Bad { .. } => return false }
+        return args.muted.is_some() || args.soloed.is_some()
+    }
+    if name == "set_session" {
+        let args = std.json.decode<PreviewSettings>(json) catch { std.json.Bad { .. } => return false }
+        return args.loop_enabled.is_some() || args.grid_ticks.is_some()
+    }
+    false
+}

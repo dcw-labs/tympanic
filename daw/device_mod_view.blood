@@ -1,0 +1,153 @@
+/// Shared modulation workspace for wavetable, analog and FM patches.
+namespace tympanic.daw
+
+priv fn wave_editor(mut v: ui.View<StudioMsg>, g: DeviceSize, cfg: tympanic.synth.MsegConfig, e: DeviceEditor) {
+    let index = e.lfo
+    let n = cfg.count.to_u64()
+    let selected = std.num.min(e.point.to_u64(), n - 1)
+    let point = std.num.min(selected, n - 2)
+    let height = g.plot + 18.0
+    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, "Multi-stage LFO", g.color)
+        for j in 0..4u64 {
+            device_button(mut v, "lfo$j", "LFO ${j + 1}", index == j, g.color, .Focus { target: .Lfo { index: j } })
+        }
+    }
+    v.canvas_static("curve", ui.Size.new(g.width, height)) { mut c =>
+        device_grid(mut c, g.width, height)
+        let wave: [f32; 118] = [0.0f32; 118]
+        for i in 0..118u64 { wave[i] = cfg.eval(i.to_f32() / 117.0) }
+        device_trace(mut c, wave, g.width, height, g.color, cfg.bipolar)
+        for i in 0..n {
+            let x = 4.0f32 + cfg.points[i].x * (g.width - 8.0)
+            let y = 5.0f32 + (1.0 - cfg.points[i].y) * (height - 10.0)
+            canvas_rect(mut c, x - 3.5, y - 3.5, 7.0, 7.0, ui.Color.from_rgb(if i == selected { ACCENT_GOLD } else { INK_TEXT }, 1.0))
+        }
+    }
+    v.on_drag { ev => .Some(StudioMsg.Device { action: .Curve { ev } }) }
+    v.row("shapes", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+        for j in 0..5u64 {
+            device_pick(mut v, "shape$j", ["Triangle", "Wobble", "Pluck", "Swell", "Gate"][j],
+                .Motion { index, id: .Shape { slot: j } }, g.color)
+        }
+        if n < tympanic.synth.MSEG_MAX_POINTS && cfg.points[point + 1].x - cfg.points[point].x >= 0.002 {
+            device_button(mut v, "add", "+ Point", false, g.color, .Point { add: true })
+        }
+        if selected > 0 && selected + 1 < n {
+            device_button(mut v, "delete", "− Point", false, ACCENT_MUTE, .Point { add: false })
+        }
+    }
+    v.row("mode", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_steps(mut v, "mode", device_label(cfg.mode), .Motion { index, id: .Mode }, g.color)
+        device_pick(mut v, "signed", "Bipolar", .Motion { index, id: .Signed }, g.color, cfg.bipolar)
+        device_slider(mut v, "bend", dial("Curve ${point + 1}", .Motion { index, id: .Bend { point } },
+            cfg.points[point].curve, -1.0, 1.0, .Amount), g.width * 0.42, g)
+    }
+    device_row(mut v, g, "clock", [
+        dial("Sync", .Motion { index, id: .Beats }, cfg.sync_beats, 0.0, 8.0, .Beats)
+        dial("Free rate", .Motion { index, id: .Rate }, cfg.rate_hz, 0.01, 80.0, .Hz)
+        dial("Smooth", .Motion { index, id: .Smooth }, cfg.smooth_ms, 0.1, 50.0, .Ms)
+    ], true)
+    device_hint(mut v, "help", "Drag points to reshape the cycle. Set Sync to zero for free rate.")
+}
+
+priv fn modulation_list(mut v: ui.View<StudioMsg>, g: DeviceSize, m: tympanic.synth.ModMatrix, kind: SynthEngineKind, index: u64) {
+    let count = m.count.to_u64()
+    let start = index / 6 * 6
+    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, "Routing  ·  $count of 32", g.color)
+        if count > 6 {
+            let prev = if start == 0 { count - 1 } else { start - 1 }
+            let next = if start + 6 < count { start + 6 } else { 0u64 }
+            device_button(mut v, "prev", "<", false, g.color, .Focus { target: .Route { index: prev } })
+            device_hint(mut v, "page", "${start + 1}–${std.num.min(count, start + 6)}")
+            device_button(mut v, "next", ">", false, g.color, .Focus { target: .Route { index: next } })
+        }
+        if count < 32 { device_button(mut v, "add", "+ Route", false, g.color, .Route { add: true }) }
+    }
+    let muted = studio_text(mut v, .Caption, INK_MUTED)
+    let lit = studio_text(mut v, .Caption, g.color)
+    let plain = studio_text(mut v, .Caption, INK_TEXT)
+    for j in start..(start + 6) {
+        let active = j < count
+        let selected = active && index == j
+        let bg = if selected { BG_CARD_HI } else if active { BG_CARD } else { BG_ROOT }
+        let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(bg, 1.0)), hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
+            border: .Some(ui.Color.from_rgb(if selected { g.color } else { BORDER_DIM }, 0.8)), border_w: 1.0, radius: CONTROL_RADIUS,
+            pad: ui.Insets.xy(10.0, 4.0) })
+        v.row("route$j", ui.Box { w: .Fill, h: ui.Sizing.fixed(29.0), align: .Center, justify: .SpaceBetween, style }) { mut v =>
+            if active {
+                let r = m.slots[j]
+                let scale = if r.aux == .None { "" } else { "  ×  ${device_label(r.aux)}" }
+                v.text("source", "${j + 1}     ${device_label(r.src)}$scale", if selected { lit } else { plain })
+                v.text("dest", target_name(r.dst, kind), plain)
+                v.text("amount", audio.fmt_fixed(r.amount, 3), lit)
+            } else {
+                v.text("empty", if j == count && count < 32 { "+    Map an LFO, envelope or macro" } else { "–" }, muted)
+            }
+        }
+        if active { v.on_click(.Device { action: .Focus { target: .Route { index: j } } }) }
+        else if j == count && count < 32 { v.on_click(.Device { action: .Route { add: true } }) }
+    }
+}
+
+priv fn route_panel(mut v: ui.View<StudioMsg>, g: DeviceSize, m: tympanic.synth.ModMatrix, kind: SynthEngineKind, index: u64) {
+    if m.count == 0 {
+        device_title(mut v, "New route", g.color)
+        device_hint(mut v, "help", "Choose an LFO above. Add a route, then raise its amount.")
+        device_button(mut v, "add", "+ Route", false, g.color, .Route { add: true })
+        return
+    }
+    let r = m.slots[index]
+    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, "Route  ·  ${index + 1}", g.color)
+        device_button(mut v, "remove", "Remove", false, ACCENT_MUTE, .Route { add: false })
+    }
+    v.row("main", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_steps(mut v, "source", device_label(r.src), .Motion { index, id: .Source }, g.color)
+        device_hint(mut v, "to", "TO")
+        device_steps(mut v, "target", target_name(r.dst, kind), .Motion { index, id: .Destination }, g.color)
+    }
+    let limit = match r.dst {
+        .OscAPitch | .OscBPitch => 24.0f32
+        .FilterCutoff => 8.0f32
+        _ => 1.0f32
+    }
+    let name = if limit == 24.0 { "Amount   /   semitones" } else if limit == 8.0 { "Amount   /   octaves" } else { "Amount" }
+    device_slider(mut v, "depth", dial(name, .Motion { index, id: .Amount }, r.amount, -limit, limit, .Amount), g.width, g)
+    v.row("modifier", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_steps(mut v, "scale", "Scale by   ${device_label(r.aux)}", .Motion { index, id: .Aux }, g.color)
+        device_pick(mut v, "bipolar", "Bipolar source", .Motion { index, id: .Bipolar }, g.color, r.bipolar)
+    }
+    device_hint(mut v, "help", "The second source scales depth. Bipolar maps 0…1 to -1…1.")
+}
+
+priv fn motion_card(mut v: ui.View<StudioMsg>, e: DeviceEditor, d: DawInstrument, slot: u64, g: DeviceSize) {
+    if slot == 0 { wave_editor(mut v, g, device_lfo(d, e.lfo), e); return }
+    let m = device_matrix(d)
+    let index = std.num.min(e.route, std.num.max(m.count.to_u64(), 1u64) - 1)
+    if slot == 1 && g.large {
+        v.col("routes", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            modulation_list(mut v, g, m, d.kind, index)
+        }
+        if m.count > 0 {
+            v.col("edit", ui.Box { w: .Fill, h: ui.Sizing.fixed(164.0), justify: .SpaceBetween }) { mut v =>
+                route_panel(mut v, g, m, d.kind, index)
+            }
+        }
+        return
+    }
+    if slot == 1 { modulation_list(mut v, g, m, d.kind, index); return }
+    if slot == 3 { route_panel(mut v, g, m, d.kind, index); return }
+    let macros = d.macros()
+    device_title(mut v, "Macros  ·  Patch", g.color)
+    for row in 0..2u64 {
+        let group: Vec<DeviceKnob> = []
+        for j in 0..4u64 {
+            let k = row * 4 + j
+            group.push(dial("Macro ${k + 1}", .Motion { index: k, id: .Macro }, macros[k]))
+        }
+        device_row(mut v, g, "group$row", group.view_of())
+    }
+    device_hint(mut v, "hint", "Map a macro to several routes. Right-click to automate.")
+}

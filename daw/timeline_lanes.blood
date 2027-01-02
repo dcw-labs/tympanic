@@ -1,0 +1,86 @@
+/// Splice envelopes against the same source windows as notes. Evaluate even
+/// bypassed curves, preserving the bypass switch independently of the points.
+namespace tympanic.daw
+
+priv fn lane_anchor(mut lane: AutomationLane, tick: u32, value: f32, curve: Curve) fails { StudioError } {
+    if lane.points.len() >= MAX_LANE_POINTS {
+        fail StudioError { detail: "The edit would exceed $MAX_LANE_POINTS points in an automation lane" }
+    }
+    lane.points.push(ControlPoint { tick, value, curve })
+}
+
+priv fn copy_lane_piece(mut out: AutomationLane, lane: AutomationLane, p: RegionPiece, limit: u32) fails { StudioError } {
+    // The tail may include hidden material. Never trim a shifted point to fit.
+    let upper = lane.points.view_of().partition_point { pt => pt.tick < p.b }
+    if upper > 0 {
+        let tick = lane.points[upper - 1].tick
+        if tick >= p.a && p.dst + tick - p.a > limit {
+            fail StudioError { detail: "An automation point would move beyond 64 bars" }
+        }
+    }
+    let tick = p.a
+    let last = std.num.min(p.b - 1, p.a + limit - p.dst)
+    let i = lane.points.view_of().partition_point { pt => pt.tick <= tick }
+    while tick <= last {
+        let at = p.dst + tick - p.a
+        let value = lane.curve_at(tick.to_f32())
+        if tick == last || i == lane.points.len() {
+            lane_anchor(mut out, at, value, .Hold)?
+            break
+        }
+        let next = std.num.min(last, lane.points[i].tick)
+        let curve = if i == 0 { Curve.Hold } else { lane.points[i - 1].curve }
+        let partial = i > 0 && (tick != lane.points[i - 1].tick || next != lane.points[i].tick)
+        if partial && curve != .Hold && curve != .Linear {
+            // Cutting a cubic or quadratic then reapplying its shape would
+            // move every interior value. Only linearize the two cut edges.
+            let steps = std.num.min(next - tick, 32u32)
+            for j in 0..steps.to_u64() {
+                let offset = j.to_u32() * (next - tick) / steps
+                lane_anchor(mut out, at + offset, lane.curve_at((tick + offset).to_f32()), .Linear)?
+            }
+        } else {
+            lane_anchor(mut out, at, value, curve)?
+        }
+        tick = next
+        i += 1
+    }
+}
+
+priv fn region_lanes(s: DawSession, track: u64, pieces: [RegionPiece], limit: u32) -> Vec<AutomationLane> fails { StudioError } {
+    let result: Vec<AutomationLane> = []
+    let tr = s.tracks[track]
+    // Preserve the destination lane order. Newly pasted lanes follow it.
+    for lane in tr.automation {
+        result.push(AutomationLane { target: lane.target, enabled: lane.enabled })
+    }
+    for p in pieces {
+        if p.track == track { continue }
+        for lane in s.tracks[p.track].automation {
+            if tr.lane_index(lane.target) is .Some(i) {
+                if tr.automation[i].enabled != lane.enabled {
+                    fail StudioError { detail: "Match the automation bypass states first, or copy notes only" }
+                }
+            } else {
+                result.push(AutomationLane { target: lane.target, enabled: lane.enabled })
+            }
+        }
+    }
+    for lane in mut result {
+        let base = tr.lane_base(lane.target)
+        let pos = 0u32
+        for p in pieces {
+            if p.dst > pos { lane_anchor(mut lane, pos, base, .Hold)? }
+            let source = s.tracks[p.track]
+            if source.lane_index(lane.target) is .Some(idx) && !source.automation[idx].points.is_empty() {
+                copy_lane_piece(mut lane, source.automation[idx], p, limit)?
+            } else {
+                lane_anchor(mut lane, p.dst, base, .Hold)?
+            }
+            pos = p.dst + p.b - p.a
+        }
+        if pieces.is_empty() { lane_anchor(mut lane, pos, base, .Hold)? }
+    }
+    validate_lanes(result.view_of())?
+    result
+}

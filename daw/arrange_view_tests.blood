@@ -1,0 +1,131 @@
+namespace tympanic.daw
+
+test "Arrange presented controls route drag, destination, overwrite, undo, cue and roll zoom at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let ctrl = ui.Mods { ctrl: true }
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'g' }, mods: ctrl })
+            assert p.state.page == .Arrange
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root").child("arrange")
+            let .Some(row) = scene.rect_of(root.child("rows").child("row2").child("clips")) else { assert false; return }
+            let .Some(dest) = scene.rect_of(root.child("rows").child("row4").child("clips")) else { assert false; return }
+            let .Some(time) = scene.rect_of(root.child("ruler").child("time")) else { assert false; return }
+            assert row.x == time.x && dest.w == time.w && dest.w + dest.x <= size.w
+            let x = row.x + row.w * 0.375
+            let y = row.y + 8.0
+            studio_input(mut scene, mut p, .Down { x, y })
+            studio_input(mut scene, mut p, .Move { x: x - row.w * 0.25, y })
+            studio_input(mut scene, mut p, .Up { x: x - row.w * 0.25, y })
+            assert p.state.arrange.start == 0 && p.state.arrange.bars == 2 && p.state.session.selected_track == 2
+            assert !p.state.session.modified()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_right(mut scene, mut p.state, dest.x + dest.w * 0.625, dest.y + 10.0)
+            studio_input(mut scene, mut p, .Up { x: dest.x + dest.w * 0.625, y: dest.y + 10.0 })
+            assert p.state.arrange.dest == 2 && arrange_target(p.state) == 4 && p.state.session.selected_track == 2
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(copy) = scene.rect_of(root.child("transfer").child("paste").child("copy")) else { assert false; return }
+            assert dest.y + dest.h <= copy.y && copy.y + copy.h < size.h
+            studio_input(mut scene, mut p, .Down { x: copy.x + 10.0, y: copy.y + 8.0 })
+            studio_input(mut scene, mut p, .Up { x: copy.x + 10.0, y: copy.y + 8.0 })
+            assert p.state.session.selected_track == 4 && p.state.session.tracks[4].notes.len() == 8
+            assert p.state.session.tracks[4].notes[0].start_tick == BAR_TICKS * 2
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ctrl })
+            assert p.state.session.tracks[4].notes.is_empty() && !p.state.session.modified()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'd' }, mods: ctrl })
+            assert p.state.session.song_bars == 6
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'l' }, mods: ctrl })
+            assert p.state.session.loop_start_bar == 4 && p.state.session.loop_end_bar == 6
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(add) = scene.rect_of(root.child("markers").child("new")) else { assert false; return }
+            studio_input(mut scene, mut p, .Down { x: add.x + 5.0, y: add.y + 6.0 })
+            studio_input(mut scene, mut p, .Up { x: add.x + 5.0, y: add.y + 6.0 })
+            assert p.state.arrange.naming
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(name) = scene.rect_of(root.child("markers").child("name")) else { assert false; return }
+            studio_input(mut scene, mut p, .Down { x: name.x + 10.0, y: name.y + 8.0 })
+            studio_input(mut scene, mut p, .Up { x: name.x + 10.0, y: name.y + 8.0 })
+            studio_input(mut scene, mut p, .Commit { text: "B section" })
+            assert p.state.arrange.label == "B section"
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Enter })
+            assert !p.state.arrange.naming && p.state.session.markers.len() == 1
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Enter })
+            assert p.state.page == .Roll && p.state.view_start_tick == 7680.0 && p.state.view_span_ticks == 3840.0
+        }
+    }
+}
+
+test "Arrange dense 64-bar projects stay within all canvas budgets and page to track 16" {
+    let s = StudioState.new(false)
+    s.page = .Arrange
+    s.session.set_song_bars(64)
+    s.session.tracks[0].notes.clear()
+    for i in 0..4096 {
+        s.session.tracks[0].notes.push(DawNote { id: i + 100, pitch: (i % 84 + 24).to_u8(), start_tick: (i % 32).to_u32() * BAR_TICKS * 2, dur_tick: 60 })
+    }
+    s.session.tracks[0].automation.push(AutomationLane { target: LaneId { control: .Expression }, points: [ControlPoint { tick: 0, value: 0.25 }] })
+    for i in 0..256 { s.session.markers.push(tympanic.midi.MidiMarker { tick: i.to_u32() * DAW_PPQN, name: "Cue" }) }
+    for _ in 6..16 { let _ = s.session.add_track(.Modal { kind: .FeltPiano }, "Voice")? }
+    for index in [0u64, 15u64] {
+        select_track(mut s, index)
+        let v = ui.View.new<StudioMsg>(1024, 1024.0, 720.0)
+        v.begin()
+        draw_studio(s, mut v)
+        for rec in v.decl.canvases { assert rec.dropped == 0 }
+        let scene = ui.Scene.open<StudioMsg>(1024, 1024.0, 720.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(s, mut shell, ui.OutlineText {})
+        let root = ui.Id.root().child("root").child("arrange")
+        let .Some(row) = scene.rect_of(root.child("rows").child("row$index").child("clips")) else { assert false; return }
+        assert row.h >= 48.0 && row.y + row.h <= 654.0
+    }
+}
+
+test "UX9C measured track names share the row with mute and solo and the Mixer hint stays inside FX returns" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            let rows = root.child("arrange").child("rows")
+            open_page(mut p.state, .Arrange)
+            let bus = create_group(mut p.state.session, GroupArgs { name: "WWWWWWWWWWWWWWWWWWWW", members: [1, 5] })?
+            p.state.session.tracks[1].name = "名曲 · ピアノとベース · 音楽"
+            for mix in [true, false] {
+                p.state.arrange.mix = mix
+                for i in [bus, 1u64] {
+                    p.state.session.selected_track = i
+                    scene.invalidate()
+                    let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                    let head = rows.child("row$i").child("strip").child("title").child("head")
+                    let .Some(name) = scene.rect_of(head.child(if mix && i == bus { "group" } else { "name" })) else { assert false; return }
+                    let .Some(ms) = scene.rect_of(head.child("ms")) else { assert false; return }
+                    assert name.x + name.w <= ms.x && ms.w >= CONTROL_H * 2.0
+                    let muted = p.state.session.tracks[i].muted
+                    click_studio_control(mut scene, mut p, head.child("ms").child("mute"), size)
+                    assert p.state.session.tracks[i].muted != muted
+                }
+            }
+            open_page(mut p.state, .Mixer)
+            let returns = root.child("mixer").child("console").child("returns")
+            for inserts in [true, false] {
+                p.state.show_inserts = inserts
+                scene.invalidate()
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(panel) = scene.rect_of(returns) else { assert false; return }
+                let .Some(hint) = scene.rect_of(returns.child("hint")) else { assert false; return }
+                assert hint.y + hint.h <= panel.y + panel.h && hint.x + hint.w <= panel.x + panel.w
+            }
+        }
+    }
+}

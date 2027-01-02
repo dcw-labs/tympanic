@@ -1,0 +1,773 @@
+/// TympVA. Blood's band-limited dual oscillators, unison, component drift and
+/// oversampled ladder, with Tympanic macro controls and a stereo studio rack.
+namespace tympanic.synth
+
+pub struct VaCorePatch {
+    pub filter_mode: AnalogMode = .Classic
+    pub name: str = "Init Analog"
+    pub analog: audio.AnalogPatch = audio.AnalogPatch {}
+    pub controls: SynthControls = SynthControls {}
+    pub mono: bool = false
+    pub pitch_bend_range: f32 = 2.0
+    pub master_gain: f32 = 0.8
+}
+
+pub struct VaPatch {
+    pub core: VaCorePatch = VaCorePatch {}
+    pub fx: FxRackConfig = FxRackConfig {}
+}
+
+// The audio package's patch and wave enums do not implement std.Json. Keep
+// every native field editable, including controls unused by the factory bank.
+@derive(Copy, Eq, Show, std.Json)
+pub enum VaOscShape { Sine, Saw, Pulse, Tri }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VaLfoShape { Sine, Tri, SampleHold }
+
+priv fn va_osc_doc(shape: audio.OscShape) -> VaOscShape {
+    match shape { .Sine => .Sine, .Saw => .Saw, .Pulse => .Pulse, .Tri => .Tri }
+}
+
+priv fn va_osc_from_doc(shape: VaOscShape) -> audio.OscShape {
+    match shape { .Sine => .Sine, .Saw => .Saw, .Pulse => .Pulse, .Tri => .Tri }
+}
+
+priv fn va_lfo_doc(shape: audio.LfoShape) -> VaLfoShape {
+    match shape { .Sine => .Sine, .Tri => .Tri, .SampleHold => .SampleHold }
+}
+
+priv fn va_lfo_from_doc(shape: VaLfoShape) -> audio.LfoShape {
+    match shape { .Sine => .Sine, .Tri => .Tri, .SampleHold => .SampleHold }
+}
+
+@derive(std.Json)
+pub struct VaAnalogDoc {
+    pub osc1_shape: VaOscShape
+    pub osc1_level: f32
+    pub osc1_pw: f32
+    pub osc1_semi: f32
+    pub osc1_detune: f32
+    pub osc2_shape: VaOscShape
+    pub osc2_level: f32
+    pub osc2_pw: f32
+    pub osc2_semi: f32
+    pub osc2_detune: f32
+    pub sub_oct: u8
+    pub sub_shape: VaOscShape
+    pub sub_level: f32
+    pub noise_level: f32
+    pub noise_pink: f32
+    pub unison: u8
+    pub unison_detune: f32
+    pub unison_spread: f32
+    pub hpf_cutoff_hz: f32
+    pub hpf_res: f32
+    pub hpf_env_oct: f32
+    pub lpf_cutoff_hz: f32
+    pub lpf_res: f32
+    pub lpf_drive: f32
+    pub lpf_keytrack: f32
+    pub lpf_vel_oct: f32
+    pub lpf_env_oct: f32
+    pub amp_attack_ms: f32
+    pub amp_decay_ms: f32
+    pub amp_sustain: f32
+    pub amp_release_ms: f32
+    pub mod_attack_ms: f32
+    pub mod_decay_ms: f32
+    pub mod_sustain: f32
+    pub mod_release_ms: f32
+    pub mod_pitch_st: f32
+    pub lfo1_shape: VaLfoShape
+    pub lfo1_rate_hz: f32
+    pub lfo1_sync: bool
+    pub lfo1_delay_ms: f32
+    pub lfo1_pitch_cents: f32
+    pub lfo1_pwm: f32
+    pub lfo1_cutoff_oct: f32
+    pub lfo2_shape: VaLfoShape
+    pub lfo2_rate_hz: f32
+    pub lfo2_sync: bool
+    pub lfo2_pitch_cents: f32
+    pub lfo2_pwm: f32
+    pub lfo2_cutoff_oct: f32
+    pub mod_wheel_pitch_cents: f32
+    pub mod_wheel_cutoff_oct: f32
+    pub glide_ms: f32
+    pub drift: f32
+    pub drift_cents: f32
+    pub pan_spread: f32
+    pub vel_amp: f32
+    pub gain: f32
+}
+
+priv fn va_analog_doc(p: audio.AnalogPatch) -> VaAnalogDoc {
+    VaAnalogDoc {
+        osc1_shape: va_osc_doc(p.osc1_shape)
+        osc1_level: p.osc1_level
+        osc1_pw: p.osc1_pw
+        osc1_semi: p.osc1_semi
+        osc1_detune: p.osc1_detune
+        osc2_shape: va_osc_doc(p.osc2_shape)
+        osc2_level: p.osc2_level
+        osc2_pw: p.osc2_pw
+        osc2_semi: p.osc2_semi
+        osc2_detune: p.osc2_detune
+        sub_oct: p.sub_oct
+        sub_shape: va_osc_doc(p.sub_shape)
+        sub_level: p.sub_level
+        noise_level: p.noise_level
+        noise_pink: p.noise_pink
+        unison: p.unison
+        unison_detune: p.unison_detune
+        unison_spread: p.unison_spread
+        hpf_cutoff_hz: p.hpf_cutoff_hz
+        hpf_res: p.hpf_res
+        hpf_env_oct: p.hpf_env_oct
+        lpf_cutoff_hz: p.lpf_cutoff_hz
+        lpf_res: p.lpf_res
+        lpf_drive: p.lpf_drive
+        lpf_keytrack: p.lpf_keytrack
+        lpf_vel_oct: p.lpf_vel_oct
+        lpf_env_oct: p.lpf_env_oct
+        amp_attack_ms: p.amp_attack_ms
+        amp_decay_ms: p.amp_decay_ms
+        amp_sustain: p.amp_sustain
+        amp_release_ms: p.amp_release_ms
+        mod_attack_ms: p.mod_attack_ms
+        mod_decay_ms: p.mod_decay_ms
+        mod_sustain: p.mod_sustain
+        mod_release_ms: p.mod_release_ms
+        mod_pitch_st: p.mod_pitch_st
+        lfo1_shape: va_lfo_doc(p.lfo1_shape)
+        lfo1_rate_hz: p.lfo1_rate_hz
+        lfo1_sync: p.lfo1_sync
+        lfo1_delay_ms: p.lfo1_delay_ms
+        lfo1_pitch_cents: p.lfo1_pitch_cents
+        lfo1_pwm: p.lfo1_pwm
+        lfo1_cutoff_oct: p.lfo1_cutoff_oct
+        lfo2_shape: va_lfo_doc(p.lfo2_shape)
+        lfo2_rate_hz: p.lfo2_rate_hz
+        lfo2_sync: p.lfo2_sync
+        lfo2_pitch_cents: p.lfo2_pitch_cents
+        lfo2_pwm: p.lfo2_pwm
+        lfo2_cutoff_oct: p.lfo2_cutoff_oct
+        mod_wheel_pitch_cents: p.mod_wheel_pitch_cents
+        mod_wheel_cutoff_oct: p.mod_wheel_cutoff_oct
+        glide_ms: p.glide_ms
+        drift: p.drift
+        drift_cents: p.drift_cents
+        pan_spread: p.pan_spread
+        vel_amp: p.vel_amp
+        gain: p.gain
+    }
+}
+
+priv fn va_analog_from_doc(p: VaAnalogDoc) -> audio.AnalogPatch {
+    audio.AnalogPatch {
+        osc1_shape: va_osc_from_doc(p.osc1_shape)
+        osc1_level: p.osc1_level
+        osc1_pw: p.osc1_pw
+        osc1_semi: p.osc1_semi
+        osc1_detune: p.osc1_detune
+        osc2_shape: va_osc_from_doc(p.osc2_shape)
+        osc2_level: p.osc2_level
+        osc2_pw: p.osc2_pw
+        osc2_semi: p.osc2_semi
+        osc2_detune: p.osc2_detune
+        sub_oct: p.sub_oct
+        sub_shape: va_osc_from_doc(p.sub_shape)
+        sub_level: p.sub_level
+        noise_level: p.noise_level
+        noise_pink: p.noise_pink
+        unison: p.unison
+        unison_detune: p.unison_detune
+        unison_spread: p.unison_spread
+        hpf_cutoff_hz: p.hpf_cutoff_hz
+        hpf_res: p.hpf_res
+        hpf_env_oct: p.hpf_env_oct
+        lpf_cutoff_hz: p.lpf_cutoff_hz
+        lpf_res: p.lpf_res
+        lpf_drive: p.lpf_drive
+        lpf_keytrack: p.lpf_keytrack
+        lpf_vel_oct: p.lpf_vel_oct
+        lpf_env_oct: p.lpf_env_oct
+        amp_attack_ms: p.amp_attack_ms
+        amp_decay_ms: p.amp_decay_ms
+        amp_sustain: p.amp_sustain
+        amp_release_ms: p.amp_release_ms
+        mod_attack_ms: p.mod_attack_ms
+        mod_decay_ms: p.mod_decay_ms
+        mod_sustain: p.mod_sustain
+        mod_release_ms: p.mod_release_ms
+        mod_pitch_st: p.mod_pitch_st
+        lfo1_shape: va_lfo_from_doc(p.lfo1_shape)
+        lfo1_rate_hz: p.lfo1_rate_hz
+        lfo1_sync: p.lfo1_sync
+        lfo1_delay_ms: p.lfo1_delay_ms
+        lfo1_pitch_cents: p.lfo1_pitch_cents
+        lfo1_pwm: p.lfo1_pwm
+        lfo1_cutoff_oct: p.lfo1_cutoff_oct
+        lfo2_shape: va_lfo_from_doc(p.lfo2_shape)
+        lfo2_rate_hz: p.lfo2_rate_hz
+        lfo2_sync: p.lfo2_sync
+        lfo2_pitch_cents: p.lfo2_pitch_cents
+        lfo2_pwm: p.lfo2_pwm
+        lfo2_cutoff_oct: p.lfo2_cutoff_oct
+        mod_wheel_pitch_cents: p.mod_wheel_pitch_cents
+        mod_wheel_cutoff_oct: p.mod_wheel_cutoff_oct
+        glide_ms: p.glide_ms
+        drift: p.drift
+        drift_cents: p.drift_cents
+        pan_spread: p.pan_spread
+        vel_amp: p.vel_amp
+        gain: p.gain
+    }
+}
+
+@derive(std.Json)
+pub struct VaPresetDoc {
+    pub filter_mode: AnalogMode = .Classic
+    pub schema: str
+    pub name: str
+    pub analog: VaAnalogDoc
+    pub controls: SynthControlsDoc
+    pub mono: bool
+    pub pitch_bend_range: f32
+    pub master_gain: f32
+    pub fx: SynthRackDoc
+}
+
+pub fn VaPatch.to_doc(p: VaPatch) -> VaPresetDoc {
+    VaPresetDoc {
+        schema: "tympanic.va.v1", filter_mode: p.core.filter_mode, name: p.core.name.clone(), analog: va_analog_doc(p.core.analog),
+        controls: controls_doc(p.core.controls), mono: p.core.mono,
+        pitch_bend_range: p.core.pitch_bend_range, master_gain: p.core.master_gain, fx: rack_doc(p.fx),
+    }
+}
+
+pub fn va_patch_from_doc(doc: VaPresetDoc) -> VaPatch fails { std.json.Bad } {
+    if doc.schema != "tympanic.va.v1" { fail preset_error("schema", "tympanic.va.v1") }
+    VaPatch {
+        core: VaCorePatch {
+            filter_mode: doc.filter_mode, name: doc.name.clone(), analog: va_analog_from_doc(doc.analog), controls: controls_from_doc(doc.controls)?,
+            mono: doc.mono, pitch_bend_range: doc.pitch_bend_range, master_gain: doc.master_gain,
+        }
+        fx: rack_from_doc(doc.fx)?
+    }
+}
+
+pub fn encode_va_preset_json(p: VaPatch) -> str {
+    let raw = std.json.encode(p.to_doc())
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+pub fn decode_va_preset_json(text: str) -> VaPatch fails { std.json.Bad } {
+    let doc: VaPresetDoc = std.json.decode(text)?
+    va_patch_from_doc(doc)?
+}
+
+/// The analog engine handles per-voice ADSRs, velocity, key tracking and two
+/// oscillator LFOs. Four shared MSEGs and the macro matrix drive its panel
+/// controls at 32-frame intervals. Key-dependent panel sources follow the
+/// last attack, and the native envelopes remain independent on held chords.
+pub struct TympVaSynth {
+    pub patch: VaCorePatch
+    pub sr_hz: f32
+    pub bpm: f32 = 120.0
+    pub mod_wheel: f32 = 0.0
+    pub pitch_bend: f32 = 0.0
+    pub aftertouch: f32 = 0.0
+    pub sustain_pedal: bool = false
+    priv analog: audio.AnalogPolySynth
+    priv circuit: AnalogStereo = AnalogStereo {}
+    priv lfos: [MsegLfo; 4] = [MsegLfo {}; 4]
+    priv envs: [DahdsrEnv; 3] = [DahdsrEnv {}; 3]
+    priv modulation: ModAccum = ModAccum {}
+    priv velocity: f32 = 0.0
+    priv key_track: f32 = 0.0
+    priv random: f32 = 0.0
+    priv rng: u64 = 0x5459_4D50_5641
+    priv held: [u32; 128] = [0u32; 128]
+    priv sustained: [bool; 128] = [false; 128]
+    priv remaining: u64 = 0
+    priv gain_l: f32 = 0.0
+    priv gain_r: f32 = 0.0
+}
+
+// The native ladder stays open while a shared circuit owns cutoff modulation.
+priv fn open_native_ladder(mut p: audio.AnalogPatch, sr: f32) {
+    p.lpf_cutoff_hz = sr * 0.44f32
+    p.lpf_res = 0.0f32
+    p.lpf_drive = 1.0f32
+    p.lpf_env_oct = 0.0f32
+    p.lpf_keytrack = 0.0f32
+    p.lpf_vel_oct = 0.0f32
+    p.mod_wheel_cutoff_oct = 0.0f32
+    p.lfo1_cutoff_oct = 0.0f32
+    p.lfo2_cutoff_oct = 0.0f32
+}
+
+// Read the native clocks without stepping them twice. Use the latest active
+// voice for the shared panel, including its delay ramp and sample-and-hold.
+priv fn panel_lfo(lfo: audio.AnalogLfo, shape: audio.LfoShape) -> f32 {
+    let p = lfo.phase
+    let value = match shape {
+        .Sine => audio.fast_sin01(p)
+        .Tri => 1.0f32 - 4.0f32 * (audio.wrap01(p + 0.25f32) - 0.5f32).abs()
+        .SampleHold => lfo.hold
+    }
+    value * lfo.delay_env
+}
+
+priv fn voice_cutoff(s: audio.AnalogPolySynth, p: audio.AnalogPatch) -> f32 {
+    if p.lfo1_cutoff_oct == 0.0 && p.lfo2_cutoff_oct == 0.0 { return 0.0 }
+    let newest = 0u64
+    let oct = 0.0f32
+    for v in s.voices {
+        if v.active && v.note_seq >= newest {
+            newest = v.note_seq
+            oct = panel_lfo(v.lfo1, p.lfo1_shape) * audio.clamp_f32(p.lfo1_cutoff_oct, -4.0, 4.0)
+                + panel_lfo(v.lfo2, p.lfo2_shape) * audio.clamp_f32(p.lfo2_cutoff_oct, -4.0, 4.0)
+        }
+    }
+    oct
+}
+
+pub fn TympVaSynth.from_patch(move patch: VaCorePatch, max_voices: u64, sr_hz: f32) -> TympVaSynth {
+    let n = if patch.mono { 1u64 } else { std.num.clamp(max_voices, 1u64, 16u64) }
+    let sr = audio.clamp_f32(sr_hz, 8000.0f32, 384000.0f32)
+    let native = patch.analog.clone()
+    if patch.filter_mode != .Classic { open_native_ladder(mut native, sr) }
+    let analog = audio.AnalogPolySynth.with_config(native, n, sr, 0x5641_2026u64)
+    TympVaSynth { patch, analog, sr_hz: sr }
+}
+
+pub fn TympVaSynth.active_voices(s: TympVaSynth) -> u64 {
+    s.analog.active_voices()
+}
+
+pub fn TympVaSynth.set_macro(mut s: TympVaSynth, idx: u64, value: f32) {
+    if idx < 8 { s.patch.controls.macros[idx] = audio.clamp_f32(value, 0.0f32, 1.0f32) }
+}
+
+pub fn TympVaSynth.set_mod_wheel(mut s: TympVaSynth, amount: f32) {
+    s.mod_wheel = audio.clamp_f32(amount, 0.0f32, 1.0f32)
+}
+
+pub fn TympVaSynth.set_pitch_bend(mut s: TympVaSynth, normalized: f32) {
+    s.pitch_bend = audio.clamp_f32(normalized, -1.0f32, 1.0f32)
+}
+
+// Mirror the panel's amp/filter timings for global Env1/Env2 modulation.
+// Env3 is a short, independent accent.
+priv fn va_envs(p: audio.AnalogPatch) -> [EnvConfig; 3] {
+    [
+        EnvConfig { attack_ms: p.amp_attack_ms, decay_ms: p.amp_decay_ms, sustain: p.amp_sustain, release_ms: p.amp_release_ms }
+        EnvConfig { attack_ms: p.mod_attack_ms, decay_ms: p.mod_decay_ms, sustain: p.mod_sustain, release_ms: p.mod_release_ms }
+        EnvConfig.pluck(85.0f32)
+    ]
+}
+
+pub fn TympVaSynth.note_on(mut s: TympVaSynth, midi_note: u8, velocity: f32) {
+    if midi_note > 127 { return }
+    if !(velocity > 0.0f32) { s.note_off(midi_note); return }
+    if s.patch.mono {
+        s.held = [0u32; 128]
+        s.sustained = [false; 128]
+    }
+    let key = midi_note.to_u64()
+    s.held[key] += 1
+    s.sustained[key] = false
+    s.velocity = audio.clamp_f32(velocity, 0.0f32, 1.0f32)
+    s.key_track = (midi_note.to_f32() - 60.0f32) / 48.0f32
+    s.random = audio.rng_u01(mut s.rng)
+    trigger_lfos(mut s.lfos, s.patch.controls)
+    let configs = va_envs(s.patch.analog)
+    for i in 0..3u64 { s.envs[i].trigger(configs[i]) }
+    s.analog.note_on_midi(midi_note.to_f32(), s.velocity)
+    s.remaining = 0
+}
+
+priv fn TympVaSynth.release_panel(mut s: TympVaSynth) {
+    for i in 0..128u64 {
+        if s.held[i] > 0 || s.sustained[i] { return }
+    }
+    for i in 0..3u64 { s.envs[i].release() }
+}
+
+pub fn TympVaSynth.note_off(mut s: TympVaSynth, midi_note: u8) {
+    if midi_note > 127 { return }
+    let key = midi_note.to_u64()
+    if s.held[key] == 0 { return }
+    s.held[key] -= 1
+    if s.held[key] > 0 { return }
+    if s.sustain_pedal {
+        s.sustained[key] = true
+    } else {
+        s.analog.note_off_midi(midi_note.to_f32())
+        s.release_panel()
+    }
+}
+
+pub fn TympVaSynth.set_sustain(mut s: TympVaSynth, down: bool) {
+    s.sustain_pedal = down
+    if !down {
+        for i in 0..128u64 {
+            if s.sustained[i] {
+                s.analog.note_off_midi(i.to_f32())
+                s.sustained[i] = false
+            }
+        }
+        s.release_panel()
+    }
+}
+
+pub fn TympVaSynth.all_notes_off(mut s: TympVaSynth) {
+    s.analog.all_notes_off()
+    s.circuit = AnalogStereo {}
+    s.remaining = 0
+    s.sustain_pedal = false
+    s.held = [0u32; 128]
+    s.sustained = [false; 128]
+    s.release_panel()
+}
+
+priv fn TympVaSynth.update(mut s: TympVaSynth) {
+    let configs = va_envs(s.patch.analog)
+    let vals = ModValues {
+        velocity: s.velocity, key_track: s.key_track, note_rand: s.random,
+        mod_wheel: s.mod_wheel, pitch_bend: s.pitch_bend, aftertouch: s.aftertouch,
+        env1: s.envs[0].advance(configs[0], s.sr_hz, SYNTH_QUANTUM)
+        env2: s.envs[1].advance(configs[1], s.sr_hz, SYNTH_QUANTUM)
+        env3: s.envs[2].advance(configs[2], s.sr_hz, SYNTH_QUANTUM)
+    }
+    let env = vals.env2
+    let a = evaluate_controls(s.patch.controls, mut s.lfos, move vals, s.bpm, s.sr_hz)
+    // AnalogPatch contains only scalar parameters. Always start with the
+    // base patch to avoid integrating control offsets from the previous block.
+    let p = s.patch.analog.clone()
+    p.osc1_level += a.osc_a_level
+    p.osc2_level += a.osc_b_level
+    p.osc1_pw += a.osc_a_warp
+    p.osc2_pw += a.osc_b_warp
+    p.osc1_semi += a.osc_a_pitch
+    p.osc2_semi += a.osc_b_pitch
+    p.osc1_detune += 48.0f32 * a.osc_a_detune
+    p.osc2_detune += 48.0f32 * a.osc_b_detune
+    p.sub_level += a.sub_level
+    p.noise_level += a.noise_level
+    p.lpf_cutoff_hz *= audio.fast_exp2(audio.clamp_f32(a.filter_cutoff_oct, -8.0f32, 8.0f32))
+    p.lpf_drive += a.filter_drive * 3.0f32
+    p.lpf_res += a.filter_res
+    if s.patch.filter_mode != .Classic {
+        // AnalogPolySynth exposes a stereo sum only. Open its native
+        // ladder and apply the selected circuit at the shared panel.
+        let oct = 4.0f32 * s.key_track * p.lpf_keytrack + env * p.lpf_env_oct
+            + s.velocity * p.lpf_vel_oct + s.mod_wheel * p.mod_wheel_cutoff_oct + voice_cutoff(s.analog, p)
+        let hz = p.lpf_cutoff_hz * audio.fast_exp2(audio.clamp_f32(oct, -8.0f32, 8.0f32))
+        s.circuit.configure(AnalogParams.new(s.patch.filter_mode, hz, p.lpf_res, p.lpf_drive, s.sr_hz))
+        open_native_ladder(mut p, s.sr_hz)
+    } else if s.circuit.params.mode != .Classic {
+        s.circuit = AnalogStereo {}
+    }
+    s.analog.set_patch(p)
+    s.analog.set_pitch_bend(s.pitch_bend * s.patch.pitch_bend_range)
+    s.analog.set_mod_wheel(s.mod_wheel)
+    let (pl, pr) = audio.equal_power_pan(a.osc_a_pan + a.osc_b_pan)
+    let gain = audio.clamp_f32(s.patch.master_gain + a.master_gain, 0.0f32, 2.0f32)
+    s.gain_l = pl * gain
+    s.gain_r = pr * gain
+    s.modulation = a
+    s.remaining = SYNTH_QUANTUM
+}
+
+pub fn TympVaSynth.render_block_add(mut s: TympVaSynth, mut l: [f32], mut r: [f32], frames: u64) {
+    let n = std.num.min(frames, std.num.min(l.len(), r.len()))
+    let pos = 0u64
+    while pos < n {
+        if s.remaining == 0 || s.circuit.params.mode != s.patch.filter_mode { s.update() }
+        let chunk = std.num.min(s.remaining, n - pos)
+        // The block path collects live voice indices once per quantum.
+        let interleaved: [f32; 64] = [0.0f32; 64]
+        s.analog.render_stereo_add(mut interleaved, chunk)
+        for i in 0..chunk {
+            let x = interleaved[2 * i]
+            let y = interleaved[2 * i + 1]
+            let (left, right) = if s.patch.filter_mode == .Classic { (x, y) } else { s.circuit.step(x, y) }
+            l[pos + i] += left * s.gain_l
+            r[pos + i] += right * s.gain_r
+        }
+        s.remaining -= chunk
+        pos += chunk
+    }
+}
+
+pub struct TympVaInstrument {
+    pub synth: TympVaSynth
+    pub fx: StudioFxRack
+}
+
+pub fn TympVaInstrument.new(move patch: VaPatch, max_voices: u64, sr_hz: f32, bpm: f32) -> TympVaInstrument {
+    let synth = TympVaSynth.from_patch(move patch.core, max_voices, sr_hz)
+    synth.bpm = bpm
+    let fx = StudioFxRack.new(move patch.fx, synth.sr_hz, bpm)
+    TympVaInstrument { synth, fx }
+}
+
+pub fn TympVaInstrument.render_block(mut inst: TympVaInstrument, mut l: [f32], mut r: [f32], frames: u64) {
+    let n = std.num.min(frames, std.num.min(l.len(), r.len()))
+    for i in 0..n { l[i] = 0.0f32; r[i] = 0.0f32 }
+    inst.synth.render_block_add(mut l, mut r, n)
+    process_synth_rack(mut inst.fx, inst.synth.modulation, mut l, mut r, n)
+}
+
+pub fn render_va_track(
+    move patch: VaPatch, notes: [tympanic.midi.MidiNote], ppqn: u16, bpm: f64,
+    total_frames: u64, max_voices: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let inst = TympVaInstrument.new(move patch, max_voices, audio.SR_F32, bpm.to_f32())
+    render_instrument_notes(notes, ppqn, bpm, total_frames) { events, mut l, mut r, count =>
+        for ev in events {
+            if ev.is_on { inst.synth.note_on(ev.note, ev.vel) } else { inst.synth.note_off(ev.note) }
+        }
+        inst.render_block(mut l, mut r, count)
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VaFactoryPatch {
+    MoogSubBass, JunoWarmPad, Cs80BrassSwell, ProphetPolyStab, VelvetSoloLead, DreamyTapeKeys
+    BeaconLead, DuskStrings, RotorKeys, PalmPluck, EmberBass, CanalAccordion, SwitchyardPoly, VectorBrass
+    FurnaceBass, FlareBrass, NightTide
+}
+
+pub fn factory_va_patch(kind: VaFactoryPatch) -> VaPatch {
+    let core = VaCorePatch {}
+    let fx = FxRackConfig {}
+    core.controls.matrix.route(.Macro1, .FilterCutoff, 2.0f32)
+    core.controls.matrix.route(.Macro2, .FxReverbMix, 0.25f32)
+    core.controls.matrix.route(.Aftertouch, .FilterCutoff, 0.8f32)
+    match kind {
+        .BeaconLead => beacon_lead(mut core, mut fx)
+        .DuskStrings => dusk_strings(mut core, mut fx)
+        .RotorKeys => rotor_keys(mut core, mut fx)
+        .PalmPluck => palm_pluck(mut core, mut fx)
+        .EmberBass => ember_bass(mut core, mut fx)
+        .CanalAccordion => canal_accordion(mut core, mut fx)
+        .SwitchyardPoly => switchyard_poly(mut core, mut fx)
+        .VectorBrass => vector_brass(mut core, mut fx)
+        .FurnaceBass => furnace_bass(mut core, mut fx)
+        .FlareBrass => flare_brass(mut core, mut fx)
+        .NightTide => night_tide(mut core, mut fx)
+        .MoogSubBass => {
+            core.name = "Moog Sub Bass"
+            core.mono = true
+            core.analog = audio.AnalogPatch.moog_lead_or_bass()
+            core.analog.sub_shape = .Sine
+            core.analog.sub_level = 0.85f32
+            core.analog.osc2_detune = 4.2f32
+            core.analog.lpf_cutoff_hz = 235.0f32
+            core.analog.lpf_drive = 2.45f32
+            core.analog.glide_ms = 31.0f32
+            core.analog.pan_spread = 0.0f32
+            core.controls.matrix.route(.Env3, .FilterDrive, 0.35f32)
+            fx.crunch = CrunchConfig { mode: .Tube, drive: 2.7f32, mix: 0.31f32, tone_hz: 5200.0f32 }
+            fx.ott = OttConfig { enabled: true, depth: 0.21f32, low_db: 0.5f32 }
+            fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 24.0f32 }
+            fx.glue_mix = 0.24f32
+        }
+        .JunoWarmPad => {
+            core.name = "Juno Warm Pad"
+            core.analog = audio.AnalogPatch.juno_strings()
+            core.analog.hpf_cutoff_hz = 109.0f32
+            core.analog.lpf_cutoff_hz = 960.0f32
+            core.analog.amp_attack_ms = 240.0f32
+            core.analog.amp_release_ms = 1280.0f32
+            core.analog.unison_spread = 0.72f32
+            core.controls.matrix.route(.Lfo2, .FilterCutoff, 0.65f32)
+            core.controls.matrix.route(.Lfo4, .OscBDetune, 0.045f32)
+            fx.hyper = HyperConfig { chorus_mix: 0.56f32, chorus_rate_hz: 0.47f32, chorus_depth: 0.67f32, dim_mix: 0.32f32 }
+            fx.eq.bands[0] = VisualEqBand { kind: .Bell, freq_hz: 385.0f32, gain_db: -2.1f32, q: 1.1f32 }
+            fx.reverb = ReverbConfig { mix: 0.33f32, decay_s: 3.2f32, predelay_ms: 30.0f32 }
+        }
+        .Cs80BrassSwell => {
+            core.name = "CS-80 Brass Swell"
+            core.analog = audio.AnalogPatch.cs80_brass_pad()
+            core.analog.hpf_env_oct = -0.72f32
+            core.analog.lpf_res = 0.34f32
+            core.analog.mod_attack_ms = 510.0f32
+            core.analog.mod_wheel_cutoff_oct = 1.25f32
+            core.controls.matrix.route(.Aftertouch, .FilterRes, 0.18f32)
+            core.controls.matrix.route(.Lfo2, .OscBWarp, 0.08f32)
+            fx.crunch = CrunchConfig { mode: .Tube, drive: 1.8f32, mix: 0.17f32 }
+            fx.eq.bands[0] = VisualEqBand { kind: .HiShelf, freq_hz: 4300.0f32, gain_db: 1.8f32 }
+            fx.reverb = ReverbConfig { mix: 0.29f32, decay_s: 2.7f32, predelay_ms: 42.0f32 }
+        }
+        .ProphetPolyStab => {
+            core.name = "Prophet Poly Stab"
+            core.analog = audio.AnalogPatch {
+                osc1_shape: .Saw, osc2_shape: .Pulse, osc2_pw: 0.31f32, osc2_detune: -8.0f32,
+                sub_level: 0.16f32, unison: 2, unison_detune: 11.5f32, unison_spread: 0.56f32,
+                lpf_cutoff_hz: 480.0f32, lpf_res: 0.42f32, lpf_drive: 1.95f32, lpf_env_oct: 4.1f32,
+                mod_attack_ms: 2.0f32, mod_decay_ms: 285.0f32, mod_sustain: 0.08f32,
+                amp_attack_ms: 3.5f32, amp_decay_ms: 480.0f32, amp_sustain: 0.23f32, amp_release_ms: 175.0f32,
+                drift: 0.46f32, gain: 0.34f32,
+            }
+            core.controls.matrix.route(.Velocity, .FilterDrive, 0.18f32)
+            fx.crunch = CrunchConfig { mode: .SoftClip, drive: 2.1f32, mix: 0.24f32 }
+            fx.ott = OttConfig { enabled: true, depth: 0.24f32, time: 0.38f32, high_db: 1.3f32 }
+            fx.hyper.dim_mix = 0.22f32
+            fx.echo = EchoConfig { mix: 0.21f32, feedback: 0.23f32, left_beats: 0.375f32, right_beats: 0.5f32 }
+            fx.reverb.mix = 0.14f32
+        }
+        .VelvetSoloLead => {
+            core.name = "Velvet Solo Lead"
+            core.mono = true
+            core.pitch_bend_range = 5.0f32
+            core.analog = audio.AnalogPatch {
+                osc1_shape: .Tri, osc1_level: 0.92f32, osc2_shape: .Saw, osc2_level: 0.46f32,
+                osc2_detune: 5.0f32, sub_shape: .Sine, sub_level: 0.22f32,
+                unison: 3, unison_detune: 8.0f32, unison_spread: 0.35f32, glide_ms: 58.0f32,
+                lpf_cutoff_hz: 1500.0f32, lpf_drive: 1.8f32, lpf_res: 0.29f32, lpf_env_oct: 1.2f32,
+                amp_attack_ms: 18.0f32, amp_sustain: 0.86f32, amp_release_ms: 290.0f32,
+                lfo1_rate_hz: 5.3f32, lfo1_delay_ms: 370.0f32, lfo1_pitch_cents: 9.0f32, gain: 0.44f32,
+            }
+            core.controls.matrix.route(.ModWheel, .FxEchoMix, 0.14f32)
+            fx.phaser = PhaserConfig { mix: 0.13f32, rate_hz: 0.27f32, depth: 0.38f32 }
+            fx.echo = EchoConfig { mix: 0.27f32, feedback: 0.34f32 }
+            fx.reverb = ReverbConfig { mix: 0.26f32, decay_s: 2.0f32 }
+        }
+        .DreamyTapeKeys => {
+            core.name = "Dreamy Tape Keys"
+            core.analog = audio.AnalogPatch {
+                osc1_shape: .Tri, osc1_level: 0.94f32, osc2_shape: .Pulse, osc2_semi: 12.0f32,
+                osc2_level: 0.23f32, osc2_pw: 0.23f32, sub_oct: 0, noise_level: 0.016f32,
+                noise_pink: 0.9f32, hpf_cutoff_hz: 85.0f32, lpf_cutoff_hz: 940.0f32, lpf_res: 0.17f32,
+                amp_attack_ms: 9.0f32, amp_decay_ms: 2400.0f32, amp_sustain: 0.12f32, amp_release_ms: 720.0f32,
+                mod_attack_ms: 2.0f32, mod_decay_ms: 480.0f32, mod_sustain: 0.16f32,
+                drift: 0.86f32, drift_cents: 8.5f32, lfo1_rate_hz: 0.67f32, lfo1_pitch_cents: 5.8f32,
+                lfo2_shape: .Sine, lfo2_rate_hz: 4.2f32, lfo2_pitch_cents: 1.25f32, gain: 0.42f32,
+            }
+            core.controls.matrix.route(.Lfo4, .OscBWarp, 0.06f32)
+            fx.crunch = CrunchConfig { mode: .Tube, drive: 2.4f32, mix: 0.34f32, tone_hz: 5600.0f32 }
+            fx.hyper = HyperConfig { chorus_mix: 0.21f32, dim_mix: 0.37f32 }
+            fx.phaser = PhaserConfig { mix: 0.16f32, rate_hz: 0.14f32, depth: 0.4f32 }
+            fx.eq.bands[0] = VisualEqBand { kind: .HiShelf, freq_hz: 6200.0f32, gain_db: -2.4f32 }
+            fx.echo = EchoConfig { mix: 0.32f32, left_beats: 0.75f32, right_beats: 1.0f32, high_cut_hz: 2400.0f32 }
+            fx.reverb = ReverbConfig { mix: 0.37f32, decay_s: 3.8f32, damp: 0.59f32 }
+        }
+    }
+    VaPatch { core, fx }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn va_instrument_budget(mut inst: TympVaInstrument, mut l: Vec<f32>, mut r: Vec<f32>) {
+    inst.synth.set_macro(0, 0.25f32)
+    inst.synth.set_mod_wheel(0.2f32)
+    for i in 0..4u64 { inst.synth.note_on((54 + i * 3).to_u8(), 0.87f32) }
+    let pos = 0u64
+    while pos < l.len() {
+        let end = std.num.min(pos + 256, l.len())
+        inst.render_block(mut l.slice_mut(pos, end), mut r.slice_mut(pos, end), end - pos)
+        pos = end
+    }
+}
+
+test "TympVA 4 voices x 4 unison with ladder and studio FX run in real time without allocations" {
+    let p = factory_va_patch(.Cs80BrassSwell)
+    p.fx.ott = OttConfig { enabled: true, depth: 0.25f32 }
+    p.fx.phaser.mix = 0.15f32
+    p.fx.hyper.chorus_mix = 0.18f32
+    p.fx.echo.mix = 0.22f32
+    p.fx.glue_mix = 0.16f32
+    let inst = TympVaInstrument.new(move p, 8, audio.SR_F32, 128.0f32)
+    let l: Vec<f32> = Vec.filled(48000, 0.0f32)
+    let r: Vec<f32> = Vec.filled(48000, 0.0f32)
+    let start = std.perf.now_ns()
+    va_instrument_budget(mut inst, mut l, mut r)
+    let elapsed = std.perf.now_ns() - start
+    provide { std.sys.Host } { std.sys.Stdio.write_out("TympVA 48000 frames in $elapsed ns\n")? }
+    assert elapsed < 2_500_000_000u64
+    assert inst.synth.active_voices() == 4
+    assert inst.synth.modulation.filter_cutoff_oct == 0.5f32
+    check_synth_stereo(l.view_of(), r.view_of())
+    let snap = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+    assert snap.rms_db > -50.0f32 && snap.correlation < 0.9999f32
+}
+
+test "TympVA original six factory voices round-trip editable JSON and play scheduled MIDI" {
+    let kinds: [VaFactoryPatch; 6] = [.MoogSubBass, .JunoWarmPad, .Cs80BrassSwell, .ProphetPolyStab, .VelvetSoloLead, .DreamyTapeKeys]
+    let notes = [
+        tympanic.midi.MidiNote { start_tick: 90, dur_tick: 70, note: 59, velocity: 98 }
+        tympanic.midi.MidiNote { start_tick: 10, dur_tick: 80, note: 54, velocity: 109 }
+    ]
+    for kind in kinds {
+        let json = encode_va_preset_json(factory_va_patch(kind))
+        let patch = decode_va_preset_json(json)?
+        assert encode_va_preset_json(patch) == json
+        let (l, r) = render_va_track(move patch, notes, 480, 120.0, 8192, 4)
+        assert l.len() == 8192 && r.len() == 8192
+        for i in 0..500u64 {
+            assert std.f32.abs(l[i]) < 1.0e-12f32 && std.f32.abs(r[i]) < 1.0e-12f32
+        }
+        check_synth_stereo(l.view_of(), r.view_of())
+    }
+}
+
+test "TympVA sustain, normalized bend, release, mono and non-accumulating FX modulation" {
+    let p = factory_va_patch(.VelvetSoloLead)
+    p.core.controls.macros[1] = 0.5f32
+    p.core.analog.amp_release_ms = 40.0f32
+    p.core.analog.lfo2_shape = .SampleHold
+    p.fx.eq.bands[3] = VisualEqBand { kind: .Bell, freq_hz: 2700.0f32, gain_db: 2.1f32 }
+    let back = decode_va_preset_json(encode_va_preset_json(p))?
+    assert back.fx.eq.bands[3].freq_hz == 2700.0f32 && back.core.analog.lfo2_shape == .SampleHold
+    let inst = TympVaInstrument.new(move back, 16, 44100.0f32, 123.0f32)
+    let l: Vec<f32> = Vec.filled(12000, 0.0f32)
+    let r: Vec<f32> = Vec.filled(12000, 0.0f32)
+    inst.synth.note_on(60, 1.0f32)
+    inst.synth.note_on(62, 0.9f32)
+    inst.synth.set_sustain(true)
+    inst.synth.set_pitch_bend(-2.0f32)
+    inst.synth.set_mod_wheel(0.5f32)
+    inst.synth.note_off(62)
+    inst.render_block(mut l.slice_mut(0, 12000), mut r.slice_mut(0, 12000), 12000)
+    assert inst.synth.active_voices() == 1 && inst.synth.pitch_bend == -1.0f32
+    assert inst.synth.modulation.fx_reverb_mix == 0.125f32
+    assert inst.synth.modulation.fx_echo_mix == 0.07f32
+    assert inst.fx.cfg.echo.mix == p.fx.echo.mix && inst.fx.cfg.reverb.mix == p.fx.reverb.mix
+    inst.synth.set_sustain(false)
+    inst.render_block(mut l.slice_mut(0, 12000), mut r.slice_mut(0, 12000), 12000)
+    assert inst.synth.active_voices() == 0
+    assert inst.fx.cfg.echo.mix == p.fx.echo.mix && inst.fx.cfg.reverb.mix == p.fx.reverb.mix
+}
+
+test "EDM VA routes both native LFOs to the active circuit and clears its histories" {
+    let p = VaCorePatch { filter_mode: .ObXd24 }
+    p.analog.lpf_cutoff_hz = 1000.0
+    p.analog.lpf_env_oct = 0.0
+    p.analog.lpf_vel_oct = 0.0
+    p.analog.lfo1_cutoff_oct = 1.0
+    p.analog.lfo2_cutoff_oct = 2.0
+    let s = TympVaSynth.from_patch(move p, 1, 48000.0)
+    s.note_on(60, 1.0)
+    s.analog.voices[0].lfo1 = audio.AnalogLfo { phase: 0.25, delay_env: 0.5 }
+    s.analog.voices[0].lfo2 = audio.AnalogLfo { phase: 0.25, hold: 1.0 }
+    s.patch.analog.lfo1_shape = .Tri
+    s.patch.analog.lfo2_shape = .SampleHold
+    s.update()
+    assert s.analog.patch.lfo1_cutoff_oct == 0.0 && s.analog.patch.lfo2_cutoff_oct == 0.0
+    let expected = AnalogParams.new(.ObXd24, 1000.0f32 * audio.fast_exp2(2.5), 0.0, 1.0, 48000.0)
+    assert (s.circuit.params.g - expected.g).abs() < 0.00001
+    for mode in [AnalogMode.K35, .Classic, .VintageLadder] {
+        let _ = s.circuit.step(1.0, 1.0)
+        s.patch.filter_mode = mode
+        s.update()
+        let (l, r) = s.circuit.step(0.0, 0.0)
+        assert s.circuit.params.mode == mode && l == 0.0 && r == 0.0
+    }
+    s.all_notes_off()
+    assert s.circuit.params.mode == .Classic && s.remaining == 0
+}

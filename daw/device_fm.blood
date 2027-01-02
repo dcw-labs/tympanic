@@ -1,0 +1,216 @@
+/// Yamaha OP1..OP6. A matrix row receives modulation from all six source
+/// columns. Carrier status follows the independent output gains.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+priv enum FmField {
+    Wave, Fixed, Frequency, Ratio, Harmonic, Fine, Level, Velocity, Output,
+    Spread, Gain, Mono, Legato, Glide, Transpose, Bend
+}
+
+priv fn edit_fm(mut p: tympanic.synth.FmCorePatch, op: u64, id: FmField, x: f32, back: bool) {
+    match id {
+        .Wave => p.ops[op].wave = device_cycle(p.ops[op].wave, [.Sine, .HalfSine, .AbsSine, .QuarterSine, .Sawish, .Wavetable], back)
+        .Fixed => p.ops[op].fixed_hz = if p.ops[op].fixed_hz > 0.0 { 0.0f32 } else { 440.0f32 }
+        .Frequency => p.ops[op].fixed_hz = x
+        .Ratio => p.ops[op].ratio = x
+        .Harmonic => {
+            let ratio = p.ops[op].ratio
+            let n = if back { std.f32.ceil(ratio) - 1.0 } else { std.f32.floor(ratio) + 1.0 }
+            p.ops[op].ratio = audio.clamp_f32(n, 0.5, 64.0)
+        }
+        .Fine => p.ops[op].detune_cents = x
+        .Level => p.ops[op].level = x
+        .Velocity => p.ops[op].vel_sens = x
+        .Output => p.out_levels[op] = x
+        .Spread => p.pan_spread = x
+        .Gain => p.master_gain = x
+        .Mono => p.mono = !p.mono
+        .Legato => p.legato = !p.legato
+        .Glide => p.glide_ms = x
+        .Transpose => p.transpose = x
+        .Bend => p.pitch_bend_range = x
+    }
+}
+
+priv fn apply_fm_algorithm(mut p: tympanic.synth.FmCorePatch, index: u64) {
+    p.mod_matrix = [[0.0f32; 6]; 6]
+    p.out_levels = [0.0f32; 6]
+    match index {
+        0 => {
+            // Dual EP: 3 classic modulator->carrier pairs (DX7 Alg 5 feel)
+            p.out_levels = [1.0, 0.0, 0.85, 0.0, 0.65, 0.0]
+            p.mod_matrix[0][1] = 2.2
+            p.mod_matrix[2][3] = 1.6
+            p.mod_matrix[4][5] = 2.4
+            p.mod_matrix[5][5] = 0.6
+        }
+        1 => {
+            // 4-op stack + sub carrier
+            p.out_levels = [1.0, 0.0, 0.0, 0.0, 0.7, 0.0]
+            p.mod_matrix[0][1] = 2.4
+            p.mod_matrix[1][2] = 1.8
+            p.mod_matrix[2][3] = 1.3
+            p.mod_matrix[3][3] = 0.8
+            p.mod_matrix[4][5] = 1.2
+        }
+        2 => {
+            // Drawbar organ: 6 parallel carriers
+            p.out_levels = [1.0, 0.8, 0.7, 0.55, 0.45, 0.35]
+            let ratios: [f32; 6] = [0.5, 1.0, 2.0, 3.0, 4.0, 6.0]
+            for i in 0..6u64 { p.ops[i].ratio = ratios[i] }
+        }
+        3 => {
+            // Metallic bell pairs
+            p.out_levels = [1.0, 0.0, 0.75, 0.0, 0.5, 0.0]
+            p.mod_matrix[0][1] = 3.2
+            p.mod_matrix[2][3] = 2.8
+            p.mod_matrix[4][5] = 1.9
+            let ratios: [f32; 6] = [1.0, 3.5, 1.0, 7.0, 2.0, 5.41]
+            for i in 0..6u64 { p.ops[i].ratio = ratios[i] }
+        }
+        4 => {
+            // Dual 3-op brass stacks
+            p.out_levels = [1.0, 0.0, 0.0, 0.85, 0.0, 0.0]
+            p.mod_matrix[0][1] = 2.2
+            p.mod_matrix[1][2] = 1.5
+            p.mod_matrix[3][4] = 2.0
+            p.mod_matrix[4][5] = 1.6
+            p.mod_matrix[5][5] = 1.2
+        }
+        _ => {
+            // Init Sine: clean OP1 carrier
+            p.out_levels = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for i in 0..6u64 { p.ops[i].ratio = 1.0 }
+        }
+    }
+}
+
+priv fn fm_matrix(mut v: ui.View<StudioMsg>, g: DeviceSize, p: tympanic.synth.FmCorePatch, op: u64) {
+    let hint = studio_text(mut v, .Caption, INK_MUTED)
+    let bright = studio_text(mut v, .Caption, g.color)
+    let dark = studio_text(mut v, .Caption, BG_ROOT, true)
+    let cell = (g.width - 7.0 * 4.0) / 7.0
+    let height = 22.0f32 + (g.plot - 56.0) * 0.11
+    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, "Algorithm & Phase Matrix", g.color)
+        v.row("algos", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+            let names: [str; 6] = ["Dual EP", "Stack", "Organ", "Bell", "Brass", "Init"]
+            for i in 0..6u64 {
+                device_button(mut v, "algo$i", names[i], false, g.color, .FmAlgo { index: i })
+            }
+        }
+    }
+    v.row("sources", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+        for i in 0..7u64 {
+            v.col("src$i", ui.Box { w: ui.Sizing.fixed(cell), align: .Center }) { mut v =>
+                v.text("label", if i == 0 { "To / From" } else { "OP $i" }, if i == op + 1 { bright } else { hint })
+            }
+        }
+    }
+    for dest in 0..6u64 {
+        v.row("to$dest", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.col("op", ui.Box { w: ui.Sizing.fixed(cell), align: .Center }) { mut v =>
+                v.text("label", "OP ${dest + 1}", if dest == op { bright } else { hint })
+            }
+            for src in 0..6u64 {
+                let depth = p.mod_matrix[dest][src]
+                let color = if src == dest { ACCENT_MUTE } else { g.color }
+                let intensity = 0.72f32 + 0.24 * std.f32.sqrt(audio.clamp_f32(depth / 12.0, 0.0, 1.0))
+                let bg = if depth == 0.0 { ui.Color.from_rgb(if dest == op { BG_CARD_HI } else { BG_CARD }, 1.0) }
+                    else { ui.Color.from_rgb(color, intensity) }
+                let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(ui.Color.from_rgb(if depth == 0.0 { BORDER_HI } else { color }, 1.0)),
+                    radius: CONTROL_RADIUS, border: .Some(ui.Color.from_rgb(if src == dest { ACCENT_MUTE } else { BORDER_HI }, 0.45)), border_w: 1.0 })
+                v.col("from$src", ui.Box { w: ui.Sizing.fixed(cell), h: ui.Sizing.fixed(height), align: .Center, justify: .Center, style: st }) { mut v =>
+                    v.text("depth", if depth == 0.0 { "–" } else { audio.fmt_fixed(depth, 2) },
+                        if depth == 0.0 { hint } else { dark })
+                }
+                bind_device(mut v, "OP ${src+1} → OP ${dest+1}", DeviceRange { field: .Depth { dest, src }, value: depth, lo: 0.0, hi: 16.0, unit: .Radians }, false, g)
+            }
+        }
+    }
+}
+
+priv fn fm_operator(mut v: ui.View<StudioMsg>, g: DeviceSize, p: tympanic.synth.FmCorePatch, op: u64) {
+    let o = p.ops[op]
+    let fixed = o.fixed_hz > 0.0
+    let cap_car = studio_text(mut v, .Dial, ACCENT_GOLD, true)
+    let cap_mod = studio_text(mut v, .Dial, INK_MUTED, true)
+    let cap_val = studio_text(mut v, .Dial, INK_TEXT, true)
+    v.row("head", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+        for j in 0..6u64 {
+            let cur = p.ops[j]
+            let carrier = p.out_levels[j] > 0.0
+            let chosen = op == j
+            let col_rgb = if carrier { ACCENT_GOLD } else { g.color }
+            let st = v.style(ui.Style {
+                bg: .Some(if chosen { ui.Color.from_rgb(col_rgb, 0.22) } else { ui.Color.from_rgb(BG_CARD, 1.0) }),
+                hover_bg: .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0)),
+                border: .Some(ui.Color.from_rgb(if chosen { col_rgb } else { BORDER_DIM }, 1.0)),
+                border_w: if chosen { 1.5 } else { 1.0 },
+                radius: CONTROL_RADIUS, pad: ui.Insets.xy(5.0, 3.0)
+            })
+            v.col("op$j", ui.Box { w: .Fill, gap: 1.0, align: .Center, style: st }) { mut v =>
+                v.row("t", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("id", "OP${j + 1}", cap_val)
+                    v.text("role", if carrier { "CAR" } else { "MOD" }, if carrier { cap_car } else { cap_mod })
+                }
+                v.text("info", "${audio.fmt_fixed(cur.ratio, 1)}× · ${audio.fmt_fixed(cur.level * 100.0, 0)}%", if carrier { cap_car } else { cap_mod })
+            }
+            v.on_click(.Device { action: .Focus { target: .Operator { index: j } } })
+        }
+    }
+    v.row("osc", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_steps(mut v, "wave", device_label(o.wave), .Fm { op, id: .Wave }, g.color)
+        device_pick(mut v, "mode", if fixed { "Fixed Hz" } else { "Ratio" }, .Fm { op, id: .Fixed }, g.color, fixed)
+        if !fixed { device_steps(mut v, "harmonic", "Harmonic", .Fm { op, id: .Harmonic }, g.color) }
+    }
+    let tune = if fixed { dial("Frequency", .Fm { op, id: .Frequency }, o.fixed_hz, 1.0, 16000.0, .Hz) }
+        else { dial("Ratio", .Fm { op, id: .Ratio }, o.ratio, 0.125, 64.0, .Ratio) }
+    device_row(mut v, g, "params", [
+        tune, dial("Fine", .Fm { op, id: .Fine }, o.detune_cents, -100.0, 100.0, .Cents)
+        dial("Level", .Fm { op, id: .Level }, o.level, 0.0, 2.0)
+        dial("Velocity", .Fm { op, id: .Velocity }, o.vel_sens)
+        dial("Output", .Fm { op, id: .Output }, p.out_levels[op])
+    ])
+    let role = if p.out_levels[op] == 0.0 { "Modulator" } else { "Carrier" }
+    if o.wave == .Wavetable {
+        v.row("role", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            device_hint(mut v, "role", "OP ${op + 1}    /    $role    •    Shared table")
+            table_buttons(mut v, g, p.wavetable, false)
+        }
+    } else {
+        device_hint(mut v, "role", "OP ${op + 1}    /    $role     •     Zero output keeps internal modulation active.")
+    }
+    device_slider(mut v, "self", dial("Self-feedback", .Depth { dest: op, src: op }, p.mod_matrix[op][op], 0.0, 16.0, .Radians), g.width, g)
+}
+
+priv fn fm_card(mut v: ui.View<StudioMsg>, e: DeviceEditor, p: tympanic.synth.FmCorePatch, slot: u64, g: DeviceSize) {
+    let op = e.op
+    if slot == 0 { fm_operator(mut v, g, p, op); return }
+    if slot == 1 {
+        let o = p.ops[op]
+        let label = if o.dx_levels.is_some() { "DX7   /   FOUR STAGES" } else { "AMPLITUDE" }
+        device_title(mut v, "OP ${op + 1}     /     $label", g.color)
+        envelope_controls(mut v, g, op, o.env, o.dx_levels)
+        return
+    }
+    if slot == 2 { fm_matrix(mut v, g, p, op); return }
+    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, "Carrier mix", g.color)
+        device_pick(mut v, "mono", if p.mono { "Mono" } else { "Poly" }, .Fm { op, id: .Mono }, g.color, p.mono)
+        device_pick(mut v, "legato", "Legato", .Fm { op, id: .Legato }, g.color, p.legato)
+    }
+    let outs: Vec<DeviceKnob> = []
+    for i in 0..6u64 { outs.push(dial("OP ${i + 1}", .Fm { op: i, id: .Output }, p.out_levels[i])) }
+    device_row(mut v, g, "outs", outs.view_of())
+    device_row(mut v, g, "pitch", [
+        dial("Transpose", .Fm { op, id: .Transpose }, p.transpose, -24.0, 24.0, .Semis)
+        dial("Bend", .Fm { op, id: .Bend }, p.pitch_bend_range, 0.0, 24.0, .Semis)
+        dial("Glide", .Fm { op, id: .Glide }, p.glide_ms, 0.0, 3000.0, .Ms)
+    ], true)
+    device_row(mut v, g, "output", [
+        dial("Pan spread", .Fm { op, id: .Spread }, p.pan_spread)
+        dial("Master gain", .Fm { op, id: .Gain }, p.master_gain, 0.0, 1.0, .Gain)
+    ], true)
+}

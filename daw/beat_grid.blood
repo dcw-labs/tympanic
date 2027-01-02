@@ -1,0 +1,146 @@
+/// A drum pattern is a view of the track's normal MIDI notes. Cell edits
+/// preserve off-grid timing outside the touched cells and never require a
+/// separate sequencer during playback, save, export or undo.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct BeatHit {
+    /// Zero-based step within the bar. Velocity 0 removes this cell.
+    pub step: u32
+    pub velocity: u8
+    /// Evenly spaced strikes in this cell. The first carries the accent.
+    pub repeat: u8 = 1
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct BeatRow {
+    pub track_idx: u64
+    /// Zero-based bar and GM drum note 35..81.
+    pub bar: u32
+    pub pitch: u8
+    pub step_ticks: u32 = 120
+    /// 50 is straight. 75 delays odd steps by half a step.
+    pub swing: u8 = 50
+    /// Replace this pitch across the bar. Otherwise edit only listed steps.
+    pub replace: bool = false
+    pub hits: Vec<BeatHit>
+}
+
+@derive(Copy)
+pub struct BeatSpan {
+    first: u32
+    end: u32
+    step: u32
+    count: u32
+}
+
+priv fn beat_span(s: DawSession, bar: u32, step: u32) -> BeatSpan {
+    let b = std.num.min(bar, s.song_bars - 1)
+    let first = s.bar_start(b)
+    let end = s.bar_start(b + 1)
+    BeatSpan { first, end, step, count: (end - first + step - 1) / step }
+}
+
+pub fn BeatSpan.cell(g: BeatSpan, tick: u32) -> Option<u64> {
+    if tick < g.first || tick >= g.end { return .None }
+    .Some(((tick - g.first) / g.step).to_u64())
+}
+
+pub fn BeatSpan.column(g: BeatSpan, x: f32, w: f32) -> u32 {
+    let t = audio.clamp_f32(x / std.num.max(w, 1.0f32), 0.0, 1.0)
+    std.num.min((t * g.count.to_f32()).to_u32(), g.count - 1)
+}
+
+priv fn beat_grid_ticks(ticks: u32) -> bool {
+    ticks == 60 || ticks == 80 || ticks == 120 || ticks == 160 || ticks == 240 || ticks == 320 || ticks == 480
+}
+
+priv fn validate_beat(s: DawSession, row: BeatRow) -> BeatSpan fails { StudioError } {
+    let i = checked_track(s, row.track_idx)?
+    if s.tracks[i].inst.kind != .Drums { fail StudioError { detail: "Select a drum kit" } }
+    if !beat_grid_ticks(row.step_ticks) || row.pitch < 35 || row.pitch > 81 || row.bar >= s.song_bars ||
+        row.swing < 50 || row.swing > 75 {
+        fail StudioError { detail: "Choose a bar in the song, GM pitch 35–81, swing 50–75 and step_ticks 60, 80, 120, 160, 240, 320 or 480" }
+    }
+    let g = beat_span(s, row.bar, row.step_ticks)
+    if row.hits.len() > g.count.to_u64() { fail StudioError { detail: "Too many cells for this bar" } }
+    let seen = [false; 64]
+    for hit in row.hits {
+        if hit.step >= g.count || seen[hit.step.to_u64()] || hit.velocity > 127 || hit.repeat < 1 || hit.repeat > 4 {
+            fail StudioError { detail: "Choose distinct steps 0–${g.count - 1}, velocity 0–127, and 1–4 repeats" }
+        }
+        seen[hit.step.to_u64()] = true
+    }
+    g
+}
+
+priv fn beat_attack(g: BeatSpan, step: u32, swing: u8) -> u32 {
+    let at = g.first + step * g.step
+    let length = std.num.min(g.step, g.end - at)
+    if step % 2 == 0 { at } else { at + length * (swing.to_u32() - 50) / 50 }
+}
+
+priv fn edited_row(s: DawSession, row: BeatRow) -> (Vec<DawNote>, u64) fails { StudioError } {
+    let g = validate_beat(s, row)?
+    let changed = [row.replace; 64]
+    let total = 0u64
+    for h in row.hits {
+        changed[h.step.to_u64()] = true
+        if h.velocity > 0 { total += h.repeat.to_u64() }
+    }
+    let notes: Vec<DawNote> = []
+    // Retain the ID and selection of an existing attack in each cell.
+    let ids = [0u64; 64]
+    let chosen = [false; 64]
+    for n in s.tracks[row.track_idx].notes {
+        if n.pitch == row.pitch && g.cell(n.start_tick) is .Some(slot) && changed[slot] {
+            if ids[slot] == 0 { ids[slot] = n.id }
+            chosen[slot] = chosen[slot] || n.selected
+        } else { notes.push(n) }
+    }
+    if total + notes.len() > STUDIO_MAX_NOTES { fail StudioError { detail: "The kit would exceed $STUDIO_MAX_NOTES notes" } }
+    let next = s.next_note_id
+    for h in row.hits {
+        if h.velocity == 0 { continue }
+        let start = beat_attack(g, h.step, row.swing)
+        let room = std.num.min(g.first + (h.step + 1) * g.step, g.end) - start
+        if room < h.repeat.to_u32() { fail StudioError { detail: "Reduce repeats on the partial last step" } }
+        for j in 0..h.repeat.to_u64() {
+            let lo = start + j.to_u32() * room / h.repeat.to_u32()
+            let hi = start + (j.to_u32() + 1) * room / h.repeat.to_u32()
+            let existing = ids[h.step.to_u64()]
+            let id = existing
+            if j != 0 || existing == 0 {
+                if next >= std.u64.MAX - 1 { fail StudioError { detail: "Note IDs exhausted" } }
+                id = next
+                next += 1
+            }
+            let level = std.num.max(1u32, h.velocity.to_u32() * (100 - j.to_u32() * 11) / 100)
+            notes.push(DawNote { id, start_tick: lo, dur_tick: std.num.min(60u32, hi - lo), pitch: row.pitch,
+                velocity: level.to_u8(), selected: chosen[h.step.to_u64()] })
+        }
+    }
+    sort_fx_notes(mut notes)
+    (notes, next)
+}
+
+pub fn DawSession.edit_beats(mut s: DawSession, row: BeatRow) fails { StudioError } {
+    let (notes, next) = edited_row(s, row)?
+    let i = row.track_idx
+    if notes == s.tracks[i].notes { return }
+    s.tracks[i].notes = move notes
+    s.next_note_id = next
+}
+
+priv fn spaced_beats(count: u32, pulses: u32, rotation: u32, velocity: u8, repeat: u8) -> Vec<BeatHit> {
+    let out: Vec<BeatHit> = []
+    let k = std.num.min(count, pulses)
+    if k == 0 { return out }
+    for i in 0..count.to_u64() {
+        let step = (i.to_u32() + count - rotation % count) % count
+        if (step * k) % count < k { out.push(BeatHit { step: i.to_u32(), velocity, repeat }) }
+    }
+    out
+}

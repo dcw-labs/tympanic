@@ -1,0 +1,52 @@
+namespace tympanic.daw
+
+test "MCP review authority is enforced by Studio before every live handler" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let state = light_test_state()
+        state.review_only = true
+        state.session.status_msg = "Saved private/path.json"
+        let original = std.json.encode(StudioSessionDoc.from_session(state.session))
+        let tools = studio_tools(false)?
+        let count = 0u64
+        for item in tools {
+            if review_tool(item.name) { count += 1; continue }
+            let raw = std.bytes.Bytes.new()
+            raw.push_str(std.json.encode(LinkCall { tool: item.name.clone(), arguments: "{}" }))
+            let .Some(reply) = link_result(mut state, raw) else { assert false; return }
+            assert !reply.ok && reply.text == REVIEW_DENIED
+        }
+        assert count == 25 && !state.offline.busy && !state.session.take.active
+        let .Ok(info) = handle_session_tool(mut state.session, "session_info", "{}", true) else { assert false; return }
+        assert info.contains("Review access") && !info.contains("private/path.json")
+        assert handle_session_tool(mut state.session, "load_user_sound", "{}", true) is .Err(_)
+        for forbidden in ["load_user_sound", "save_session_json", "record_midi", "review_edits", "set_unsupported"] {
+            let batch = STAGED_IDEA.replace("set_session", forbidden)
+            assert batch != STAGED_IDEA
+            assert handle_session_tool(mut state.session, "propose_edits", batch, true) is .Err(_)
+            assert state.session.proposal.is_none()
+        }
+        let .Ok(plan) = handle_session_tool(mut state.session, "propose_edits", STAGED_IDEA, true) else { assert false; return }
+        let attached = std.json.decode<ProposalInfo>(plan)?
+        assert handle_session_tool(mut state.session, "review_edits", std.json.encode(ReviewArgs { id: attached.id, action: .Apply }), true) is .Err(_)
+        assert state.session.revision() == 0 && std.json.encode(StudioSessionDoc.from_session(state.session)) == original
+        state.session.review(attached.id, .Apply)?
+        assert state.session.revision() == 1 && state.session.history_step(false)
+    }
+}
+
+test "MCP review proposal references match the actual editable schemas" {
+    let proposal = propose_tool(true)?
+    let text = proposal.input_schema.as_str()
+    for name in EDIT_COMMANDS {
+        let query = std.json.encode(DescribeEdit { tool: name.clone() })
+        if name == "load_user_sound" {
+            assert !text.contains(name) && describe_edit(query) is .Err(_)
+        } else {
+            assert text.contains(name)
+            let .Ok(schema) = describe_edit(query) else { assert false; return }
+            let _ = mcp.Schema.parse(schema)?
+        }
+    }
+    assert describe_edit(r#"{"tool":"save_session_json"}"#) is .Err(_)
+    assert describe_edit(r#"{"tool":"draw_automation","extra":true}"#) is .Err(_)
+}

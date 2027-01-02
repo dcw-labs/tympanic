@@ -1,0 +1,228 @@
+/// Control-bar choices stay local until a click or Enter. Only the resolved
+/// Studio message starts an edit, using the same history and proposal rules.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum MusicField { Key, Mode, Grid, Tempo }
+
+@derive(Copy, Eq)
+pub enum MusicAction { Open { field: MusicField }, Move { dx: i32, dy: i32 }, Pick { index: u64 }, Accept }
+
+priv struct MusicMenu {
+    field: MusicField = .Key
+    cursor: u64 = 0
+    preview: bool = false
+    proposal: Option<u64> = .None
+    tick: u32 = 0
+    draft: str = ""
+    invalid: bool = false
+}
+
+// Read across each row as straight, dotted, triplet. A custom division
+// from a project follows the last standard choice until another is chosen.
+priv const GRID_CHOICES: [u32; 19] = [
+    1920, 1440, 1280, 960, 720, 640, 480, 360, 320, 240, 180, 160,
+    120, 90, 80, 60, 45, 40, 30
+]
+
+priv fn music_msg(action: MusicAction) -> StudioMsg { .Panel { action: .Music { action } } }
+
+priv fn tempo_label(bpm: f32) -> str {
+    if bpm == std.f32.round(bpm) { "${bpm.to_u32()}" } else { audio.fmt_fixed(bpm, 2) }
+}
+
+priv fn music_selection(s: DawSession, field: MusicField) -> u64 {
+    match field {
+        .Key => s.root_pc.to_u64()
+        .Mode => {
+            let modes = tympanic.theory.all_modes()
+            for i in 0..modes.len() { if modes[i] == s.mode { return i } }
+            0
+        }
+        .Grid => {
+            for i in 0..GRID_CHOICES.len() { if GRID_CHOICES[i] == s.grid_ticks { return i } }
+            GRID_CHOICES.len()
+        }
+        .Tempo => 0
+    }
+}
+
+priv fn music_layout(s: DawSession, field: MusicField) -> (u64, u64) {
+    match field {
+        .Key => (12, 4)
+        .Mode => (tympanic.theory.all_modes().len(), 1)
+        .Grid => (GRID_CHOICES.len() + if grid_family(s.grid_ticks) == "Custom" { 1u64 } else { 0u64 }, 3)
+        .Tempo => (0, 1)
+    }
+}
+
+priv fn pending_proposal_id(s: DawSession) -> Option<u64> {
+    if s.proposal is .Some(p) { .Some(p.info.id) } else { .None }
+}
+
+priv fn music_current(s: StudioState) -> bool {
+    s.popup.revision == s.session.revision() && s.popup.music.preview == s.session.auditioning() &&
+        s.popup.music.proposal == pending_proposal_id(s.session) && !s.session.take.active &&
+        !s.session.in_gesture() && !s.ride.active && s.files.confirm.is_none()
+}
+
+priv fn music_action(mut s: StudioState, action: MusicAction, mut cmds: ui.Cmds<StudioMsg>) -> Option<StudioMsg> needs { LiveAudio } {
+    if action is .Open { field } {
+        if s.popup.kind != .Closed || s.finder.visible || s.files.confirm.is_some() || s.session.take.active ||
+                s.session.in_gesture() || s.ride.active { return .None }
+        if s.page == .Perform { stop_computer_keys(mut s) }
+        s.popup = edit_popup(s, .Music)
+        s.popup.music = MusicMenu { field, cursor: music_selection(s.session, field), preview: s.session.auditioning(),
+            proposal: pending_proposal_id(s.session), tick: current_tempo_point(s.session).tick }
+        if field == .Tempo && !s.popup.music.preview {
+            cmds.focus(ui.Id.root().child("overlay").child("music").child("anchor").child("menu").child("entry").child("bpm"))
+        }
+        return .None
+    }
+    if s.popup.kind != .Music || !music_current(s) { return .None }
+    let field = s.popup.music.field
+    if field != .Grid && s.popup.music.preview { return .None }
+    let (count, cols) = music_layout(s.session, field)
+    let i = if action is .Pick { index } { index } else { s.popup.music.cursor }
+    if action is .Move { dx, dy } {
+        if count == 0 { return .None }
+        // Wrap vertically within a column, including the short last row.
+        let col = i % cols
+        let rows = (count + cols - 1 - col) / cols
+        s.popup.music.cursor = if dy != 0 {
+            col + ((i / cols + if dy < 0 { rows - 1 } else { 1u64 }) % rows) * cols
+        } else { (i + if dx < 0 { count - 1 } else { 1u64 }) % count }
+        return .None
+    }
+    if field != .Tempo && i >= count { return .None }
+    let command: Option<StudioMsg> = if field == .Tempo {
+        let text = s.popup.music.draft.trim()
+        let value = std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0f64 }
+        if !std.f64.is_finite(value) || value < 50.0 || value > 220.0 {
+            s.popup.music.invalid = true
+            return .None
+        }
+        let point = TempoPoint { tick: s.popup.music.tick, bpm: value.to_f32() }
+        if point.bpm == s.session.conductor.tempo_at(point.tick) { .None } else { .Some(.SetTempo { point }) }
+    } else if i == music_selection(s.session, field) {
+        .None
+    } else if field == .Grid {
+        .Some(.SetGrid { ticks: GRID_CHOICES[i] })
+    } else if field == .Key {
+        .Some(.SetScale { root: i.to_u8(), mode: s.session.mode })
+    } else {
+        .Some(.SetScale { root: s.session.root_pc, mode: tympanic.theory.all_modes()[i] })
+    }
+    s.popup = EditPopup {}
+    if s.page == .Perform { focus_keys(mut cmds) }
+    command
+}
+
+priv fn music_button(mut v: ui.View<StudioMsg>, key: str, label: str, field: MusicField) {
+    let style = control_style(false, BORDER_HI)
+    style.pad = ui.Insets.xy(4.0, 3.0)
+    let st = v.style(style)
+    let text = if field == .Tempo { label.clone() } else { "$label ▾" }
+    v.button_box(key, text, .Hug, ui.Sizing.fixed(CONTROL_H), st, music_msg(.Open { field }))
+}
+
+priv fn tempo_entry(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let menu = s.popup.music
+    let target = if menu.tick == 0 { "Initial tempo" } else { "Bar ${s.session.bar_index(menu.tick) + 1} · Tick ${menu.tick}" }
+    let current = tempo_label(s.session.conductor.tempo_at(menu.tick))
+    let value = studio_text(mut v, .Body, INK_TEXT)
+    let help = studio_text(mut v, .Caption, if menu.invalid { ACCENT_MUTE } else { INK_MUTED })
+    v.text("target", "$target   ·   $current BPM", value)
+    v.row("entry", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        let spec = text_field_style(mut v)
+        v.field("bpm", "50–220", menu.draft, spec) { move text => .TempoDraft { text: move text } }
+        v.text("unit", "BPM", value)
+        pill_btn(mut v, "set", "Set tempo", true, ACCENT_CYAN, music_msg(.Accept), true)
+    }
+    v.text("help", if menu.invalid { "Enter a number from 50 to 220 BPM." } else { "50–220 BPM    ·    Enter to set    ·    Esc to cancel" }, help)
+}
+
+priv fn music_choices(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let field = s.popup.music.field
+    let (count, cols) = music_layout(s.session, field)
+    let current = music_selection(s.session, field)
+    let accent = if field == .Grid { ACCENT_GOLD } else { ACCENT_CYAN }
+    let hint = studio_text(mut v, .Caption, INK_SECONDARY)
+    let modes = tympanic.theory.all_modes()
+    for (key, dx, dy) in [(ui.KeyIn.Left, -1i32, 0i32), (.Right, 1, 0), (.Down, 0, 1), (.Up, 0, -1)] {
+        v.key(key, ui.Mods {}, music_msg(.Move { dx, dy }))
+    }
+    if field == .Grid {
+        v.row("labels", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            for label in ["Straight", "Dotted", "Triplet"] {
+                v.text_box(label, label, .Fill, ui.Sizing.fixed(16.0), hint)
+            }
+        }
+    }
+    let rows = (count + cols - 1) / cols
+    for r in 0..rows {
+        v.row("row$r", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            for col in 0..cols {
+                let i = r * cols + col
+                if i >= count {
+                    v.spacer("blank$col", .Fill, .Hug)
+                    continue
+                }
+                let custom = field == .Grid && i == GRID_CHOICES.len()
+                let value = match field {
+                    .Key => tympanic.theory.pitch_name(i.to_u8())
+                    .Mode => modes[i].label()
+                    .Grid => if custom { "Custom ${grid_label(s.session.grid_ticks)}" } else { grid_label(GRID_CHOICES[i]) }
+                    .Tempo => ""
+                }
+                let st = pill_style(mut v, i == current || i == s.popup.music.cursor, accent, i == s.popup.music.cursor, if custom { 2.0 } else { 6.0 })
+                v.button_box("pick$i", if i == current { "•  $value" } else { value }, .Fill, ui.Sizing.fixed(27.0), st, music_msg(.Pick { index: i }))
+            }
+        }
+    }
+    v.text("help", "↑ ↓ ← →   Move     Enter   Choose     Esc   Close", hint)
+}
+
+priv fn draw_music_menu(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let field = s.popup.music.field
+    let (name, key, width, right) = match field {
+        .Key => ("Key", "F6", 284.0f32, 272.0f32)
+        .Mode => ("Mode", "F7", 284.0f32, 216.0f32)
+        .Grid => ("Grid", "F8", 326.0f32, 46.0f32)
+        .Tempo => ("Tempo", "F9", 284.0f32, v.vp().w * 0.52f32)
+    }
+    let cancel = StudioMsg.Panel { action: .Cancel }
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(BG_ROOT, 0.22)) })
+    let panel = v.style(ui.Style { overlay: true, blocks_input: true,
+        bg: .Some(ui.Color.from_rgb(palette(s.theme).panel, 1.0)), border: .Some(ui.Color.from_rgb(BORDER_HI, 1.0)),
+        border_w: 1.0, radius: PANEL_RADIUS, pad: ui.Insets.all(12.0), shadow_blur: 14.0, shadow_dy: 6.0, shadow_alpha: 0.32 })
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let warn = studio_text(mut v, .Caption, ACCENT_GOLD)
+    v.stack("music", ui.Box { w: .Fill, h: .Fill, style: shade }) { mut v =>
+        v.key(.Escape, ui.Mods {}, cancel.clone())
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(cancel.clone())
+        v.decorative()
+        v.row("anchor", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { top: 46.0, right } }) { mut v =>
+            v.col("menu", ui.Box { w: ui.Sizing.fixed(width), h: .Hug, gap: 6.0, style: panel }) { mut v =>
+                v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("title", "$name   ·   $key", title)
+                    pill_btn(mut v, "close", "Close", false, BORDER_HI, cancel.clone())
+                }
+                if !music_current(s) {
+                    v.text("stale", "Project or review changed. Reopen to edit.", warn)
+                    return
+                }
+                if field != .Grid && s.popup.music.preview {
+                    v.text("blocked", "Return to A before editing the song.", warn)
+                    return
+                }
+                v.key(.Enter, ui.Mods {}, music_msg(.Accept))
+                if field == .Tempo { tempo_entry(mut v, s) } else { music_choices(mut v, s) }
+                if field != .Grid && s.session.proposal.is_some() {
+                    v.text("warning", "Changing this withdraws the proposal.", warn)
+                }
+            }
+        }
+    }
+}

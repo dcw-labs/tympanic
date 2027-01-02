@@ -1,0 +1,243 @@
+/// Axes and traces share the same geometry for screen, pointer and fixture.
+/// Keep each gradient strip within pkg/ui's 128 triangles per canvas.
+namespace tympanic.daw
+
+priv const SCOPE_STRIP: u64 = ui.canvas.CTX_TRIS / 2
+
+priv fn scope_plot(w: f32, h: f32) -> ui.Rect {
+    ui.Rect.new(36.0, 14.0, std.num.max(1.0f32, w - 56.0), std.num.max(1.0f32, h - 40.0))
+}
+
+priv fn scope_background(mut v: ui.View<StudioMsg>, w: f32, h: f32) -> ui.Box {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BG_ROOT, 1.0)), radius: CONTROL_RADIUS })
+    ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), style: st }
+}
+
+priv fn scope_tick(mut v: ui.View<StudioMsg>, label: str, x: f32, y: f32, rgb: u32 = INK_MUTED) {
+    let font = studio_font(.Caption, true, .Center)
+    let _ = v.paint_text(label, ui.PaintText {
+        at: ui.Rect.new(x - 16.0, y - 7.0, 32.0, 14.0), color: ui.Color.from_rgb(rgb, 1.0), font
+    })
+}
+
+priv fn scope_db_y(p: ui.Rect, db: f32, range: f32) -> f32 {
+    p.y + audio.clamp_f32(-db / range, 0.0, 1.0) * p.h
+}
+
+priv fn scope_scale_labels(mut v: ui.View<StudioMsg>, p: ui.Rect, range: u64, step: u64, top: f32 = 0.0) {
+    for i in 0..=range / step {
+        let text = audio.fmt_fixed(top - (i * step).to_f32(), if top == std.f32.round(top) { 0u32 } else { 1u32 })
+        scope_tick(mut v, text, 17.0, scope_db_y(p, -(i * step).to_f32(), range.to_f32()))
+    }
+}
+
+priv fn scope_scale_grid(mut c: ui.canvas.Ctx, p: ui.Rect, n: u64) {
+    for i in 0..=n {
+        let y = p.y + p.h * i.to_f32() / n.to_f32()
+        let ink = if i == 0 || i == n { BORDER_HI } else { BORDER_DIM }
+        stroke_line(mut c, p.x, y, p.right(), y, 0.8, ui.Color.from_rgb(ink, 0.83))
+    }
+}
+
+priv fn scope_fill(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, base: f32, ink: ui.Color) {
+    let a = ui.canvas.Pt.new(x0, y0)
+    let b = ui.canvas.Pt.new(x1, y1)
+    let d = ui.canvas.Pt.new(x0, base)
+    let e = ui.canvas.Pt.new(x1, base)
+    let fade = ink.with_alpha(0.015)
+    c.tri(a, b, e, ink, ink, fade, 0)
+    c.tri(a, e, d, ink, fade, fade, 0)
+}
+
+priv fn scope_freq_x(p: ui.Rect, hz: f32) -> f32 {
+    p.x + p.w * std.f32.log10(hz / 20.0) / 3.0
+}
+
+priv fn scope_spectrum_grid(mut c: ui.canvas.Ctx, p: ui.Rect, range: u64) {
+    scope_scale_grid(mut c, p, range / 12)
+    for base in [10.0f32, 100.0, 1000.0, 10000.0] {
+        for j in 1..10u64 {
+            let hz = base * j.to_f32()
+            if hz < 20.0 || hz > 20000.0 { continue }
+            let x = scope_freq_x(p, hz)
+            let major = j == 1 || j == 2 || j == 5
+            let color = ui.Color.from_rgb(BORDER_HI, if major { 0.58f32 } else { 0.24f32 })
+            stroke_line(mut c, x, p.y, x, p.bottom(), 0.8, color)
+        }
+    }
+}
+
+priv fn scope_spectrum_strip(mut c: ui.canvas.Ctx, m: StudioScope, p: ui.Rect, first: u64) {
+    let step = p.w / SCOPE_STEPS.to_f32()
+    let range = m.range_db.to_f32()
+    let live = ui.Color.from_rgb(ACCENT_CYAN, 1.0)
+    let high = ui.Color.from_rgb(ACCENT_GOLD, 0.88)
+    for i in first..std.num.min(first + SCOPE_STRIP, SCOPE_STEPS) {
+        let x = p.x + step * i.to_f32()
+        let a = m.bands[i]
+        let b = m.bands[i + 1]
+        if a.db > -range || b.db > -range {
+            let y0 = scope_db_y(p, a.db, range)
+            let y1 = scope_db_y(p, b.db, range)
+            scope_fill(mut c, x, y0, x + step, y1, p.bottom(), live.with_alpha(0.32))
+            stroke_line(mut c, x, y0, x + step, y1, 1.8, live)
+        }
+        if m.peaks && (a.maximum > -range || b.maximum > -range) {
+            let y0 = scope_db_y(p, a.maximum, range)
+            let y1 = scope_db_y(p, b.maximum, range)
+            stroke_line(mut c, x, y0, x + step, y1, 1.1, high)
+        }
+    }
+}
+
+priv fn scope_cursor(mut c: ui.canvas.Ctx, m: StudioScope, p: ui.Rect) {
+    let color = ui.Color.from_rgb(INK_TEXT, 1.0)
+    if m.probe is .Some(i) {
+        let x = p.x + p.w * i.to_f32() / SCOPE_STEPS.to_f32()
+        let y = scope_db_y(p, m.bands[i].db, m.range_db.to_f32())
+        stroke_line(mut c, x, p.y, x, p.bottom(), 1.0, color.with_alpha(0.8))
+        c.arc(ui.canvas.Pt.new(x, y), 3.0, 0.0, 6.283185, ui.canvas.StrokeStyle { width: 2.0, ink: color })
+    } else if m.peak_hz > 0.0 && m.peak_db > -m.range_db.to_f32() {
+        let x = scope_freq_x(p, m.peak_hz)
+        let y = scope_db_y(p, m.peak_db, m.range_db.to_f32())
+        c.arc(ui.canvas.Pt.new(x, y), 2.0, 0.0, 6.283185, ui.canvas.StrokeStyle { width: 3.0, ink: color })
+    }
+}
+
+priv fn scope_spectrum_plot(mut v: ui.View<StudioMsg>, m: StudioScope, w: f32, h: f32) {
+    let p = scope_plot(w, h)
+    let size = ui.Size.new(w, h)
+    let bg = scope_background(mut v, w, h)
+    v.stack("graph", bg) { mut v =>
+        scope_scale_labels(mut v, p, m.range_db, 12)
+        for hz in [20u64, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000] {
+            let text = if hz >= 1000 { "${hz / 1000}k" } else { "$hz" }
+            scope_tick(mut v, text, scope_freq_x(p, hz.to_f32()), p.bottom() + 13.0)
+        }
+        v.canvas_static("grid", size) { mut c => scope_spectrum_grid(mut c, p, m.range_db) }
+        for part in 0..SCOPE_STEPS / SCOPE_STRIP {
+            let first = part * SCOPE_STRIP
+            v.canvas_static("trace$part", size) { mut c => scope_spectrum_strip(mut c, m, p, first) }
+        }
+        v.canvas_static("cursor", size) { mut c => scope_cursor(mut c, m, p) }
+    }
+    v.on_drag { ev => .Some(StudioMsg.Scope { action: .Probe { ev } }) }
+    v.on_right_click(.Scope { action: .Follow })
+}
+
+priv fn scope_spectrum_card(mut v: ui.View<StudioMsg>, m: StudioScope, w: f32, h: f32) {
+    let panel = studio_card(mut v)
+    let muted = studio_text(mut v, .Caption, INK_MUTED)
+    let live = studio_text(mut v, .Body, ACCENT_CYAN, true)
+    let high = studio_text(mut v, .Body, ACCENT_GOLD, true)
+    v.col("spectrum", ui.Box { w: ui.Sizing.fixed(w), h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("name", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                scope_heading(mut v, "Spectrum")
+                v.text("unit", "dBFS  •  log Hz", muted)
+            }
+            v.row("controls", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                scope_button(mut v, "peaks", "Peak hold", m.peaks, ACCENT_GOLD, .Peaks)
+                v.text("label", "Range", muted)
+                for db in [48u64, 72, 96] {
+                    scope_button(mut v, "db$db", "$db dB", m.range_db == db, ACCENT_CYAN, .Range { db })
+                }
+            }
+        }
+        scope_spectrum_plot(mut v, m, w - 2.0f32 * PANEL_PAD, h - 94.0)
+        v.row("readout", ui.Box { w: .Fill, h: ui.Sizing.fixed(24.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            if m.probe is .Some(i) {
+                let b = m.bands[i]
+                v.text("cursor", "${audio.fmt_fixed(b.hz, 1)} Hz    ${meter_text(b.db)} dBFS", live)
+                if m.peaks { v.text("max", "Max  ${meter_text(b.maximum)} dBFS", high) }
+                scope_button(mut v, "follow", "Follow peak", false, ACCENT_CYAN, .Follow)
+            } else {
+                let reading = if m.peak_hz > 0.0 { "Peak  ${audio.fmt_fixed(m.peak_hz, 1)} Hz    ${meter_text(m.peak_db)} dBFS" }
+                    else { "Waiting for signal" }
+                v.text("peak", reading, live)
+                v.text("hint", "Drag to inspect  ·  8192 FFT  ·  Hann", muted)
+            }
+        }
+    }
+}
+
+priv fn scope_history_strip(mut c: ui.canvas.Ctx, m: StudioScope, p: ui.Rect, first: u64, top: f32, span: f32) {
+    let steps = 10 * m.seconds
+    let dx = p.w / steps.to_f32()
+    let quick = ui.Color.from_rgb(ACCENT_PLAY, 1.0)
+    let slow = ui.Color.from_rgb(ACCENT_VIOLET, 1.0)
+    for age in first..std.num.min(first + SCOPE_STRIP, steps) {
+        if age + 1 >= m.count { break }
+        let a = scope_reading(m, age + 1)
+        let b = scope_reading(m, age)
+        let x = p.right() - dx * age.to_f32()
+        if a.momentary > -120.0 && b.momentary > -120.0 {
+            let y0 = scope_db_y(p, a.momentary - top, span)
+            let y1 = scope_db_y(p, b.momentary - top, span)
+            scope_fill(mut c, x - dx, y0, x, y1, p.bottom(), quick.with_alpha(0.24))
+            stroke_line(mut c, x - dx, y0, x, y1, 1.8, quick)
+        }
+        if a.short_term > -120.0 && b.short_term > -120.0 {
+            let y0 = scope_db_y(p, a.short_term - top, span)
+            let y1 = scope_db_y(p, b.short_term - top, span)
+            stroke_line(mut c, x - dx, y0, x, y1, 2.0, slow)
+        }
+    }
+}
+
+priv fn scope_history_plot(mut v: ui.View<StudioMsg>, m: StudioScope, w: f32, h: f32, target: f32) {
+    let p = scope_plot(w, h)
+    let top = if m.focus { target + 6.0 } else { 0.0f32 }
+    let span = if m.focus { 12u64 } else { 36u64 }
+    let size = ui.Size.new(w, h)
+    let bg = scope_background(mut v, w, h)
+    v.stack("graph", bg) { mut v =>
+        scope_scale_labels(mut v, p, span, span / 6, top)
+        for i in 0..=5u64 {
+            let label = if i == 0 { "Now" } else { "-${i * m.seconds / 5}s" }
+            scope_tick(mut v, label, p.right() - p.w * i.to_f32() / 5.0, p.bottom() + 13.0)
+        }
+        v.canvas_static("grid", size) { mut c =>
+            scope_scale_grid(mut c, p, 6)
+            for i in 0..=10u64 {
+                let x = p.x + p.w * i.to_f32() / 10.0
+                let alpha = if i % 2 == 0 { 0.56f32 } else { 0.24f32 }
+                stroke_line(mut c, x, p.y, x, p.bottom(), 0.8, ui.Color.from_rgb(BORDER_HI, alpha))
+            }
+            let goal = scope_db_y(p, target - top, span.to_f32())
+            for i in 0..64u64 {
+                let x = p.x + p.w * i.to_f32() / 64.0
+                stroke_line(mut c, x, goal, x + p.w / 120.0, goal, 1.0, ui.Color.from_rgb(ACCENT_GOLD, 0.86))
+            }
+        }
+        let n = std.num.min(m.seconds * 10, m.count)
+        for part in 0..(n + SCOPE_STRIP - 1) / SCOPE_STRIP {
+            let first = part * SCOPE_STRIP
+            v.canvas_static("trace$part", size) { mut c => scope_history_strip(mut c, m, p, first, top, span.to_f32()) }
+        }
+    }
+}
+
+priv fn scope_history_card(mut v: ui.View<StudioMsg>, m: StudioScope, w: f32, h: f32, target: f32) {
+    let panel = studio_card(mut v)
+    let quick = studio_text(mut v, .Caption, ACCENT_PLAY)
+    let slow = studio_text(mut v, .Caption, ACCENT_VIOLET)
+    let gold = studio_text(mut v, .Caption, ACCENT_GOLD)
+    v.col("history", ui.Box { w: ui.Sizing.fixed(w), h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            scope_heading(mut v, "Loudness history")
+            v.row("legend", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.text("momentary", "LUFS-M", quick)
+                v.text("short", "LUFS-S", slow)
+                v.text("target", "Target  ${audio.fmt_fixed(target, 1)}", gold)
+            }
+            v.row("span", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                scope_button(mut v, "focus", "±6 LU", m.focus, ACCENT_GOLD, .Focus)
+                for seconds in [10u64, 30, 60] {
+                    scope_button(mut v, "s$seconds", "$seconds s", m.seconds == seconds, ACCENT_PLAY, .History { seconds })
+                }
+            }
+        }
+        scope_history_plot(mut v, m, w - 2.0f32 * PANEL_PAD, h - 64.0, target)
+    }
+}

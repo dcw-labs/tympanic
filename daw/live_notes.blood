@@ -1,0 +1,226 @@
+/// Live MIDI and on-screen keys share the same monitor. A bit per source
+/// channel prevents a release on one channel cutting a key held on another.
+namespace tympanic.daw
+
+priv struct LiveNotes {
+    held: [u32; 128] = [0; 128]
+    velocity: [u8; 128] = [0; 128]
+    // Physical key state stays available for recording even after the
+    // monitor gate expires. A short tap may also outlive the physical key.
+    gates: [u8; 128] = [0; 128]
+    remaining: [f64; 128] = [0.0; 128]
+    length: u32 = 0
+    volume: Option<f32> = .None
+    pan: Option<f32> = .None
+    expression: Option<f32> = .None
+    wheel: Option<f32> = .None
+    pressure: Option<f32> = .None
+    bend: Option<f32> = .None
+    pedal: Option<bool> = .None
+    synth: [Option<f32>; 5] = [.None; 5]
+    fx: [Option<f32>; 4] = [.None; 4]
+    selector: Option<f32> = .None
+    variation: Option<f32> = .None
+    rack_macros: [Option<f32>; 8] = [.None; 8]
+    macros: [Option<f32>; 8] = [.None; 8]
+    inserts: [Option<f32>; 16] = [.None; 16]
+    sends: [Option<f32>; 2] = [.None; 2]
+    has_knobs: bool = false
+    has_inserts: bool = false
+    dirty: bool = false
+}
+
+priv fn release_input(mut tr: DawTrack) {
+    if !tr.live.dirty { return }
+    set_performance(mut tr.inst, Performance {})
+    if tr.arp.enabled { arp_silence(mut tr) }
+    else {
+        for i in 0..128 {
+            if tr.live.gates[i] != 0 { end_live_gate(mut tr, i.to_u8()) }
+        }
+    }
+    tr.live = LiveNotes { length: input_length(tr.midi_chain.view_of(), tr.arp.enabled) }
+}
+
+priv fn clear_input(mut s: DawSession) {
+    invalidate_hum(mut s)
+    for key in mut s.recent.keys {
+        if key.off.is_none() { key.off = .Some(s.recent.now) }
+    }
+    for tr in mut s.tracks { release_input(mut tr) }
+}
+
+priv fn release_controller(mut s: DawSession, latency: u64 = 0) {
+    // Close the hum note and record both resets at the compensated panic tick.
+    release_hum(mut s, latency)
+    if s.take.active && !s.take.done && s.take.count_left == 0 {
+        let at = capture_tick(s, latency)
+        for i in 0..128 { capture_off(mut s.take, i.to_u8(), at) }
+        let ti = s.take.track
+        if s.tracks[ti].live.pedal == .Some(true) { capture_cc(mut s.take, LaneId { control: .Sustain }, 0.0, at) }
+        if s.tracks[ti].live.bend.is_some() { capture_cc(mut s.take, LaneId { control: .PitchBend }, 0.5, at) }
+    }
+    clear_input(mut s)
+}
+
+priv fn live_key(mut s: DawSession, channel: u8, pitch: u8, velocity: u8, latency: u64 = 0) {
+    let ti = if s.take.active { s.take.track } else { s.selected_track }
+    let _ = live_key_at(mut s, ti, channel, pitch, velocity, latency, 0)
+}
+
+// Releases target the accepting strip, even if focus has already moved.
+priv fn live_key_at(mut s: DawSession, ti: u64, channel: u8, pitch: u8, velocity: u8,
+    latency: u64, age_ns: u64, immediate: bool = false) -> bool
+{
+    if channel > HUM_CHANNEL || pitch < 24 || pitch > 108 || velocity > 127 { return false }
+    let i = pitch.to_u64()
+    if ti >= s.tracks.len() || (velocity > 0 && s.tracks[ti].bus) { return false }
+    let mask = 1u32 << channel.to_u32()
+    let old = s.tracks[ti].live.held[i]
+    let record = s.take.active && ti == s.take.track && !s.take.done && s.take.count_left == 0
+    if velocity > 0 {
+        if s.tracks[ti].muted { return false }
+        if s.tracks[ti].inst.kind == .Drums && (pitch < 35 || pitch > 81) { return false }
+        remember_key(mut s,ti,pitch,velocity,latency,age_ns)
+        s.tracks[ti].live.dirty = true
+        if s.tracks[ti].arp.enabled {
+            if !s.playing && !arp_has_input(s.tracks[ti]) { arp_silence(mut s.tracks[ti]) }
+        } else if s.tracks[ti].live.has_knobs {
+            let base = s.tracks[ti].inst.snapshot_knobs()
+            apply_live_knobs(mut s.tracks[ti])
+            take_live_gate(mut s.tracks[ti], pitch, velocity)
+            s.tracks[ti].inst.restore_knobs(base)
+        } else { take_live_gate(mut s.tracks[ti], pitch, velocity) }
+        s.tracks[ti].live.held[i] = old | mask
+        s.tracks[ti].live.velocity[i] = velocity
+        s.tracks[ti].live.gates[i] = velocity
+        s.tracks[ti].live.remaining[i] = s.tracks[ti].live.length.to_f64()
+        if record {
+            let tick = capture_tick(s, latency)
+            capture_on(mut s.take, pitch, velocity, tick)
+        }
+    } else if (old & mask) != 0 {
+        let remaining = old & ~mask
+        s.tracks[ti].live.held[i] = remaining
+        if remaining != 0 { return true }
+        remember_key(mut s,ti,pitch,0,latency,age_ns)
+        s.tracks[ti].live.velocity[i] = 0
+        // Natural lifts obey Note Length. Leaving an input destination must
+        // cancel any timed hum gate that would otherwise survive the switch.
+        if s.tracks[ti].live.length == 0 || (immediate && s.tracks[ti].live.gates[i] != 0) {
+            s.tracks[ti].live.gates[i] = 0
+            s.tracks[ti].live.remaining[i] = 0.0
+            if s.tracks[ti].arp.enabled {
+                if !s.playing && !arp_has_input(s.tracks[ti]) { arp_silence(mut s.tracks[ti]) }
+            } else { end_live_gate(mut s.tracks[ti], pitch) }
+        }
+        if record {
+            let tick = capture_tick(s, latency)
+            capture_off(mut s.take, pitch, tick)
+        }
+    } else if channel == HUM_CHANNEL && old == 0 {
+        // A device edit may already have silenced the engine.
+        remember_key(mut s,ti,pitch,0,latency,age_ns)
+    }
+    true
+}
+
+priv fn live_control(mut s: DawSession, control: Control, value: f32, latency: u64) {
+    live_target(mut s, LaneId { control }, value, latency)
+}
+
+priv fn apply_live_knobs(mut tr: DawTrack) {
+    for i in 0..5 { if tr.live.synth[i] is .Some(x) { tr.inst.set_synth_knob(i, x) } }
+    for i in 0..4 { if tr.live.fx[i] is .Some(x) { tr.inst.set_fx_knob(i, x) } }
+    for i in 0..8 { if tr.live.macros[i] is .Some(x) { tr.inst.set_macro(i, x) } }
+}
+
+priv fn live_target(mut s: DawSession, target: LaneId, value: f32, latency: u64) {
+    let ti = if s.take.active { s.take.track } else { s.selected_track }
+    // Another source can take over either live override independently.
+    if s.hum.held_track == .Some(ti) {
+        if target.control == .PitchBend { s.hum.bend = false; s.hum.bend_yielded = true }
+        if target.control == .Expression { s.hum.expression = false; s.hum.expression_yielded = true }
+    }
+    live_target_at(mut s, ti, target, value, latency)
+}
+
+priv fn live_target_at(mut s: DawSession, ti: u64, target: LaneId, value: f32, latency: u64) {
+    if ti >= s.tracks.len() || !target.valid() || !(value >= 0.0 && value <= 1.0) { return }
+    let k = target.slot.to_u64()
+    match target.control {
+        .Volume => s.tracks[ti].live.volume = .Some(value * 1.25)
+        .Pan => s.tracks[ti].live.pan = .Some(value * 2.0 - 1.0)
+        .Expression => s.tracks[ti].live.expression = .Some(value)
+        .PitchBend => s.tracks[ti].live.bend = .Some(value * 2.0 - 1.0)
+        .ModWheel => s.tracks[ti].live.wheel = .Some(value)
+        .Pressure => s.tracks[ti].live.pressure = .Some(value)
+        .Sustain => s.tracks[ti].live.pedal = .Some(value >= 0.5)
+        .Synth => { s.tracks[ti].live.synth[k] = .Some(value); s.tracks[ti].live.has_knobs = true }
+        .Fx => { s.tracks[ti].live.fx[k] = .Some(value); s.tracks[ti].live.has_knobs = true }
+        .RackMacro => s.tracks[ti].live.rack_macros[k] = .Some(value)
+        .ChainSelector => s.tracks[ti].live.selector = .Some(value)
+        .Variation => s.tracks[ti].live.variation = .Some(value)
+        .Macro => { s.tracks[ti].live.macros[k] = .Some(value); s.tracks[ti].live.has_knobs = true }
+        .Insert => { s.tracks[ti].live.inserts[k] = .Some(value); s.tracks[ti].live.has_inserts = true }
+        .Send => s.tracks[ti].live.sends[k] = .Some(value)
+    }
+    s.tracks[ti].live.dirty = true
+    let base = s.tracks[ti].inst.snapshot_knobs()
+    perform_at(mut s.tracks[ti], s.playhead_tick, s.playing)
+    s.tracks[ti].inst.restore_knobs(base)
+    if s.take.active && s.take.track == ti && !s.take.done && s.take.count_left == 0 {
+        let tick = capture_tick(s, latency)
+        capture_cc(mut s.take, target, value, tick)
+    }
+}
+
+priv fn midi_event(mut s: DawSession, packed: i32, filter: u8 = 0, latency: u64 = 0) {
+    if packed <= 0 { return }
+    let status = (packed & 0xF0).to_u8()
+    let channel = (packed & 15).to_u8()
+    if filter > 0 && channel + 1 != filter { return }
+    let a = ((packed >> 8) & 127).to_u8()
+    let b = ((packed >> 16) & 127).to_u8()
+    let value = b.to_f32() / 127.0f32
+    if status == 0xB0 && a < 120 && mapped_cc(mut s, a, b, latency) { return }
+    match status {
+        0x80 => live_key(mut s, channel, a, 0, latency)
+        0x90 => live_key(mut s, channel, a, b, latency)
+        0xB0 => match a {
+            1 => live_control(mut s, .ModWheel, value, latency)
+            7 => live_control(mut s, .Volume, value, latency)
+            10 => live_control(mut s, .Pan, if b == 64 { 0.5 } else { value }, latency)
+            11 => live_control(mut s, .Expression, value, latency)
+            64 => live_control(mut s, .Sustain, if b >= 64 { 1.0 } else { 0.0 }, latency)
+            120 | 121 | 123 => release_controller(mut s, latency)
+            _ => ()
+        }
+        0xD0 => live_control(mut s, .Pressure, a.to_f32() / 127.0f32, latency)
+        0xE0 => live_control(mut s, .PitchBend, (a.to_f32() + b.to_f32() * 128.0) / 16384.0f32, latency)
+        _ => ()
+    }
+}
+
+// Split the audio span at a timed note-off. The conductor already splits
+// tempo changes, so elapsed ticks also work across tempo boundaries.
+priv fn live_gate_span(live: LiveNotes, tpf: f64, limit: u64) -> u64 {
+    let frames = limit
+    for key in 24..109 {
+        if live.gates[key] == 0 { continue }
+        let due = std.f64.ceil((live.remaining[key] - 0.0000001) / tpf).to_u64()
+        frames = std.num.min(frames, std.num.max(1u64, due))
+    }
+    frames
+}
+
+priv fn advance_live_gates(mut tr: DawTrack, ticks: f64, playing: bool) {
+    for key in 24..109 {
+        if tr.live.gates[key] == 0 { continue }
+        tr.live.remaining[key] -= ticks
+        if tr.live.remaining[key] > 0.0000001 { continue }
+        tr.live.gates[key] = 0
+        if !tr.arp.enabled { end_live_gate(mut tr, key.to_u8()) }
+        else if !playing && !arp_has_input(tr) { arp_silence(mut tr) }
+    }
+}

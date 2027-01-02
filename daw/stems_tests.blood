@@ -1,0 +1,441 @@
+namespace tympanic.daw
+
+test "Stem destinations reject malformed paths, symlink components and existing names" {
+    provide { std.sys.MemFs } {
+        for path in ["", ".", "..", "../take", "/tmp/../stem", "out/./stem", "a//b", "a/", "/",
+            "a/ b", "a/b ", "a/b.", "a\nname", "a\0name", "a\\name", "C:/mix", "out/*", "out/this?"] {
+            assert (try check_export_destination(path)).is_err()
+        }
+        check_export_destination("mix")?
+        assert (try check_export_destination("missing/take")).is_err()
+        std.sys.Fs.create_dir("out")?
+        check_export_destination("out/My mix")?
+        assert (try check_export_destination("out")).is_err()
+        std.sys.Fs.symlink("out", "link")?
+        assert (try check_export_destination("link/mix")).is_err()
+        std.sys.Fs.symlink("missing", "out/dangling")?
+        assert (try check_export_destination("out/dangling")).is_err()
+        std.sys.Fs.write("out/collision", [12, 34])?
+        assert (try check_export_destination("out/collision")).is_err()
+        assert std.sys.Fs.read("out/collision")? == [12u8, 34u8]
+        assert (try check_export_destination("out/collision/mix")).is_err()
+        assert !std.sys.Fs.exists("out/mix")?
+    }
+}
+
+test "Stem destination checks use pinned parent directories on the host" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tympanic-stem-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/real")?
+        check_export_destination("$root/real/take")?
+        std.sys.Fs.symlink("$root/real", "$root/link")?
+        assert (try check_export_destination("$root/link/take")).is_err()
+        assert !std.sys.Fs.exists("$root/real/take")?
+
+        // Replace an ancestor *after* obtaining its descriptor. A write
+        // remains anchored to the original and final verification refuses
+        // to publish a report for the newly linked path.
+        let path = "$root/real/take"
+        let parent = delivery_parent(path)?
+        defer std.sys.Fs.close_quiet(move parent)
+        std.sys.Fs.create_dir("$root/unrelated")?
+        std.sys.Fs.rename("$root/real", "$root/moved")?
+        std.sys.Fs.symlink("$root/unrelated", "$root/real")?
+        let dest = pinned_destination(parent, path)?
+        std.sys.Fs.create_dir_mode(dest, 0o700)?
+        let entry = delivery_entry(dest, std.sys.Fs.stat(dest)?, .Dir)?
+        assert std.sys.Fs.exists("$root/moved/take")? && !std.sys.Fs.exists("$root/unrelated/take")?
+        let rejected = false
+        verify_destination(entry, path) catch {
+            StudioError { .. } => rejected = true
+            std.sys.IoError { .. } => rejected = true
+        }
+        assert rejected && discard_delivery(entry)
+        assert !std.sys.Fs.exists("$root/moved/take")?
+    }
+}
+
+// A deliberately non-integral bar length, a held note across the punch-in,
+// two wet returns, a keyed compressor, one muted track, and several envelopes.
+priv fn stem_test_project() -> StudioSessionDoc fails { StudioError } {
+    let s = DawSession.new_project()
+    s.set_song_bars(3)
+    s.set_bpm(171.25)
+    s.set_loop(2, 3)
+    s.drums_on = true
+    s.drum_vol = 0.35
+    let _ = s.add_track(.Fm { kind: .CathedralOrgan }, "Key")?
+    let _ = s.add_track(.Va { kind: .JunoWarmPad }, "Muted")?
+    let _ = s.add_note(0, BAR_TICKS - 180, BAR_TICKS + 400, 61, 103)
+    let _ = s.add_note(1, BAR_TICKS - 360, 1420, 47, 119)
+    let _ = s.add_note(2, BAR_TICKS, 480, 74, 105)
+    s.tracks[2].muted = true
+    s.tracks[0].volume = 0.42
+    s.tracks[0].pan = -0.75
+    s.tracks[1].volume = 0.24
+    s.tracks[1].pan = 0.45
+    s.tracks[0].send_room = 0.65
+    s.tracks[0].send_echo = 0.53
+    s.tracks[1].send_room = 0.2
+    s.tracks[0].sidechain = .Some(1)
+    s.tracks[0].inserts[0] = tympanic.synth.InsertConfig { kind: .Compressor, params: [0.1, 0.8, 0.3, 1.0] }
+    s.tracks[1].inserts[0] = tympanic.synth.InsertKind.Stereo.defaults()
+    for control in [Control.Pan, .Volume, .Expression, .Send, .Insert] {
+        s.tracks[0].replace_lane(AutomationLane {
+            target: LaneId { control }
+            points: [
+                ControlPoint { tick: BAR_TICKS, value: 0.15, curve: .Smooth },
+                ControlPoint { tick: BAR_TICKS + 392, value: 0.62 }
+            ]
+        })?
+    }
+    s.master.enabled = true
+    s.master.trim_db = -8.0
+    StudioSessionDoc.from_session(s)
+}
+
+test "Stem WAVs sum to raw_mix across preroll, automation, inserts, wet sends and a partial final block" {
+    provide { std.sys.MemFs } {
+        let doc = stem_test_project()?
+        let args = StemArgs { out_dir: "take", start_bar: 1, bars: .Some(1), tail_seconds: 0.147 }
+        let report = export_stems(doc, args)?
+        let reference = raw_mix(doc, 1, 1, args.tail_seconds)?
+        assert report.frames == reference.frames() && report.sample_rate == audio.SR
+        assert report.files.len() == 6 && report.files[0].track_idx == .Some(0)
+        assert report.files[0].peak > 0.0 && report.files[1].peak > 0.0
+        assert report.files[2].peak == 0.0 && report.files[2].track_idx == .Some(2)
+        assert report.files[3].role == .Room && report.files[3].peak > 0.0
+        assert report.files[4].role == .Echo && report.files[4].peak > 0.0
+        assert report.files[5].role == .Beat && report.files[5].peak > 0.0
+        let sum = audio.Buffer.silent(audio.SR, report.frames)
+        let tail = 0.0f32
+        for file in report.files {
+            let bytes = std.sys.Fs.read(file.path)?
+            let decoded = audio.decode_wav(bytes.view_of())?
+            assert decoded.sample_rate == audio.SR && decoded.frames() == report.frames
+            assert audio.encode_wav_f32(decoded)? == bytes
+            let peak = 0.0f32
+            for i in 0..decoded.samples.len() {
+                let x = decoded.samples[i]
+                if i >= decoded.samples.len() - 14000 { tail += x.abs() }
+                peak = std.num.max(peak, x.abs())
+                sum.samples[i] += x
+            }
+            assert peak == file.peak
+        }
+        assert tail > 0.1
+        for i in 0..sum.samples.len() { assert (sum.samples[i] - reference.samples[i]).abs() <= 1.0e-6 }
+        let again = try export_stems(doc, args)
+        assert again.is_err()
+        assert std.sys.Fs.list("take")?.len() == 6
+    }
+}
+
+priv fn verify_pcm24(bytes: [u8], reference: audio.Buffer) fails { flac.Error } {
+    let info = flac.probe(bytes)?
+    assert info.samples_per_channel == reference.frames()
+    assert info.format == flac.Format { sample_rate: audio.SR, channels: 2, bits_per_sample: 24 }
+    let decoded = flac.decode(bytes, reference.frames() * 6)?
+    assert decoded.pcm_le.len() == reference.frames() * 6
+    for i in 0..reference.samples.len() {
+        let q = std.bytes.load_i24_le(decoded.pcm_le.view_of(), i * 3)
+        let x = q.to_f64() / 8388608.0
+        assert (x - reference.samples[i].to_f64()).abs() <= 0.5 / 8388608.0
+    }
+}
+
+test "Stem FLAC decodes to the matching WAV within half a PCM24 step for every stereo sample" {
+    provide { std.sys.MemFs } {
+        let doc = stem_test_project()?
+        std.sys.Fs.create_dir("exports")?
+        let args = StemArgs { out_dir: "exports/wav", start_bar: 1, bars: .Some(1), tail_seconds: 0.0645 }
+        let wav = export_stems(doc, args)?
+        args.format = .Flac
+        args.out_dir = "exports/flac"
+        let encoded = export_stems(doc, args)?
+        assert wav.files.len() == encoded.files.len() && wav.frames == encoded.frames
+        for i in 0..wav.files.len() {
+            let reference = audio.decode_wav(std.sys.Fs.read(wav.files[i].path)?)?
+            verify_pcm24(std.sys.Fs.read(encoded.files[i].path)?, reference)?
+            assert wav.files[i].peak == encoded.files[i].peak
+        }
+    }
+}
+
+test "Stem FLAC whole mix follows raw, committed master and preview modes with fresh names only" {
+    provide { std.sys.MemFs } {
+        let s = DawSession.new_project()
+        s.set_song_bars(1)
+        s.set_bpm(183.0)
+        let _ = s.add_note(0, 19, 710, 55, 80)
+        let doc = StudioSessionDoc.from_session(s)
+        for mode in [RenderMode.Mix, .Project, .Preview] {
+            doc.master.enabled = mode != .Preview
+            doc.master.trim_db = -9.0
+            let name = if mode == .Mix { "raw.flac" } else if mode == .Project { "print.FLAC" } else { "preview.flac" }
+            let args = RenderArgs { out_path: name.clone(), mode, tail_seconds: 0.021 }
+            let info = render_flac_doc(doc, args)?
+            let encoded = std.sys.Fs.read(name)?
+            let (_, wav) = render_wav(doc, args)?
+            let reference = audio.decode_wav(wav.view_of())?
+            assert info.frames == reference.frames() && info.sample_rate == audio.SR && info.out_path == name
+            verify_pcm24(encoded.view_of(), reference)?
+            assert (try render_flac_doc(doc, args)).is_err()
+            assert std.sys.Fs.read(name)? == encoded
+        }
+        for path in ["bad.wav", ".flac", "bad/../mix.flac"] {
+            assert (try render_flac(doc, RenderArgs { out_path: path.clone() })).is_err()
+        }
+    }
+}
+
+test "Stem PCM24 rejects non-finite data and overs, and encodes both full-scale endpoints" {
+    assert pcm24(0.0, "test")? == 0
+    assert pcm24(-1.0, "test")? == -8388608
+    assert pcm24(1.0, "test")? == 8388607
+    assert pcm24(-0.5, "test")? == -4194304
+    assert pcm24(0.5, "test")? == 4194304
+    for x in [1.00001f32, -1.00001f32, std.f32.from_bits(0x7fc00000), std.f32.from_bits(0x7f800000)] {
+        assert (try pcm24(x, "test")).is_err()
+    }
+    let buf = audio.Buffer { sample_rate: audio.SR, samples: [-1.0, 1.0, 0.5, -0.5, 0.0, 0.0] }
+    let fl = encode_stereo_flac(mut buf, "test")?
+    let raw = flac.decode(fl.view_of(), 18)?
+    assert raw.pcm_le == [0u8, 0, 128, 255, 255, 127, 0, 0, 64, 0, 0, 192, 0, 0, 0, 0, 0, 0]
+    assert (try float_wav_header(0)).is_err()
+    assert (try float_wav_header(std.u64.MAX)).is_err()
+}
+
+test "Stem export rolls back an over after prior FLAC frames and keeps float WAV overs intact" {
+    provide { std.sys.MemFs } {
+        let s = DawSession.new_project()
+        s.set_song_bars(1)
+        let _ = s.add_note(0, 480, 360, 58, 127)
+        for i in 0..4 {
+            s.tracks[0].inserts[i] = tympanic.synth.InsertConfig { kind: .Stereo, params: [0.5, 0.5, 1.0, 1.0] }
+        }
+        let doc = StudioSessionDoc.from_session(s)
+        let args = StemArgs { out_dir: "hot", format: .Flac }
+        let .Err(err) = try export_stems(doc, args) else { assert false; return }
+        assert err.detail.contains("clip") && !std.sys.Fs.exists(args.out_dir)?
+        assert (try render_flac_doc(doc, RenderArgs { out_path: "mix.flac", mode: .Mix })).is_err()
+        assert !std.sys.Fs.exists("mix.flac")?
+        args.format = .Wav
+        let report = export_stems(doc, args)?
+        assert report.files[0].peak > 1.0
+        let reference = raw_mix(doc, 0, 1, 0.0)?
+        assert std.sys.Fs.read(report.files[0].path)? == audio.encode_wav_f32(reference)?
+    }
+}
+
+test "Stem schema, default range, file names and validity limits are deterministic" {
+    let schema = mcp.Schema.from_value(StemArgs.json_schema())?
+    assert schema.as_str().contains("out_dir") && schema.as_str().contains("wav") && schema.as_str().contains("flac")
+    let args: StemArgs = std.json.decode(r#"{"out_dir":"test"}"#)?
+    assert args.start_bar == 0 && args.bars.is_none() && args.tail_seconds == 0.0 && args.format == .Wav
+    let chosen: StemArgs = std.json.decode(r#"{"out_dir":"test","start_bar":1,"bars":2,"format":"flac","tail_seconds":0.625}"#)?
+    assert chosen.start_bar == 1 && chosen.bars == .Some(2) && chosen.tail_seconds == 0.625 && chosen.format == .Flac
+    for bad in [r#"{}"#, r#"{"out_dir":"a","format":"mp3"}"#, r#"{"out_dir":"a","gain":2}"#,
+        r#"{"out_dir":"a","bars":-1}"#, r#"{"out_dir":"a","bars":1.5}"#] {
+        assert (try std.json.decode<StemArgs>(bad)).is_err()
+    }
+    let doc = stem_test_project()?
+    doc.tracks[0].name = "../Lead/Drums.\0?G"
+    doc.tracks[1].name = doc.tracks[0].name.clone()
+    doc.tracks[2].name = "雪🎵"
+    let names = stem_files(doc, chosen)
+    assert names[0].path == "test/01-lead-drums-g.flac" && names[1].path == "test/02-lead-drums-g.flac"
+    assert names[2].path == "test/03-track.flac"
+    assert names[3].path == "test/return-room.flac" && names[4].path == "test/return-echo.flac"
+    assert names[5].path == "test/starter-beat.flac"
+    let long_name = "12345678901234567890123456789012345678901234567/89"
+    assert track_stem_name(9, long_name) == "10-12345678901234567890123456789012345678901234567"
+    doc.drums_on = false
+    assert stem_files(doc, args).len() == 5
+    provide { std.sys.MemFs } {
+        for count in [0u32, 4, std.u32.MAX] {
+            assert (try export_stems(doc, StemArgs { out_dir: "bad", bars: .Some(count) })).is_err()
+        }
+        for start in [3u32, std.u32.MAX] {
+            assert (try export_stems(doc, StemArgs { out_dir: "bad", start_bar: start })).is_err()
+        }
+        for tail in [-0.01f32, 12.001f32, std.f32.from_bits(0x7fc00000), std.f32.from_bits(0x7f800000)] {
+            assert (try export_stems(doc, StemArgs { out_dir: "bad", tail_seconds: tail })).is_err()
+        }
+        doc.loop_bars = 65
+        assert (try export_stems(doc, args)).is_err()
+        assert !std.sys.Fs.exists("bad")? && !std.sys.Fs.exists("test")?
+    }
+    doc.loop_bars = 64
+    doc.bpm = 50.0
+    let (_, pass) = begin_mix_pass(doc, 0, 64, 12.0)?
+    assert pass.offset == 0 && pass.end == 14745600 && pass.length == 15321600
+    assert float_wav_header(pass.length)?.len() == 44
+}
+
+test "Stem solo retains a non-soloed pre-fader key and silences every other dry source and beat" {
+    provide { std.sys.MemFs } {
+        let doc = stem_test_project()?
+        doc.tracks[0].soloed = true
+        doc.tracks[1].volume = 0.0
+        let export = export_stems(doc, StemArgs { out_dir: "solo", start_bar: 1, bars: .Some(1) })?
+        assert export.files[0].peak > 0.0 && export.files[1].peak == 0.0 && export.files[2].peak == 0.0
+        assert export.files[3].peak > 0.0 && export.files[4].peak > 0.0 && export.files[5].peak == 0.0
+        let track = audio.decode_wav(std.sys.Fs.read(export.files[0].path)?)?
+        doc.returns.room_level = 0.0
+        doc.returns.echo_level = 0.0
+        let keyed = raw_mix(doc, 1, 1, 0.0)?
+        doc.tracks[1].muted = true
+        let unkeyed = raw_mix(doc, 1, 1, 0.0)?
+        let difference = 0.0f32
+        for i in 0..track.samples.len() {
+            assert track.samples[i] == keyed.samples[i]
+            difference += (track.samples[i] - unkeyed.samples[i]).abs()
+        }
+        assert difference > 0.1
+    }
+}
+
+test "Stem tail stops scheduled notes without a loop restart or reading the next bar" {
+    provide { std.sys.MemFs } {
+        let s = DawSession.new_project()
+        s.set_song_bars(2)
+        s.set_loop(1, 2)
+        let _ = s.add_note(0, BAR_TICKS, 720, 62, 108)
+        let doc = StudioSessionDoc.from_session(s)
+        let before = export_stems(doc, StemArgs { out_dir: "first", bars: .Some(1), tail_seconds: 0.25 })?
+        assert before.frames == 108000 && before.files.len() == 3
+        for f in before.files { assert f.peak < 1.0e-12 }
+        let after = export_stems(doc, StemArgs { out_dir: "second", start_bar: 1 })?
+        assert after.frames == 96000 && after.bars == 1 && after.files[0].peak > 0.001
+        assert after.files[1].peak == 0.0 && after.files[2].peak == 0.0
+    }
+}
+
+test "Stem taps preserve the live callback allocation budget and use the exact post-pan samples" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0, 0, 120, 66, 102)
+    s.playing = true
+    assert s.aux.taps.is_empty()
+    for _ in 0..32 { let _ = playback_budget(mut s) }
+    assert s.aux.taps.is_empty()
+    s.aux.taps = Vec.filled(2 * DAW_BLOCK * (FIRST_TRACK_TAP + 1), 0.0f32)
+    s.aux.tap_offset = 7
+    s.tracks[0].pan = -1.0
+    s.tracks[0].volume = 0.5
+    s.tracks[0].source_l[0] = 0.5
+    s.tracks[0].source_r[0] = -0.5
+    s.tracks[0].send_room = 0.4
+    s.tracks[0].send_echo = 0.2
+    let left: [f32; 1] = [0.0]
+    let right: [f32; 1] = [0.0]
+    mix_track(mut s.tracks[0], mut left, mut right, mut s.aux, 0.0, 0.02, true, true, 0, 1)
+    let index = 2 * (FIRST_TRACK_TAP * DAW_BLOCK + 7)
+    assert (left[0] - 0.25 * std.f32.sqrt(2.0)).abs() < 0.00001 && right[0].abs() < 0.00001
+    assert s.aux.taps[index] == left[0] && s.aux.taps[index + 1] == right[0]
+    assert s.aux.room_l[0] == left[0] * 0.4 && s.aux.echo_l[0] == left[0] * 0.2
+    let _ = playback_budget(mut s)
+}
+
+@derive(Copy, Eq)
+priv enum DeliveryFault { Write, Header, ShortHeader, Sync, Close, Cleanup }
+
+priv layer FailingDelivery(fault: DeliveryFault): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if (fault == .Write || fault == .Cleanup) && bytes.len() > 44 {
+            std.sys.Fs.write_all(fd, bytes[0..19])?
+            fail std.sys.io_of(std.os.ENOSPC, "short write")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if fault == .Header { fail std.sys.io_of(std.os.EIO, "header rewrite") }
+        if fault == .ShortHeader { return std.sys.Fs.write_at(fd, at, bytes[0..16])? }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        if fault == .Cleanup { fail std.sys.io_of(std.os.EACCES, "cleanup") }
+        std.sys.Fs.remove_os(path)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if fault == .Sync { fail std.sys.io_of(std.os.EIO, "sync") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        if fault == .Close { fail std.sys.io_of(std.os.EIO, "close") }
+    }
+    ..
+}
+
+test "Stem I/O failures roll back only the files created during this export" {
+    provide { std.sys.MemFs } {
+        let s = DawSession.new_project()
+        s.set_song_bars(1)
+        s.set_bpm(220.0)
+        let _ = s.add_note(0, 0, 300, 59, 93)
+        let doc = StudioSessionDoc.from_session(s)
+        std.sys.Fs.create_dir("album")?
+        std.sys.Fs.write("album/art", [32, 72])?
+        for fault in [DeliveryFault.Write, .Header, .ShortHeader, .Sync, .Close] {
+            let fmt: StemFormat = if fault == .Header || fault == .ShortHeader { .Flac } else { .Wav }
+            provide { FailingDelivery(fault) } {
+                assert (try export_stems(doc, StemArgs { out_dir: "album/session", format: fmt })).is_err()
+                if fmt == .Wav {
+                    assert (try render_flac_doc(doc, RenderArgs { out_path: "album/song.flac", mode: .Mix })).is_err()
+                }
+            }
+            assert !std.sys.Fs.exists("album/session")? && !std.sys.Fs.exists("album/song.flac")?
+            assert std.sys.Fs.read("album/art")? == [32u8, 72u8]
+        }
+        provide { FailingDelivery(.Cleanup) } {
+            let .Err(stems) = try export_stems(doc, StemArgs { out_dir: "album/session" }) else { assert false; return }
+            assert stems.detail.contains("Cleanup incomplete") && std.sys.Fs.exists("album/session")?
+            let args = RenderArgs { out_path: "album/song.flac", mode: .Mix }
+            let .Err(mix) = try render_flac_doc(doc, args) else { assert false; return }
+            assert mix.detail.contains("Cleanup incomplete") && std.sys.Fs.exists(args.out_path)?
+        }
+        let entries: Vec<DeliveryEntry> = []
+        let fd = create_delivery_file("album/owned", mut entries)?
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.rename("album/owned", "album/moved")?
+        std.sys.Fs.write("album/owned", [64, 81])?
+        assert !discard_entries(entries)
+        assert std.sys.Fs.read("album/owned")? == [64u8, 81u8]
+    }
+}
+
+priv fn thread_stems(move args: StemArgs) -> std.Result<StemReport, StudioError> needs { std.sys.Fs } {
+    let s = DawSession.new_project()
+    s.set_song_bars(1)
+    s.set_bpm(220.0)
+    let _ = s.add_note(0, 0, 90, 57, 78)
+    try export_stems(StudioSessionDoc.from_session(s), args)
+}
+
+test "Stem concurrent workers cannot replace each other's output on the host" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("tympanic-workers-")?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/take"
+        let args = StemArgs { out_dir: path.clone(), format: .Flac }
+        let .Ok(a) = std.sys.Thread.spawn(args.clone(), std.sys.Thread.Options {}, thread_stems)
+            else { assert false; return }
+        let .Ok(b) = std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, thread_stems)
+            else { let _ = a.join(); assert false; return }
+        let result = a.join()
+        let other = b.join()
+        assert result.is_ok() != other.is_ok()
+        let winner = if move result is .Ok(first) { first } else {
+            let .Ok(second) = move other else { assert false; return }
+            second
+        }
+        assert winner.files.len() == 3 && winner.files[0].peak > 0.0 && std.sys.Fs.list(path)?.len() == 3
+        for file in winner.files {
+            let data = std.sys.Fs.read(file.path)?
+            assert flac.probe(data.view_of())?.samples_per_channel == winner.frames
+        }
+    }
+}

@@ -1,0 +1,428 @@
+/// Channel strips, shared wet returns and the selected instrument's insert rack.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum MixerAction {
+    Inserts
+    Strip { index: u64, first: u64, fx: bool = false }
+    SelectSlot { slot: u64 }
+    Insert { kind: tympanic.synth.InsertKind }
+    Bypass { slot: u64 }
+    Move { up: bool }
+    Group, Route, Fold { track: u64 }
+    Sidechain
+    ResetReturns
+    ResetMix
+}
+
+priv fn mixer_action(mut s: StudioState, action: MixerAction) {
+    let i = s.session.selected_track
+    let slot = s.insert_slot
+    match action {
+        .Inserts => s.show_inserts = !s.show_inserts
+        .Strip { index, first, fx } => {
+            s.mixer_first = first
+            select_track(mut s, index)
+            s.mixer_follow = true
+            if fx { s.show_inserts = true }
+        }
+        .SelectSlot { slot: to } => s.insert_slot = std.num.min(3u64, to)
+        .Insert { kind } => {
+            s.session.tracks[i].inserts[slot] = kind.defaults()
+            s.session.status_msg = "Insert ${slot + 1}  •  ${kind.label()}"
+        }
+        .Bypass { slot: to } => {
+            if to >= 4 { return }
+            s.insert_slot = to
+            if s.session.tracks[i].inserts[to].kind != .Off {
+                s.session.tracks[i].inserts[to].bypass = !s.session.tracks[i].inserts[to].bypass
+            }
+        }
+        .Move { up } => {
+            if (up && slot == 0) || (!up && slot == 3) { return }
+            let to = if up { slot - 1 } else { slot + 1 }
+            s.session.tracks[i].swap_inserts(slot, to)
+            s.insert_slot = to
+        }
+        .Group => {
+            let bus = create_group(mut s.session,GroupArgs { name: "Group ${s.session.tracks.len()+1}", members: [i] }) catch {
+                StudioError { detail } => { s.session.status_msg = detail; return }
+            }
+            select_track(mut s,bus)
+            s.session.status_msg = "Group ${bus+1}  •  Route more tracks with Out"
+        }
+        .Route => {
+            if !(for strip in s.session.tracks { if strip.bus { break true } } else { false }) {
+                s.session.status_msg = "Create a group with + Group first"
+                return
+            }
+            let next = if s.session.tracks[i].group is .Some(k) { k+1 } else { 0u64 }
+            while next < s.session.tracks.len() && !s.session.tracks[next].bus { next += 1 }
+            let target = if next < s.session.tracks.len() { next.to_i32() } else { -1i32 }
+            route_group(mut s.session,RouteArgs { track_idx: i, group_idx: target }) catch {
+                StudioError { detail } => s.session.status_msg = detail
+            }
+        }
+        .Fold { track } => {
+            if track >= s.session.tracks.len() || !s.session.tracks[track].bus { return }
+            fold_group(mut s.session,FoldArgs { track_idx: track,folded: !s.session.tracks[track].folded }) catch {
+                StudioError { detail } => { s.session.status_msg = detail; return }
+            }
+            select_track(mut s,track)
+        }
+        .Sidechain => {
+            let n = s.session.tracks.len()
+            let next = if s.session.tracks[i].sidechain is .Some(k) { k + 1 } else { 0u64 }
+            while next < n && (next == i || s.session.tracks[next].bus) { next += 1 }
+            s.session.tracks[i].sidechain = if next >= n { .None } else { .Some(next) }
+        }
+        .ResetReturns => s.session.returns = ReturnSettings {}
+        .ResetMix => {
+            s.session.tracks[i].volume = 1.0
+            s.session.tracks[i].pan = 0.0
+            s.session.tracks[i].send_room = 0.0
+            s.session.tracks[i].send_echo = 0.0
+        }
+    }
+}
+
+priv fn mix_button(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, color: u32, action: MixerAction) {
+    pill_btn(mut v, key, label, active, color, .Mixer { action })
+}
+
+// Peaks have a logarithmic scale. Keep the meter out of the fader's
+// linear hit area, so selecting a strip by its meter cannot change gain.
+priv fn scaled_meter(mut v: ui.View<StudioMsg>, h: f32, left: f32, right: f32) {
+    let mark = studio_text(mut v, .Caption, INK_MUTED, true)
+    let height = h - 16.0
+    v.stack("meter", ui.Box.fixed(50.0, h)) { mut v =>
+        v.canvas_static("stereo", ui.Size.new(50.0, h)) { mut c =>
+            paint_meter(mut c, 30.0, 8.0, 8.0, height, left)
+            paint_meter(mut c, 41.0, 8.0, 8.0, height, right)
+            for j in 0..19u64 {
+                let y = 8.0f32 + j.to_f32() / 18.0 * height
+                let line = if j % 2 == 0 { BORDER_HI } else { BORDER_DIM }
+                stroke_line(mut c, 24.0, y, 28.0, y, 1.0, ui.Color.from_rgb(line, 1.0))
+            }
+        }
+        let step = if h >= 200.0 { 1u64 } else if h >= 118.0 { 2u64 } else { 3u64 }
+        for i in 0..10u64 {
+            if i % step != 0 { continue }
+            let top = i.to_f32() * height / 9.0
+            v.row_ix(i, ui.Box { pad: ui.Insets { top } }) { mut v =>
+                v.row("scale", ui.Box { w: ui.Sizing.fixed(22.0), h: ui.Sizing.fixed(16.0), align: .Center, justify: .End }) { mut v =>
+                    v.text("db", if i == 0 { "0" } else { "-${i * 6}" }, mark)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_strip(mut v: ui.View<StudioMsg>, s: StudioState, index: u64, first: u64, width: f32, height: f32) {
+    let tr = s.session.tracks[index]
+    let focus = index == s.session.selected_track
+    let color = tr.color_rgb
+    let panel = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(if focus { BG_CARD } else { palette(s.theme).panel }, 1.0)),
+        border: .Some(ui.Color.from_rgb(if focus { color } else { BORDER_DIM }, 1.0)),
+        border_w: 1.0, radius: PANEL_RADIUS, pad: ui.Insets.all(PANEL_GAP)
+    })
+    let inner = width - 16.0
+    let cap = studio_text(mut v, .Caption, color)
+    let title = studio_text(mut v, .Body, INK_TEXT)
+    let mono = studio_text(mut v, .Caption, INK_TEXT, true)
+    let target = LaneId { control: .Volume }
+    let source = StudioParam.Strip { index, target }
+    let db = param_value(s, source, true)
+    let h = std.num.max(64.0f32, height - (if s.show_inserts { 246.0f32 } else { 269.0f32 }))
+    v.col_ix(index, ui.Box { w: ui.Sizing.fixed(width), h: .Fill, gap: 7.0, align: .Center, style: panel }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("number", "${index + 1}", cap)
+            v.text("bank", if tr.bus { "Group" } else if tr.group is .Some(g) { "→ Bus ${g+1}" } else { tr.inst.short_engine_display() }, cap)
+        }
+        v.text("name", short_text(tr.name, (inner / 7.0).to_u64()), title)
+        v.row("mute_solo", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+            pill_btn(mut v, "mute", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: index }, true)
+            pill_btn(mut v, "solo", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: index }, true)
+            mix_button(mut v, "fx", "FX", focus && s.show_inserts, color, .Strip { index, first, fx: true })
+        }
+        let ids = [LaneId { control: .Pan }, LaneId { control: .Send }, LaneId { control: .Send, slot: 1 }]
+        for j in 0..3u64 {
+            let id = StudioParam.Strip { index, target: ids[j] }
+            let value = param_value(s, id, true)
+            let label = ["Pan", "Room", "Echo"][j]
+            param_slider(mut v, s, "mix$j", id, label, lane_value_text(ids[j], value), inner,
+                [color, ACCENT_CYAN, ACCENT_VIOLET][j])
+        }
+        v.row("levels", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.canvas_static("fader", ui.Size.new(inner - 52.0, h)) { mut c =>
+                let x = (inner - 52.0) * 0.5
+                let y = 6.0f32 + (1.0 - db) * (h - 12.0)
+                let muted = tr.muted
+                let ink = ui.Color.from_rgb(if muted { INK_MUTED } else { color }, 1.0)
+                let bg = ui.Color.from_rgb(BG_ROOT, 1.0)
+                canvas_rect(mut c, x - 2.5, 5.0, 5.0, h - 10.0, bg)
+                for j in 0..11u64 {
+                    let tick_y = 6.0f32 + j.to_f32() * (h - 12.0) / 10.0
+                    let long = j == 2 || j % 5 == 0
+                    let d = if long { 17.0f32 } else { 11.0f32 }
+                    let tint = ui.Color.from_rgb(if j == 2 { INK_TEXT } else { BORDER_HI }, 1.0)
+                    stroke_line(mut c, x - d, tick_y, x - 6.0, tick_y, 1.0, tint)
+                    stroke_line(mut c, x + 6.0, tick_y, x + d, tick_y, 1.0, tint)
+                }
+                canvas_rect(mut c, x - 15.0, y - 6.0, 30.0, 12.0, ink)
+                stroke_line(mut c, x - 12.0, y, x + 12.0, y, 1.6, bg)
+            }
+            bind_parameter(mut v, source, .Vertical)
+            scaled_meter(mut v, h, tr.peak_l, tr.peak_r)
+        }
+        let value_text = lane_value_text(target, db)
+        let gain = if param_automated(s, source) { "• $value_text" } else { value_text }
+        if s.show_inserts { v.text("gain", gain, mono) }
+        else {
+            let peak = std.num.max(tr.peak_l, tr.peak_r)
+            let peak_style = studio_text(mut v, .Caption, if peak >= 1.0 { ACCENT_MUTE } else { INK_SECONDARY }, true)
+            for j in 0..2u64 {
+                v.row("reading$j", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+                    if j == 0 {
+                        v.text("label", "Gain", cap)
+                        v.text("gain", gain, mono)
+                    } else {
+                        v.text("label", "Peak", cap)
+                        v.text("level", if peak < 0.001 { "–" } else { "${audio.fmt_fixed(audio.lin_to_db(peak.to_f64()), 1)} dBFS" }, peak_style)
+                    }
+                }
+            }
+        }
+    }
+    v.on_click(.Mixer { action: .Strip { index, first } })
+    v.on_right_click(.TrackMenu { action: .Open { track: index } })
+}
+
+priv fn draw_returns(mut v: ui.View<StudioMsg>, s: StudioState, strip_h: f32) {
+    let cfg = s.session.returns
+    let panel = studio_card(mut v, palette(s.theme).panel)
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let small = studio_text(mut v, .Caption, INK_MUTED)
+    let meter = studio_text(mut v, .Body, ACCENT_PLAY, true)
+    // Reserve a full caption line below the meters even with Inserts open.
+    let compact = strip_h < 380.0
+    v.col("returns", ui.Box { w: ui.Sizing.fixed(284.0), h: .Fill, gap: if compact { 6.0 } else { 12.0 }, style: panel }) { mut v =>
+        v.row("heading", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("title", "FX returns", title)
+            mix_button(mut v, "reset", "Reset", false, BORDER_HI, .ResetReturns)
+        }
+        v.row("controls", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+            let labels = ["Level", "Decay", "Pre-delay", "Damping", "Level", "Sync", "Feedback", "Ping pong"]
+            for j in 0..2u64 {
+                let color = if j == 0 { ACCENT_CYAN } else { ACCENT_VIOLET }
+                let label = studio_text(mut v, .Body, color)
+                v.col_ix(j, ui.Box { w: ui.Sizing.fixed(118.0), gap: if compact { 4.0 } else { 6.0 } }) { mut v =>
+                    let pk = if j == 0 { s.session.aux.room_peak } else { s.session.aux.echo_peak }
+                    let db = if pk > 0.001 { audio.fmt_fixed(audio.lin_to_db(pk.to_f64()), 1) } else { "–" }
+                    v.text("name", if j == 0 { "Room return" } else { "Echo return" }, label)
+                    v.text("peak", "Peak  $db dBFS", small)
+                    for k in 0..4u64 {
+                        let i = j * 4 + k
+                        let slot = i.to_u8()
+                        param_slider(mut v, s, "knob$k", .Return { slot }, labels[i], return_text(cfg, slot), 118.0, color)
+                    }
+                }
+            }
+        }
+        let height = std.num.max(76.0f32, strip_h - 294.0)
+        v.row("out", ui.Box { w: .Fill, gap: 16.0, align: .Center }) { mut v =>
+            scaled_meter(mut v, height, s.session.master_peak_l, s.session.master_peak_r)
+            v.col("stats", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                v.text("destination", if s.session.master.enabled { "Master chain active" } else { "Master chain bypassed" }, small)
+                v.text("loudness", "${audio.fmt_fixed(s.session.loudness.momentary, 1)} LUFS-M", meter)
+                if !s.show_inserts {
+                    let peak = std.num.max(s.session.master_peak_l, s.session.master_peak_r)
+                    v.text("peak", "Peak   ${meter_text(audio.lin_to_db(peak.to_f64()))} dBFS", small)
+                    pill_btn(mut v, "master", "Open Master", false, BORDER_HI, .Page { page: .Master })
+                }
+                v.text("phase", "Correlation   ${audio.fmt_fixed(s.session.loudness.correlation, 2)}", small)
+                v.text("reduction", "Limiter   ${audio.fmt_fixed(s.session.master_chain.reduction_db(), 2)} dB", small)
+            }
+        }
+        let hint = match s.ride.mode {
+            .Read => "Read plays lanes. Right-click to edit."
+            .Touch => "Touch writes while dragging in playback."
+            .Latch => "Latch writes until Finish, stop or loop."
+        }
+        v.text("hint", hint, small)
+    }
+}
+
+priv fn draw_slots(mut v: ui.View<StudioMsg>, s: StudioState, tr: DawTrack) {
+    let title = studio_text(mut v, .Body, tr.color_rgb)
+    v.col("chain", ui.Box { w: ui.Sizing.fixed(191.0), gap: 7.0 }) { mut v =>
+        v.text("title", "Inserts  ·  ${short_text(tr.name, 17)}", title)
+        for slot in 0..4u64 {
+            let cfg = tr.inserts[slot]
+            let present = cfg.kind != .Off
+            let chosen = s.insert_slot == slot
+            let slot_style = control_style(false, tr.color_rgb)
+            slot_style.font = studio_font(.Body, false, .Center)
+            slot_style.pad = ui.Insets.xy(8.0, 4.0)
+            if chosen {
+                slot_style.border = .Some(ui.Color.from_rgb(tr.color_rgb, 1.0))
+                slot_style.bg = .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0))
+            }
+            let style = v.style(slot_style)
+            v.row_ix(slot, ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                let label = if present { cfg.kind.label() } else { "Empty" }
+                v.button_box("device", "${slot + 1}    $label", .Fill, ui.Sizing.fixed(CONTROL_H), style,
+                    .Mixer { action: .SelectSlot { slot } })
+                mix_button(mut v, "bypass", if !present { "–" } else if cfg.bypass { "Off" } else { "On" },
+                    present && !cfg.bypass, ACCENT_PLAY, .Bypass { slot })
+            }
+        }
+        v.row("move", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            mix_button(mut v, "up", "Up", false, BORDER_HI, .Move { up: true })
+            mix_button(mut v, "down", "Down", false, BORDER_HI, .Move { up: false })
+            mix_button(mut v, "clear", "Remove", false, ACCENT_MUTE, .Insert { kind: .Off })
+        }
+    }
+}
+
+priv fn draw_insert_grid(mut v: ui.View<StudioMsg>, s: StudioState, tr: DawTrack, available: f32) {
+    let kinds = tympanic.synth.insert_kinds()
+    let slot = s.insert_slot
+    let header = studio_text(mut v, .Caption, INK_MUTED)
+    let cols = if available > 640.0 { 6u64 } else { 4u64 }
+    let count = kinds.len() - 1
+    v.col("devices", ui.Box { w: .Fill, gap: if cols == 4 { 5.0 } else { 7.0 } }) { mut v =>
+        v.text("heading", "Add to slot ${slot + 1}  ·  $count effects", header)
+        for row in 0..((count + cols - 1) / cols) {
+            v.row_ix(row, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                for col in 0..cols {
+                    let i = row * cols + col + 1
+                    if i >= kinds.len() {
+                        v.col("space$i", ui.Box { w: .Fill }) { mut _v => () }
+                        continue
+                    }
+                    let kind = kinds[i]
+                    let chosen = tr.inserts[slot].kind == kind
+                    let st = v.style(control_style(chosen, tr.color_rgb))
+                    v.button_box("fx$i", kind.label(), .Fill, ui.Sizing.fixed(if cols == 4 { 24.0 } else { 28.0 }), st, .Mixer { action: .Insert { kind } })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_insert_controls(mut v: ui.View<StudioMsg>, s: StudioState, tr: DawTrack) {
+    let slot = s.insert_slot
+    let i = s.session.selected_track
+    let cfg = tr.inserts[slot]
+    let title = studio_text(mut v, .Body, tr.color_rgb)
+    let help = studio_text(mut v, .Caption, INK_MUTED)
+    v.col("parameters", ui.Box { w: ui.Sizing.fixed(300.0), gap: 10.0 }) { mut v =>
+        if cfg.kind == .Off {
+            v.text("name", "Slot ${slot + 1}  ·  Empty", title)
+            v.text("pick", "Choose an effect to add it here.", help)
+            v.text("move", "Moving an effect moves its automation.", help)
+        } else {
+            let labels = cfg.kind.param_labels()
+            v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+                v.text("name", "${cfg.kind.label()}    /    ${if cfg.bypass { "Bypassed" } else { "Active" }}", title)
+                v.text("reduction", "GR  ${audio.fmt_fixed(tr.insert_reduction(slot), 1)} dB", help)
+            }
+            v.row("dials", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                for k in 0..4u64 {
+                    let id = StudioParam.Strip { index: i, target: LaneId { control: .Insert, slot: (slot * 4 + k).to_u8() } }
+                    let display = cfg
+                    display.params[k] = param_value(s, id, true)
+                    param_dial(mut v, s, "p$k", id, labels[k], display.value_text(k), tr.color_rgb, 72.0)
+                }
+            }
+            v.text("automation", "Right-click any knob to open its lane.", help)
+        }
+        let key = if tr.sidechain is .Some(k) && k < s.session.tracks.len() {
+            "${k + 1}   ${short_text(s.session.tracks[k].name, 17)}"
+        } else { "Internal" }
+        mix_button(mut v, "key", "Compressor key    /    $key", tr.sidechain.is_some(), ACCENT_CYAN, .Sidechain)
+    }
+}
+
+priv fn draw_mixer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
+    let available = w - 314.0f32
+    let count = s.session.tracks.len()
+    let index = s.session.selected_track
+    let tr = s.session.tracks[index]
+    let page = std.num.clamp((available / 114.0).to_u64(), 1u64, STUDIO_MAX_TRACKS)
+    // Backfill the last bank. Selecting its overlapping strips keeps the
+    // faders under the same pointer even when the bank is only one track short.
+    let last = count - std.num.min(count, page)
+    let first = mixer_first_display(s, page)
+    let end = std.num.min(count, first + page)
+    let shown = std.num.max(5u64, std.num.min(count, page))
+    let width = std.num.min(175.0f32, (available + 6.0) / shown.to_f32() - 6.0)
+    let panel = studio_card(mut v, palette(s.theme).panel, 12.0)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let label = studio_text(mut v, .Body, tr.color_rgb)
+    let strip_h = h - 48.0f32 - NAV_H - 20.0 - 10.0 - 26.0 - (if s.show_inserts { 220.0f32 } else { 0.0f32 })
+    v.col("mixer", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.row("toolbar", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), justify: .SpaceBetween, align: .Center }) { mut v =>
+            track_buttons(mut v, s)
+            if tr.bus {
+                mix_button(mut v,"fold",if tr.folded { "Expand" } else { "Fold" },tr.folded,ACCENT_CYAN,.Fold { track: index })
+            } else {
+                mix_button(mut v,"group","+ Group",false,ACCENT_CYAN,.Group)
+                let out = if tr.group is .Some(g) { "Bus ${g+1}" } else { "Main" }
+                mix_button(mut v,"route","Out  /  $out",tr.group.is_some(),ACCENT_VIOLET,.Route)
+            }
+            if w >= 1360.0 { v.text("source",short_text(tr.name, 12),label) }
+            pill_btn(mut v, "ride", if s.ride.active { "Finish automation" } else { "Automation mode · ${ride_label(s.ride)}" }, s.ride.mode != .Read,
+                if s.ride.active { ACCENT_MUTE } else { ACCENT_GOLD }, .RideMode)
+            if w >= 1180.0 { v.text("status", short_text(s.session.status_msg, 26), caption) }
+            v.row("bank", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                mix_button(mut v, "inserts", switch_text("Inserts", s.show_inserts), s.show_inserts, palette(s.theme).accent, .Inserts)
+                pill_btn(mut v, "focus", "Make space", false, ACCENT_VIOLET, .Page { page: .Focus })
+                mix_button(mut v, "reset", "Reset strip", false, BORDER_HI, .ResetMix)
+                if count > page {
+                    let prev = if first == 0 { count - 1 } else { first - 1 }
+                    mix_button(mut v, "prev", "<", false, BORDER_HI, .Strip { index: prev, first: std.num.min(last, prev / page * page) })
+                    v.text("range", "${first + 1}–$end / $count", caption)
+                    mix_button(mut v, "next", ">", false, BORDER_HI, .Strip { index: end % count, first: std.num.min(last, end % count) })
+                }
+            }
+        }
+        v.row("console", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            let strips_g = v.open_row("strips", ui.Box { w: .Fill, h: .Fill, gap: 6.0 })
+            for i in first..end { draw_strip(mut v, s, i, first, width, strip_h) }
+            if count < page && available - (end - first).to_f32() * (width + 6.0) > 100.0 {
+                v.col("add", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    pill_btn(mut v, "new", "+ Track", false, BORDER_HI, .Track { action: .Add })
+                }
+            }
+            v.end(move strips_g)
+            v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| track_scroll_input(ev, .Mixer, page))
+            draw_returns(mut v, s, strip_h)
+        }
+        if !s.show_inserts { return }
+        v.row("inserts", ui.Box { w: .Fill, h: ui.Sizing.fixed(210.0), gap: 18.0, style: panel }) { mut v =>
+            draw_slots(mut v, s, tr)
+            draw_insert_grid(mut v, s, tr, w - 571.0)
+            draw_insert_controls(mut v, s, tr)
+        }
+    }
+}
+
+priv fn mixer_fixture(mut s: StudioState) {
+    open_page(mut s, .Mixer)
+    let i = s.session.selected_track
+    let kinds = [tympanic.synth.InsertKind.Compressor, .Tape, .Chorus, .BeatDelay]
+    for slot in 0..4u64 { s.session.tracks[i].inserts[slot] = kinds[slot].defaults() }
+    s.session.tracks[i].sidechain = .Some(0)
+    s.session.tracks[i].send_room = 0.26
+    s.session.tracks[i].send_echo = 0.12
+    s.session.tracks[1].pan = -0.48
+    s.session.tracks[2].pan = 0.31
+    s.session.tracks[2].send_room = 0.24
+    s.session.tracks[i].automation.push(AutomationLane {
+        target: LaneId { control: .Insert, slot: 0 }
+        points: [ControlPoint { tick: 0, value: 0.58 }, ControlPoint { tick: 3120, value: 0.78 }]
+    })
+}

@@ -1,0 +1,284 @@
+/// Local MIDI co-production. The existing harmonic model chooses chords.
+/// A small first-order interval model fitted to the selected line supplies
+/// melodic preferences for replies. The source material stays in this project.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum PartIdea { Bass, Voicings, Answer, Ensemble }
+
+pub fn PartIdea.label(idea: PartIdea) -> str {
+    match idea {
+        .Bass => "Bass line"
+        .Voicings => "Chord voicings"
+        .Answer => "Melodic reply"
+        .Ensemble => "Backing duo"
+    }
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct PartRequest {
+    pub kind: PartIdea
+    pub expected_revision: u64
+    /// The call to answer. Defaults to the selected track.
+    pub track_idx: Option<u64> = .None
+    pub start_bar: u32 = 0
+    pub bars: Option<u32> = .None
+    pub seed: u32 = 1
+    /// Override a single part's instrument using list_library.
+    pub preset_index: Option<u64> = .None
+}
+
+priv fn groove_bass(ctx: MusicContext, mut rng: std.rand.Rng) -> tympanic.arrange.Part {
+    let part = tympanic.arrange.Part {}
+    for i in 0..ctx.chart.len() {
+        if !ctx.sounding[i] { continue }
+        let t = ctx.slots[i]
+        let width = ctx.slots[i + 1] - t
+        let chord = ctx.chart[i]
+        let bass = tympanic.theory.nearest_octave(chord.bass, 41)
+        let same = i > 0 && ctx.sounding[i - 1] && ctx.chart[i - 1].bass == chord.bass
+        let delay = if same && i % 2 == 1 && rng.range_i32(0, 3) == 0 { width / 4 } else { 0u32 }
+        let pickup = i + 1 < ctx.chart.len() && ctx.sounding[i + 1] && i % 2 == 1 &&
+            bass % 12 != ctx.chart[i + 1].bass % 12 && rng.range_i32(0, 4) != 0
+        let stop = width * (if pickup { 660u32 } else if i % 2 == 0 { 790u32 } else { 840u32 }) / 960
+        part.note(t + delay, stop - delay, bass, if i % 2 == 0 { 98 } else { 84 })
+        if pickup {
+            let fifth = tympanic.theory.nearest_octave(chord.root + chord.fifth, 45)
+            part.note(t + width * 3 / 4, width * 3 / 16, fifth, 71)
+        }
+    }
+    part
+}
+
+// Choose close inversions with unique pitches above the bass. Re-evaluate the
+// displacement of the whole chord, so two octave choices cannot collapse a voice.
+priv fn choose_voicing(chord: tympanic.theory.Chord, previous: [u8; 4]) -> [u8; 4] {
+    let out = previous
+    let cost = std.i32.MAX
+    let tones = [chord.root, chord.root + chord.third, chord.root + chord.fifth, chord.root + chord.sev]
+    let count = if chord.sev < 12 { 4u64 } else { 3u64 }
+    for rotation in 0..count {
+        for floor in [55u8, 60u8, 65u8] {
+            let pitches = [0u8; 4]
+            let low = floor
+            let distance = 0i32
+            for k in 0..4u64 {
+                let pc = tones[(rotation + k) % count] % 12
+                let pitch = low + (pc + 12 - low % 12) % 12
+                pitches[k] = pitch
+                let delta = pitch.to_i32() - previous[k].to_i32()
+                distance += delta * delta + (pitch.to_i32() - 66).abs()
+                low = pitch + 1
+            }
+            if pitches[3] <= 84 && distance < cost { cost = distance; out = pitches }
+        }
+    }
+    out
+}
+
+priv fn groove_chords(ctx: MusicContext, mut rng: std.rand.Rng) -> tympanic.arrange.Part {
+    let part = tympanic.arrange.Part {}
+    let previous = [58u8, 63u8, 67u8, 72u8]
+    let i = 0u64
+    while i < ctx.chart.len() {
+        if !ctx.sounding[i] { i += 1; continue }
+        let t = ctx.slots[i]
+        let chord = ctx.chart[i]
+        let together = i % 2 == 0 && ctx.sounding[i + 1] && ctx.chart[i + 1] == chord
+        let span = ctx.slots[i + (if together { 2u64 } else { 1u64 })] - t
+        previous = choose_voicing(chord, previous)
+        let offset = if i % 4 == 2 { std.num.min(span / 4, 240u32) } else { 0u32 }
+        let count = if ctx.report.timeline[i / 2].active_tracks >= 4 { 3u64 } else { 4u64 }
+        let strum = std.num.min(rng.range_i32(3, 14).to_u32(), span / 16)
+        let release = std.num.min(100u32, span / 4)
+        let velocity = rng.range_i32(62, 78).to_u8()
+        part.chord(t + offset, span - offset - release, previous[0..count], velocity, strum)
+        i += if together { 2 } else { 1 }
+    }
+    part
+}
+
+priv struct IntervalModel {
+    // Signed intervals from -12 to +12 semitones, indexed with an offset of 12.
+    steps: [u32; 25] = [0; 25]
+    pairs: [u32; 625] = [0; 625]
+    center: u8 = 66
+}
+
+priv fn interval_bin(a: u8, b: u8) -> u64 {
+    (std.num.clamp(b.to_i32() - a.to_i32(), -12i32, 12i32) + 12).to_u64()
+}
+
+priv fn learn_intervals(notes: [DawNote]) -> IntervalModel {
+    let model = IntervalModel {}
+    let prev: Option<u8> = .None
+    let bin: Option<u64> = .None
+    let i = 0u64
+    let sum = 0u64
+    let count = 0u64
+    while i < notes.len() {
+        let stop = after_attack(notes, i)
+        let pitch = notes[stop - 1].pitch
+        sum += pitch.to_u64()
+        count += 1
+        if prev is .Some(last) {
+            let step = interval_bin(last, pitch)
+            model.steps[step] += 1
+            if bin is .Some(old) { model.pairs[old * 25 + step] += 1 }
+            bin = .Some(step)
+        }
+        prev = .Some(pitch)
+        i = stop
+    }
+    if count > 0 { model.center = if sum / count > 69 { 63 } else { 74 } }
+    model
+}
+
+priv fn reply_pitch(model: IntervalModel, scale: [u8], chord: tympanic.theory.Chord, previous: u8,
+    last: u64, cadence: bool, mut rng: std.rand.Rng) -> u8 {
+    let best = previous
+    let score = std.i32.MIN
+    for pitch in scale {
+        let delta = pitch.to_i32() - previous.to_i32()
+        let distance = (pitch.to_i32() - model.center.to_i32()).abs()
+        if delta.abs() > 9 || distance > 10 { continue }
+        let pc = (pitch + 12 - chord.root % 12) % 12
+        let tone = pc == 0 || pc == chord.third || pc == chord.fifth || pc == chord.sev
+        let step = interval_bin(previous, pitch)
+        let freq = std.num.min(model.steps[step], 8u32).to_i32()
+        let pair = std.num.min(model.pairs[last * 25 + step], 4u32).to_i32()
+        let points = rng.range_i32(0, 18) + freq * 3 + pair * 7 - delta.abs() * 2 - distance
+        if tone { points += if cadence { 45 } else { 8 } }
+        if delta == 0 { points -= 20 }
+        if points > score { best = pitch; score = points }
+    }
+    best
+}
+
+/// Sound only in real gaps between calls. Cap each answer at three pulses
+/// and leave fully empty source bars untouched.
+priv fn groove_reply(s: DawSession, ctx: MusicContext, source: u64, mut rng: std.rand.Rng)
+    -> tympanic.arrange.Part fails { StudioError }
+{
+    let reading = ctx.report.tracks[source]
+    if !reading.audible || reading.percussion || reading.notes == 0 {
+        fail StudioError { detail: "Choose an audible pitched part for a melodic reply" }
+    }
+    let notes = intersecting_notes(s.tracks[source], ctx.bounds)
+    let model = learn_intervals(notes.view_of())
+    let scale = fx_scale(s.root_pc, s.mode)
+    let answer = tympanic.arrange.Part {}
+    let pitch = model.center
+    let last = 12u64
+    let until = ctx.bounds.start
+    for i in 0..notes.len() {
+        let n = notes[i]
+        until = std.num.max(until, n.start_tick + n.dur_tick)
+        let bar = s.bar_index(until - 1)
+        let bar_end = s.bar_start(bar + 1)
+        let next = if i + 1 < notes.len() { notes[i + 1].start_tick } else { ctx.bounds.end }
+        // An answer may cross a barline when the following bar contains
+        // another call. Never fill an empty bar or trailing end silence.
+        let stop = if i + 1 < notes.len() && next < s.bar_start(bar + 2) { next } else { std.num.min(bar_end, next) }
+        if stop < until + 300 { continue }
+        let start = ((until + 59) / 60) * 60 + 30
+        let count = std.num.clamp((stop - start) / 240, 1u32, 3u32)
+        for j in 0..count {
+            let t = start + j * 240
+            let slot = harmony_slot(ctx.slots.view_of(), t)
+            if ctx.forced_rest[slot] { continue }
+            let fresh = reply_pitch(model, scale.view_of(), ctx.chart[slot], pitch, last, j + 1 == count, mut rng)
+            let vel = std.num.clamp(n.velocity.to_i32() * 3 / 4 - j.to_i32() * 5, 38i32, 90i32).to_u8()
+            let dur = std.num.min(stop - t - 24, if j + 1 == count { 355u32 } else { 212u32 })
+            let k = slot + 1
+            while k < ctx.forced_rest.len() && ctx.slots[k] < t + dur {
+                if ctx.forced_rest[k] { dur = ctx.slots[k] - t; break }
+                k += 1
+            }
+            answer.note(t, dur, fresh, vel)
+            last = interval_bin(pitch, fresh)
+            pitch = fresh
+        }
+    }
+    if answer.notes.is_empty() { fail StudioError { detail: "Leave a gap of at least 300 ticks for a reply" } }
+    answer
+}
+
+priv fn part_instrument(kind: PartIdea, index: Option<u64>) -> DawPresetId fails { StudioError } {
+    if index is .Some(i) {
+        let lib = factory_library()
+        if i >= lib.len() || lib[i].preset is .Drums { .. } {
+            fail StudioError { detail: "Choose a pitched factory instrument" }
+        }
+        return lib[i].preset
+    }
+    match kind {
+        .Bass => .Modal { kind: .UprightBass }
+        .Voicings => .Modal { kind: .TineKeys }
+        _ => .Modal { kind: .SoloClarinet }
+    }
+}
+
+priv fn add_accompaniment(mut doc: StudioSessionDoc, kind: PartIdea, index: Option<u64>, line: tympanic.arrange.Part)
+    -> str fails { StudioError }
+{
+    if line.notes.is_empty() || line.notes.len() > STUDIO_MAX_NOTES ||
+        doc.next_note_id >= std.u64.MAX - line.notes.len() {
+        fail StudioError { detail: "Part is empty or exceeds project capacity" }
+    }
+    let preset = part_instrument(kind, index)?
+    let is_bass = kind == .Bass
+    let level = if is_bass { 0.65f32 } else if kind == .Voicings { 0.37f32 } else { 0.43f32 }
+    let tr = DawTrack.new_with_preset(kind.label(), track_color(doc.tracks.len()), preset, level, doc.bpm, 8)
+    tr.name = "${tr.inst.patch_name()}  /  ${kind.label()}"
+    tr.pan = if is_bass { 0.0 } else if kind == .Voicings { -0.18 } else { 0.20 }
+    tr.send_room = if is_bass { 0.035 } else { 0.19 }
+    tr.soloed = for other in doc.tracks { if other.soloed { break true } } else { false }
+    for n in line.notes {
+        tr.notes.push(DawNote {
+            id: doc.next_note_id, start_tick: n.start_tick, dur_tick: n.dur_tick, pitch: n.note, velocity: n.velocity
+        })
+        doc.next_note_id += 1
+    }
+    let row = "Add ${tr.name}  •  ${tr.notes.len()} notes"
+    doc.selected_track = doc.tracks.len()
+    doc.tracks.push(track_doc(tr))
+    row
+}
+
+pub fn DawSession.suggest_part(mut s: DawSession, args: PartRequest, origin: ProposalOrigin = ProposalOrigin {}) -> ProposalInfo fails { StudioError } {
+    check_proposal(s, args.expected_revision)?
+    let n = if args.kind == .Ensemble { 2u64 } else { 1u64 }
+    if args.kind == .Ensemble && args.preset_index.is_some() {
+        fail StudioError { detail: "The backing duo uses two instruments. Omit preset_index." }
+    }
+    if s.tracks.len() + n > STUDIO_MAX_TRACKS { fail StudioError { detail: "Need $n free instrument tracks" } }
+    let source = checked_track(s, args.track_idx ?? s.selected_track)?
+    let ctx = read_music(s, MusicRange { start_bar: args.start_bar, bars: args.bars })?
+    let sound = for active in ctx.sounding { if active { break true } } else { false }
+    if ctx.chart.is_empty() || !sound { fail StudioError { detail: "Choose bars with pitched notes or pin a chord first" } }
+    let original = StudioSessionDoc.from_session(s)
+    let proposed = original.clone()
+    let rng = std.rand.seeded(args.seed.to_u64())
+    let steps: Vec<str> = []
+    if args.kind == .Bass || args.kind == .Ensemble {
+        steps.push(add_accompaniment(mut proposed, .Bass, args.preset_index, groove_bass(ctx, mut rng))?)
+    }
+    if args.kind == .Voicings || args.kind == .Ensemble {
+        steps.push(add_accompaniment(mut proposed, .Voicings, args.preset_index, groove_chords(ctx, mut rng))?)
+    }
+    if args.kind == .Answer {
+        let line = groove_reply(s, ctx, source, mut rng)?
+        steps.push(add_accompaniment(mut proposed, .Answer, args.preset_index, line)?)
+    }
+    let span = "Bars ${args.start_bar + 1}–${args.start_bar + ctx.report.bars} in ${ctx.report.key}"
+    let reason = match args.kind {
+        .Bass => "$span. Follow the chord bass and leave space for pickups."
+        .Voicings => "$span. Move between nearby inversions and thin the chords in busy bars."
+        .Answer => "$span. Use the melodic intervals on track ${source + 1} to answer in its rests."
+        .Ensemble => "$span. Add bass and voice-led keys to the detected harmony. Empty bars stay silent."
+    }
+    stage_proposal(mut s, args.kind.label(), reason, move steps, move original, move proposed, origin)?
+}

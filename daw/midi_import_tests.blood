@@ -1,0 +1,408 @@
+namespace tympanic.daw
+
+priv fn smf_take(events: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("MThd")
+    bytes.push_u32_be(6)
+    bytes.push_u16_be(0)
+    bytes.push_u16_be(1)
+    bytes.push_u16_be(480)
+    bytes.push_str("MTrk")
+    bytes.push_u32_be(events.len().to_u32())
+    bytes.push_bytes(events)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn import_test_take() -> tympanic.midi.MidiFile {
+    tympanic.midi.MidiFile { tracks: [tympanic.midi.MidiTrack {
+        name: "Idea", notes: [tympanic.midi.MidiNote { start_tick: 0, dur_tick: 120, note: 60 }]
+    }] }
+}
+
+test "MIDI import rescales absolute releases, short notes, soft velocities and fractional EOT silence" {
+    let file = tympanic.midi.MidiFile {
+        title: "Night wind", ppqn: 1920, bpm: 137.5, key_sharps: -3, is_minor: true
+        end_tick: 2 * 4 * 1920 + 1
+        tracks: [tympanic.midi.MidiTrack {
+            name: "Legato", program: .Some(40)
+            notes: [
+                tympanic.midi.MidiNote { start_tick: 2, dur_tick: 6, note: 108, velocity: 1 }
+                tympanic.midi.MidiNote { start_tick: 0, dur_tick: 1, note: 24, velocity: 127 }
+            ]
+        }]
+    }
+    let s = import_studio_midi(file)?
+    assert s.title == "Night wind" && s.bpm == 137.5
+    assert s.root_pc == 0 && s.mode == .Aeolian
+    assert s.song_bars == 3 && s.loop_start_bar == 0 && s.loop_end_bar == 3
+    assert !s.playing && !s.drums_on && !s.can_undo() && s.playhead_tick == 0.0
+    let tr = s.tracks[0]
+    assert tr.name == "Legato" && tr.preset == .Modal { kind: .SoloViolin }
+    assert tr.notes[0] == DawNote { id: 2, start_tick: 0, dur_tick: 1, pitch: 24, velocity: 127 }
+    assert tr.notes[1] == DawNote { id: 1, start_tick: 1, dur_tick: 1, pitch: 108, velocity: 1 }
+    assert s.next_note_id == 3 && s.status_msg.contains("one tick")
+    assert !s.history_step(false)
+}
+
+test "MIDI import type 0 splits channels, retains setup programs and plays a synthesized GM kit" {
+    let data = smf_take([
+        0, 0xFF, 3, 4, 87, 105, 110, 100,
+        0, 0xC2, 40, 0, 73, 0, 0xCA, 42,
+        0, 0xB2, 7, 80, 0, 11, 64, 0, 93, 54,
+        0, 0x99, 36, 116, 0, 0x9A, 48, 77, 0, 0x92, 72, 99,
+        1, 0xC2, 0, 0, 0xA2, 72, 90, 0, 0xD2, 73, 0, 0xEA, 12, 96,
+        0, 0xF0, 2, 1, 0xF7,
+        119, 0x89, 36, 0, 0, 0x82, 72, 0, 0, 0x8A, 48, 0,
+        0x8F, 0, 0xFF, 0x2F, 0
+    ])
+    let file = tympanic.midi.decode_smf(data)?
+    assert file.tracks.len() == 1 && file.tracks[0].program == .Some(0)
+    let s = import_studio_midi(file)?
+    assert s.tracks.len() == 3 && s.song_bars == 2 && s.next_note_id == 4
+    assert s.title == "Wind" && s.selected_track == 0
+    assert s.tracks[0].name == "Wind · Ch 3" && s.tracks[0].preset == .Modal { kind: .ConcertFlute }
+    assert s.tracks[1].inst.kind == .Drums && s.tracks[1].notes[0].pitch == 36
+    assert s.tracks[2].preset == .Modal { kind: .ArcoCello } && s.tracks[2].notes[0].velocity == 77
+    assert s.tracks[0].notes[0].dur_tick == 120 && s.tracks[0].automation.len() == 2
+    assert s.tracks[0].volume == 80.0f32 / 127.0f32 * 1.25f32
+    assert s.tracks[0].lane_index(LaneId { control: .Volume }).is_none()
+    assert s.tracks[0].control_at(LaneId { control: .Pressure }, 1.0, 0.0) == 73.0f32 / 127.0f32
+    assert s.tracks[2].control_at(LaneId { control: .PitchBend }, 1.0, 0.0) == 0.5f32 + 4108.0f32 / 16384.0f32
+    assert s.tracks[1].automation.is_empty()
+    for label in ["1 CC", "1 poly pressure", "1 program", "1 SysEx"] { assert s.status_msg.contains(label) }
+    s.tracks[1].soloed = true
+    s.playing = true
+    let energy = 0.0f32
+    for v in s.render_block_interleaved() { energy += v * v }
+    assert energy > 0.0 && std.f32.is_finite(energy)
+}
+
+test "MIDI import type 1 routes separate performance tracks without merging parts sharing a channel" {
+    let file = tympanic.midi.MidiFile {
+        ppqn: 96, title: "Trio", key_sharps: 2
+        tracks: [
+            tympanic.midi.MidiTrack {
+                name: "Setup", channel: 3, program: .Some(71), notes: []
+                ccs: [tympanic.midi.MidiCc { channel: 3, tick: 390, cc: 1, value: 55 }]
+            }
+            tympanic.midi.MidiTrack {
+                name: "Clarinet", notes: [tympanic.midi.MidiNote { channel: 3, note: 60, start_tick: 48, dur_tick: 11 }]
+            }
+            tympanic.midi.MidiTrack {
+                name: "A", channel: 7, program: .Some(60)
+                notes: [tympanic.midi.MidiNote { channel: 7, note: 53, start_tick: 0, dur_tick: 100 }]
+            }
+            tympanic.midi.MidiTrack {
+                name: "B", channel: 7, program: .Some(56)
+                notes: [tympanic.midi.MidiNote { channel: 7, note: 69, start_tick: 0, dur_tick: 100 }]
+            }
+        ]
+    }
+    let s = import_studio_midi(tympanic.midi.decode_smf(tympanic.midi.encode_smf(file))?)?
+    assert s.tracks.len() == 3 && s.root_pc == 2 && s.mode == .Ionian && s.song_bars == 2
+    let tr = s.tracks[0]
+    assert tr.name == "Clarinet" && tr.preset == .Modal { kind: .SoloClarinet }
+    assert tr.notes[0].start_tick == 240 && tr.notes[0].dur_tick == 55
+    assert tr.automation[0].points[1].tick == 1950
+    assert s.tracks[1].name == "A" && s.tracks[1].preset == .Modal { kind: .FrenchHorn }
+    assert s.tracks[2].name == "B" && s.tracks[2].preset == .Modal { kind: .SoloTrumpet }
+}
+
+test "MIDI import holds every performance lane from its native base and resolves rescaled ties in wire order" {
+    let file = import_test_take()
+    file.ppqn = 1920
+    for cc in [1u8, 7, 10, 11, 64, 91, 94] {
+        for pair in [(401u32, 126u8), (80, 40), (400, 1), (401, 127)] {
+            file.tracks[0].ccs.push(tympanic.midi.MidiCc { tick: pair.0, cc, value: pair.1 })
+        }
+    }
+    file.tracks[0].pitch_bends = [
+        tympanic.midi.MidiPitchBend { tick: 80, value: -8192 }
+        tympanic.midi.MidiPitchBend { tick: 400, value: 0 }
+        tympanic.midi.MidiPitchBend { tick: 401, value: 8191 }
+    ]
+    file.tracks[0].aftertouches = [
+        tympanic.midi.MidiAftertouch { tick: 80, pressure: 40 }
+        tympanic.midi.MidiAftertouch { tick: 400, pressure: 1 }
+        tympanic.midi.MidiAftertouch { tick: 400, pressure: 127 }
+    ]
+    let s = import_studio_midi(file)?
+    let tr = s.tracks[0]
+    assert tr.automation.len() == 9
+    for lane in tr.automation {
+        assert lane.points.len() == 3 && lane.valid()
+        assert lane.points[0].tick == 0 && lane.curve_at(19.99) == tr.lane_base(lane.target)
+        for p in lane.points { assert p.curve == .Hold }
+        let bend = lane.target.control == .PitchBend
+        let mid = if bend { 0.0f32 } else { 40.0f32 / 127.0f32 }
+        assert lane.curve_at(20.0) == mid && lane.curve_at(99.99) == mid
+        let last = if bend { 16383.0f32 / 16384.0f32 } else { 1.0f32 }
+        assert lane.curve_at(100.0) == last && lane.curve_at(1000.0) == last
+    }
+}
+
+test "MIDI import uses the exact inverse of exported normalized controllers and preserves saved projects" {
+    provide { std.sys.MemFs } {
+        let original = DawSession.new_project()
+        original.title = "Play it back"
+        original.set_song_bars(7)
+        let _ = original.add_note(0, 15, 72, 60, 89)
+        let kit = original.add_track(.Drums { kind: .DustRoom }, "Kit")?
+        let _ = original.add_note(kit, 60, 120, 42, 65)
+        for target in [
+            LaneId { control: .Volume }, LaneId { control: .Pan }, LaneId { control: .Expression },
+            LaneId { control: .ModWheel }, LaneId { control: .Pressure }, LaneId { control: .PitchBend },
+            LaneId { control: .Fx, slot: 2 }, LaneId { control: .Fx, slot: 3 }, LaneId { control: .Sustain }
+        ] {
+            original.tracks[0].replace_lane(AutomationLane { target, points: [
+                ControlPoint { tick: 0, value: 0.0 }
+                ControlPoint { tick: 47, value: 0.5, curve: .Hold }
+                ControlPoint { tick: 117, value: 1.0 }
+            ] })?
+        }
+        let wire = tympanic.midi.decode_smf(tympanic.midi.encode_smf(original.to_midi_file()))?
+        let s = import_studio_midi(wire)?
+        assert s.song_bars == 7 && s.tracks.len() == 2 && s.tracks[1].inst.kind == .Drums
+        save_project(s, "round-trip.json")?
+        let saved = load_project("round-trip.json")?
+        let again = tympanic.midi.decode_smf(tympanic.midi.encode_smf(saved.to_midi_file()))?
+        assert again == wire
+        assert saved.tracks[0].automation == s.tracks[0].automation
+    }
+}
+
+test "MIDI import GM program selection covers the complete factory library" {
+    let catalog = factory_library()
+    for entry in catalog {
+        let gm = studio_gm_program(entry.preset)
+        if entry.preset is .Drums { .. } { assert gm.is_none(); continue }
+        let .Some(program) = gm else { assert false; return }
+        assert program < 128
+        if entry.preset is .Dx7 { .. } { continue }
+        let expected = match entry.preset {
+            .Wt { kind: .SteelCable } => DawPresetId.Wt { kind: .RicochetBass }
+            .Wt { kind: .UndercurrentBass } => DawPresetId.Wt { kind: .NeuroGrowlBass }
+            _ => entry.preset
+        }
+        assert gm_preset(program) == expected
+    }
+    for program in [101u8, 104u8] {
+        let .Wt { kind } = gm_preset(program) else { assert false; return }
+        assert !tympanic.synth.factory_patch(kind).core.mono
+    }
+    for p in 0..128u64 {
+        let preset = gm_preset(p.to_u8())
+        let found = for e in catalog { if e.preset == preset { break true } } else { false }
+        assert found
+    }
+    assert studio_gm_program(.Dx7 { cart: .Ps1Jrpg, voice_idx: 255 }).is_none()
+}
+
+priv fn import_failure(file: tympanic.midi.MidiFile, reason: str) {
+    let _ = import_studio_midi(file) catch {
+        StudioError { detail } => { assert detail.contains(reason); return }
+    }
+    assert false
+}
+
+test "MIDI import rejects unsupported timelines and checks full source precision before narrowing" {
+    let file = import_test_take()
+    for bpm in [std.f64.NAN, std.f64.INFINITY, -3.0, 0.0, 49.9999999, 220.0000001] {
+        file.bpm = bpm
+        import_failure(file, "BPM")
+    }
+    file.bpm = 120.0
+    for ppqn in [0u16, 32768, std.u16.MAX] {
+        file.ppqn = ppqn
+        import_failure(file, "PPQN")
+    }
+    file.ppqn = 32767
+    file.end_tick = STUDIO_MAX_BARS * 4 * file.ppqn.to_u32()
+    assert import_studio_midi(file)?.song_bars == STUDIO_MAX_BARS
+    file.end_tick += 1
+    import_failure(file, "end-of-track")
+    file.end_tick = 0
+    file.time_num = 3
+    assert import_studio_midi(file)?.bar_start(1) == 1440
+    file.time_num = 4
+    file.time_den_pow2 = 3
+    assert import_studio_midi(file)?.bar_start(1) == 960
+    file.time_den_pow2 = 4
+    import_failure(file, "Unsupported MIDI meter")
+    file.time_den_pow2 = 2
+    file.timing_changes = true
+    import_failure(file, "tempo or meter")
+    file.timing_changes = false
+    file.key_sharps = -8
+    import_failure(file, "key signature")
+    file.key_sharps = 0
+    file.tracks[0].notes[0].start_tick = STUDIO_MAX_BARS * 4 * file.ppqn.to_u32() - 1
+    file.tracks[0].notes[0].dur_tick = 1
+    import_failure(file, "Move it earlier")
+    file.tracks[0].notes[0].start_tick = std.u32.MAX
+    file.tracks[0].notes[0].dur_tick = std.u32.MAX
+    import_failure(file, "bars")
+    file.tracks.clear()
+    import_failure(file, "No MIDI")
+}
+
+test "MIDI import refuses invalid note data, channels, percussion keys and out-of-range controllers" {
+    let file = import_test_take()
+    let note = file.tracks[0].notes[0]
+    for pitch in [23u8, 109, 255] {
+        file.tracks[0].notes[0].note = pitch
+        import_failure(file, "24–108")
+    }
+    for pitch in [34u8, 82] {
+        file.tracks[0].notes[0] = tympanic.midi.MidiNote { channel: 9, note: pitch, ..note }
+        import_failure(file, "35–81")
+    }
+    for bad in [
+        tympanic.midi.MidiNote { channel: 255, ..note }, tympanic.midi.MidiNote { velocity: 0, ..note },
+        tympanic.midi.MidiNote { velocity: 128, ..note }, tympanic.midi.MidiNote { dur_tick: 0, ..note }
+    ] {
+        file.tracks[0].notes[0] = bad
+        import_failure(file, "Invalid MIDI note")
+    }
+    file.tracks[0].notes[0] = note
+    file.tracks[0].channel = 16
+    import_failure(file, "channel")
+    file.tracks[0].channel = 0
+    file.tracks[0].program = .Some(128)
+    import_failure(file, "program")
+    file.tracks[0].program = .None
+    file.tracks[0].ccs = [tympanic.midi.MidiCc { tick: 0, cc: 1, value: 128 }]
+    import_failure(file, "CC")
+    file.tracks[0].ccs = [tympanic.midi.MidiCc { tick: std.u32.MAX, cc: 2, value: 0 }]
+    import_failure(file, "bars")
+    file.tracks[0].ccs.clear()
+    file.tracks[0].pitch_bends = [tympanic.midi.MidiPitchBend { tick: 0, value: -8193 }]
+    import_failure(file, "bend")
+    file.tracks[0].pitch_bends[0].value = 8192
+    import_failure(file, "bend")
+    file.tracks[0].pitch_bends.clear()
+    file.tracks[0].aftertouches = [tympanic.midi.MidiAftertouch { tick: 0, note: .Some(255) }]
+    import_failure(file, "pressure")
+}
+
+test "MIDI import enforces track and note limits after splitting, and point limits after tie selection" {
+    let file = import_test_take()
+    let note = file.tracks[0].notes[0]
+    file.tracks[0].notes = Vec.filled(STUDIO_MAX_NOTES + 1, note)
+    import_failure(file, "notes")
+    file.tracks[0].notes = [note]
+    file.tracks = Vec.filled(STUDIO_MAX_TRACKS, file.tracks[0].clone())
+    file.tracks[0].notes.push(tympanic.midi.MidiNote { channel: 1, ..note })
+    import_failure(file, "channel splitting")
+    let dense = import_test_take()
+    for cc in [1u8, 7, 10, 11] {
+        for i in 0..MAX_LANE_POINTS {
+            dense.tracks[0].ccs.push(tympanic.midi.MidiCc {
+                tick: i.to_u32(), cc, value: (i % 128).to_u8()
+            })
+        }
+    }
+    dense.tracks[0].ccs.push(tympanic.midi.MidiCc { tick: 0, cc: 1, value: 101 })
+    assert import_studio_midi(dense)?.tracks[0].point_count() == MAX_TRACK_POINTS
+    dense.tracks[0].ccs.push(tympanic.midi.MidiCc { tick: 0, cc: 64, value: 127 })
+    import_failure(dense, "per track")
+    dense.tracks[0].ccs.clear()
+    for i in 1..=MAX_LANE_POINTS {
+        dense.tracks[0].ccs.push(tympanic.midi.MidiCc { tick: i.to_u32(), cc: 1, value: (i % 128).to_u8() })
+    }
+    import_failure(dense, "per lane")
+}
+
+test "MIDI import rejects malformed SMF headers, status, VLQs, metadata and truncated tracks" {
+    let data = smf_take([0, 0x90, 60, 99, 96, 60, 0, 0, 0xFF, 0x2F, 0])
+    for length in 0..data.len() {
+        assert (try tympanic.midi.decode_smf(data[0..length])).is_err()
+    }
+    assert tympanic.midi.decode_smf(data)?.tracks[0].notes.len() == 1
+    for edit in [(9u64, 2u8), (11, 0), (11, 2), (12, 128), (21, 255)] {
+        let bad = data.clone()
+        bad[edit.0] = edit.1
+        assert (try tympanic.midi.decode_smf(bad)).is_err()
+    }
+    let malformed: Vec<Vec<u8>> = [
+        [0, 60, 100], [0, 0x90, 60, 128], [0, 0xC2, 255], [0, 0xC0],
+        [0, 0xF0, 127, 1], [0, 0xFF, 0x03, 0x80], [0x81, 0x81, 0x81, 0x81, 0],
+        [0, 0x90, 60, 100, 0, 0xFF, 0x01, 0, 120, 60, 0],
+        [0, 0x90, 60, 100, 0, 0xF7, 0, 120, 60, 0],
+        [0, 0xFF, 0x51, 3, 0, 0, 0], [0, 0xFF, 0x51, 2, 0, 1],
+        [0, 0xFF, 0x58, 2, 4, 2], [0, 0xFF, 0x59, 2, 8, 0],
+        [0, 0xFF, 0x2F, 1, 0], [0, 0xFF, 0x2F, 0, 0, 0x90, 60, 100]
+    ]
+    for bytes in mut malformed {
+        for b in [0u8, 0xFF, 0x2F, 0] { bytes.push(b) }
+        assert (try tympanic.midi.decode_smf(smf_take(bytes))).is_err()
+    }
+    assert (try tympanic.midi.decode_smf(smf_take([0, 0x90, 60, 100]))).is_err()
+    let change = tympanic.midi.decode_smf(smf_take([
+        0, 0x90, 60, 100, 60, 0xFF, 0x58, 4, 3, 2, 24, 8, 60, 0x80, 60, 0, 0, 0xFF, 0x2F, 0
+    ]))?
+    import_failure(change, "tempo or meter")
+}
+
+test "MIDI import pairs overlapping strikes FIFO and closes pending notes at EOT" {
+    let data = smf_take([
+        0, 0x91, 60, 91, 10, 60, 92, 10, 60, 93, 10, 0x92, 60, 94,
+        10, 0x81, 60, 0, 20, 60, 0, 10, 0x82, 60, 0, 10, 0xFF, 0x2F, 0
+    ])
+    let file = tympanic.midi.decode_smf(data)?
+    let notes = file.tracks[0].notes
+    assert notes.len() == 4 && notes[0].dur_tick == 40 && notes[1].dur_tick == 50
+    assert notes[2].dur_tick == 60 && notes[3].dur_tick == 40
+    assert notes[0].velocity == 91 && notes[3].velocity == 94 && file.end_tick == 80
+}
+
+test "MIDI import distinguishes explicit titles from type 0 track names and keeps bounded editable labels" {
+    let file = import_test_take()
+    file.title = "Untitled"
+    file.has_key_signature = false
+    file.tracks[0].name = "Flute\nline\0"
+    for _ in 0..80u64 { file.tracks[0].name.push("é") }
+    file.tracks[0].notes.push(tympanic.midi.MidiNote { channel: 5, start_tick: 0, dur_tick: 1, note: 63 })
+    let s = import_studio_midi(tympanic.midi.decode_smf(tympanic.midi.encode_smf(file))?)?
+    assert s.title == "Untitled" && s.root_pc == 0 && s.mode == .Ionian
+    for tr in s.tracks { check_name(tr.name)? }
+    assert s.tracks[0].name.starts_with("Flute line") && s.tracks[1].name.ends_with("Ch 6")
+    let legacy = smf_take([0, 0x90, 60, 88, 100, 60, 0])
+    assert (try tympanic.midi.decode_smf(legacy)).is_err()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("legacy.mid", legacy)?
+        assert tympanic.midi.read_midi("legacy.mid")?.tracks[0].notes[0].dur_tick == 100
+    }
+}
+
+test "MIDI import keeps conductor programs and initial key, reports key changes and checks undeclared tracks" {
+    let src: Vec<u8> = [
+        77, 84, 104, 100, 0, 0, 0, 6, 0, 1, 0, 2, 1, 224,
+        77, 84, 114, 107, 0, 0, 0, 19,
+        0, 0xFF, 0x59, 2, 0xFF, 0, 0, 0xC1, 48, 120, 0xFF, 0x59, 2, 3, 1, 0, 0xFF, 0x2F, 0,
+        77, 84, 114, 107, 0, 0, 0, 11,
+        0, 0x91, 65, 70, 120, 65, 0, 0, 0xFF, 0x2F, 0
+    ]
+    let s = import_studio_midi(tympanic.midi.decode_smf(src)?)?
+    assert s.tracks.len() == 1 && s.tracks[0].preset == .Modal { kind: .SilkStrings }
+    assert s.root_pc == 5 && s.mode == .Ionian && s.status_msg.contains("1 key")
+    src[11] = 1
+    assert (try tympanic.midi.decode_smf(src)).is_err()
+}
+
+test "MIDI import retains standalone controls and bounds repeated messages before the lane limit" {
+    let file = import_test_take()
+    file.tracks[0].notes.clear()
+    file.tracks[0].ccs = Vec.filled(2 * MAX_TRACK_POINTS, tympanic.midi.MidiCc {
+        channel: 3, tick: 1921, cc: 11, value: 80
+    })
+    file.tracks[0].ccs.push(tympanic.midi.MidiCc { channel: 3, tick: 1921, cc: 11, value: 1 })
+    file.tracks.push(tympanic.midi.MidiTrack {
+        name: "Other", notes: [tympanic.midi.MidiNote { start_tick: 0, dur_tick: 120, note: 59 }]
+    })
+    let s = import_studio_midi(file)?
+    assert s.song_bars == 2 && s.tracks.len() == 2 && s.selected_track == 1
+    assert s.tracks[0].notes.is_empty() && s.tracks[0].point_count() == 2
+    assert s.tracks[0].control_at(LaneId { control: .Expression }, 1921.0, 0.0) == 1.0f32 / 127.0f32
+    assert s.status_msg.contains("control-only")
+}

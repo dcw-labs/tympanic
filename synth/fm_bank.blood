@@ -1,0 +1,277 @@
+/// Native six-operator instruments. The factory supplies wheel vibrato,
+/// Macro 1 (phase depth) and Macro 2 (space). Each matrix below is in
+/// radians, indexed [receiver][sender], with OP1 at index zero.
+namespace tympanic.synth
+
+// The even harmonics lag the odd ones as a pair of reeds starts moving.
+// OP6 adds a short, fixed-frequency rasp to the two upper carriers.
+priv fn copper_reed(mut c: FmCorePatch, mut fx: FxRackConfig) {
+    c.name = "Copper Reed"
+    c.mono = true
+    c.legato = true
+    c.glide_ms = 17.0
+    c.pan_spread = 0.0
+    c.master_gain = 0.223
+    let reed = EnvConfig { attack_ms: 32.0, decay_ms: 280.0, sustain: 0.81, release_ms: 115.0 }
+    let swell = EnvConfig { attack_ms: 91.0, decay_ms: 340.0, sustain: 0.68, release_ms: 89.0 }
+    c.ops = [
+        fm_op(1.0, 0.97, reed), fm_op(2.0, 0.7, reed),
+        fm_op(2.0, 0.68, swell), fm_op(1.0, 0.8, swell),
+        fm_op(3.0, 0.58, EnvConfig.pluck(146.0)),
+        FmOpConfig { fixed_hz: 2170.0, wave: .HalfSine, level: 0.83, vel_sens: 0.9, env: EnvConfig.pluck(85.0) },
+    ]
+    c.ops[2].detune_cents = 2.3
+    c.ops[3].vel_sens = 0.85
+    c.out_levels = [1.0, 0.0, 0.64, 0.0, 0.24, 0.0]
+    c.mod_matrix[0][1] = 1.48
+    c.mod_matrix[1][1] = 0.32
+    c.mod_matrix[2][3] = 1.86
+    c.mod_matrix[2][5] = 0.53
+    c.mod_matrix[4][5] = 3.54
+    c.mod_matrix[5][5] = 1.13
+    c.controls.matrix.route(.Aftertouch, .OscAWarp, 0.46)
+    c.controls.matrix.add(ModSlot { src: .Lfo1, dst: .OscAPitch, amount: 0.046, aux: .Env3 })
+    c.controls.matrix.route(.Lfo3, .OscAPitch, -0.38)
+    c.controls.matrix.route(.KeyTrack, .OscAWarp, -0.48)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 112.0 }
+    fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 1580.0, gain_db: 1.8, q: 0.83 }
+    fx.reverb = ReverbConfig { mix: 0.17, decay_s: 1.75, predelay_ms: 21.0 }
+}
+
+// A slow, almost beating unison splits into a halo of stretched partials.
+// Each modulator has its own onset, including a late shimmer from OP6.
+priv fn vesper_pad(mut c: FmCorePatch, mut fx: FxRackConfig) {
+    c.name = "Vesper Pad"
+    c.master_gain = 0.137
+    c.pan_spread = 0.16
+    let body = EnvConfig { attack_ms: 180.0, decay_ms: 980.0, sustain: 0.76, release_ms: 1150.0 }
+    let air = EnvConfig { attack_ms: 710.0, decay_ms: 1500.0, sustain: 0.59, release_ms: 930.0, attack_curve: 0.22 }
+    let late = EnvConfig { delay_ms: 360.0, attack_ms: 1420.0, decay_ms: 960.0, sustain: 0.65, release_ms: 820.0 }
+    c.ops = [
+        fm_op(1.0, 0.94, body), fm_op(2.0, 0.63, air),
+        fm_op(1.0, 0.83, air), fm_op(3.0, 0.68, body),
+        fm_op(3.009, 0.45, late), fm_op(2.008, 0.66, late),
+    ]
+    c.ops[0].detune_cents = -2.5
+    c.ops[2].detune_cents = 3.2
+    c.ops[4].vel_sens = 0.88
+    c.out_levels = [1.0, 0.0, 0.77, 0.0, 0.55, 0.0]
+    c.mod_matrix[0][1] = 0.94
+    c.mod_matrix[1][5] = 0.54
+    c.mod_matrix[2][3] = 0.85
+    c.mod_matrix[4][5] = 1.38
+    c.controls.lfos[1] = MsegConfig.swell(7.0)
+    c.controls.lfos[3] = MsegConfig.triangle(0.139, true)
+    c.controls.matrix.route(.Lfo2, .OscAWarp, 0.86)
+    c.controls.matrix.route(.Lfo4, .OscAPan, 0.16)
+    c.controls.matrix.route(.Lfo4, .OscBPitch, 0.057)
+    c.controls.matrix.route(.Aftertouch, .OscBLevel, 0.22)
+    fx.hyper = HyperConfig { chorus_mix: 0.23, chorus_rate_hz: 0.34, chorus_depth: 0.38, dim_mix: 0.17 }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 122.0 }
+    fx.reverb = ReverbConfig { mix: 0.28, decay_s: 3.3, predelay_ms: 45.0, low_cut_hz: 355.0 }
+}
+
+// OP4 is the fixed hammer contact. It brightens the stretched octave
+// and one of the two unisons, leaving the other string to ring freely.
+priv fn dynamo_grand(mut c: FmCorePatch, mut fx: FxRackConfig) {
+    c.name = "Dynamo Grand"
+    c.master_gain = 0.112
+    c.pan_spread = 0.045
+    let body = EnvConfig { attack_ms: 5.3, decay_ms: 4100.0, sustain: 0.055, release_ms: 280.0, decay_curve: -0.52 }
+    let string = EnvConfig { attack_ms: 5.6, decay_ms: 2670.0, sustain: 0.025, release_ms: 194.0, decay_curve: -0.45 }
+    c.ops = [
+        fm_op(1.0, 0.98, body), fm_op(2.0, 0.73, string),
+        fm_op(2.002, 0.79, EnvConfig.pluck(1850.0)),
+        FmOpConfig { fixed_hz: 1560.0, level: 0.89, vel_sens: 1.0, env: EnvConfig.pluck(58.0) },
+        fm_op(1.0, 0.73, string), fm_op(3.002, 0.49, EnvConfig.pluck(1380.0)),
+    ]
+    c.ops[0].vel_sens = 0.83
+    c.ops[2].wave = .Sawish
+    c.ops[2].vel_sens = 0.87
+    c.ops[4].detune_cents = -3.9
+    c.ops[4].vel_sens = 0.66
+    c.out_levels = [1.0, 0.0, 0.67, 0.0, 0.79, 0.0]
+    c.mod_matrix[0][1] = 1.02
+    c.mod_matrix[1][3] = 0.68
+    c.mod_matrix[2][1] = 0.48
+    c.mod_matrix[2][3] = 0.93
+    c.mod_matrix[2][5] = 1.53
+    c.mod_matrix[4][5] = 1.38
+    c.mod_matrix[5][5] = 0.32
+    // Let the unisons rise as the bright octave recedes.
+    c.controls.matrix.route(.Env3, .MasterGain, -0.019)
+    c.controls.matrix.route(.KeyTrack, .OscAPan, 0.43)
+    c.controls.matrix.route(.KeyTrack, .OscAWarp, -0.27)
+    c.controls.matrix.route(.Aftertouch, .FxReverbMix, 0.13)
+    fx.hyper = HyperConfig { chorus_mix: 0.086, chorus_rate_hz: 0.49, chorus_depth: 0.26 }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 47.0 }
+    fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 306.0, gain_db: -1.55, q: 0.96 }
+    fx.reverb = ReverbConfig { mix: 0.14, decay_s: 1.42, predelay_ms: 19.0, damp: 0.5 }
+}
+
+// The briefly flat attack and two stretched overtones give the bowl
+// a hollow ring. OP6 is a shared, velocity-sensitive mallet transient.
+priv fn tin_lantern(mut c: FmCorePatch, mut fx: FxRackConfig) {
+    c.name = "Tin Lantern"
+    c.master_gain = 0.13
+    c.pan_spread = 0.13
+    c.ops = [
+        fm_op(1.0, 1.0, EnvConfig.pluck(1850.0)), fm_op(2.008, 0.53, EnvConfig.pluck(527.0)),
+        fm_op(2.012, 0.67, EnvConfig.pluck(910.0)), fm_op(2.98, 0.68, EnvConfig.pluck(260.0)),
+        fm_op(3.045, 0.48, EnvConfig.pluck(720.0)), fm_op(6.82, 0.91, EnvConfig.pluck(78.0)),
+    ]
+    c.ops[0].env.release_ms = 308.0
+    c.ops[0].env.decay_curve = -0.52
+    c.ops[0].vel_sens = 0.7
+    c.ops[2].vel_sens = 0.74
+    c.ops[2].env.release_ms = 174.0
+    c.ops[5].vel_sens = 0.99
+    c.out_levels = [1.0, 0.0, 0.63, 0.0, 0.56, 0.0]
+    c.mod_matrix[0][1] = 1.57
+    c.mod_matrix[0][5] = 0.46
+    c.mod_matrix[2][3] = 1.93
+    c.mod_matrix[3][5] = 1.11
+    c.mod_matrix[4][5] = 1.52
+    c.controls.matrix.add(ModSlot { src: .Lfo3, dst: .OscAPitch, amount: -0.46, aux: .Velocity })
+    c.controls.matrix.route(.Env2, .MasterGain, -0.04)
+    c.controls.matrix.route(.Aftertouch, .OscBPitch, 0.24)
+    c.controls.matrix.route(.KeyTrack, .OscAWarp, -0.53)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 109.0 }
+    fx.echo = EchoConfig { mix: 0.11, feedback: 0.16, left_beats: 0.75, right_beats: 0.375 }
+    fx.reverb = ReverbConfig { mix: 0.14, decay_s: 1.32, predelay_ms: 9.0 }
+}
+
+// The finger transient dies away before the nasal octave swells in.
+// Overlapped notes slide without retriggering the attack.
+priv fn fretless_bass(mut c: FmCorePatch, mut fx: FxRackConfig) {
+    c.name = "Fretless Bass"
+    c.mono = true
+    c.legato = true
+    c.glide_ms = 32.0
+    c.pan_spread = 0.0
+    c.master_gain = 0.338
+    let body = EnvConfig { attack_ms: 6.0, decay_ms: 1340.0, sustain: 0.62, release_ms: 104.0 }
+    let bloom = EnvConfig { attack_ms: 214.0, decay_ms: 720.0, sustain: 0.54, release_ms: 95.0, attack_curve: 0.23 }
+    c.ops = [
+        fm_op(1.0, 1.0, body), fm_op(1.0, 0.6, EnvConfig.pluck(850.0)),
+        fm_op(2.0, 0.68, bloom), fm_op(1.0, 0.73, bloom),
+        fm_op(3.0, 0.62, EnvConfig.pluck(230.0)), fm_op(8.1, 0.61, EnvConfig.pluck(96.0)),
+    ]
+    c.ops[0].vel_sens = 0.69
+    c.ops[3].wave = .Sawish
+    c.ops[4].vel_sens = 0.91
+    c.out_levels = [1.0, 0.0, 0.58, 0.0, 0.41, 0.0]
+    c.mod_matrix[0][1] = 1.64
+    c.mod_matrix[1][5] = 0.84
+    c.mod_matrix[2][3] = 1.79
+    c.mod_matrix[4][5] = 2.05
+    c.controls.matrix.route(.Aftertouch, .OscAWarp, 0.42)
+    c.controls.matrix.route(.Lfo3, .OscAPitch, 0.27)
+    fx.crunch = CrunchConfig { mode: .Tube, drive: 1.48, mix: 0.14, tone_hz: 2880.0 }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 24.0 }
+    fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 735.0, gain_db: 1.9, q: 1.25 }
+}
+
+// A hard plectrum hits the skin, then a buzzy bridge remains under the
+// pitched string. The fixed burst stays short even on a very low note.
+priv fn paper_shamisen(mut c: FmCorePatch, mut fx: FxRackConfig) {
+    c.name = "Paper Shamisen"
+    c.master_gain = 0.143
+    c.pan_spread = 0.08
+    let string = EnvConfig { attack_ms: 2.9, decay_ms: 1590.0, decay_curve: -0.245, sustain: 0.0, release_ms: 139.0 }
+    c.ops = [
+        fm_op(1.0, 1.0, string), fm_op(1.0, 0.82, EnvConfig.pluck(562.0)),
+        fm_op(2.0, 0.59, EnvConfig.pluck(690.0)), fm_op(3.025, 0.66, EnvConfig.pluck(358.0)),
+        FmOpConfig { fixed_hz: 693.0, wave: .Sawish, level: 0.52, vel_sens: 1.0, env: EnvConfig.pluck(89.0) },
+        FmOpConfig { fixed_hz: 1537.0, level: 0.74, vel_sens: 0.86, env: EnvConfig.pluck(53.0) },
+    ]
+    c.ops[0].wave = .Sawish
+    c.ops[0].vel_sens = 0.8
+    c.ops[2].detune_cents = 5.4
+    c.ops[3].wave = .HalfSine
+    c.out_levels = [1.0, 0.0, 0.64, 0.0, 0.37, 0.0]
+    c.mod_matrix[0][1] = 1.79
+    c.mod_matrix[1][1] = 0.53
+    c.mod_matrix[1][3] = 0.65
+    c.mod_matrix[2][3] = 2.51
+    c.mod_matrix[4][5] = 4.35
+    c.mod_matrix[5][5] = 0.85
+    // Keep the attack under control when several strings strike at once.
+    c.controls.matrix.route(.Env3, .MasterGain, -0.052)
+    c.controls.matrix.route(.Lfo3, .OscAPitch, 0.47)
+    c.controls.matrix.route(.Aftertouch, .OscAPitch, 0.57)
+    c.controls.matrix.route(.KeyTrack, .OscAWarp, -0.54)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 128.0 }
+    fx.eq.bands[1] = VisualEqBand { kind: .Bell, freq_hz: 1830.0, gain_db: 1.7, q: 1.3 }
+    fx.reverb = ReverbConfig { mix: 0.108, decay_s: 0.93, predelay_ms: 11.0, size: 0.75 }
+}
+
+// One shared modulator connects three carriers. A dotted pulse sweeps
+// the index as the independent, slower pan crosses the stereo field.
+priv fn orbit_relay(mut c: FmCorePatch, mut fx: FxRackConfig) {
+    c.name = "Orbit Relay"
+    c.master_gain = 0.079
+    c.pan_spread = 0.06
+    let body = EnvConfig { attack_ms: 14.0, decay_ms: 410.0, sustain: 0.85, release_ms: 187.0 }
+    let shimmer = EnvConfig { attack_ms: 149.0, decay_ms: 870.0, sustain: 0.66, release_ms: 157.0 }
+    c.ops = [
+        fm_op(1.0, 0.97, body), fm_op(2.0, 0.78, body),
+        fm_op(2.0, 0.69, body), fm_op(4.0, 0.55, shimmer),
+        fm_op(3.0, 0.41, shimmer), fm_op(1.5, 0.63, shimmer),
+    ]
+    c.ops[5].detune_cents = -2.9
+    c.out_levels = [1.0, 0.0, 0.4, 0.0, 0.26, 0.0]
+    c.mod_matrix[0][1] = 1.31
+    c.mod_matrix[1][5] = 1.16
+    c.mod_matrix[2][3] = 1.69
+    c.mod_matrix[3][5] = 1.21
+    c.mod_matrix[4][5] = 1.53
+    c.controls.lfos[1] = MsegConfig.wobble(0.75)
+    c.controls.lfos[3] = MsegConfig { sync_beats: 4.0, bipolar: true, smooth_ms: 8.0 }
+    c.controls.matrix.add(ModSlot { src: .Lfo2, dst: .OscAWarp, amount: 0.735, bipolar: true })
+    c.controls.matrix.add(ModSlot { src: .Lfo2, dst: .MasterGain, amount: 0.023, bipolar: true })
+    c.controls.matrix.route(.Lfo4, .OscAPan, 0.215)
+    c.controls.matrix.route(.Aftertouch, .FxEchoMix, 0.17)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 123.0 }
+    fx.echo = EchoConfig { mix: 0.15, feedback: 0.26, left_beats: 0.5, right_beats: 1.0, high_cut_hz: 4550.0 }
+    fx.reverb = ReverbConfig { mix: 0.12, decay_s: 1.63 }
+}
+
+// A second string fades in behind the pick. Pressure lifts the modulators,
+// including the one tuned to the fifth harmonic, and drives the diode stage.
+priv fn overpass_lead(mut c: FmCorePatch, mut fx: FxRackConfig) {
+    c.name = "Overpass Lead"
+    c.mono = true
+    c.legato = true
+    c.glide_ms = 24.0
+    c.pitch_bend_range = 4.0
+    c.pan_spread = 0.0
+    c.master_gain = 0.25
+    let body = EnvConfig { attack_ms: 4.3, decay_ms: 290.0, sustain: 0.79, release_ms: 137.0 }
+    let edge = EnvConfig { attack_ms: 94.0, decay_ms: 384.0, sustain: 0.63, release_ms: 118.0 }
+    c.ops = [
+        fm_op(1.0, 0.94, body), fm_op(1.0, 0.67, body),
+        fm_op(1.0, 0.69, edge), fm_op(5.0, 0.59, edge),
+        fm_op(2.0, 0.6, EnvConfig.pluck(356.0)), fm_op(3.0, 0.8, EnvConfig.pluck(129.0)),
+    ]
+    c.ops[0].wave = .Sawish
+    c.ops[0].vel_sens = 0.7
+    c.ops[2].vel_sens = 0.72
+    c.ops[2].detune_cents = -4.2
+    c.ops[5].wave = .HalfSine
+    c.out_levels = [1.0, 0.0, 0.7, 0.0, 0.51, 0.0]
+    c.mod_matrix[0][1] = 1.43
+    c.mod_matrix[1][1] = 0.77
+    c.mod_matrix[2][3] = 1.31
+    c.mod_matrix[3][5] = 0.66
+    c.mod_matrix[4][5] = 2.92
+    c.controls.matrix.route(.Aftertouch, .OscBLevel, 0.23)
+    c.controls.matrix.route(.Aftertouch, .FxDistDrive, 0.36)
+    c.controls.matrix.route(.KeyTrack, .OscAWarp, -0.46)
+    c.controls.matrix.route(.Lfo3, .OscAPitch, 0.21)
+    fx.crunch = CrunchConfig { mode: .Diode, drive: 2.35, mix: 0.28, tone_hz: 4700.0 }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 95.0 }
+    fx.eq.bands[1] = VisualEqBand { kind: .HiShelf, freq_hz: 5300.0, gain_db: -3.1 }
+    fx.echo = EchoConfig { mix: 0.14, left_beats: 0.75, right_beats: 1.0, feedback: 0.27, high_cut_hz: 3500.0 }
+    fx.reverb = ReverbConfig { mix: 0.118, decay_s: 1.15 }
+}

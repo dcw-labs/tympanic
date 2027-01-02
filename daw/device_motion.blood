@@ -1,0 +1,238 @@
+/// WT stores modulation sources directly, FM and VA use SynthControls.
+/// Copy only fixed-size control data, never the surrounding DSP or voices.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+priv enum MotionField {
+    Macro, Source, Destination, Aux, Bipolar, Amount,
+    Mode, Signed, Rate, Beats, Smooth, Bend { point: u64 }, Shape { slot: u64 }
+}
+
+priv fn device_matrix(d: DawInstrument) -> tympanic.synth.ModMatrix {
+    match d.kind {
+        .Wavetable => d.wt[0].synth.patch.matrix
+        .Analog => d.va[0].synth.patch.controls.matrix
+        .Fm => d.fm[0].synth.patch.controls.matrix
+        _ => tympanic.synth.ModMatrix {}
+    }
+}
+
+priv fn write_matrix(mut d: DawInstrument, move m: tympanic.synth.ModMatrix) {
+    match d.kind {
+        .Wavetable => d.wt[0].synth.patch.matrix = m
+        .Analog => d.va[0].synth.patch.controls.matrix = m
+        .Fm => d.fm[0].synth.patch.controls.matrix = m
+        _ => ()
+    }
+}
+
+priv fn device_lfo(d: DawInstrument, index: u64) -> tympanic.synth.MsegConfig {
+    match d.kind {
+        .Wavetable => {
+            let p = d.wt[0].synth.patch
+            match index { 0 => p.lfo1, 1 => p.lfo2, 2 => p.lfo3, _ => p.lfo4 }
+        }
+        .Analog => d.va[0].synth.patch.controls.lfos[index]
+        .Fm => d.fm[0].synth.patch.controls.lfos[index]
+        _ => tympanic.synth.MsegConfig {}
+    }
+}
+
+priv fn write_lfo(mut d: DawInstrument, index: u64, move cfg: tympanic.synth.MsegConfig) {
+    match d.kind {
+        .Wavetable => {
+            match index {
+                0 => d.wt[0].synth.patch.lfo1 = cfg
+                1 => d.wt[0].synth.patch.lfo2 = cfg
+                2 => d.wt[0].synth.patch.lfo3 = cfg
+                _ => d.wt[0].synth.patch.lfo4 = cfg
+            }
+        }
+        .Analog => d.va[0].synth.patch.controls.lfos[index] = cfg
+        .Fm => d.fm[0].synth.patch.controls.lfos[index] = cfg
+        _ => ()
+    }
+}
+
+priv fn change_route(mut d: DawInstrument, mut e: DeviceEditor, add: bool) {
+    let m = device_matrix(d)
+    let n = std.num.min(m.count.to_u64(), tympanic.synth.MOD_MAX_SLOTS)
+    if add {
+        if n >= tympanic.synth.MOD_MAX_SLOTS { return }
+        let src = [tympanic.synth.ModSource.Lfo1, .Lfo2, .Lfo3, .Lfo4][e.lfo]
+        m.add(tympanic.synth.ModSlot { src, dst: if d.kind == .Fm { .OscAWarp } else { .FilterCutoff } })
+        e.route = n
+    } else {
+        if n == 0 { return }
+        let at = std.num.min(e.route, n - 1)
+        for i in at..(n - 1) { m.slots[i] = m.slots[i + 1] }
+        m.slots[n - 1] = tympanic.synth.ModSlot {}
+        m.count = (n - 1).to_u8()
+        e.route = if n > 1 { std.num.min(at, n - 2) } else { 0u64 }
+    }
+    write_matrix(mut d, move m)
+}
+
+priv fn next_source(src: tympanic.synth.ModSource, aux: bool, back: bool) -> tympanic.synth.ModSource {
+    let list: Vec<tympanic.synth.ModSource> = [.Env1, .Env2, .Env3, .Lfo1, .Lfo2, .Lfo3, .Lfo4, .Velocity,
+        .KeyTrack, .ModWheel, .Aftertouch, .PitchBend, .NoteRand, .Macro1, .Macro2, .Macro3, .Macro4, .Macro5, .Macro6, .Macro7, .Macro8]
+    if aux { list.push(.None) }
+    device_cycle(src, list, back)
+}
+
+// Offer only destinations consumed by that engine's control quantum.
+priv fn next_target(dst: tympanic.synth.ModTarget, kind: SynthEngineKind, back: bool) -> tympanic.synth.ModTarget {
+    let list: Vec<tympanic.synth.ModTarget> = match kind {
+        .Wavetable => [.OscAPos, .OscAWarp, .OscALevel, .OscAPitch, .OscADetune, .OscBPos, .OscBWarp, .OscBLevel,
+            .OscBPitch, .OscBDetune, .SubLevel, .NoiseLevel, .FilterCutoff, .FilterRes, .FilterDrive, .FilterMix, .MasterGain]
+        .Analog => [.OscAWarp, .OscALevel, .OscAPitch, .OscADetune, .OscAPan, .OscBWarp, .OscBLevel, .OscBPitch,
+            .OscBDetune, .SubLevel, .NoiseLevel, .FilterCutoff, .FilterRes, .FilterDrive, .MasterGain]
+        _ => [.OscAWarp, .OscALevel, .OscAPitch, .OscAPan, .OscBLevel, .OscBPitch, .MasterGain]
+    }
+    if kind != .Wavetable { list.push(.FxDistDrive); list.push(.FxOttDepth); list.push(.FxEchoMix); list.push(.FxReverbMix) }
+    device_cycle(dst, list, back)
+}
+
+priv fn target_name(dst: tympanic.synth.ModTarget, kind: SynthEngineKind) -> str {
+    if kind == .Fm {
+        match dst {
+            .OscAWarp => return "PM depth"
+            .OscALevel => return "Carrier level"
+            .OscBLevel => return "Modulator level"
+            .OscAPitch => return "Stack pitch"
+            .OscBPitch => return "Modulator pitch"
+            .OscAPan => return "Pan"
+            _ => ()
+        }
+    }
+    if kind == .Analog {
+        if dst == .OscAWarp { return "Pulse width 1" }
+        if dst == .OscBWarp { return "Pulse width 2" }
+        if dst == .OscAPan || dst == .OscBPan { return "Pan" }
+    }
+    match dst {
+        .OscAPos => "A position"
+        .OscAWarp => "A warp"
+        .OscALevel => "A level"
+        .OscAPitch => "A pitch"
+        .OscADetune => "A detune"
+        .OscBPos => "B position"
+        .OscBWarp => "B warp"
+        .OscBLevel => "B level"
+        .OscBPitch => "B pitch"
+        .OscBDetune => "B detune"
+        .FilterCutoff => "Filter cutoff"
+        .FilterRes => "Resonance"
+        .FilterDrive => "Filter drive"
+        .FilterMix => "Filter mix"
+        .SubLevel => "Sub level"
+        .NoiseLevel => "Noise level"
+        .MasterGain => "Master gain"
+        .FxDistDrive => "Crunch drive"
+        .FxOttDepth => "OTT depth"
+        .FxEchoMix => "Echo mix"
+        .FxReverbMix => "Reverb mix"
+        _ => device_label(dst)
+    }
+}
+
+priv fn edit_motion(mut d: DawInstrument, index: u64, id: MotionField, x: f32, back: bool) {
+    if id == .Macro {
+        d.set_macro(index, x)
+        return
+    }
+    if id == .Source || id == .Destination || id == .Aux || id == .Bipolar || id == .Amount {
+        let m = device_matrix(d)
+        if index >= m.count.to_u64() || index >= tympanic.synth.MOD_MAX_SLOTS { return }
+        let route = m.slots[index]
+        match id {
+            .Source => route.src = next_source(route.src, false, back)
+            .Destination => route.dst = next_target(route.dst, d.kind, back)
+            .Aux => route.aux = next_source(route.aux, true, back)
+            .Bipolar => route.bipolar = !route.bipolar
+            .Amount => route.amount = x
+            _ => ()
+        }
+        m.slots[index] = route
+        write_matrix(mut d, move m)
+        return
+    }
+    if index > 3 { return }
+    let lfo = device_lfo(d, index)
+    match id {
+        .Mode => lfo.mode = device_cycle(lfo.mode, [.Trigger, .Free, .OneShot], back)
+        .Signed => lfo.bipolar = !lfo.bipolar
+        .Rate => lfo.rate_hz = x
+        .Beats => lfo.sync_beats = x
+        .Smooth => lfo.smooth_ms = x
+        .Bend { point } => { if point < 7 && point + 1 < lfo.count.to_u64() { lfo.points[point].curve = x } }
+        .Shape { slot } => {
+            let shape = match slot {
+                0 => tympanic.synth.MsegConfig.triangle(1.0, false)
+                1 => tympanic.synth.MsegConfig.wobble(1.0)
+                2 => tympanic.synth.MsegConfig.pluck(1.0)
+                3 => tympanic.synth.MsegConfig.swell(1.0)
+                _ => tympanic.synth.MsegConfig.rhythmic_gate(1.0)
+            }
+            lfo.points = shape.points
+            lfo.count = shape.count
+        }
+        _ => ()
+    }
+    write_lfo(mut d, index, move lfo)
+}
+
+priv fn change_device_point(mut d: DawInstrument, mut e: DeviceEditor, add: bool) {
+    let cfg = device_lfo(d, e.lfo)
+    let n = cfg.count.to_u64()
+    let selected = std.num.min(e.point.to_u64(), n - 1)
+    if add {
+        if n >= tympanic.synth.MSEG_MAX_POINTS { return }
+        let at = std.num.min(selected + 1, n - 1)
+        let a = cfg.points[at - 1]
+        let b = cfg.points[at]
+        if b.x - a.x < 0.002 { return }
+        let x = (a.x + b.x) * 0.5
+        let level = cfg.eval(x)
+        let y = if cfg.bipolar { (level + 1.0) * 0.5 } else { level }
+        let j = n
+        while j > at { cfg.points[j] = cfg.points[j - 1]; j -= 1 }
+        cfg.points[at] = tympanic.synth.MsegPoint { x, y, curve: a.curve }
+        cfg.count += 1
+        e.point = at.to_u8()
+    } else {
+        if selected == 0 || selected + 1 >= n { return }
+        for j in selected..(n - 1) { cfg.points[j] = cfg.points[j + 1] }
+        cfg.count -= 1
+        e.point = (selected - 1).to_u8()
+    }
+    write_lfo(mut d, e.lfo, move cfg)
+}
+
+priv fn edit_device_curve(mut d: DawInstrument, mut e: DeviceEditor, track: u64, ev: ui.DragEvent) {
+    let lfo = device_lfo(d, e.lfo)
+    let n = std.num.clamp(lfo.count.to_u64(), 2u64, 8u64)
+    let w = std.num.max(1.0f32, ev.rect.w - 8.0)
+    let h = std.num.max(1.0f32, ev.rect.h - 10.0)
+    if ev.kind == .Start {
+        e.track = track
+        let best = std.f32.MAX
+        for i in 0..n {
+            let dx = lfo.points[i].x * w + 4.0 - ev.x
+            let dy = (1.0 - lfo.points[i].y) * h + 5.0 - ev.y
+            let dist = dx * dx + dy * dy
+            if dist < best { e.point = i.to_u8(); best = dist }
+        }
+        return
+    }
+    if track != e.track || e.point.to_u64() >= n || ev.kind == .Cancel { return }
+    if ev.kind == .End && ev.dx == 0.0 && ev.dy == 0.0 { return }
+    let i = e.point.to_u64()
+    if i > 0 && i + 1 < n {
+        let lo = lfo.points[i - 1].x + 0.001
+        let hi = lfo.points[i + 1].x - 0.001
+        if hi >= lo { lfo.points[i].x = audio.clamp_f32((ev.x - 4.0) / w, lo, hi) }
+    }
+    lfo.points[i].y = audio.clamp_f32(1.0 - (ev.y - 5.0) / h, 0.0, 1.0)
+    write_lfo(mut d, e.lfo, move lfo)
+}

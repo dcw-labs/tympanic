@@ -1,0 +1,261 @@
+/// A native review surface shared by local parts, MIDI processors and any
+/// MCP client attached to this project. No model response executes directly.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum AssistTab { Ideas, Chords, MidiFx, Groove, Audio, Ask }
+
+@derive(Copy, Eq)
+pub enum NoteRange { Track, Selected, Loop }
+
+@derive(Copy, Eq)
+pub enum AssistAction {
+    Tab { tab: AssistTab }
+    Neural { action: NeuralAction }
+    Chord { act: ChordAction }
+    Groove { act: GrooveAction }
+    Range, Inspect, NextFinding, NextBars
+    Game { style: tympanic.corpus.Style }
+    Part { idea: PartIdea }
+    Effect { kind: MidiFxKind }
+    Amount { ev: ui.DragEvent }
+    Notes, Division, Degree { up: bool }, Variation
+    TryEffect
+    Review { id: u64, action: ReviewAction }
+    NextChanges, Post, AskModel, Withdraw, NextReply, NextRequest
+    Example { index: u64 }
+    Discover, NextModel, Forget, CopyConfig, Advice
+    Connect { mode: LinkMode }
+}
+
+priv struct AssistPanel {
+    tab: AssistTab = .Ideas
+    pad: ChordEditor = ChordEditor {}
+    feel: GroovePanel = GroovePanel {}
+    report: Option<MusicReading> = .None
+    loop_only: bool = false
+    finding: u64 = 0
+    bar_page: u64 = 0
+    change_page: u64 = 0
+    fx: MidiFxConfig = MidiFxConfig { kind: .Humanize }
+    scope: NoteRange = .Track
+    request: str = ""
+    reply_page: u64 = 0
+    request_page: u64 = 0
+}
+
+priv fn assist_range(s: StudioState) -> MusicRange {
+    if s.co.loop_only { loop_range(s.session) } else { MusicRange {} }
+}
+
+priv fn refresh_report(mut s: StudioState) {
+    s.co.finding = 0
+    s.co.bar_page = 0
+    s.co.report = .None
+    if s.session.auditioning() { return }
+    let ctx = read_music(s.session, assist_range(s)) catch {
+        StudioError { detail } => { s.session.status_msg = detail; return }
+    }
+    s.co.report = .Some(move ctx.report)
+    if s.co.tab == .Chords { show_chord_bar(mut s) }
+}
+
+priv fn assist_notes(s: DawSession, scope: NoteRange) -> Option<Vec<u64>> {
+    if scope == .Track { return .None }
+    let ids: Vec<u64> = []
+    let first = s.bar_start(s.loop_start_bar)
+    let end = s.bar_start(s.loop_end_bar)
+    for note in s.tracks[s.selected_track].notes {
+        let match_range = if scope == .Selected { note.selected } else { note.start_tick >= first && note.start_tick < end }
+        if match_range && note.start_tick < s.song_ticks() { ids.push(note.id) }
+    }
+    .Some(move ids)
+}
+
+priv fn effect_scope(scope: NoteRange) -> str {
+    match scope { .Track => "Whole track", .Selected => "Selection", .Loop => "Loop starts" }
+}
+
+priv fn stage_effect(mut s: DawSession, cfg: MidiFxConfig, scope: NoteRange) fails { StudioError } {
+    check_proposal(s, s.revision())?
+    let ti = s.selected_track
+    let (notes, next) = transformed_notes(s, ti, cfg, assist_notes(s, scope))?
+    let original = StudioSessionDoc.from_session(s)
+    let proposed = original.clone()
+    let before = proposed.tracks[ti].notes.len()
+    let after = notes.len()
+    proposed.tracks[ti].notes = move notes
+    proposed.next_note_id = next
+    let reason = "${effect_scope(scope)} on track ${ti + 1}. $before notes become $after. ${fx_hint(cfg.kind)}"
+    let _ = stage_proposal(mut s, cfg.kind.label(), reason, ["Apply ${cfg.kind.label()} to track ${ti + 1}"], move original, move proposed)?
+}
+
+priv fn next_division(step: u32) -> u32 {
+    match step {
+        30 => 40
+        40 => 60
+        60 => 80
+        80 => 120
+        120 => 160
+        160 => 240
+        240 => 320
+        320 => 480
+        480 => 720
+        720 => 960
+        _ => 30
+    }
+}
+
+priv fn division_text(step: u32) -> str {
+    match step {
+        30 => "1/64"
+        40 => "1/32T"
+        60 => "1/32"
+        80 => "1/16T"
+        120 => "1/16"
+        160 => "1/8T"
+        240 => "1/8"
+        320 => "1/4T"
+        480 => "1/4"
+        720 => "1/4D"
+        960 => "1/2"
+        _ => "$step ticks"
+    }
+}
+
+// A review can replace the playing document without changing its revision.
+// Release targets from the old document even when a B-side edit returns to A.
+priv fn review_view_changed(mut s: StudioState) needs { LiveAudio } {
+    hum_sync_held(mut s.keys.hum, mut s.session)
+    s.grip = .None
+    s.keys.learn = .None
+    s.lane.selected = .None
+    s.eq_band = .None
+    s.files.confirm = .None
+    if s.page == .Project {
+        s.files.track = s.session.tracks[s.session.selected_track].name.clone()
+        s.files.title = s.session.title.clone()
+    }
+    let start = s.view_start_tick
+    let span = s.view_span_ticks
+    set_view(mut s, start, span)
+    if s.audio_live { LiveAudio.clear() }
+}
+
+priv fn do_assist(mut s: StudioState, action: AssistAction) needs { LiveAudio } fails { StudioError } {
+    match action {
+        .Neural { action: op } => neural_action(mut s, op)?
+        .Chord { act } => chord_action(mut s, act)?
+        .Groove { act } => groove_action(mut s, act)?
+        .Tab { tab } => {
+            if s.co.tab == .Chords { s.session.preview = .None }
+            s.co.tab = tab
+            if tab == .Ask && !s.model.scanned && s.model.name.is_empty() && !s.model.busy {
+                scan_models(mut s)?
+            }
+            if tab == .Chords {
+                focus_chord(mut s)
+                refresh_report(mut s)
+            }
+        }
+        .Range => {
+            s.co.loop_only = !s.co.loop_only
+            refresh_report(mut s)
+        }
+        .Inspect => refresh_report(mut s)
+        .NextFinding => s.co.finding += 1
+        .NextBars => s.co.bar_page += 1
+        .Game { style } => {
+            let span = assist_range(s)
+            let args = GameRequest { style, expected_revision: s.session.revision(), track_idx: .Some(s.session.selected_track),
+                start_bar: span.start_bar, bars: .Some(std.num.min(8u32, span.bars ?? s.session.song_bars)) }
+            queue_offline(mut s, .Game { args }, false)?
+        }
+        .Part { idea } => {
+            if s.co.tab == .Chords { s.session.preview = .None }
+            let span = assist_range(s)
+            let req = PartRequest { kind: idea, expected_revision: s.session.revision(), start_bar: span.start_bar,
+                bars: span.bars, seed: s.co.fx.seed }
+            let _ = s.session.suggest_part(req)?
+            s.co.change_page = 0
+        }
+        .Effect { kind } => s.co.fx.kind = kind
+        .Amount { ev } => {
+            if ev.kind == .Start { s.drag_knob_start = s.co.fx.amount }
+            s.co.fx.amount = if ev.kind == .Cancel { s.drag_knob_start } else {
+                audio.clamp_f32((ev.x - ev.rect.x) / std.num.max(ev.rect.w, 1.0f32), 0.0, 1.0)
+            }
+        }
+        .Notes => s.co.scope = match s.co.scope { .Track => .Selected, .Selected => .Loop, .Loop => .Track }
+        .Division => s.co.fx.step_ticks = next_division(s.co.fx.step_ticks)
+        .Degree { up } => {
+            let amount = if up { 1i32 } else { -1i32 }
+            let next = std.num.clamp(s.co.fx.degree_steps + amount, -14, 14)
+            s.co.fx.degree_steps = if next == 0 { amount } else { next }
+        }
+        .Variation => s.co.fx.seed = s.co.fx.seed % 9999 + 1
+        .TryEffect => {
+            stage_effect(mut s.session, s.co.fx, s.co.scope)?
+            s.co.change_page = 0
+        }
+        .Review { id, action: verdict } => {
+            let replacement = verdict == .Apply && s.session.proposal is .Some(p) && p.new_song
+            s.session.review(id, verdict)?
+            if replacement { reset_song_path(mut s) }
+            review_view_changed(mut s)
+            if verdict == .Apply || verdict == .Reject { refresh_report(mut s) }
+        }
+        .NextChanges => s.co.change_page += 1
+        .Advice => { if !s.model.busy { s.model.advice = !s.model.advice } }
+        .Discover => scan_models(mut s)?
+        .NextModel => {
+            if !s.model.busy && !s.model.models.is_empty() {
+                s.model.name = device_cycle(s.model.name, s.model.models.clone(), false)
+                s.model.history.clear()
+            }
+        }
+        .Forget => { if !s.model.busy { s.model.history.clear(); s.model.turns.clear() } }
+        .CopyConfig => s.copy_config = true
+        .Connect { mode } => {
+            if mode == .Full && !s.full_warning { s.full_warning = true }
+            else { s.link_request = .Some(mode); s.full_warning = false }
+        }
+        .AskModel => ask_model(mut s)?
+        .Post => {
+            if s.model.busy { fail StudioError { detail: "Withdraw the model request first" } }
+            if !s.mcp_live { fail StudioError { detail: "Open Connections and select Review to share requests" } }
+            let span = assist_range(s)
+            post_brief(mut s.session, s.co.request, span, false, s.co.loop_only)?
+            s.co.reply_page = 0
+            s.co.request_page = 0
+        }
+        .Withdraw => {
+            s.model.discovering = false
+            s.model.measuring = .None
+            s.model.turns.clear()
+            s.model.pending = .None
+            s.model.batch = .None
+            s.model.busy = false
+            s.session.brief = .None
+            s.session.status_msg = "Request withdrawn"
+        }
+        .NextReply => s.co.reply_page += 1
+        .NextRequest => s.co.request_page += 1
+        .Example { index } => { if index < ASK_STARTS.len() { s.co.request = ASK_STARTS[index].clone() } }
+    }
+}
+
+priv fn fx_hint(kind: MidiFxKind) -> str {
+    match kind {
+        .ArpUp | .ArpDown | .ArpUpDown | .ArpRandom => "Cycle held pitches. Gate sets the sounding fraction of each step."
+        .Scale => "Fit each chord to separate keys in the project scale. Choose the tie direction."
+        .Harmonize => "Keep the melody and add a diatonic voice. Two steps make a third."
+        .Chord => "Add a third and fifth in the project scale, skipping occupied keys."
+        .Swing => "Delay alternate steps in each pair. The default gives a 2 to 1 swing."
+        .StrumUp | .StrumDown => "Spread simultaneous attacks across part of a step, keeping releases fixed."
+        .Humanize => "Vary timing and dynamics. Change the seed for a new take."
+        .Repeat => "Subdivide each note and fade the repeated attacks."
+        .Velocity => "Raise or soften the quiet notes while preserving both ends of the velocity range."
+        .Reverse => "Mirror note spans between the first attack and the last release."
+    }
+}

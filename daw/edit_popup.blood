@@ -1,0 +1,335 @@
+/// A decision is scoped to the project revision that the musician saw.
+/// The desktop may receive a linked edit while a dialog is open.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum PanelAction {
+    Clear, DeleteTime, Remove, Cancel, Confirm, Connections
+    Music { action: MusicAction }
+    History { redo: bool = false, page: u64 = 0 }
+    Jump { steps: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum PopupKind { Closed, Clear, DeleteTime, Remove, Replace, History, Connections, Music, TrackMenu, RenameTrack }
+
+priv struct EditPopup {
+    kind: PopupKind = .Closed
+    revision: u64 = 0
+    track: u64 = 0
+    first: u32 = 0
+    count: u32 = 0
+    music: MusicMenu = MusicMenu {}
+    expected: Option<SavedSound> = .None
+    redo: bool = false
+    page: u64 = 0
+    origin_page: StudioPage = .Roll
+}
+
+priv fn edit_popup(s: StudioState, kind: PopupKind) -> EditPopup {
+    let (first, count) = arrange_range(s)
+    EditPopup { kind, first, count, revision: s.session.revision(), track: s.session.selected_track, origin_page: s.page }
+}
+
+priv fn popup_current(s: StudioState) -> bool {
+    let page_ok = if s.popup.kind == .TrackMenu || s.popup.kind == .RenameTrack {
+        s.page == s.popup.origin_page
+    } else { true }
+    page_ok &&
+    (s.popup.kind != .DeleteTime || (s.page == .Arrange && (s.popup.first, s.popup.count) == arrange_range(s))) &&
+    s.popup.revision == s.session.revision() && s.popup.track == s.session.selected_track &&
+        !s.session.auditioning() && !s.session.take.active && !s.session.in_gesture() && !s.ride.active
+}
+
+priv fn panel_action(mut s: StudioState, action: PanelAction, mut cmds: ui.Cmds<StudioMsg>) -> Option<StudioMsg> needs { LiveAudio } {
+    if action is .Music { action: act } { return music_action(mut s, act, mut cmds) }
+    if action == .Cancel {
+        if s.popup.kind == .Music && s.page == .Perform { focus_keys(mut cmds) }
+        if s.popup.kind == .RenameTrack && s.popup.track < s.session.tracks.len() {
+            s.files.track = s.session.tracks[s.popup.track].name.clone()
+        }
+        s.full_warning = false
+        s.popup = EditPopup {}
+        return .None
+    }
+    if s.popup.kind == .Connections || s.popup.kind == .Music { return .None }
+    if s.popup.kind != .Closed && !popup_current(s) {
+        s.popup = EditPopup {}
+        s.session.status_msg = "Project changed. Check the current track and try again."
+        return .None
+    }
+    if (s.session.auditioning() && action != .Connections) || s.session.take.active || s.session.in_gesture() || s.ride.active {
+        s.session.status_msg = "Finish the current edit, recording or preview first"
+        return .None
+    }
+    match action {
+        .Clear => {
+            if s.session.tracks[s.session.selected_track].notes.is_empty() {
+                s.session.status_msg = "No notes to clear"
+            } else { s.popup = edit_popup(s, .Clear) }
+        }
+        .DeleteTime => {
+            let (_, bars) = arrange_range(s)
+            if bars >= s.session.song_bars { s.session.status_msg = "Keep at least one bar" }
+            else if s.page == .Arrange { s.popup = edit_popup(s, .DeleteTime) }
+        }
+        .Remove => {
+            if !track_can_remove(s.session) { s.session.status_msg = "Keep at least one instrument track" }
+            else { s.popup = edit_popup(s, .Remove) }
+        }
+        .Connections => s.popup = edit_popup(s, .Connections)
+        .Cancel | .Music { .. } => ()
+        .Confirm => {
+            let kind = s.popup.kind
+            s.popup.kind = .Closed
+            if kind == .DeleteTime { return .Some(.Arrange { action: .Edit { kind: .DeleteTime } }) }
+            if kind == .Clear { return .Some(.ClearTrack) }
+            if kind == .Remove { return .Some(.Track { action: .Delete }) }
+            if kind == .RenameTrack { return .Some(.Track { action: .Rename }) }
+            if kind == .Replace { return .Some(.Patch { op: .Replace }) }
+        }
+        .History { redo, page } => {
+            s.popup = edit_popup(s, .History)
+            s.popup.redo = redo
+            s.popup.page = page
+        }
+        .Jump { steps } => {
+            if s.popup.kind != .History { return .None }
+            let redo = s.popup.redo
+            s.popup = EditPopup {}
+            s.keys.learn = .None
+            step_history(mut s, redo, steps)
+        }
+    }
+    .None
+}
+
+// Keep long names distinguishable when only their last characters differ.
+priv fn confirm_name(mut v: ui.View<StudioMsg>, name: str) {
+    let style = studio_text(mut v, .Body, INK_TEXT, true)
+    let start = 0u64
+    while start < name.len() {
+        let end = name.floor_char_boundary(std.num.min(start + 48, name.len()))
+        v.text("name$start", name[start..end], style)
+        start = end
+    }
+}
+
+priv fn draw_edit_popup(mut v: ui.View<StudioMsg>, s: StudioState) {
+    if s.popup.kind == .Music { draw_music_menu(mut v, s); return }
+    if s.popup.kind == .Connections { draw_connections(mut v, s); return }
+    if s.popup.kind == .TrackMenu { draw_track_menu(mut v, s); return }
+    if s.popup.kind == .RenameTrack { draw_track_rename(mut v, s); return }
+    let cancel = StudioMsg.Panel { action: .Cancel }
+    let text = studio_text(mut v, .Body, INK_TEXT)
+    let warn = studio_text(mut v, .Body, ACCENT_GOLD)
+    if !popup_current(s) {
+        ui.kit.dialog(mut v, "changed", true, "Project changed", .Dark, cancel.clone()) { mut v =>
+            v.text("reason", "Check the current track and try again.", text)
+            pill_btn(mut v, "close", "Close", true, ACCENT_CYAN, cancel.clone())
+        }
+        return
+    }
+    if s.popup.kind == .History {
+        draw_history(mut v, s)
+        return
+    }
+    let tr = s.session.tracks[s.popup.track]
+    let replace = s.popup.kind == .Replace
+    let clear = s.popup.kind == .Clear
+    let time = s.popup.kind == .DeleteTime
+    let title = if time { "Delete time on all tracks?" } else if replace { "Replace saved sound?" } else if clear { "Clear all notes?" } else { "Remove track?" }
+    let button = if time { "Delete time" } else if replace { "Replace sound" } else if clear { "Clear all notes" } else { "Remove track" }
+    ui.kit.dialog(mut v, "confirm", true, title, .Dark, cancel.clone()) { mut v =>
+        if time {
+            let first = s.popup.first
+            let count = s.popup.count
+            let left = s.session.song_bars - count
+            let scope = if s.session.tracks.len() == 1 { "the only track" } else { "all ${s.session.tracks.len()} tracks" }
+            v.text("scope", "Remove ${arrange_span(first, count)} from $scope, including automation.", warn)
+            v.text("effect", "Later bars shift left. Song length becomes ${bar_amount(left)}.", text)
+            v.text("undo", "Markers, chords and tempo follow the edit. Undo restores it all.", text)
+        } else if s.popup.expected is .Some(item) {
+            confirm_name(mut v, "User Bank  /  ${item.name}")
+            v.text("warning", "Project Undo cannot restore the saved sound.", warn)
+            v.text("copy", "To keep both sounds, cancel and enter a new name.", text)
+        } else {
+            confirm_name(mut v, "Track ${s.popup.track + 1}  /  ${tr.name}")
+            if clear {
+                let count = if tr.notes.len() == 1 { "1 note" } else { "all ${tr.notes.len()} notes" }
+                v.text("scope", "Removes $count, including notes beyond the song end.", warn)
+                v.text("undo", "Automation stays. Undo restores the notes.", text)
+            } else {
+                v.text("scope", "Removes the track, its notes, automation and effects.", warn)
+                v.text("undo", "Undo restores the track.", text)
+            }
+        }
+        v.row("actions", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+            pill_btn(mut v, "cancel", "Cancel", false, BORDER_HI, cancel.clone())
+            pill_btn(mut v, "confirm", button, true, ACCENT_MUTE, .Panel { action: .Confirm }, true)
+        }
+    }
+}
+
+priv const HISTORY_PAGE: u64 = 8
+
+priv fn draw_history(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let h = s.session.history
+    let redo = s.popup.redo
+    let n = if redo { h.redo.len() } else { h.undo.len() }
+    let pages = std.num.max(1u64, (n + HISTORY_PAGE - 1) / HISTORY_PAGE)
+    let page = std.num.min(pages - 1, s.popup.page)
+    let verb = if redo { "Redo" } else { "Undo" }
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let muted = studio_text(mut v, .Caption, INK_MUTED)
+    let accent = if redo { ACCENT_GOLD } else { ACCENT_CYAN }
+    let cfg = ui.kit.PopoverConfig { side: .Top, align: .End, width: 464.0, max_height: 560.0, pad: 16.0 }
+    ui.kit.popover(mut v, "history", true, .Dark, cfg, StudioMsg.Panel { action: .Cancel }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("title", "Edit history", title)
+            pill_btn(mut v, "close", "Close", false, BORDER_HI, .Panel { action: .Cancel })
+        }
+        v.row("tabs", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            pill_btn(mut v, "undo", "Undo  ${h.undo.len()}", !redo, ACCENT_CYAN, .Panel { action: .History {} })
+            pill_btn(mut v, "redo", "Redo  ${h.redo.len()}", redo, ACCENT_GOLD, .Panel { action: .History { redo: true } })
+            if pages > 1 {
+                v.spacer("gap", .Fill, .Hug)
+                pill_btn(mut v, "prev", "<", false, BORDER_HI, .Panel { action: .History { redo, page: (page + pages - 1) % pages } })
+                v.text("page", "${page + 1} / $pages", muted)
+                pill_btn(mut v, "next", ">", false, BORDER_HI, .Panel { action: .History { redo, page: (page + 1) % pages } })
+            }
+        }
+        v.text("hint", if n == 0 { "Nothing to ${if redo { "redo" } else { "undo" }}." }
+            else { "Each row includes all the steps above it." }, muted)
+        let row = control_style(false, accent)
+        row.font = studio_font(.Body)
+        row.pad = ui.Insets.xy(10.0, 4.0)
+        let st = v.style(row)
+        for i in page * HISTORY_PAGE..std.num.min(n, (page + 1) * HISTORY_PAGE) {
+            let ix = n - 1 - i
+            let item = if redo { h.redo[ix].label } else { h.undo[ix].label }
+            let count = i + 1
+            v.button_box("step$count", "$verb $count     ${short_text(item, 49)}", .Fill, ui.Sizing.fixed(32.0),
+                st, .Panel { action: .Jump { steps: count } })
+        }
+        if s.session.proposal.is_some() || s.session.brief.is_some() {
+            v.text("pending", "Changing history dismisses the current request and proposal.", studio_text(mut v, .Caption, ACCENT_GOLD))
+        }
+        v.text("scope", "Project edits only. User Bank saves stay on disk.", muted)
+    }
+}
+
+priv fn track_menu_item(mut v: ui.View<StudioMsg>, key: str, label: str, enabled: bool, color: u32, move msg: StudioMsg) {
+    let st = pill_style(mut v, false, color, false, 8.0)
+    if enabled {
+        v.button_box(key, label, .Fill, ui.Sizing.fixed(CONTROL_H), st, move msg)
+        return
+    }
+    let disabled = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(BG_ROOT, 1.0)), radius: CONTROL_RADIUS,
+        border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0)), border_w: 1.0, pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let muted = studio_text(mut v, .Caption, INK_MUTED)
+    v.row(key, ui.Box { w: .Fill, h: ui.Sizing.fixed(CONTROL_H), align: .Center, style: disabled }) { mut v =>
+        v.text("label", label, muted)
+    }
+    v.describe(ui.DISABLED, "")
+    v.on_input { move _ => .Pass }
+}
+
+priv fn draw_track_menu(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let ti = std.num.min(s.popup.track, s.session.tracks.len() - 1u64)
+    let count = s.session.tracks.len()
+    let track = s.session.tracks[ti]
+    let name = short_text(track.name, 26)
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(BG_ROOT, 0.28)) })
+    let panel = v.style(ui.Style { overlay: true, blocks_input: true,
+        bg: .Some(ui.Color.from_rgb(palette(s.theme).panel, 1.0)), border: .Some(ui.Color.from_rgb(BORDER_HI, 1.0)),
+        border_w: 1.0, radius: PANEL_RADIUS, pad: ui.Insets.all(12.0), shadow_blur: 14.0, shadow_dy: 6.0, shadow_alpha: 0.32 })
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let muted = studio_text(mut v, .Caption, INK_MUTED)
+    let warn = studio_text(mut v, .Caption, ACCENT_GOLD)
+    v.stack("track_menu", ui.Box { w: .Fill, h: .Fill, style: shade }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .TrackMenu { action: .Close })
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.TrackMenu { action: .Close })
+        v.decorative()
+        v.row("anchor", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 140.0 } }) { mut v =>
+            v.col("menu", ui.Box { w: ui.Sizing.fixed(240.0), h: .Hug, gap: 6.0, style: panel }) { mut v =>
+                v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("title", "Track ${ti + 1}  ·  $name", title)
+                    pill_btn(mut v, "close", "Close", false, BORDER_HI, .TrackMenu { action: .Close })
+                }
+                track_menu_item(mut v, "rename", "Rename", true, ACCENT_CYAN, .TrackMenu { action: .Pick { index: 0u64 } })
+                let dup = count < STUDIO_MAX_TRACKS
+                track_menu_item(mut v, "duplicate", "Duplicate", dup, ACCENT_CYAN, .TrackMenu { action: .Pick { index: 1u64 } })
+                let up = ti > 0u64
+                track_menu_item(mut v, "up", "Move Up", up, BORDER_HI, .TrackMenu { action: .Pick { index: 2u64 } })
+                let down = ti + 1u64 < count
+                track_menu_item(mut v, "down", "Move Down", down, BORDER_HI, .TrackMenu { action: .Pick { index: 3u64 } })
+                let remove = track_can_remove(s.session)
+                track_menu_item(mut v, "remove", "Remove track…", remove, ACCENT_MUTE, .TrackMenu { action: .Pick { index: 4u64 } })
+                if !dup {
+                    v.text("limit_hint", "Track limit reached (${count}/${STUDIO_MAX_TRACKS})", warn)
+                } else if !remove {
+                    v.text("floor_hint", "Keep at least one instrument track", muted)
+                } else if s.session.proposal.is_some() {
+                    v.text("proposal_hint", "Changing the track list withdraws the pending proposal.", warn)
+                } else {
+                    v.text("hint", "Esc or click outside to close", muted)
+                }
+            }
+        }
+    }
+}
+
+priv fn track_rename_keys(move ev: ui.InputEvent) -> ui.Reply<StudioMsg> {
+    if ev.kind is .Key { key, .. } {
+        if key == .Enter { return .Send(.Panel { action: .Confirm }) }
+        if key == .Escape { return .Send(.Panel { action: .Cancel }) }
+    }
+    studio_field_keys(move ev)
+}
+
+priv fn draw_track_rename(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let cancel = StudioMsg.Panel { action: .Cancel }
+    let text = studio_text(mut v, .Body, INK_TEXT)
+    let warn = studio_text(mut v, .Caption, ACCENT_GOLD)
+    let ti = std.num.min(s.popup.track, s.session.tracks.len() - 1u64)
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(BG_ROOT, 0.45)) })
+    let panel = v.style(ui.Style { overlay: true, blocks_input: true,
+        bg: .Some(ui.Color.from_rgb(palette(s.theme).panel, 1.0)), border: .Some(ui.Color.from_rgb(BORDER_HI, 1.0)),
+        border_w: 1.0, radius: PANEL_RADIUS, pad: ui.Insets.all(16.0), shadow_blur: 14.0, shadow_dy: 6.0,
+        shadow_alpha: 0.32 })
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    v.stack("rename_track", ui.Box { w: .Fill, h: .Fill, style: shade }) { mut v =>
+        v.key(.Escape, ui.Mods {}, cancel.clone())
+        v.key(.Enter, ui.Mods {}, .Panel { action: .Confirm })
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(cancel.clone())
+        v.decorative()
+        v.col("center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { h: .Hug, justify: .Center }) { mut v =>
+                v.col("panel", ui.Box { w: ui.Sizing.fixed(360.0), h: .Hug, gap: 10.0, style: panel }) { mut v =>
+                    v.key(.Escape, ui.Mods {}, cancel.clone())
+                    v.key(.Enter, ui.Mods {}, .Panel { action: .Confirm })
+                    v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        v.text("title", "Rename track  ${ti + 1}", title)
+                        pill_btn(mut v, "close", "Close", false, BORDER_HI, cancel.clone())
+                    }
+                    v.text("scope", "Track name", warn)
+                    let spec = text_field_style(mut v)
+                    v.field("track_name", "Track name", s.files.track, spec) { move value => .Input { field: .Track, value: move value } }
+                    v.on_input_masked(ui.InputMask.keys(), track_rename_keys)
+                    v.text("help", "Enter or Save applies the name    ·    Esc cancels", text)
+                    v.row("actions", ui.Box { w: .Fill, gap: 8.0, justify: .End, align: .Center }) { mut v =>
+                        pill_btn(mut v, "cancel", "Cancel", false, BORDER_HI, cancel.clone())
+                        pill_btn(mut v, "confirm", "Save", true, ACCENT_PLAY, .Panel { action: .Confirm }, true)
+                    }
+                }
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}

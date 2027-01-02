@@ -1,0 +1,71 @@
+/// Modal and drum documents expose five panel targets, shared by all the
+/// modes or pads. Keep the factory model/key mapping intact.
+namespace tympanic.daw
+
+priv fn model_lane_buttons(mut v: ui.View<StudioMsg>, s: StudioState, g: DeviceSize, key: str, targets: [LaneId]) {
+    let index = s.session.selected_track
+    let tr = s.session.tracks[index]
+    v.row(key, ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+        for j in 0..targets.len() {
+            let target = targets[j]
+            pill_btn(mut v, "lane$j", tr.lane_label(target), param_automated(s, .Strip { index, target }), g.color,
+                .OpenLane { index, target })
+        }
+    }
+}
+
+priv fn model_card(mut v: ui.View<StudioMsg>, s: StudioState, d: DawInstrument, slot: u64, g: DeviceSize) {
+    if slot >= 2 { rack_card(mut v, s, d, slot, g); return }
+    let drums = d.kind == .Drums
+    if slot == 0 {
+        device_title(mut v, if drums { "Kit  ·  Kick transient" } else { "Resonator  ·  C4 strike" }, g.color)
+        device_wave(mut v, g, d.scope_waveform(120), g.plot + 22.0)
+        let labels = d.synth_knob_labels()
+        v.row("panel", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+            for i in 0..5u64 {
+                let x = d.get_synth_knob(i)
+                dial_face(mut v, "param$i", labels[i], x, d.knob_value_text(i), ui.Color.from_rgb(g.color, 1.0), (g.width - 24.0) / 5.0, g.large)
+                bind_device(mut v, labels[i], DeviceRange { field: .Panel { slot: i }, value: x, lo: 0.0, hi: 1.0, unit: .Percent }, false, g)
+            }
+        }
+        device_hint(mut v, "scope", if drums { "Tuning and decay apply to the whole kit. Snap shapes the initial hit." }
+            else { "Tone balances partials. Ring sets how long the resonances last." })
+        return
+    }
+    v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, if drums { "General MIDI  ·  Kit audition" } else { "Playing response  ·  Velocity" }, g.color)
+        if s.session.playing { device_hint(mut v, "stop", "Stop playback to audition") }
+    }
+    let pitches: [u8; 12] = [48, 50, 49, 51, 42, 46, 45, 47, 36, 38, 39, 37]
+    let pads = ["Tom 3", "Tom 4", "Crash", "Ride", "Hat", "Open hat", "Tom 1", "Tom 2", "Kick", "Snare", "Clap", "Rim"]
+    for row in 0..3u64 {
+        v.row("pads$row", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            for col in 0..4u64 {
+                let i = row * 4 + col
+                let pitch = if drums { pitches[i] } else { [48u8, 60, 67, 72][col] }
+                let velocity = if drums { 108u8 } else { [44u8, 82, 120][row] }
+                let name = if drums { "${pads[i]}    $pitch" } else { "${pitch_label(pitch)}    $velocity" }
+                let active = s.session.tracks[s.session.selected_track].preview_pitch == .Some(pitch) && s.device.velocity == velocity
+                let st = v.style(control_style(active, g.color, true))
+                v.button_box("pad$col", name, ui.Sizing.fixed((g.width - 18.0) / 4.0), ui.Sizing.fixed(30.0), st,
+                    .Device { action: .Play { pitch, velocity } })
+            }
+        }
+    }
+    device_hint(mut v, "lanes", "Open an automation lane    /    Lit controls have active automation")
+    model_lane_buttons(mut v, s, g, "panel", [
+        LaneId { control: .Synth }, LaneId { control: .Synth, slot: 1 }, LaneId { control: .Synth, slot: 2 },
+        LaneId { control: .Synth, slot: 3 }, LaneId { control: .Synth, slot: 4 }
+    ])
+    if !drums {
+        model_lane_buttons(mut v, s, g, "expression", [
+            LaneId { control: .PitchBend }, LaneId { control: .ModWheel }, LaneId { control: .Pressure },
+            LaneId { control: .Sustain }, LaneId { control: .Expression }
+        ])
+    } else {
+        model_lane_buttons(mut v, s, g, "expression", [
+            LaneId { control: .Volume }, LaneId { control: .Pan }, LaneId { control: .Expression },
+            LaneId { control: .Send }, LaneId { control: .Send, slot: 1 }
+        ])
+    }
+}

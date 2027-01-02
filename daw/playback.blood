@@ -1,0 +1,595 @@
+/// Sample-timed note events, control-rate synthesis and per-sample mix envelopes.
+/// All buffers are created with the project. Editing and file I/O stay outside the pump.
+namespace tympanic.daw
+
+// One constant-tempo span. Events belong to [first, end) and sample-time
+// automation starts at the precise fractional tick of the first frame.
+@derive(Copy)
+priv struct RenderClock {
+    frame: u64
+    first: u32
+    end: u32
+    active: u32
+    origin: f64
+    tpf: f64
+    bpm: f32
+}
+
+priv fn render_clock(c: Conductor, frame: u64, n: u64) -> RenderClock {
+    let active = c.next_tick(frame + 1) - 1
+    RenderClock { frame, first: c.next_tick(frame), end: c.next_tick(frame + n),
+        active, origin: c.tick_at(frame), tpf: c.ticks_per_frame(active), bpm: c.tempo_at(active) }
+}
+
+// The one-bar guide uses the punch-in meter and its initial BPM. It never
+// follows tempo changes inside the music until the actual take begins.
+pub fn DawSession.count_in_frames(s: DawSession) -> u64 {
+    let len = s.bar_ticks(s.loop_start_bar)
+    let tpf = s.conductor.ticks_per_frame(s.bar_start(s.loop_start_bar))
+    std.f64.ceil(len.to_f64() / tpf).to_u64()
+}
+
+pub fn DawSession.count_beats_left(s: DawSession) -> u32 {
+    if s.take.count_left == 0 { return 0 }
+    let elapsed = s.count_in_frames() - s.take.count_left
+    let m = s.conductor.meter_at(s.loop_start_bar)
+    let tpf = s.conductor.ticks_per_frame(s.bar_start(s.loop_start_bar))
+    let tick = (elapsed.to_f64() * tpf).to_u32()
+    let count = 0u32
+    while tick < m.ticks_per_bar() {
+        tick = m.beat_bounds(tick).1
+        count += 1
+    }
+    count
+}
+
+priv fn click_pulse(mut output: [f32], offset: u64, n: u64, frame: u64, onset: u64, downbeat: bool) {
+    let begin = std.num.max(onset, frame)
+    let end = std.num.min(frame + n, onset + 1440)
+    if begin >= end { return }
+    let hz = if downbeat { 1760.0f64 } else { 1100.0f64 }
+    for at in begin..end {
+        let age = at - onset
+        let phase = std.f64.TAU * hz * age.to_f64() / audio.SR_F64
+        let fade = 1.0f32 - age.to_f32() / 1440.0f32
+        output[offset + at - frame] = std.f64.sin(phase).to_f32() * fade * fade * 0.22
+    }
+}
+
+priv fn count_guide(mut s: DawSession, n: u64) {
+    let elapsed = s.count_in_frames() - s.take.count_left
+    let m = s.conductor.meter_at(s.loop_start_bar)
+    let tpf = s.conductor.ticks_per_frame(s.bar_start(s.loop_start_bar))
+    let tick = m.beat_offset((elapsed.to_f64() * tpf).to_u32())
+    while tick < m.ticks_per_bar() {
+        let onset = std.f64.ceil(tick.to_f64() / tpf).to_u64()
+        if onset >= elapsed + n { break }
+        click_pulse(mut s.click_audio, 0, n, elapsed, onset, tick == 0)
+        tick = m.beat_bounds(tick).1
+    }
+}
+
+// Keep the guide outside the meters, the master chain and every stem.
+priv fn render_click(mut s: DawSession, offset: u64, n: u64, time: RenderClock) {
+    let tick = s.conductor.beat_start(time.active)
+    while tick < time.end && tick < s.song_ticks() {
+        let onset = s.frame_at(tick.to_f64())
+        let down = s.bar_start(s.bar_index(tick)) == tick
+        click_pulse(mut s.click_audio, offset, n, time.frame, onset, down)
+        tick = s.conductor.next_beat_tick(tick)
+    }
+}
+
+/// Render a segment of at most DAW_BLOCK frames into the stereo mix bus.
+/// The live output and the offline renderer tap the same unprocessed signal.
+priv fn render_mix_block(mut s: DawSession, n: u64) {
+    for i in 0..n { s.mix_l[i] = 0.0f32; s.mix_r[i] = 0.0f32; s.click_audio[i] = 0.0 }
+
+    let any_solo = for tr in s.tracks { if tr.soloed { break true } } else { false }
+
+    // Split a boundary block instead of discarding its overshoot or triggering the
+    // loop's first notes twice. Seeking beyond the brace plays the outro once.
+    if s.playing {
+        let prefix = std.num.min(n, s.take.count_left)
+        if prefix > 0 {
+            s.playing = false
+            s.mix_span(0, prefix, any_solo)
+            s.playing = true
+            count_guide(mut s, prefix)
+            s.take.count_left -= prefix
+            if s.take.count_left == 0 {
+                let ti = s.take.track
+                seed_expression(mut s.take, s.tracks[ti].live)
+                // Include keys held across the downbeat, never count-in taps.
+                for i in 0..128 {
+                    s.take.velocity[i] = s.tracks[s.take.track].live.velocity[i]
+                    s.take.opened[i] = s.take.first
+                }
+            }
+            if prefix == n { return }
+        }
+        let song_end = s.frame_at(s.song_ticks().to_f64())
+        let brace_end = s.frame_at(s.loop_finish_tick().to_f64())
+        let looping = s.loop_enabled || s.take.active
+        let end = if !looping || s.playhead_frames >= brace_end { song_end } else { brace_end }
+        let first = std.num.min(n - prefix, end - std.num.min(s.playhead_frames, end))
+        if first > 0u64 { s.mix_span(prefix, first, any_solo) }
+        if s.playhead_frames >= end {
+            let ti = s.take.track
+            if s.take.active && next_pass(mut s.take, s.tracks[ti].live) {
+                position_transport(mut s,s.take.first)
+            } else if s.take.active {
+                // The UI commits outside the render callback after this block.
+                s.take.done = true
+                s.playing = false
+            } else if s.loop_enabled {
+                // A loop wrap is continuous audio. The split block still
+                // needs its full limiter lookahead and monitor history.
+                position_transport(mut s, s.loop_begin_tick())
+            } else {
+                // Loop is off: finish at song end and reset to the start cleanly.
+                s.playing = false
+                s.played_frames = 0u64
+                s.audio_latency_frames = 0u32
+                position_transport(mut s, 0u32)
+            }
+            if s.playing && prefix + first < n { s.mix_span(prefix + first, n - prefix - first, any_solo) }
+        }
+        s.playhead_tick = s.conductor.tick_at(s.playhead_frames).to_f32()
+    } else {
+        s.mix_span(0u64, n, any_solo)
+    }
+
+}
+
+/// Stereo monitor. Comparison, loudness matching and mono never print to disk.
+pub fn DawSession.render_block_interleaved(mut s: DawSession) -> [f32] {
+    let n = DAW_BLOCK
+    render_mix_block(mut s, n)
+    if std.mem.replace(mut s.preview, .None) is .Some(voice) {
+        mix_audition(mut voice, mut s.mix_l.items.slice_mut(0, n), mut s.mix_r.items.slice_mut(0, n))
+        s.preview = .Some(move voice)
+    }
+    let cfg = s.monitor_config()
+    monitor_start(mut s.monitor_path, s.monitor, cfg, s.master_chain.latency_frames(), s.mix_l.view_of(), s.mix_r.view_of())
+    s.master_chain.process_block(mut s.mix_l.items.slice_mut(0, n), mut s.mix_r.items.slice_mut(0, n), n, cfg)
+    let mpk_l = 0.0f32
+    let mpk_r = 0.0f32
+    for i in 0..n {
+        let (l, r) = monitor_frame(mut s.monitor_path, i, s.mix_l[i], s.mix_r[i])
+        s.loudness.push(l, r)
+        if s.meter_scope.active { scope_push(mut s.meter_scope, l, r) }
+        s.out_lr[i * 2u64] = audio.clamp_f32(l + s.click_audio[i], -1.0, 1.0)
+        s.out_lr[i * 2u64 + 1u64] = audio.clamp_f32(r + s.click_audio[i], -1.0, 1.0)
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        if al > mpk_l { mpk_l = al }
+        if ar > mpk_r { mpk_r = ar }
+        if (i & 3u64) == 0u64 && s.scope.len() == 128u64 {
+            s.scope[s.scope_pos] = 0.5f32 * (l + r)
+            s.scope_pos = (s.scope_pos + 1u64) & 127u64
+        }
+    }
+    s.master_peak_l = std.num.max(mpk_l, s.master_peak_l * 0.88f32)
+    s.master_peak_r = std.num.max(mpk_r, s.master_peak_r * 0.88f32)
+    s.out_lr.view_of()
+}
+
+
+@derive(Copy)
+priv struct Performance {
+    bend: f32 = 0.0
+    wheel: f32 = 0.0
+    pressure: f32 = 0.0
+    sustain: bool = false
+}
+
+priv fn set_performance(mut d: DawInstrument, p: Performance) {
+    if !d.wt.is_empty() {
+        d.wt[0].synth.pitch_bend = p.bend
+        d.wt[0].synth.mod_wheel = p.wheel
+        d.wt[0].synth.aftertouch = p.pressure
+        if d.wt[0].synth.sustain_pedal != p.sustain { d.wt[0].synth.set_sustain(p.sustain) }
+    } else if !d.fm.is_empty() {
+        d.fm[0].synth.set_pitch_bend(p.bend)
+        d.fm[0].synth.set_mod_wheel(p.wheel)
+        d.fm[0].synth.aftertouch = p.pressure
+        if d.fm[0].synth.sustain_pedal != p.sustain { d.fm[0].synth.set_sustain(p.sustain) }
+    } else if !d.va.is_empty() {
+        d.va[0].synth.set_pitch_bend(p.bend)
+        d.va[0].synth.set_mod_wheel(p.wheel)
+        d.va[0].synth.aftertouch = p.pressure
+        if d.va[0].synth.sustain_pedal != p.sustain { d.va[0].synth.set_sustain(p.sustain) }
+    } else if !d.modal.is_empty() {
+        d.modal[0].synth.set_pitch_bend(p.bend)
+        d.modal[0].synth.set_mod_wheel(p.wheel)
+        d.modal[0].synth.set_pressure(p.pressure)
+        d.modal[0].synth.set_sustain(p.sustain)
+    }
+}
+
+priv fn perform_at(mut tr: DawTrack, tick: f32, playing: bool) {
+    let p = Performance {
+        bend: (device_value(tr, .PitchBend) ?? 0.5f32) * 2.0f32 - 1.0f32,
+        pressure: device_value(tr, .Pressure) ?? 0.0f32,
+        wheel: device_value(tr, .ModWheel) ?? 0.0f32,
+        sustain: (device_value(tr, .Sustain) ?? 0.0f32) >= 0.5f32
+    }
+    if playing {
+        for lane in tr.automation {
+            if !lane.enabled || lane.points.is_empty() { continue }
+            match lane.target.control {
+                .PitchBend => p.bend = lane.curve_at(tick) * 2.0f32 - 1.0f32
+                .ModWheel => p.wheel = lane.curve_at(tick)
+                .Pressure => p.pressure = lane.curve_at(tick)
+                .Sustain => p.sustain = lane.curve_at(tick) >= 0.5
+                .Macro => tr.inst.set_macro(lane.target.slot.to_u64(), lane.curve_at(tick))
+                .Synth => tr.inst.set_synth_knob(lane.target.slot.to_u64(), lane.curve_at(tick))
+                .Fx => tr.inst.set_fx_knob(lane.target.slot.to_u64(), lane.curve_at(tick))
+                _ => ()
+            }
+        }
+    }
+    if tr.live.has_knobs { apply_live_knobs(mut tr) }
+    p.bend = tr.live.bend ?? p.bend
+    p.wheel = tr.live.wheel ?? p.wheel
+    p.pressure = tr.live.pressure ?? p.pressure
+    p.sustain = tr.live.pedal ?? p.sustain
+    set_performance(mut tr.inst, p)
+    for pad in mut tr.pad_voices { set_performance(mut pad.inst,p) }
+    for layer in mut tr.layers { for d in mut layer.synth { set_performance(mut d, p) } }
+}
+
+priv fn LiveDrums.trigger_step(mut d: LiveDrums, step_in_loop: u64) {
+    let s = step_in_loop % 16u64
+    let bar = step_in_loop / 16u64
+    if s == 0u64 || s == 6u64 || s == 10u64 || (s == 14u64 && (bar & 1u64) == 1u64) {
+        d.kick_rem = 11520u64
+        d.kick_ph = 0.0f32
+        d.kick_t = 0.0f32
+    }
+    if s == 4u64 || s == 12u64 {
+        d.snare_rem = 9600u64
+        d.snare_ph = 0.0f32
+        d.snare_t = 0.0f32
+    }
+    d.hat_rem = 2400u64
+    d.hat_t = 0.0f32
+    d.hat_amp = if (s & 3u64) == 2u64 { 0.16f32 } else if (s & 1u64) == 0u64 { 0.10f32 } else { 0.06f32 }
+    d.hat_pan = if (s & 1u64) == 0u64 { 0.18f32 } else { -0.18f32 }
+}
+
+priv fn LiveDrums.step_sample(mut d: LiveDrums) -> (f32, f32) {
+    let l = 0.0f32
+    let r = 0.0f32
+    let dt = 1.0f32 / audio.SR_F32
+    if d.kick_rem > 0u64 {
+        let hz = 46.0f32 + 135.0f32 * audio.fast_exp(-d.kick_t * 42.0f32)
+        d.kick_ph = audio.wrap01(d.kick_ph + hz * dt)
+        let env = audio.fast_exp(-d.kick_t * 11.5f32)
+        let click = if d.kick_t < 0.0025f32 { (1.0f32 - d.kick_t / 0.0025f32) * 0.45f32 } else { 0.0f32 }
+        let body = audio.tanh7((audio.fast_sin01(d.kick_ph) * env + click) * 1.4f32) * 0.46f32
+        l += body; r += body
+        d.kick_t += dt
+        d.kick_rem -= 1u64
+    }
+    if d.snare_rem > 0u64 {
+        let hz = 185.0f32 + 120.0f32 * audio.fast_exp(-d.snare_t * 55.0f32)
+        d.snare_ph = audio.wrap01(d.snare_ph + hz * dt)
+        let body = audio.fast_sin01(d.snare_ph) * audio.fast_exp(-d.snare_t * 24.0f32) * 0.38f32
+        let nz = d.snare_hp.step(.HighPass, audio.rng_bipolar(mut d.rng)) * audio.fast_exp(-d.snare_t * 16.0f32) * 0.36f32
+        let sn = audio.tanh7((body + nz) * 1.35f32) * 0.42f32
+        l += sn * 0.96f32; r += sn * 1.04f32
+        d.snare_t += dt
+        d.snare_rem -= 1u64
+    }
+    if d.hat_rem > 0u64 {
+        let env = audio.fast_exp(-d.hat_t * 58.0f32)
+        let h = d.hat_hp.step(.HighPass, audio.rng_bipolar(mut d.rng)) * env * d.hat_amp
+        l += h * (1.0f32 - d.hat_pan)
+        r += h * (1.0f32 + d.hat_pan)
+        d.hat_t += dt
+        d.hat_rem -= 1u64
+    }
+    (l, r)
+}
+
+priv fn render_source(mut tr: DawTrack, c: Conductor, time: RenderClock, n: u64, playing: bool, replace: bool = false) {
+    let start = time.first
+    let end = time.end
+    let frame = time.frame
+    // 256 frames at the maximum supported 220 BPM span fewer than 11 ticks.
+    let events: [bool; 12] = [false; 12]
+    let sequence = playing && !tr.muted && !replace
+    let arpeggiate = tr.arp.enabled && !tr.muted && tr.arp.valid()
+    let expected = SequenceGates {}
+    let length = input_length(tr.midi_chain.view_of(), arpeggiate)
+    if sequence && !arpeggiate {
+        for note in tr.notes {
+            let off = note.start_tick + (if length > 0 { length } else { note.dur_tick })
+            // Reconcile active pitches at every block. Moving a sounding
+            // note changes its future release immediately, even mid-drag.
+            if note.start_tick < start && off > time.active {
+                let key = note.pitch.to_u64()
+                expected.onsets[key] = std.num.max(expected.onsets[key],note.start_tick)
+                expected.held[key] = std.num.max(expected.held[key], note.velocity)
+            }
+            if note.start_tick >= start && note.start_tick < end { events[(note.start_tick - start).to_u64()] = true }
+            if off >= start && off < end { events[(off - start).to_u64()] = true }
+        }
+    }
+    if tr.muted && !tr.chase { reset_track_voices(mut tr) }
+    let controlled = sequence && for lane in tr.automation {
+        if !lane.enabled || lane.points.is_empty() { continue }
+        match lane.target.control {
+            .ModWheel | .PitchBend | .Sustain | .Pressure | .Synth | .Fx | .Macro | .RackMacro | .ChainSelector | .Variation => break true
+            _ => ()
+        }
+    } else { false }
+
+    let base = tr.inst.snapshot_knobs()
+    let offset = 0u64
+    let tick = start
+    while offset < n {
+        let clock = time.origin + offset.to_f64() * time.tpf
+        let stop = if controlled { std.num.min(offset + 32, n) } else { n }
+        if controlled || offset == 0 { perform_at(mut tr, clock.to_f32(), sequence) }
+        if arpeggiate {
+            let span = arp_span(mut tr, c, time, offset, playing, sequence)
+            stop = std.num.min(stop, offset + span)
+        } else if sequence && offset == 0 {
+            if tr.chase { tr.sequence = [0; 128] }
+            sync_gates(mut tr, expected)
+            tr.chase = false
+        }
+        while tick < end {
+            if events[(tick - start).to_u64()] {
+                let onset = c.frame_at(tick.to_f64())
+                if onset > frame + offset {
+                    stop = std.num.min(stop, onset - frame)
+                    break
+                }
+                play_tick(mut tr, tick, length)
+            }
+            tick += 1
+        }
+        if tr.preview_rem_frames > 0 {
+            stop = std.num.min(stop, offset + tr.preview_rem_frames)
+        }
+        let timed = tr.live.dirty && tr.live.length > 0
+        if timed { stop = offset + live_gate_span(tr.live, time.tpf, stop - offset) }
+        let count = stop - offset
+        if arpeggiate && !playing && tr.arp_player.last != std.u32.MAX { tr.arp_player.idle_frames += count }
+        tr.inst.render_block(mut tr.source_l.slice_mut(offset, stop), mut tr.source_r.slice_mut(offset, stop), count)
+        render_pads(mut tr,offset,stop,time.bpm)
+        render_layers(mut tr, offset, stop, clock.to_f32(), sequence, time.bpm)
+        if timed { advance_live_gates(mut tr, time.tpf * count.to_f64(), playing) }
+        if tr.preview_rem_frames > 0 {
+            tr.preview_rem_frames -= count
+            if tr.preview_rem_frames == 0 {
+                release_audition(mut tr)
+            }
+        }
+        offset = stop
+    }
+    // Save and patch inspection must always see the authored knob positions.
+    if controlled || tr.live.has_knobs { tr.inst.restore_knobs(base) }
+}
+
+priv fn mix_track(mut tr: DawTrack, mut l: [f32], mut r: [f32], mut aux: AuxMixer,
+    origin: f64, tpf: f64, playing: bool, audible: bool, track: u64, n: u64) {
+    if !audible {
+        tr.peak_l *= 0.82f32
+        tr.peak_r *= 0.82f32
+        return
+    }
+    let volume = tr.lane_index(LaneId { control: .Volume })
+    let pan = tr.lane_index(LaneId { control: .Pan })
+    let expression = tr.lane_index(LaneId { control: .Expression })
+    let level = device_value(tr, .Expression) ?? 1.0f32
+    let room: Option<u64> = if tr.live.sends[0].is_some() { .None } else { tr.lane_index(LaneId { control: .Send }) }
+    let echo: Option<u64> = if tr.live.sends[1].is_some() { .None } else { tr.lane_index(LaneId { control: .Send, slot: 1 }) }
+    let (pl, pr) = audio.equal_power_pan(tr.live.pan ?? tr.pan)
+    let pk_l = 0.0f32
+    let pk_r = 0.0f32
+    for i in 0..n {
+        let tick = (origin + i.to_f64() * tpf).to_f32()
+        let gain = tr.live.volume ?? tr.volume
+        let expr = tr.live.expression ?? level
+        let a_send = tr.live.sends[0] ?? tr.send_room
+        let b_send = tr.live.sends[1] ?? tr.send_echo
+        let gl = pl
+        let gr = pr
+        if playing {
+            if tr.live.volume.is_none() && volume is .Some(j) { gain = tr.automation[j].value_at(tick, tr.volume / 1.25f32) * 1.25f32 }
+            if tr.live.expression.is_none() && expression is .Some(j) { expr = tr.automation[j].value_at(tick, level) }
+            if room is .Some(j) { a_send = tr.automation[j].value_at(tick, tr.send_room) }
+            if echo is .Some(j) { b_send = tr.automation[j].value_at(tick, tr.send_echo) }
+            if tr.live.pan.is_none() && pan is .Some(j) {
+                let p = tr.automation[j].value_at(tick, (tr.pan + 1.0f32) * 0.5f32)
+                let (a, b) = audio.equal_power_pan(p * 2.0f32 - 1.0f32)
+                gl = a
+                gr = b
+            }
+        }
+        gain *= expr
+        let xl = tr.source_l[i] * gain * gl
+        let xr = tr.source_r[i] * gain * gr
+        l[i] += xl
+        r[i] += xr
+        capture_tap(mut aux, FIRST_TRACK_TAP + track, i, xl, xr)
+        if !tr.pad_bus.is_empty() {
+            let pad = tr.pad_bus[i]
+            if pad.room_l != 0.0 || pad.room_r != 0.0 {
+                aux.room_l[i] += pad.room_l * gain * gl
+                aux.room_r[i] += pad.room_r * gain * gr
+                aux.room_tail = 20 * audio.SR.to_u64()
+            }
+            if pad.echo_l != 0.0 || pad.echo_r != 0.0 {
+                aux.echo_l[i] += pad.echo_l * gain * gl
+                aux.echo_r[i] += pad.echo_r * gain * gr
+                aux.echo_tail = 90 * audio.SR.to_u64()
+            }
+        }
+        if a_send > 0.0 {
+            aux.room_l[i] += xl * a_send
+            aux.room_r[i] += xr * a_send
+            aux.room_tail = 20 * audio.SR.to_u64()
+        }
+        if b_send > 0.0 {
+            aux.echo_l[i] += xl * b_send
+            aux.echo_r[i] += xr * b_send
+            aux.echo_tail = 90 * audio.SR.to_u64()
+        }
+        pk_l = std.num.max(std.f32.abs(xl), pk_l)
+        pk_r = std.num.max(std.f32.abs(xr), pk_r)
+    }
+    tr.peak_l = std.num.max(pk_l, tr.peak_l * 0.86f32)
+    tr.peak_r = std.num.max(pk_r, tr.peak_r * 0.86f32)
+}
+
+// Split at each tempo boundary before rendering sources, inserts and wet
+// returns. A short span can end mid-buffer. tap_offset keeps stems aligned.
+priv fn DawSession.mix_span(mut s: DawSession, offset: u64, n: u64, any_solo: bool) {
+    let pos = 0u64
+    while pos < n {
+        let frame = s.playhead_frames
+        let count = n - pos
+        if s.playing && !s.conductor.tempo_points().is_empty() {
+            let tick = s.conductor.next_tempo_tick(s.conductor.next_tick(frame + 1) - 1)
+            if tick < CONDUCTOR_END {
+                let boundary = s.frame_at(tick.to_f64())
+                if boundary > frame { count = std.num.min(count, boundary - frame) }
+            }
+        }
+        if s.playing && s.clips.waiting { count = std.num.min(count, s.clips.remaining) }
+        if s.playing { count = follow_span(s,frame,count) }
+        let time = render_clock(s.conductor, frame, count)
+        exchange_clips(mut s)
+        if s.ride_monitor is .Some(ride) && ride.track < s.tracks.len() {
+            let monitor = ride
+            swap_ride(mut s.tracks[ride.track].live, mut monitor)
+            s.mix_segment(offset + pos, count, any_solo, time)
+            swap_ride(mut s.tracks[ride.track].live, mut monitor)
+        } else { s.mix_segment(offset + pos, count, any_solo, time) }
+        exchange_clips(mut s)
+        if s.playing { advance_follows(mut s,frame) }
+        if s.playing && s.clips.waiting {
+            s.clips.remaining -= count
+            if s.clips.remaining == 0 { activate_clips(mut s) }
+        }
+        pos += count
+    }
+}
+
+priv fn DawSession.mix_segment(mut s: DawSession, offset: u64, n: u64, any_solo: bool, time: RenderClock) {
+    if s.click && s.playing { render_click(mut s, offset, n, time) }
+    s.sync_tempo(time.bpm)
+    for ti in 0..s.tracks.len() {
+        if s.tracks[ti].bus {
+            for j in 0..n { s.tracks[ti].source_l[j] = 0.0; s.tracks[ti].source_r[j] = 0.0 }
+            continue
+        }
+        let replace = s.take.active && s.take.settings.mode == .Replace && ti == s.take.track
+        render_source(mut s.tracks[ti], s.conductor, time, n, s.playing, replace)
+    }
+    insert_pass(mut s, time, n)
+    clear_aux(mut s.aux, n)
+    s.aux.tap_offset = offset
+    route_strips(mut s,offset,n,any_solo,time)
+    mix_returns(mut s.aux, s.returns, mut s.mix_l.items.slice_mut(offset, offset + n),
+        mut s.mix_r.items.slice_mut(offset, offset + n), time.bpm)
+    if s.drums_on && !any_solo {
+        let onset = ((time.first + 119) / 120) * 120
+        let due = if s.playing && onset < time.end { s.frame_at(onset.to_f64()) } else { std.u64.MAX }
+        for i in 0..n {
+            if time.frame + i == due {
+                LiveDrums.trigger_step(mut s.drums, groove_step(s.conductor, onset))
+            }
+            let (dl, dr) = LiveDrums.step_sample(mut s.drums)
+            s.mix_l[offset + i] += dl * s.drum_vol
+            s.mix_r[offset + i] += dr * s.drum_vol
+            capture_tap(mut s.aux, BEAT_TAP, i, dl * s.drum_vol, dr * s.drum_vol)
+        }
+    }
+    if s.playing {
+        s.playhead_frames += n
+        s.played_frames += n
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn playback_budget(mut s: DawSession) -> f32 {
+    let block = s.render_block_interleaved()
+    let energy = 0.0f32
+    for sample in block { energy += sample * sample }
+    energy
+}
+
+test "Automation chases held notes, affects playback and never changes fader or preset" {
+    let s = starter_session()
+    s.set_bpm(120.0)
+    s.tracks[3].soloed = true
+    let old = s.tracks[3].volume
+    let patch = s.tracks[3].inst.to_compact_preset_json()
+    s.tracks[3].replace_lane(AutomationLane {
+        target: LaneId { control: .Volume }
+        points: [ControlPoint { tick: 0, value: 0.0, curve: .Hold }, ControlPoint { tick: 480, value: 0.8 }]
+    })?
+    s.tracks[3].replace_lane(AutomationLane {
+        target: LaneId { control: .Pan }
+        points: [ControlPoint { tick: 0, value: 0.0 }]
+    })?
+    s.seek(479)
+    s.playing = true
+    let data = s.render_block_interleaved()
+    let energy = 0.0f32
+    for i in 0..DAW_BLOCK {
+        if i < 50 { assert data[i * 2] == 0.0 }
+        assert std.f32.abs(data[i * 2 + 1]) < 0.0001
+        energy += data[i * 2] * data[i * 2]
+    }
+    assert energy > 0.0
+    s.seek(360)
+    assert playback_budget(mut s) == 0.0
+    s.tracks[3].automation[0].enabled = false
+    assert playback_budget(mut s) > 0.0
+    assert s.tracks[3].volume == old && s.tracks[3].inst.to_compact_preset_json() == patch
+}
+
+test "DawSession schedules an off-grid one-tick note entirely inside a block" {
+    let s = starter_session()
+    s.tracks[4].soloed = true
+    s.set_bpm(120.0)
+    s.tracks[4].notes.push(DawNote { id: 900, start_tick: 2, dur_tick: 1, pitch: 60 })
+    s.playing = true
+    let data = s.render_block_interleaved()
+    // The synth filters inject an inaudible denormal guard.
+    for i in 0..200u64 { assert std.f32.abs(data[i]) < 1.0e-12 }
+    let peak = 0.0f32
+    for i in 200u64..300u64 { peak = std.num.max(peak, std.f32.abs(data[i])) }
+    assert peak > 1.0e-6
+    for _ in 0..300u64 { let _ = playback_budget(mut s) }
+    assert s.tracks[4].inst.active_voices() == 0
+}
+
+test "Modal orchestral tracks follow four performance lanes without writing into the patch" {
+    let s = DawSession.new_project()
+    s.tracks[0].swap_daw_preset(.Modal { kind: .SoloViolin }, s.bpm)
+    let saved = s.tracks[0].inst.to_compact_preset_json()
+    let _ = s.add_note(0, 0, 120, 72, 98)
+    for control in [Control.Pressure, .ModWheel, .PitchBend, .Sustain] {
+        s.tracks[0].replace_lane(AutomationLane {
+            target: LaneId { control }
+            points: [ControlPoint { tick: 0, value: 1.0, curve: .Hold }, ControlPoint { tick: 480, value: 0.0 }]
+        })?
+    }
+    s.playing = true
+    let energy = 0.0f32
+    for _ in 0..60 { energy += playback_budget(mut s) }
+    assert energy > 0.01 && s.tracks[0].inst.modal[0].synth.sustain_pedal
+    assert s.tracks[0].inst.active_voices() == 1
+    for _ in 0..50 { let _ = playback_budget(mut s) }
+    assert !s.tracks[0].inst.modal[0].synth.sustain_pedal
+    assert s.tracks[0].inst.to_compact_preset_json() == saved
+}

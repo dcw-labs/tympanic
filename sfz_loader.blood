@@ -323,57 +323,6 @@ pub fn render_midi_notes_sfz(
     }
 }
 
-/// Folds a rendered buffer of length `loop_frames + tail_frames` into a click-free cyclic loop of `loop_frames`,
-/// applying a smooth C1 fade only to the very end of the folded ring-out tail.
-pub fn fold_cyclic_loop(raw: audio.Buffer, loop_frames: u64) -> audio.Buffer {
-    let total = raw.frames()
-    let folded = audio.Buffer.silent(raw.sample_rate, loop_frames)
-    if loop_frames == 0 || total == 0 {
-        return folded
-    }
-    let copy_n = std.num.min(loop_frames, total)
-    for i in 0..copy_n {
-        folded.samples[i * 2] = raw.samples[i * 2]
-        folded.samples[i * 2 + 1] = raw.samples[i * 2 + 1]
-    }
-    if total > loop_frames {
-        let tail = total - loop_frames
-        let fade = std.num.min(tail, (raw.sample_rate.to_f64() * 0.25).to_u64())
-        for ti in 0..tail {
-            let left = tail - ti
-            let g: f32 = if fade > 0 && left <= fade {
-                let u = (left - 1).to_f32() / fade.to_f32()
-                u * u * (3.0f32 - 2.0f32 * u)
-            } else {
-                1.0f32
-            }
-            let src = (loop_frames + ti) * 2
-            let dst = (ti % loop_frames) * 2
-            folded.samples[dst] = folded.samples[dst] + raw.samples[src] * g
-            folded.samples[dst + 1] = folded.samples[dst + 1] + raw.samples[src + 1] * g
-        }
-    }
-    folded
-}
-
-/// Runs a stereo reverb send buffer through Blood's `HouseholderFdnReverb` to create a cozy wooden tavern room tail.
-pub fn render_tavern_reverb(send_buf: audio.Buffer, t60_s: f32, predelay_ms: f32, damp: f32, size: f32) -> audio.Buffer {
-    let frames = send_buf.frames()
-    let out = audio.Buffer.silent(send_buf.sample_rate, frames)
-    let rev = audio.HouseholderFdnReverb.new(t60_s, predelay_ms, damp)
-    rev.set_size(size)
-    rev.set_early_level(0.32f32)
-    rev.set_input_hpf_hz(140.0f32)
-    for i in 0..frames {
-        let sl = send_buf.samples[i * 2]
-        let sr = send_buf.samples[i * 2 + 1]
-        let (wl, wr) = rev.step(sl, sr, false)
-        out.samples[i * 2] = wl
-        out.samples[i * 2 + 1] = wr
-    }
-    out
-}
-
 test "load_sfz_bank loads real CC0 FreePats FLAC button accordion and strips release group" {
     provide { std.sys.Host } {
         let bank = load_sfz_bank("assets/sfz/button-accordion-HN/PRESET Button Accordion HN tuned.sfz")?

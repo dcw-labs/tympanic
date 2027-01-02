@@ -1,0 +1,208 @@
+namespace tympanic.daw
+
+test "Automation Studio real scene routes pencil strokes, keyboard edits, undo and right-click deletion" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1320.0, 820.0), ui.Size.new(1024.0, 720.0)] {
+            let probe = StudioProbe { state: StudioState.new(false) }
+            let w = ui.Scene.open<StudioMsg>(768, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = w.step(probe.state, mut shell, ui.OutlineText {})
+            let panel = ui.Id.root().child("root").child("center").child("piano_panel")
+            let .Some(vol) = w.rect_of(panel.child("lane_tools").child("target").child("vol")) else { assert false; return }
+            studio_input(mut w, mut probe, .Down { x: vol.x + 4.0, y: vol.y + 4.0 })
+            studio_input(mut w, mut probe, .Up { x: vol.x + 4.0, y: vol.y + 4.0 })
+            assert probe.state.lane.target == .Some(LaneId { control: .Volume })
+            studio_input(mut w, mut probe, .Key { key: .Char { ch: 'b' } })
+            assert probe.state.lane.pencil
+            let _ = w.step(probe.state, mut shell, ui.OutlineText {})
+            let .Some(lane) = w.rect_of(panel.child("vel_lane")) else { assert false; return }
+            let x = lane.x + KEY_GUTTER_W
+            let dx = grid_w(lane.w) * 0.125f32
+            let hi = lane.y + lane_y(0.8, lane.h)
+            let lo = lane.y + lane_y(0.2, lane.h)
+            studio_input(mut w, mut probe, .Down { x: x + dx, y: hi })
+            studio_input(mut w, mut probe, .Move { x: x + dx * 2.0, y: lo })
+            studio_input(mut w, mut probe, .Move { x: x + dx * 3.0, y: hi })
+            studio_input(mut w, mut probe, .Up { x: x + dx * 4.0, y: lo })
+            let points = probe.state.session.tracks[3].automation[0].points.clone()
+            assert points.len() == 4 && points[0].tick == 960 && points[3].tick == 3840
+            assert (points[0].value - 0.8f32).abs() < 0.0001 && (points[3].value - 0.2f32).abs() < 0.0001
+            assert probe.state.session.revision() == 1
+            let _ = w.step(probe.state, mut shell, ui.OutlineText {})
+            studio_input(mut w, mut probe, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+            assert probe.state.session.tracks[3].automation.is_empty()
+            studio_input(mut w, mut probe, .Key { key: .Char { ch: 'y' }, mods: ui.Mods { cmd: true } })
+            assert probe.state.session.tracks[3].automation[0].points == points
+            studio_input(mut w, mut probe, .Key { key: .Char { ch: 'b' } })
+            studio_input(mut w, mut probe, .Down { x: x + dx, y: hi })
+            studio_input(mut w, mut probe, .Move { x: x + dx * 1.5, y: lo })
+            studio_input(mut w, mut probe, .Up { x: x + dx * 1.5, y: lo })
+            assert probe.state.session.tracks[3].automation[0].points[0].tick == 1440
+            let _ = w.step(probe.state, mut shell, ui.OutlineText {})
+            studio_input(mut w, mut probe, .Key { key: .Up })
+            studio_input(mut w, mut probe, .Key { key: .Right })
+            let p = probe.state.session.tracks[3].automation[0].points[0]
+            assert p.tick == 1560 && (p.value - 0.21f32).abs() < 0.0001
+            let ev = ui.InputEvent { kind: .Down { button: .Right, clicks: 1 }, x: tick_to_x(probe.state, p.tick.to_f32(), lane.w),
+                y: lane_y(p.value, lane.h), rect: lane, mods: ui.Mods {}, time_ns: 0 }
+            let .Send(msg) = lane_input(move ev) else { assert false; return }
+            let cmds = ui.Cmds.new<StudioMsg>()
+            update_studio(mut probe.state, move msg, mut cmds)
+            assert probe.state.session.tracks[3].automation[0].points.len() == 3
+        }
+    }
+}
+
+test "Automation Studio cancellation, bypass, curves and dense views stay reversible and within GPU budgets" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let id = LaneId { control: .Pan }
+        choose_lane(mut s, .Some(id))
+        let r = ui.Rect.new(276.0, 411.0, 1016.0, 90.0)
+        for kind in [ui.DragKind.Start, .Move, .Cancel] {
+            let ev = local_drag(drag_at(kind, r, 116.0, 45.0, 206.0, 23.0))
+            update_studio(mut s, .Lane { action: .Drag { ev } }, mut cmds)
+        }
+        assert s.session.tracks[3].automation.is_empty() && !s.session.can_undo()
+        s.session.seek(120)
+        update_studio(mut s, .Lane { action: .AddAtPlayhead }, mut cmds)
+        update_studio(mut s, .Lane { action: .Shape }, mut cmds)
+        update_studio(mut s, .Lane { action: .Bypass }, mut cmds)
+        assert !s.session.tracks[3].automation[0].enabled
+        assert s.session.tracks[3].automation[0].points[0].curve == .Hold
+        update_studio(mut s, .Lane { action: .Clear }, mut cmds)
+        assert s.session.tracks[3].automation.is_empty()
+        update_studio(mut s, .Undo, mut cmds)
+        assert !s.session.tracks[3].automation[0].enabled
+        set_length(mut s, 64)
+        let lane = AutomationLane { target: id }
+        for i in 0..MAX_LANE_POINTS {
+            let x = (i % 11).to_f32() * 0.1f32
+            lane.points.push(ControlPoint { tick: i.to_u32() * 30, value: x, curve: if i % 2 == 0 { .Hold } else { .Smooth } })
+        }
+        s.session.tracks[3].replace_lane(move lane)?
+        let v = ui.View.new<StudioMsg>(1024, 1320.0, 820.0)
+        v.begin()
+        draw_studio(s, mut v)
+        for rec in v.decl.canvases { assert rec.dropped == 0 }
+    }
+}
+
+test "Automation renders synth and effect targets on all engines without writing the preset" {
+    let s = DawSession.from_tracks([
+        DawTrack.new("Lead", 0xF6BD60u32, .NeuroGrowlBass, 0.34f32, 126.0f32, 4u64)
+    ])
+    s.selected_track = 0
+    s.playing = true
+    s.tracks[0].soloed = true
+    for control in [Control.Synth, .Fx] {
+        for k in 0..(if control == .Synth { 5u64 } else { 4u64 }) {
+            s.tracks[0].replace_lane(AutomationLane {
+                target: LaneId { control, slot: k.to_u8() }
+                points: [ControlPoint { tick: 0, value: 0.24 }, ControlPoint { tick: 360, value: 0.8 }]
+            })?
+        }
+    }
+    let _ = s.add_note(0, 0, 480, 49, 112)
+    let presets: [DawPresetId; 6] = [
+        .Wt { kind: .HyperSupersawLead }, .Fm { kind: .SlapFmBass }, .Va { kind: .DreamyTapeKeys },
+        .Dx7 { cart: .Ps1Jrpg, voice_idx: 3 }, .Modal { kind: .NylonGuitar }, .Drums { kind: .DeepCircuit }
+    ]
+    for preset in presets {
+        s.tracks[0].swap_daw_preset(preset, s.bpm)
+        let saved = s.tracks[0].inst.to_compact_preset_json()
+        s.rewind()
+        let sum = 0.0f32
+        for _ in 0..30u64 { sum += playback_budget(mut s) }
+        assert sum > 0.001 && std.f32.is_finite(sum)
+        assert saved == s.tracks[0].inst.to_compact_preset_json()
+        let doc = StudioSessionDoc.from_session(s)
+        let loaded = StudioSessionDoc.decode_json(std.json.encode(doc))?.to_session()?
+        assert loaded.tracks[0].preset == preset && loaded.tracks[0].inst.to_compact_preset_json() == saved
+    }
+}
+
+test "Automation offers all 42 targets, including eight right-clickable macros and the last insert" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: device_test_state(.Va { kind: .JunoWarmPad }) }
+            p.state.device.tab = .Motion
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let base = ui.Id.root().child("root")
+            let id = base.child("device").child("row1").child("card2").child("group1").child("param3")
+            let .Some(knob) = scene.rect_of(id) else { assert false; return }
+            studio_right(mut scene, mut p.state, knob.x + 6.0, knob.y + 6.0)
+            let macro = LaneId { control: .Macro, slot: 7 }
+            assert p.state.page == .Roll && p.state.lane.target == .Some(macro)
+            for i in 0..4 { p.state.session.tracks[0].inserts[i] = tympanic.synth.InsertKind.Compressor.defaults() }
+            let targets = p.state.session.tracks[0].lane_targets()
+            assert targets.len() == 42 && targets[25] == macro
+            for target in targets {
+                p.state.session.tracks[0].automation.push(AutomationLane { target, points: [ControlPoint { tick: 0, value: 0.1 }] })
+            }
+            p.state.lane.picker = true
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = base.child("center").child("piano_panel").child("lane_options")
+            for (row, k) in [(0u64, 8u64), (1, 17), (2, 25), (3, 33), (4, 41)] {
+                let .Some(rect) = scene.rect_of(root.index(row).child("pick-$k")) else { assert false; return }
+                assert rect.x + rect.w < size.w && rect.y + rect.h <= size.h - 198.0
+                if k == 41 {
+                    studio_input(mut scene, mut p, .Down { x: rect.x + 6.0, y: rect.y + 6.0 })
+                    studio_input(mut scene, mut p, .Up { x: rect.x + 6.0, y: rect.y + 6.0 })
+                }
+            }
+            assert p.state.lane.target == .Some(LaneId { control: .Insert, slot: 15 }) && !p.state.lane.picker
+            rack_action(mut p.state, .AddSynth)?
+            let all = p.state.session.tracks[0].lane_targets()
+            assert all.len() == 52
+            for i in 26..36u64 {
+                p.state.session.tracks[0].automation.push(AutomationLane { target: all[i], points: [ControlPoint { tick: 0, value: 0.1 }] })
+            }
+            p.state.lane.picker = true
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            for (row, k) in [(3u64,35u64), (4,43), (5,51)] {
+                let .Some(rect) = scene.rect_of(root.index(row).child("pick-$k")) else { assert false; return }
+                assert rect.x + rect.w < size.w && rect.y + rect.h <= size.h - 198.0
+            }
+        }
+    }
+}
+
+test "Automation macros modulate actual WT, VA, FM and cartridge audio and restore patch bytes" {
+    for preset in device_test_presets() {
+        let s = device_test_state(preset).session
+        let target = LaneId { control: .Macro, slot: 7 }
+        let set = SetKnobArgs { track_idx: 0, target, value: 0.25 }
+        if !s.tracks[0].inst.has_macros() {
+            assert (try apply_control(mut s, set)).is_err()
+            continue
+        }
+        let m = device_matrix(s.tracks[0].inst)
+        m.route(.Macro8, .MasterGain, 0.55)
+        write_matrix(mut s.tracks[0].inst, move m)
+        apply_control(mut s, set)?
+        assert s.tracks[0].lane_base(target) == 0.25
+        let _ = s.add_note(0, 0, 960, 60, 99)
+        let dry = device_reload(s)?
+        let _ = set_envelope(mut dry, LaneArgs { track_idx: 0, target, points: [ControlPoint { tick: 0, value: 0.25 }] })?
+        let _ = set_envelope(mut s, LaneArgs { track_idx: 0, target,
+            points: [ControlPoint { tick: 0, value: 0.1 }, ControlPoint { tick: 30, value: 1.0 }] })?
+        let wet = device_reload(s)?
+        let doc = std.json.encode(StudioSessionDoc.from_session(wet))
+        wet.playing = true
+        dry.playing = true
+        let a: Vec<f32> = []
+        let b: Vec<f32> = []
+        for _ in 0..32 {
+            for x in wet.render_block_interleaved() { a.push(x) }
+            for x in dry.render_block_interleaved() { b.push(x) }
+            assert wet.tracks[0].lane_base(target) == 0.25
+        }
+        assert device_difference(a.view_of(), b.view_of()) > 0.001
+        assert std.json.encode(StudioSessionDoc.from_session(wet)) == doc
+    }
+    assert !LaneId { control: .Macro, slot: 8 }.valid()
+}

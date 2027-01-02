@@ -1,0 +1,172 @@
+/// Normalized control surfaces. Every drag captures its original parameter,
+/// including the track and device slot it belonged to when the gesture began.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum StudioParam {
+    Strip { index: u64, target: LaneId }
+    Return { slot: u8 }
+    Master { knob: MasterKnob }
+}
+
+@derive(Copy, Eq)
+pub enum SliderAxis { Horizontal, Vertical, Dial }
+
+priv fn return_value(cfg: ReturnSettings, slot: u8) -> f32 {
+    match slot {
+        0 => cfg.room_level
+        1 => (cfg.decay_s - 0.2) / 11.8
+        2 => cfg.predelay_ms / 140.0
+        3 => cfg.damping
+        4 => cfg.echo_level
+        5 => cfg.division
+        6 => cfg.feedback
+        _ => cfg.crossfeed
+    }
+}
+
+priv fn return_text(cfg: ReturnSettings, slot: u8) -> str {
+    match slot {
+        1 => "${audio.fmt_fixed(cfg.decay_s, 1)}s"
+        2 => "${std.f32.round(cfg.predelay_ms).to_u32()}ms"
+        5 => {
+            let delay = tympanic.synth.InsertKind.BeatDelay.defaults()
+            delay.params[0] = cfg.division
+            delay.value_text(0)
+        }
+        _ => "${std.f32.round(return_value(cfg, slot) * 100.0).to_u32()}%"
+    }
+}
+
+priv fn update_return(mut cfg: ReturnSettings, slot: u8, v: f32) {
+    match slot {
+        0 => cfg.room_level = v
+        1 => cfg.decay_s = 0.2 + 11.8 * v
+        2 => cfg.predelay_ms = 140.0 * v
+        3 => cfg.damping = v
+        4 => cfg.echo_level = v
+        5 => cfg.division = std.f32.round(v * 8.0) / 8.0
+        6 => cfg.feedback = v
+        _ => cfg.crossfeed = v
+    }
+}
+
+priv fn param_value(s: StudioState, id: StudioParam, follow: bool) -> f32 {
+    match id {
+        .Strip { index, target } => {
+            if index >= s.session.tracks.len() || !target.valid() { return 0.0 }
+            if follow && s.ride.active && s.ride.track == index && s.ride.target == target && !s.ride.points.is_empty() {
+                return s.ride.points[s.ride.points.len() - 1].value
+            }
+            let tr = s.session.tracks[index]
+            if follow && target.control == .RackMacro {
+                return rack_values(tr, s.session.visual_playhead_tick(), s.session.playing)[target.slot.to_u64()]
+            }
+            let base = tr.lane_base(target)
+            if follow && live_value(tr, target) is .Some(x) { x }
+            else if follow && s.session.playing { tr.control_at(target, s.session.playhead_tick, base) } else { base }
+        }
+        .Return { slot } => return_value(s.session.returns, slot)
+        .Master { knob } => master_value(s.session.monitor_config(), knob)
+    }
+}
+
+priv fn param_automated(s: StudioState, id: StudioParam) -> bool {
+    if id is .Strip { index, target } && index < s.session.tracks.len() {
+        let tr = s.session.tracks[index]
+        if tr.lane_index(target) is .Some(i) { return tr.automation[i].enabled }
+    }
+    false
+}
+
+priv fn drag_value(start: f32, axis: SliderAxis, ev: ui.DragEvent) -> f32 {
+    let t = match axis {
+        .Dial => start + (ev.start_y - ev.y) / 145.0
+        .Horizontal => (ev.x - ev.rect.x) / std.num.max(ev.rect.w, 1.0f32)
+        .Vertical => 1.0f32 - (ev.y - ev.rect.y - 6.0) / std.num.max(ev.rect.h - 12.0, 1.0f32)
+    }
+    audio.clamp_f32(t, 0.0, 1.0)
+}
+
+priv fn strip_snap(target: LaneId, value: f32) -> f32 {
+    if target.control == .Pan && (value - 0.5).abs() < 0.025 { 0.5 }
+    else if target.control == .Volume && (value - 0.8).abs() < 0.015 { 0.8 }
+    else { value }
+}
+
+priv fn param_drag(mut s: StudioState, id: StudioParam, axis: SliderAxis, ev: ui.DragEvent) {
+    if ev.kind == .Start { s.drag_knob_start = param_value(s, id, false) }
+    let value = drag_value(s.drag_knob_start, axis, ev)
+    match id {
+        .Strip { index, target } => {
+            value = strip_snap(target, value)
+            apply_control(mut s.session, SetKnobArgs { track_idx: index, target, value }) catch {
+                StudioError { detail } => { s.session.status_msg = detail; return }
+            }
+            if param_automated(s, id) { s.session.status_msg = "Automated  •  Editing base" }
+        }
+        .Return { slot } => update_return(mut s.session.returns, slot, value)
+        .Master { knob } => set_master_value(mut s, knob, value)
+    }
+}
+
+priv fn bind_parameter(mut v: ui.View<StudioMsg>, id: StudioParam, axis: SliderAxis) {
+    if id is .Strip { index, target } {
+        v.on_input { move ev =>
+            if ev.kind is .Down { button: .Right, .. } {
+                ui.Reply<StudioMsg>.Send(.OpenLane { index, target })
+            } else { .Pass }
+        }
+    }
+    v.on_drag { ev => .Some(StudioMsg.Param { id, axis, ev }) }
+}
+
+priv fn param_dial(mut v: ui.View<StudioMsg>, s: StudioState, key: str, id: StudioParam,
+    name: str, value_text: str, accent: u32, width: f32) {
+    let auto = param_automated(s, id)
+    let title = if auto { "• $name" } else { name.clone() }
+    dial_face(mut v, key, title, param_value(s, id, true), value_text,
+        ui.Color.from_rgb(if auto { ACCENT_CYAN } else { accent }, 1.0), width)
+    bind_parameter(mut v, id, .Dial)
+}
+
+priv fn param_slider(mut v: ui.View<StudioMsg>, s: StudioState, key: str, id: StudioParam, label: str,
+    value_text: str, width: f32, accent: u32) {
+    let value = param_value(s, id, true)
+    let auto = param_automated(s, id)
+    let text = studio_text(mut v, .Caption, if auto { ACCENT_CYAN } else { INK_MUTED })
+    let readout = studio_text(mut v, .Caption, INK_TEXT, true)
+    v.col(key, ui.Box { w: ui.Sizing.fixed(width), gap: 1.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("name", if auto { "• $label" } else { label }, text)
+            v.text("value", value_text, readout)
+        }
+        v.canvas_static("slider", ui.Size.new(width, 13.0)) { mut c =>
+            canvas_rect(mut c, 0.0, 4.0, width, 5.0, ui.Color.from_rgb(BG_ROOT, 1.0))
+            let x = audio.clamp_f32(value, 0.0, 1.0) * width
+            let center = if id is .Strip { target, .. } && target.control == .Pan { width * 0.5 } else { 0.0f32 }
+            let left = std.num.min(x, center)
+            let size = (x - center).abs()
+            if size > 0.0 { canvas_rect(mut c, left, 4.0, size, 5.0, ui.Color.from_rgb(accent, 0.8)) }
+            stroke_line(mut c, x, 1.0, x, 12.0, 2.5, ui.Color.from_rgb(INK_TEXT, 1.0))
+        }
+    }
+    bind_parameter(mut v, id, .Horizontal)
+}
+
+/// Map -54 dB through full scale onto a compact channel meter.
+priv fn meter_level(peak: f32) -> f32 {
+    audio.clamp_f32((audio.lin_to_db(peak.to_f64()) + 54.0) / 54.0, 0.0, 1.0)
+}
+
+priv fn paint_meter(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, peak: f32) {
+    let value = meter_level(peak)
+    canvas_rect(mut c, x, y, w, h, ui.Color.from_rgb(BG_ROOT, 1.0))
+    for j in 0..3u64 {
+        let lo = [0.0f32, 0.78, 0.94][j]
+        let hi = std.num.min([0.78f32, 0.94, 1.0][j], value)
+        if hi <= lo { continue }
+        let color = [ACCENT_PLAY, ACCENT_GOLD, ACCENT_MUTE][j]
+        canvas_rect(mut c, x, y + h * (1.0 - hi), w, h * (hi - lo), ui.Color.from_rgb(color, 0.95))
+    }
+}

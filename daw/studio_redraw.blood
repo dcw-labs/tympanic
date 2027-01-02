@@ -1,0 +1,144 @@
+/// The audio clock runs independently of the window. Keep only scalar UI
+/// readings here, never a project snapshot or a copy of a voice or meter.
+namespace tympanic.daw
+
+@derive(Eq)
+priv struct TickDisplay {
+    session: StudioStamp
+    playhead: f32
+    midi: u64
+    port: i32
+    typing: u64
+    captured: u64
+    moving: bool
+    momentary: f32
+    short_term: f32
+    correlation: f32
+    reduction: [i32; 4]
+    scope_history: u64
+    hum: u64
+}
+
+// A disabled microphone contributes zero, so idle Perform ticks stay asleep.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hum_stamp(s: StudioState) -> u64 {
+    let h = s.keys.hum
+    if !h.enabled || s.page != .Perform { return 0u64 }
+    let level = std.num.clamp((h.reading.level * 255.0f32).to_i64(), 0, 255).to_u64()
+    let detected = if h.reading.pitch is .Some(p) { p.to_u64() + 1u64 } else { 0u64 }
+    let cents = std.num.clamp((h.reading.cents + 50).to_i64(), 0, 100).to_u64()
+    let target = if h.reading.sounding && h.reading.target is .Some(p) { p.to_u64() + 1u64 } else { 0u64 }
+    let gate = std.num.clamp((h.settings.noise_gate * 20.0f32).to_i64(), 0, 20).to_u64()
+    let sens = std.num.clamp((h.settings.sensitivity * 20.0f32).to_i64(), 0, 20).to_u64()
+    let flags = (if h.settings.scale_snap { 1u64 } else { 0u64 }) |
+        (if h.settings.expression == .Expressive { 2u64 } else { 0u64 }) |
+        (if h.opened { 4u64 } else { 0u64 }) |
+        (if h.error != 0 { 8u64 } else { 0u64 }) |
+        (if h.reading.sounding { 16u64 } else { 0u64 })
+    level | (detected << 8) | (cents << 16) | (target << 23) | (gate << 31) | (sens << 36) | (flags << 41)
+}
+
+// Held maxima, a completed preview and sticky controller overrides are static.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn monitor_moving(s: DawSession) -> bool {
+    if s.master_peak_l > DISPLAY_FLOOR || s.master_peak_r > DISPLAY_FLOOR ||
+        s.aux.room_peak > DISPLAY_FLOOR || s.aux.echo_peak > DISPLAY_FLOOR { return true }
+    if s.preview is .Some(voice) && voice.frames < PREVIEW_END { return true }
+    for tr in s.tracks {
+        if tr.peak_l > DISPLAY_FLOOR || tr.peak_r > DISPLAY_FLOOR ||
+            tr.preview_rem_frames > 0 || arp_has_input(tr) { return true }
+    }
+    for sample in s.scope { if sample.abs() > DISPLAY_FLOOR { return true } }
+    let m = s.meter_scope
+    m.active && !m.frozen && (m.peak_db > -120.0 || m.phase_valid ||
+        m.hop.l > DISPLAY_FLOOR || m.hop.r > DISPLAY_FLOOR ||
+        m.recent.l > DISPLAY_FLOOR || m.recent.r > DISPLAY_FLOOR)
+}
+
+// The LUFS trace advances only once per 100 ms hop. An empty history
+// rolling over and the static peak-hold trace need no new frames.
+priv fn scope_history_visible(m: StudioScope) -> bool {
+    if !m.active || m.frozen { return false }
+    for age in 0..std.num.min(m.count, 10 * m.seconds) {
+        let reading = scope_reading(m, age)
+        if reading.momentary > -120.0 || reading.short_term > -120.0 { return true }
+    }
+    false
+}
+
+// Match audio.fmt_fixed's widening and rounding without formatting strings.
+priv fn meter_units(db: f32, scale: f64) -> i32 {
+    std.f64.round(db.to_f64() * scale).to_i32()
+}
+
+priv fn master_reduction(chain: tympanic.synth.MasterChain) -> [i32; 4] {
+    [meter_units(chain.reduction_db(), 100.0), meter_units(chain.band_reduction_db(0), 100.0),
+        meter_units(chain.band_reduction_db(1), 100.0), meter_units(chain.band_reduction_db(2), 100.0)]
+}
+
+priv fn visible_reduction(s: StudioState) -> [i32; 4] {
+    let tr = s.session.tracks[s.session.selected_track]
+    let db: [i32; 4] = [0; 4]
+    if s.page == .Master { return master_reduction(s.session.master_chain) }
+    if s.page == .Mixer {
+        db[0] = meter_units(s.session.master_chain.reduction_db(), 100.0)
+        if s.show_inserts { db[1] = meter_units(tr.insert_reduction(s.insert_slot), 10.0) }
+        return db
+    }
+    let effects = s.page == .Device && !s.device.drawer && s.device.tab == .Effects
+    let slot = s.device.modules[module_bank(.Effects)]
+    let dynamics = effects && (!s.device.focused || slot == 1)
+    let graph = (s.page == .Roll && !s.roll.expanded) || (effects && (!s.device.focused || slot == 2))
+    if graph || dynamics {
+        let tel = tr.inst.fx_telemetry()
+        for i in 0..3u64 { db[i] = meter_units(tel.ott_gr_db[i], 10.0) }
+        if dynamics { db[3] = meter_units(tel.glue_gr_db, 10.0) }
+    }
+    db
+}
+
+// The silent clock must also drain hidden detectors, even while a visible
+// reading holds steady. Only the displayed values above drive redraws.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn silent_tail(s: DawSession) -> bool {
+    if monitor_moving(s) || s.loudness.short_term > -120.0 || s.loudness.momentary > -120.0 ||
+        s.loudness.correlation != 0.0 || scope_history_visible(s.meter_scope) { return true }
+    if master_reduction(s.master_chain) != [0; 4] { return true }
+    for tr in s.tracks {
+        if tr.rack.releasing() || (!tr.bus && tr.inst.fx_telemetry().releasing) { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn tick_display(s: StudioState) -> TickDisplay {
+    let moving = s.session.playing || s.session.take.active || s.session.in_gesture() ||
+        s.keys.pointing || monitor_moving(s.session)
+    let meter = s.page == .Mixer || s.page == .Master
+    let scope = s.session.meter_scope
+    // A Note Length gate may expire before the physical typing key.
+    let typing = 0u64
+    for deadline in s.keys.typing_until { if deadline != 0 { typing += 1 } }
+    TickDisplay {
+        session: studio_stamp(s.session), playhead: s.session.playhead_tick,
+        midi: s.keys.received, port: s.keys.port_id, typing,
+        captured: if s.page == .Perform { capture_size(s.session, s.session.selected_track) } else { 0u64 },
+        moving,
+        momentary: if meter { s.session.loudness.momentary } else { -120.0f32 },
+        short_term: if s.page == .Master { s.session.loudness.short_term } else { -120.0f32 },
+        correlation: if meter { s.session.loudness.correlation } else { 0.0f32 },
+        reduction: visible_reduction(s),
+        scope_history: if !moving && scope_history_visible(scope) { scope.next + 1 } else { 0u64 },
+        hum: hum_stamp(s)
+    }
+}
+
+priv fn tick_redraw(mut s: StudioState) -> bool {
+    let next = tick_display(s)
+    // Include the transition to silence so the final frame clears the meters.
+    let changed = next.moving || !(s.last_tick is .Some(old) && old == next)
+    s.last_tick = .Some(move next)
+    if s.last_status == s.session.status_msg { return changed }
+    s.last_status = s.session.status_msg.clone()
+    true
+}

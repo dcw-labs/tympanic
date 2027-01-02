@@ -1,0 +1,152 @@
+/// Presentation for the native Studio. Keep note colors and metering independent
+/// of the neutral surfaces and the cyan navigation selection.
+namespace tympanic.daw
+
+priv const BG_ROOT: u32      = 0x101216
+priv const BG_PANEL: u32     = 0x191C22
+priv const BG_CARD: u32      = 0x232730
+priv const BG_CARD_HI: u32   = 0x303641
+priv const BG_GRID_IN: u32   = 0x191D26
+priv const BG_GRID_OUT: u32  = 0x12151C
+priv const BORDER_DIM: u32   = 0x323844
+priv const BORDER_HI: u32    = 0x535F71
+priv const INK_TEXT: u32     = 0xEFF3FA
+priv const INK_SECONDARY: u32 = 0xCDD5E2
+priv const INK_MUTED: u32    = 0xA6B1C3
+priv const ACCENT_PLAY: u32  = 0x4AD69D
+priv const ACCENT_GOLD: u32  = 0xF6BD60
+priv const ACCENT_CYAN: u32  = 0x4CC9F0
+priv const ACCENT_MUTE: u32  = 0xF37187
+priv const ACCENT_SOLO: u32  = 0xF5B731
+priv const ACCENT_VIOLET: u32 = 0xBBA1FF
+
+priv const CONTROL_H: f32 = 24.0
+priv const CONTROL_RADIUS: f32 = 4.0
+priv const PANEL_RADIUS: f32 = 8.0
+priv const CONTROL_GAP: f32 = 4.0
+priv const PANEL_GAP: f32 = 8.0
+priv const PANEL_PAD: f32 = 14.0
+
+@derive(Copy, Eq)
+priv enum StudioType { Dial, Caption, Body, Heading, Title, Readout, Meter }
+
+priv fn studio_font(role: StudioType, mono: bool = false, align: ui.TextAlign = .Left) -> ui.Font {
+    let size: f32 = match role {
+        .Dial => 10.0
+        .Caption => 11.0
+        .Body => 12.0
+        .Heading => 14.0
+        .Title => 16.0
+        .Readout => 21.0
+        .Meter => 28.0
+    }
+    let face = if mono { ui.FACE_TABULAR_MONO } else if role == .Body { ui.FACE_MEDIUM } else { ui.FACE_SEMIBOLD }
+    ui.Font { size_pt: size, face, explicit_face: true, align }
+}
+
+priv fn studio_text(mut v: ui.View<StudioMsg>, role: StudioType, color: u32, mono: bool = false) -> ui.StyleId {
+    v.style(ui.Style { font: studio_font(role, mono), color: .Some(ui.Color.from_rgb(color, 1.0)) })
+}
+
+priv fn studio_card(mut v: ui.View<StudioMsg>, color: u32 = BG_PANEL, padding: f32 = PANEL_PAD) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.from_rgb(color, 1.0)), border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0)),
+        border_w: 1.0, radius: PANEL_RADIUS, pad: ui.Insets.all(padding) })
+}
+
+// ui.Color already carries linear sRGB. Track colors can come from a saved
+// project, so choose a readable fill even for unusually dark accents.
+priv fn studio_luma(c: ui.Color) -> f32 {
+    c.r * 0.2126f32 + c.g * 0.7152f32 + c.b * 0.0722f32
+}
+
+priv fn control_style(active: bool, rgb: u32, solid: bool = false) -> ui.Style {
+    let ink = ui.Color.from_rgb(INK_TEXT, 1.0)
+    let dark = ui.Color.from_rgb(BG_ROOT, 1.0)
+    let accent = ui.Color.from_rgb(rgb, 1.0)
+    if active && studio_luma(accent) + 0.05 < 4.5 * (studio_luma(dark) + 0.05) {
+        accent = accent.mix_srgb(ink, 0.58)
+    }
+    let base = ui.Color.from_rgb(BG_CARD, 1.0)
+    let hover = ui.Color.from_rgb(BG_CARD_HI, 1.0)
+    // Latched settings get an outline. Reserve solid fills for live signals,
+    // primary actions and audition pads.
+    let filled = active && solid
+    let bg = if filled { accent } else if active { base.mix_srgb(accent, 0.16) } else { base }
+    let selected = if active && !filled { accent.mix_srgb(ink, 0.38) } else { ink }
+    if active && !filled && studio_luma(selected) + 0.05 < 4.5 * (std.num.max(studio_luma(bg), studio_luma(hover)) + 0.05) {
+        selected = ink
+    }
+    ui.Style {
+        font: studio_font(.Caption, false, .Center),
+        bg: .Some(bg), color: .Some(if filled { dark } else { selected }),
+        hover_bg: .Some(if filled { bg.mix_srgb(ink, 0.18) } else { hover }),
+        border: .Some(if active { accent.mix_srgb(base, 0.32) } else { ui.Color.from_rgb(BORDER_DIM, 1.0) }),
+        hover_border: .Some(if active { ink } else { ui.Color.from_rgb(BORDER_HI, 1.0) }),
+        pressed_bg: .Some(if filled { bg } else { dark }), pressed_border: .Some(ink),
+        border_w: 1.0, radius: CONTROL_RADIUS
+    }
+}
+
+priv fn pill_style(mut v: ui.View<StudioMsg>, active: bool, accent_rgb: u32, solid: bool = false, pad_x: f32 = 6.0) -> ui.StyleId {
+    let st = control_style(active, accent_rgb, solid)
+    st.pad = ui.Insets.xy(pad_x, 4.0)
+    v.style(st)
+}
+
+priv fn pill_btn(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, accent_rgb: u32, move msg: StudioMsg, solid: bool = false, pad_x: f32 = 6.0) {
+    let st = pill_style(mut v, active, accent_rgb, solid, pad_x)
+    v.button_box(key, label, button_width(label), ui.Sizing.fixed(CONTROL_H), st, move msg)
+}
+
+// Keep the same hit geometry when unavailable, without registering a
+// click, keyboard activation or focus target. Pointer movement still gives help.
+priv fn edit_button(mut v: ui.View<StudioMsg>, key: str, label: str, enabled: bool, move msg: StudioMsg, pad_x: f32 = 4.0) {
+    let st = control_style(false, BORDER_HI, false)
+    st.pad = ui.Insets.xy(pad_x, 4.0)
+    if enabled {
+        let style = v.style(st)
+        v.button_box(key, label, button_width(label), ui.Sizing.fixed(CONTROL_H), style, move msg)
+    } else {
+        let style = v.style(ui.Style {
+            bg: .Some(ui.Color.from_rgb(BG_ROOT, 1.0)), radius: CONTROL_RADIUS,
+            border: .Some(ui.Color.from_rgb(BORDER_DIM, 1.0)), border_w: 1.0, pad: st.pad
+        })
+        let muted = studio_text(mut v, .Caption, INK_MUTED)
+        v.row(key, ui.Box { w: button_width(label), h: ui.Sizing.fixed(CONTROL_H), align: .Center, justify: .Center, style }) { mut v =>
+            v.text("label", label, muted)
+        }
+        v.on_input { move _ => .Pass }
+    }
+}
+
+priv fn switch_text(label: str, on: bool) -> str {
+    if on { "$label on" } else { "$label off" }
+}
+
+priv fn button_width(label: str) -> ui.Sizing {
+    if label.len() == 1 || label == "−" { ui.Sizing.fixed(CONTROL_H) } else { .Hug }
+}
+
+priv fn tab_style(active: bool, sub: bool, theme: StudioTheme = .Slate) -> ui.Style {
+    let st = control_style(active && !sub, palette(theme).accent, true)
+    st.font = studio_font(if sub { .Caption } else { .Body }, false, .Center)
+    st.pad = ui.Insets.xy(if sub { 8.0 } else { 10.0 }, 2.0)
+    if active && !sub { return st }
+    let selected = match theme { .Slate => 0x1A3C4Au32, .Ink => 0x15382Cu32, .Ember => 0x49311Fu32 }
+    st.bg = .Some(ui.Color.from_rgb(if active { selected } else { palette(theme).root }, 1.0))
+    st.border = st.bg
+    st.hover_bg = .Some(ui.Color.from_rgb(BG_CARD_HI, 1.0))
+    st.pressed_bg = .Some(ui.Color.from_rgb(BG_ROOT, 1.0))
+    st.color = .Some(ui.Color.from_rgb(if active { palette(theme).accent } else if sub { INK_MUTED } else { INK_SECONDARY }, 1.0))
+    st
+}
+
+priv fn text_field_style(mut v: ui.View<StudioMsg>) -> ui.FieldSpec {
+    let st = v.style(ui.Style {
+        font: studio_font(.Body, true),
+        color: .Some(ui.Color.from_rgb(INK_TEXT, 1.0)), bg: .Some(ui.Color.from_rgb(BG_ROOT, 1.0)),
+        border: .Some(ui.Color.from_rgb(BORDER_HI, 1.0)), pressed_border: .Some(ui.Color.from_rgb(ACCENT_CYAN, 1.0)),
+        border_w: 1.0, radius: CONTROL_RADIUS, pad: ui.Insets.xy(8.0, 6.0)
+    })
+    ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: st }
+}

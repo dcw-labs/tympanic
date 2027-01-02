@@ -1,0 +1,108 @@
+/// Compose labels once per gesture, outside the audio pump. Track actions
+/// use the original name even if the action removes or moves that track.
+namespace tympanic.daw
+
+priv fn edit_target(s: DawSession, index: u64) -> str {
+    if index >= s.tracks.len() { return "Track ${index + 1}" }
+    "${index + 1}  ${short_text(s.tracks[index].name, 20)}"
+}
+
+priv fn edit_caption(s: StudioState, msg: StudioMsg, label: str) -> str {
+    let ti = s.session.selected_track
+    let track = edit_target(s.session, ti)
+    match msg {
+        .Track { action } => match action {
+            .Add => "Add instrument track"
+            .Delete => "Remove track · $track"
+            .Duplicate => "Duplicate track · $track"
+            .Up | .Down => "Move track · $track"
+            .Color { .. } => "Track color · $track"
+            .Rename => "Rename track · $track"
+            .PrintGroove => "Print drums to MIDI"
+        }
+        .Arrange { action: .Edit { kind } } => {
+            let (start, count) = arrange_range(s)
+            let action = match kind {
+                .Copy => "Copy", .Move => "Move", .Clear => "Clear", .InsertTime => "Insert",
+                .DeleteTime => "Delete", .DuplicateTime => "Duplicate", .Loop => "Loop",
+                .Mark => "Add marker", .RemoveMarker => "Remove marker"
+            }
+            let range = arrange_span(start, count)
+            let scope = match kind {
+                .Copy | .Move | .Clear => if s.arrange.all { " · All tracks" } else { " · $track" }
+                .InsertTime | .DeleteTime | .DuplicateTime => " · All tracks"
+                _ => ""
+            }
+            "$action $range$scope"
+        }
+        .ToggleMute { idx } => {
+            let on = idx < s.session.tracks.len() && s.session.tracks[idx].muted
+            "${if on { "Unmute" } else { "Mute" }} · ${edit_target(s.session, idx)}"
+        }
+        .ToggleSolo { idx } => {
+            let on = idx < s.session.tracks.len() && s.session.tracks[idx].soloed
+            "${if on { "Unsolo" } else { "Solo" }} · ${edit_target(s.session, idx)}"
+        }
+        .ClearTrack => "Clear all ${s.session.tracks[ti].notes.len()} notes · $track"
+        .DeleteSel | .RollPointerDown { delete: true, .. } => "Delete notes · $track"
+        .TransposeSel { semis } => "Transpose $semis st · $track"
+        .QuantizeSel => "Quantize ${grid_label(s.session.grid_ticks)} · $track"
+        .NudgeSel { .. } => "Nudge notes · $track"
+        .DuplicateSel => "Duplicate notes · $track"
+        .LegatoSel => "Legato · $track"
+        .CycleLoopBars | .LengthDelta { .. } => "Song length from ${s.session.song_bars} bars"
+        .ResetLoop => "Reset loop to whole song"
+        .ToggleLoop => if s.session.loop_enabled { "Disable loop" } else { "Enable loop" }
+        .SetGrid { ticks } => "Grid · ${grid_label(ticks)}"
+        .SetScale { root, mode } => "Key · ${tympanic.theory.pitch_name(root)} ${mode.label()}"
+        .SetTempo { point } => "Tempo · ${tempo_label(point.bpm)} BPM"
+        .BpmDelta { .. } => "Tempo from ${audio.fmt_fixed(s.session.tempo_now(), 1)} BPM"
+        .Mixer { action: .ResetReturns } => "Reset FX returns"
+        .Mixer { action: .Insert { kind } } => "Insert ${kind.label()} · $track"
+        .Mixer { action: .Bypass { slot } } => "Bypass switch · insert ${slot + 1} · $track"
+        .Mixer { action: .Move { .. } } => "Move insert · $track"
+        .Mixer { action: .Group } => "Create group · $track"
+        .Mixer { action: .Route } => "Output routing · $track"
+        .Mixer { action: .Sidechain } => "Sidechain · $track"
+        .Mixer { action: .ResetMix } => "Reset strip · $track"
+        .Value { action: .Set } => if s.device.entry is .Some(d) { "${d.name} · $track" } else { label.clone() }
+        .Device { action: .Drag { range, .. } } => {
+            let name = if device_lane(range.field) is .Some(id) { s.session.tracks[ti].lane_label(id) } else { label.clone() }
+            "$name · $track"
+        }
+        .Patch { .. } | .Device { .. } | .Roll { .. } | .RollDrag { .. } | .Lane { .. } |
+        .VelEdit { .. } | .EqDrag { .. } | .SwapPreset { .. } | .SwapDawPreset { .. } |
+        .StepPreset { .. } | .SwitchEngine { .. } | .ToggleDx7Bank => "$label · $track"
+        _ => label.clone()
+    }
+}
+
+priv fn final_parameter(msg: StudioMsg, index: u64) -> Option<StudioParam> {
+    match msg {
+        .Param { id, .. } => .Some(id)
+        .TrackVolume { idx, .. } => .Some(.Strip { index: idx, target: LaneId { control: .Volume } })
+        .KnobDrag { param, .. } => .Some(.Strip { index, target: knob_target(param) })
+        _ => .None
+    }
+}
+
+priv fn parameter_caption(s: StudioState, id: StudioParam) -> str {
+    match id {
+        .Strip { index, target } => {
+            if index >= s.session.tracks.len() || !target.valid() { return "" }
+            let tr = s.session.tracks[index]
+            let value = lane_value_text(target, tr.lane_base(target))
+            "${tr.lane_label(target)}  $value · ${edit_target(s.session, index)}"
+        }
+        .Return { slot } => {
+            let names = ["Room level", "Room decay", "Room pre-delay", "Room damping",
+                "Echo level", "Echo sync", "Echo feedback", "Echo ping pong"]
+            if slot >= 8 { return "" }
+            "${names[slot.to_u64()]} · ${return_text(s.session.returns, slot)}"
+        }
+        .Master { knob } => {
+            let (_, name, value) = master_readout(s.session.master, knob)
+            "Master · $name  $value"
+        }
+    }
+}

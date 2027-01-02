@@ -1,0 +1,294 @@
+/// One project-level journal for GUI gestures, assistant transactions and MCP.
+/// Entries own notes, envelopes and patches, never wavetables or effect buffers.
+namespace tympanic.daw
+
+priv struct EditFrame {
+    label: str
+    version: u64
+    doc: StudioSessionDoc
+}
+
+priv struct EditHistory {
+    undo: Vec<EditFrame> = []
+    redo: Vec<EditFrame> = []
+    pending: Option<EditFrame> = .None
+    // Version follows undo; revision only increases, to invalidate stale proposals.
+    version: u64 = 0
+    saved: u64 = 0
+    revision: u64 = 0
+}
+
+pub fn DawSession.revision(s: DawSession) -> u64 { s.history.revision }
+pub fn DawSession.in_gesture(s: DawSession) -> bool { s.history.pending.is_some() }
+pub fn DawSession.modified(s: DawSession) -> bool { s.history.saved != s.history.version || s.in_gesture() || s.take.active }
+pub fn DawSession.can_undo(s: DawSession) -> bool { !s.history.undo.is_empty() }
+pub fn DawSession.can_redo(s: DawSession) -> bool { !s.history.redo.is_empty() }
+
+pub fn DawSession.mark_saved(mut s: DawSession) {
+    s.history.saved = s.history.version
+}
+
+priv fn capture_edit(s: DawSession, label: str) -> EditFrame {
+    EditFrame { label: label.clone(), version: s.history.version, doc: StudioSessionDoc.from_session(s) }
+}
+
+pub fn DawSession.begin_edit(mut s: DawSession, label: str) {
+    if s.in_gesture() { let _ = s.finish_edit() }
+    s.history.pending = .Some(capture_edit(s, label))
+}
+
+priv fn floats_finite(xs: [f32]) -> bool {
+    for x in xs { if !std.f32.is_finite(x) { return false } }
+    true
+}
+
+priv fn lanes_finite(lanes: [AutomationLane]) -> bool {
+    for lane in lanes {
+        for pt in lane.points { if !std.f32.is_finite(pt.value) { return false } }
+    }
+    true
+}
+
+priv fn lanes_changed(before: [AutomationLane], after: [AutomationLane], mut saw_nonfinite: bool) -> bool {
+    if before.len() != after.len() { return true }
+    for k in 0..before.len() {
+        if before[k].target != after[k].target || before[k].enabled != after[k].enabled ||
+           before[k].points.len() != after[k].points.len() { return true }
+        for p in 0..before[k].points.len() {
+            let a = before[k].points[p]
+            let b = after[k].points[p]
+            if a.tick != b.tick || a.curve != b.curve { return true }
+            if a.value != b.value {
+                if std.f32.is_finite(a.value) || std.f32.is_finite(b.value) { return true }
+                saw_nonfinite = true
+            }
+        }
+    }
+    false
+}
+
+priv fn rack_finite(r: ParallelRack) -> bool {
+    if !std.f32.is_finite(r.selector) || !floats_finite(r.macros.view_of()) { return false }
+    for ch in r.chains {
+        if !std.f32.is_finite(ch.gain) || !std.f32.is_finite(ch.pan) { return false }
+        for ins in ch.inserts { if !floats_finite(ins.params.view_of()) { return false } }
+    }
+    for m in r.mappings { if !std.f32.is_finite(m.min) || !std.f32.is_finite(m.max) { return false } }
+    for v in r.variations { if !floats_finite(v.values.view_of()) { return false } }
+    true
+}
+
+priv fn doc_scalars_finite(doc: StudioSessionDoc) -> bool {
+    if !std.f32.is_finite(doc.bpm) || !std.f32.is_finite(doc.drum_vol) ||
+       !doc.returns.valid() || !doc.master.valid() { return false }
+    for tp in doc.tempos { if !std.f32.is_finite(tp.bpm) { return false } }
+    for tr in doc.tracks {
+        if !std.f32.is_finite(tr.volume) || !std.f32.is_finite(tr.pan) ||
+           !std.f32.is_finite(tr.send_room) || !std.f32.is_finite(tr.send_echo) { return false }
+        for ins in tr.inserts { if !ins.valid() { return false } }
+        for m in tr.mappings { if !std.f32.is_finite(m.low) || !std.f32.is_finite(m.high) { return false } }
+        for p in tr.pads {
+            if !std.f32.is_finite(p.gain) || !std.f32.is_finite(p.send_room) ||
+               !std.f32.is_finite(p.send_echo) || !floats_finite(p.insert.params.view_of()) { return false }
+        }
+        if tr.parallel is .Some(r) && !rack_finite(r) { return false }
+        // Eq compares the encoded table strings exactly. Only JSON numbers can
+        // collapse to null, so avoid decoding both tables on every edit.
+        if (try check_patch_scalars_finite(tr.patch)).is_err() { return false }
+        for take in tr.takes { if !lanes_finite(take.controllers.view_of()) { return false } }
+    }
+    true
+}
+
+// Selection and viewport focus alone are not musical edits. Preserve them in
+// the snapshot so an actual edit still undoes to its original selection.
+priv fn content_changed(before: StudioSessionDoc, move after: StudioSessionDoc) -> bool {
+    if before.tracks.len() != after.tracks.len() { return true }
+    after.selected_track = before.selected_track
+    let saw_nonfinite = false
+    for i in 0..before.tracks.len() {
+        if before.tracks[i].notes.len() != after.tracks[i].notes.len() ||
+            lanes_changed(before.tracks[i].automation.view_of(), after.tracks[i].automation.view_of(), mut saw_nonfinite) {
+            return true
+        }
+        for j in 0..after.tracks[i].notes.len() {
+            after.tracks[i].notes[j].selected = before.tracks[i].notes[j].selected
+            if after.tracks[i].notes[j] != before.tracks[i].notes[j] { return true }
+        }
+    }
+    if before == after { return false }
+    if !saw_nonfinite && doc_scalars_finite(before) && doc_scalars_finite(after) { return true }
+    // JSON serializes non-finite floats as null; identical invalid values must
+    // not make an unchanged snapshot look dirty. Validation rejects new ones.
+    std.json.encode(before) != std.json.encode(after)
+}
+
+priv fn push_frame(mut stack: Vec<EditFrame>, move item: EditFrame) {
+    if stack.len() >= MAX_UNDO { let _ = stack.remove(0) catch { NotFound { .. } => return } }
+    stack.push(move item)
+}
+
+pub fn DawSession.finish_edit(mut s: DawSession, caption: str = "") -> bool {
+    if s.in_gesture() && !valid_bus_inputs(s) {
+        s.cancel_edit()
+        s.status_msg = "Choose an instrument track for MIDI and instrument layers"
+        return false
+    }
+    let pending = std.mem.replace(mut s.history.pending, .None)
+    let .Some(before) = move pending else { return false }
+    if !caption.is_empty() { before.label = caption.clone() }
+    let after = StudioSessionDoc.from_session(s)
+    if s.proposal.is_some() || s.brief.is_some() {
+        let change = take_listening_change(before.doc, mut after)
+        if !content_changed(before.doc, move after) {
+            if (change == ListeningChange {}) { return false }
+            return record_listening(mut s, move before, change)
+        }
+        // No unapproved document may enter the project journal.
+        if s.auditioning() {
+            recall_edit(mut s, before.doc) catch { StudioError { detail } => s.status_msg = detail }
+            return false
+        }
+    } else if !content_changed(before.doc, move after) { return false }
+    record_edit(mut s, move before)
+    true
+}
+
+priv fn record_edit(mut s: DawSession, move before: EditFrame) {
+    let key_changed = before.doc.root_pc != s.root_pc || before.doc.mode != studio_mode(s.mode)
+    push_edit(mut s, move before)
+    supersede_review(mut s, if key_changed { "key changed" } else { "project edited" })
+}
+
+priv fn push_edit(mut s: DawSession, move before: EditFrame) {
+    reset_clips(mut s)
+    return_to_project_master(mut s)
+    s.history.redo.clear()
+    push_frame(mut s.history.undo, move before)
+    s.history.revision += 1
+    s.history.version = s.history.revision
+}
+
+priv fn same_engine(tr: DawTrack, doc: StudioTrackDoc) -> bool {
+    let preset = doc.daw_preset ?? DawPresetId.Wt { kind: doc.preset }
+    if tr.preset != preset || tr.inst.max_voices() != doc.max_voices { return false }
+    if doc.custom_patch_json is .Some(text) { return tr.inst.to_compact_preset_json() == text }
+    tr.inst.to_compact_preset_json() == std.json.encode(doc.patch)
+}
+
+/// Prepare changed engines before touching the live project. Keep the existing
+/// synth and effect state for note, envelope, fader and tempo undo/redo.
+priv fn recall_edit(mut s: DawSession, doc: StudioSessionDoc) fails { StudioError } {
+    let (mode, conductor) = checked_settings(doc)?
+    let changes: Vec<(u64, DawTrack)> = []
+    for i in 0..doc.tracks.len() {
+        if i >= s.tracks.len() || !same_engine(s.tracks[i], doc.tracks[i]) {
+            changes.push((i, restore_track(doc.tracks[i], doc.bpm)?))
+        }
+    }
+    invalidate_hum(mut s)
+    reset_clips(mut s)
+    let prior_id = s.next_note_id
+    while s.tracks.len() > doc.tracks.len() {
+        let _ = s.tracks.pop() catch { NotFound { .. } => break }
+    }
+    for (i, tr) in move changes {
+        if i < s.tracks.len() { s.tracks[i] = move tr } else { s.tracks.push(move tr) }
+    }
+    for i in 0..doc.tracks.len() {
+        let d = doc.tracks[i]
+        if d.notes != s.tracks[i].notes {
+            reset_track_voices(mut s.tracks[i])
+            s.tracks[i].notes = d.notes.clone()
+        }
+        s.tracks[i].automation = d.automation.clone()
+        s.tracks[i].name = d.name.clone()
+        s.tracks[i].color_rgb = d.color_rgb
+        s.tracks[i].preset_kind = d.preset
+        s.tracks[i].volume = d.volume
+        s.tracks[i].pan = d.pan
+        s.tracks[i].muted = d.muted
+        s.tracks[i].soloed = d.soloed
+        apply_routing(mut s.tracks[i], d)
+    }
+    apply_settings(mut s, doc, mode, move conductor)
+    s.next_note_id = std.num.max(s.next_note_id, prior_id)
+}
+
+pub fn DawSession.cancel_edit(mut s: DawSession) {
+    let pending = std.mem.replace(mut s.history.pending, .None)
+    if move pending is .Some(before) {
+        recall_edit(mut s, before.doc) catch { StudioError { detail } => s.status_msg = detail }
+    }
+}
+
+pub fn DawSession.history_step(mut s: DawSession, redo: bool) -> bool {
+    history_jump(mut s, redo, 1)
+}
+
+// Restore only the destination. Intermediate frames move to the opposite
+// stack with the same labels as consecutive single steps, without rebuilding
+// each intermediate set of instruments. A failed recall leaves both stacks intact.
+priv fn history_jump(mut s: DawSession, redo: bool, steps: u64) -> bool {
+    if s.auditioning() || s.take.active || steps == 0 { return false }
+    if s.in_gesture() { let _ = s.finish_edit() }
+    let n = if redo { s.history.redo.len() } else { s.history.undo.len() }
+    if steps > n {
+        s.status_msg = if redo { "Nothing to redo" } else { "Nothing to undo" }
+        return false
+    }
+    let source = if redo { std.mem.replace(mut s.history.redo, []) } else { std.mem.replace(mut s.history.undo, []) }
+    let current = capture_edit(s, "")
+    recall_edit(mut s, source[n - steps].doc) catch {
+        StudioError { detail } => {
+            if redo { s.history.redo = move source } else { s.history.undo = move source }
+            s.status_msg = detail
+            return false
+        }
+    }
+    let verb = if redo { "Redid" } else { "Undid" }
+    s.status_msg = if steps == 1 { "$verb ${source[n - 1].label}" } else { "$verb $steps edits" }
+    for _ in 0..steps {
+        let frame = source.pop() catch { NotFound { .. } => break }
+        current.label = frame.label.clone()
+        if redo { push_frame(mut s.history.undo, move current) }
+        else { push_frame(mut s.history.redo, move current) }
+        current = move frame
+    }
+    if redo { s.history.redo = move source } else { s.history.undo = move source }
+    return_to_project_master(mut s)
+    s.history.version = current.version
+    s.history.revision += 1
+    supersede_review(mut s, "history changed")
+    true
+}
+
+test "Project journal groups changes across tracks, restores the save point and rejects stale redo" {
+    let s = starter_session()
+    let old = s.tracks[3].volume
+    s.begin_edit("automation")
+    s.tracks[3].volume = 1.0
+    s.tracks[2].replace_lane(AutomationLane {
+        target: LaneId { control: .Expression }, points: [ControlPoint { tick: 10, value: 0.25 }]
+    })?
+    s.set_bpm(160.0)
+    assert s.finish_edit() && s.revision() == 1 && s.modified()
+    s.mark_saved()
+    s.begin_edit("patch")
+    s.tracks[4].swap_daw_preset(.Fm { kind: .SlapFmBass }, s.bpm)
+    assert s.finish_edit()
+    assert s.history_step(false) && s.tracks[4].inst.kind == .Wavetable && !s.modified()
+    assert s.history_step(false) && s.tracks[3].volume == old && s.tracks[2].automation.is_empty()
+    assert s.bpm == 126.0 && s.modified() && s.revision() == 4
+    s.begin_edit("select")
+    s.select_all(1)
+    assert !s.finish_edit() && s.can_redo()
+    assert s.history_step(true) && !s.modified() && s.tracks[2].automation.len() == 1
+    s.begin_edit("pan")
+    s.tracks[3].pan = 1.0
+    s.cancel_edit()
+    assert s.tracks[3].pan == 0.0 && !s.modified() && s.can_redo()
+    s.begin_edit("mute")
+    s.tracks[1].muted = true
+    assert s.finish_edit() && !s.can_redo() && s.modified()
+}

@@ -1,0 +1,796 @@
+namespace tympanic.daw
+
+priv fn fill_tracks(mut s: StudioState, count: u64) fails { StudioError } {
+    while s.session.tracks.len() < count {
+        let _ = s.session.add_track(.Modal { kind: .FeltPiano }, "")?
+    }
+}
+
+priv fn wheel_over(mut scene: ui.Scene<StudioMsg>, mut p: StudioProbe, id: ui.Id, dx: f32, dy: f32)
+    needs { LiveAudio, std.sys.Fs }
+{
+    let shell = ui.FakeShell {}
+    let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+    let .Some(r) = scene.rect_of(id) else { assert false; return }
+    studio_input(mut scene, mut p, .Wheel { x: r.x + r.w * 0.5f32, y: r.y + r.h * 0.5f32, dx, dy })
+}
+
+test "Issue 21 wheel track scrolling works across Roll, Arrange, Mixer and Clips while keyboard selection reveals" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let ctrl = ui.Mods { ctrl: true }
+            // Piano Roll sidebar:, wheel browses without losing selection; Ctrl+PageDown reveals.
+            let p = StudioProbe { state: StudioState.new(false) }
+            fill_tracks(mut p.state, 16)?
+            let cmds0 = ui.Cmds.new<StudioMsg>()
+            update_studio(mut p.state, .SelectTrack { idx: 0 }, mut cmds0)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            let side = root.child("center").child("sidebar")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.roll_track_first == 0 && scene.rect_of(side.index(0).child("fader")).is_some()
+            wheel_over(mut scene, mut p, side, 0.0f32, 120.0f32)
+            assert p.state.roll_track_first == 1 && p.state.session.selected_track == 0
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert scene.rect_of(side.index(1).child("fader")).is_some()
+            assert scene.rect_of(side.index(0).child("fader")).is_none()
+            wheel_over(mut scene, mut p, side, 0.0f32, -120.0f32)
+            assert p.state.roll_track_first == 0
+            for _ in 0..15u64 {
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                studio_input(mut scene, mut p, .Key { key: .PageDown, mods: ctrl })
+            }
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.session.selected_track == 15
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert scene.rect_of(side.index(15).child("fader")).is_some()
+
+            // Arranger: wheel scrolls the visible track window and folded order is respected.
+            let ap = StudioProbe { state: StudioState.new(false) }
+            fill_tracks(mut ap.state, 16)?
+            let acmds = ui.Cmds.new<StudioMsg>()
+            update_studio(mut ap.state, .SelectTrack { idx: 0 }, mut acmds)
+            open_page(mut ap.state, .Arrange)
+            let ascene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let _ = ascene.step(ap.state, mut shell, ui.OutlineText {})
+            let arrange = root.child("arrange")
+            let rows = arrange.child("rows")
+            assert ap.state.arrange_first == 0 && ascene.rect_of(rows.child("row0")).is_some()
+            wheel_over(mut ascene, mut ap, rows, 0.0f32, 120.0f32)
+            assert ap.state.arrange_first == 1 && ap.state.session.selected_track == 0
+            let _ = ascene.step(ap.state, mut shell, ui.OutlineText {})
+            assert ascene.rect_of(rows.child("row1")).is_some() && ascene.rect_of(rows.child("row0")).is_none()
+            for _ in 0..15u64 {
+                let _ = ascene.step(ap.state, mut shell, ui.OutlineText {})
+                studio_input(mut ascene, mut ap, .Key { key: .PageDown, mods: ctrl })
+            }
+            let _ = ascene.step(ap.state, mut shell, ui.OutlineText {})
+            assert ap.state.session.selected_track == 15
+            let _ = ascene.step(ap.state, mut shell, ui.OutlineText {})
+            assert ascene.rect_of(rows.child("row15")).is_some()
+
+            // Mixer: vertical or horizontal wheel shifts the strip bank.
+            let mp = StudioProbe { state: StudioState.new(false) }
+            fill_tracks(mut mp.state, 16)?
+            let mcmds = ui.Cmds.new<StudioMsg>()
+            update_studio(mut mp.state, .SelectTrack { idx: 0 }, mut mcmds)
+            open_page(mut mp.state, .Mixer)
+            let mscene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let _ = mscene.step(mp.state, mut shell, ui.OutlineText {})
+            let mixer = root.child("mixer")
+            let strips = mixer.child("console").child("strips")
+            assert mp.state.mixer_first == 0 && mscene.rect_of(strips.index(0)).is_some()
+            wheel_over(mut mscene, mut mp, strips, 0.0f32, 120.0f32)
+            assert mp.state.mixer_first == 1 && mp.state.session.selected_track == 0
+            let _ = mscene.step(mp.state, mut shell, ui.OutlineText {})
+            assert mscene.rect_of(strips.index(1)).is_some() && mscene.rect_of(strips.index(0)).is_none()
+            wheel_over(mut mscene, mut mp, strips, -120.0f32, 0.0f32)
+            assert mp.state.mixer_first == 0
+            for _ in 0..15u64 {
+                let _ = mscene.step(mp.state, mut shell, ui.OutlineText {})
+                studio_input(mut mscene, mut mp, .Key { key: .PageDown, mods: ctrl })
+            }
+            let _ = mscene.step(mp.state, mut shell, ui.OutlineText {})
+            assert mp.state.session.selected_track == 15
+            let _ = mscene.step(mp.state, mut shell, ui.OutlineText {})
+            assert mscene.rect_of(strips.index(15)).is_some()
+
+            // Clips: wheel scrolls the visible track list and arrow paging stays usable.
+            let cp = StudioProbe { state: StudioState.new(false) }
+            fill_tracks(mut cp.state, 16)?
+            let ccmds = ui.Cmds.new<StudioMsg>()
+            update_studio(mut cp.state, .SelectTrack { idx: 0 }, mut ccmds)
+            open_page(mut cp.state, .Clips)
+            let cscene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let _ = cscene.step(cp.state, mut shell, ui.OutlineText {})
+            let clips = root.child("clips")
+            let crows = clips.child("rows")
+            assert cp.state.clips_first == 0 && cscene.rect_of(crows.index(0)).is_some()
+            wheel_over(mut cscene, mut cp, crows, 0.0f32, 120.0f32)
+            assert cp.state.clips_first == 1 && cp.state.session.selected_track == 0
+            let _ = cscene.step(cp.state, mut shell, ui.OutlineText {})
+            assert cscene.rect_of(crows.index(1)).is_some() && cscene.rect_of(crows.index(0)).is_none()
+            for _ in 0..15u64 {
+                let _ = cscene.step(cp.state, mut shell, ui.OutlineText {})
+                studio_input(mut cscene, mut cp, .Key { key: .PageDown, mods: ctrl })
+            }
+            let _ = cscene.step(cp.state, mut shell, ui.OutlineText {})
+            assert cp.state.session.selected_track == 15
+            let _ = cscene.step(cp.state, mut shell, ui.OutlineText {})
+            assert cscene.rect_of(crows.index(15)).is_some()
+        }
+    }
+}
+
+test "Issue 21 direct Add and Remove controls enforce track floor, ceiling, confirmation and undo" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            open_page(mut p.state, .Roll)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            let side = root.child("center").child("sidebar")
+            let controls = side.child("tracks").child("controls")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let before = p.state.session.tracks.len()
+            click_studio_control(mut scene, mut p, controls.child("plus"), size)
+            assert p.state.session.tracks.len() == before + 1
+            click_studio_control(mut scene, mut p, controls.child("minus"), size)
+            assert p.state.popup.kind == .Remove && p.state.session.tracks.len() == before + 1
+            let confirm = ui.Id.root().child("overlay").child("confirm").child("center").child("middle").child("panel").child("actions").child("confirm")
+            click_studio_control(mut scene, mut p, confirm, size)
+            assert p.state.session.tracks.len() == before && p.state.session.history.undo[p.state.session.history.undo.len() - 1u64].label.contains("Remove track")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { ctrl: true } })
+            assert p.state.session.tracks.len() == before + 1
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'y' }, mods: ui.Mods { ctrl: true } })
+            assert p.state.session.tracks.len() == before
+
+            // Fill to exactly 16: Add is visibly disabled and both Roll and Mixer expose the ceiling hint.
+            fill_tracks(mut p.state, STUDIO_MAX_TRACKS)?
+            let cmds0 = ui.Cmds.new<StudioMsg>()
+            update_studio(mut p.state, .SelectTrack { idx: 0 }, mut cmds0)
+            open_page(mut p.state, .Roll)
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let plus = controls.child("plus")
+            studio_input(mut scene, mut p, .Move { x: 40.0, y: 40.0 })
+            let .Some(pr) = scene.rect_of(plus) else { assert false; return }
+            studio_input(mut scene, mut p, .Move { x: pr.x + pr.w * 0.5f32, y: pr.y + pr.h * 0.5f32 })
+            assert editor_hint(p.state, plus) == "Track limit reached (16/16)"
+            click_studio_control(mut scene, mut p, plus, size)
+            assert p.state.session.tracks.len() == STUDIO_MAX_TRACKS
+            open_page(mut p.state, .Mixer)
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let mix_add = root.child("mixer").child("toolbar").child("track_nav").child("add")
+            let .Some(mr) = scene.rect_of(mix_add) else { assert false; return }
+            studio_input(mut scene, mut p, .Move { x: mr.x + mr.w * 0.5f32, y: mr.y + mr.h * 0.5f32 })
+            assert editor_hint(p.state, mix_add) == "Track limit reached (16/16)"
+            click_studio_control(mut scene, mut p, mix_add, size)
+            assert p.state.session.tracks.len() == STUDIO_MAX_TRACKS
+            open_page(mut p.state, .Roll)
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(cr) = scene.rect_of(side.index(0)) else { assert false; return }
+            studio_right(mut scene, mut p.state, cr.x + 10.0, cr.y + 10.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let menu = ui.Id.root().child("overlay").child("track_menu").child("anchor").child("menu")
+            click_studio_control(mut scene, mut p, menu.child("duplicate"), size)
+            assert p.state.popup.kind == .TrackMenu && p.state.session.tracks.len() == STUDIO_MAX_TRACKS
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Escape })
+
+            // Floor: one track disables Remove, blocks confirmation and keeps Delete non-destructive.
+            let one = StudioProbe { state: StudioState.new(false) }
+            one.state.session = DawSession.new_project()
+            open_page(mut one.state, .Roll)
+            scene.invalidate()
+            let _ = scene.step(one.state, mut shell, ui.OutlineText {})
+            let one_minus = controls.child("minus")
+            assert !track_can_remove(one.state.session) && editor_hint(one.state, one_minus) == "Keep at least one instrument track"
+            click_studio_control(mut scene, mut one, one_minus, size)
+            assert one.state.session.tracks.len() == 1 && one.state.popup.kind == .Closed
+            open_page(mut one.state, .Project)
+            scene.invalidate()
+            let _ = scene.step(one.state, mut shell, ui.OutlineText {})
+            let project_delete = root.child("project").child("body").child("session").child("track").child("track_actions").child("delete")
+            click_studio_control(mut scene, mut one, project_delete, size)
+            assert one.state.session.tracks.len() == 1 && one.state.popup.kind == .Closed
+            open_page(mut one.state, .Roll)
+            scene.invalidate()
+            let _ = scene.step(one.state, mut shell, ui.OutlineText {})
+            let oc = ui.Id.root().child("root").child("center").child("sidebar").index(0)
+            let .Some(ocr) = scene.rect_of(oc) else { assert false; return }
+            studio_right(mut scene, mut one.state, ocr.x + 10.0, ocr.y + 10.0)
+            let _ = scene.step(one.state, mut shell, ui.OutlineText {})
+            let omenu = ui.Id.root().child("overlay").child("track_menu").child("anchor").child("menu")
+            click_studio_control(mut scene, mut one, omenu.child("remove"), size)
+            assert one.state.popup.kind == .TrackMenu && one.state.session.tracks.len() == 1
+            let _ = scene.step(one.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut one, .Key { key: .Escape })
+            assert one.state.popup.kind == .Closed
+
+            // Preview guard: right-click track actions stay closed until the preview is resolved.
+            let pv = StudioProbe { state: light_test_state() }
+            let request = r#"{"title":"Room for lead","reason":"Move the pad","expected_revision":0,"edits":[{"tool":"set_track_mix","arguments":{"track_idx":3,"pan":0.32}}]}"#
+            let _ = session_call(mut pv.state.session, "propose_edits", request, true)?
+            pv.state.session.review(1, .Preview)?
+            open_page(mut pv.state, .Roll)
+            scene.invalidate()
+            let _ = scene.step(pv.state, mut shell, ui.OutlineText {})
+            let pc = ui.Id.root().child("root").child("center").child("sidebar").index(0)
+            let .Some(pcr) = scene.rect_of(pc) else { assert false; return }
+            studio_right(mut scene, mut pv.state, pcr.x + 10.0, pcr.y + 10.0)
+            assert pv.state.popup.kind == .Closed && pv.state.session.status_msg.contains("Apply or dismiss the preview")
+        }
+    }
+}
+
+test "Issue 21 right-click track menu renames, duplicates, moves, removes and dismisses cleanly" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            open_page(mut p.state, .Roll)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            let side = root.child("center").child("sidebar")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(card) = scene.rect_of(side.index(2)) else { assert false; return }
+            studio_right(mut scene, mut p.state, card.x + 12.0, card.y + 12.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.popup.kind == .TrackMenu && p.state.session.selected_track == 2
+            let menu = ui.Id.root().child("overlay").child("track_menu").child("anchor").child("menu")
+            assert scene.rect_of(menu).is_some()
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+
+            // Rename opens its field, accepts typing and applies through Undo.
+            click_studio_control(mut scene, mut p, menu.child("rename"), size)
+            assert p.state.popup.kind == .RenameTrack
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let field = ui.Id.root().child("overlay").child("rename_track").child("center").child("middle").child("panel").child("track_name")
+            let .Some(fr) = scene.rect_of(field) else { assert false; return }
+            studio_input(mut scene, mut p, .Down { x: fr.x + 10.0, y: fr.y + fr.h * 0.5f32 })
+            studio_input(mut scene, mut p, .Up { x: fr.x + 10.0, y: fr.y + fr.h * 0.5f32 })
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+            studio_input(mut scene, mut p, .Commit { text: "Atmos" })
+            click_studio_control(mut scene, mut p, ui.Id.root().child("overlay").child("rename_track").child("center").child("middle").child("panel").child("actions").child("confirm"), size)
+            assert p.state.popup.kind == .Closed && p.state.session.tracks[2].name == "Atmos"
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { ctrl: true } })
+            assert p.state.session.tracks[2].name != "Atmos"
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'y' }, mods: ui.Mods { ctrl: true } })
+            assert p.state.session.tracks[2].name == "Atmos"
+
+            // Duplicate, move and remove routes on the opened track.
+            let count = p.state.session.tracks.len()
+            studio_right(mut scene, mut p.state, card.x + 12.0, card.y + 12.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            click_studio_control(mut scene, mut p, menu.child("duplicate"), size)
+            assert p.state.session.tracks.len() == count + 1 && p.state.session.selected_track == 3
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { ctrl: true } })
+            assert p.state.session.tracks.len() == count
+
+            let sel2 = ui.Cmds.new<StudioMsg>()
+            update_studio(mut p.state, .SelectTrack { idx: 2 }, mut sel2)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let before_name = p.state.session.tracks[2].name.clone()
+            studio_right(mut scene, mut p.state, card.x + 12.0, card.y + 12.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            click_studio_control(mut scene, mut p, menu.child("down"), size)
+            assert p.state.session.selected_track == 3 && p.state.session.tracks[3].name == before_name
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { ctrl: true } })
+            assert p.state.session.tracks[2].name == before_name
+            let sel2 = ui.Cmds.new<StudioMsg>()
+            update_studio(mut p.state, .SelectTrack { idx: 2 }, mut sel2)
+
+            // Remove track… uses the confirmation dialog rather than deleting directly.
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_right(mut scene, mut p.state, card.x + 12.0, card.y + 12.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            click_studio_control(mut scene, mut p, menu.child("remove"), size)
+            assert p.state.popup.kind == .Remove && p.state.session.tracks.len() == count
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Escape })
+            assert p.state.popup.kind == .Closed && p.state.session.tracks.len() == count
+
+            // Escape and outside click dismiss; right-click on a knob still opens automation.
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_right(mut scene, mut p.state, card.x + 12.0, card.y + 12.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.popup.kind == .TrackMenu
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Escape })
+            assert p.state.popup.kind == .Closed
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_right(mut scene, mut p.state, card.x + 12.0, card.y + 12.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let backdrop = ui.Id.root().child("overlay").child("track_menu").child("backdrop")
+            let .Some(br) = scene.rect_of(backdrop) else { assert false; return }
+            studio_input(mut scene, mut p, .Down { x: br.x + 8.0, y: br.y + 8.0 })
+            studio_input(mut scene, mut p, .Up { x: br.x + 8.0, y: br.y + 8.0 })
+            assert p.state.popup.kind == .Closed
+
+            // Arranger track header opens the same menu; right-click on a clip strip still targets bars.
+            open_page(mut p.state, .Arrange)
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let strip = root.child("arrange").child("rows").child("row2").child("strip")
+            let .Some(sr) = scene.rect_of(strip) else { assert false; return }
+            studio_right(mut scene, mut p.state, sr.x + 12.0, sr.y + 10.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.popup.kind == .TrackMenu && p.state.session.selected_track == 2
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Escape })
+
+            // Mixer strip opens the menu too while right-click faders stay on automation.
+            open_page(mut p.state, .Mixer)
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let strip_m = root.child("mixer").child("console").child("strips").index(2)
+            let .Some(mr) = scene.rect_of(strip_m) else { assert false; return }
+            studio_right(mut scene, mut p.state, mr.x + 12.0, mr.y + 12.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.popup.kind == .TrackMenu && p.state.session.selected_track == 2
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Escape })
+            assert p.state.popup.kind == .Closed
+        }
+    }
+}
+
+test "Issue 21 compact and desktop track lists, dialogs and menus have zero layout warnings" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            fill_tracks(mut p.state, 16)?
+            let cmds0 = ui.Cmds.new<StudioMsg>()
+            update_studio(mut p.state, .SelectTrack { idx: 0 }, mut cmds0)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            for page in [StudioPage.Roll, .Arrange, .Mixer, .Clips, .Project] {
+                open_page(mut p.state, page)
+                scene.invalidate()
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            }
+            open_page(mut p.state, .Roll)
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let card = ui.Id.root().child("root").child("center").child("sidebar").index(1)
+            let .Some(cr) = scene.rect_of(card) else { assert false; return }
+            studio_right(mut scene, mut p.state, cr.x + 10.0, cr.y + 10.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.popup.kind == .TrackMenu && ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            let menu = ui.Id.root().child("overlay").child("track_menu").child("anchor").child("menu")
+            click_studio_control(mut scene, mut p, menu.child("rename"), size)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.popup.kind == .RenameTrack && ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            studio_input(mut scene, mut p, .Key { key: .Escape })
+            assert p.state.popup.kind == .Closed && p.state.files.track == p.state.session.tracks[p.state.session.selected_track].name
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_right(mut scene, mut p.state, cr.x + 10.0, cr.y + 10.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            click_studio_control(mut scene, mut p, menu.child("remove"), size)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.popup.kind == .Remove && ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            studio_input(mut scene, mut p, .Key { key: .Escape })
+            assert p.state.popup.kind == .Closed && p.state.session.tracks.len() == STUDIO_MAX_TRACKS
+        }
+    }
+}
+
+priv fn wheel_scroll_at(mut scene: ui.Scene<StudioMsg>, mut p: StudioProbe, x: f32, y: f32, dx: f32, dy: f32, precise: bool)
+    needs { LiveAudio, std.sys.Fs }
+{
+    studio_input(mut scene, mut p, .Wheel { x, y, dx, dy, precise })
+}
+
+priv fn wheel_scroll_over(mut scene: ui.Scene<StudioMsg>, mut p: StudioProbe, id: ui.Id, dx: f32, dy: f32, precise: bool)
+    needs { LiveAudio, std.sys.Fs }
+{
+    let shell = ui.FakeShell {}
+    let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+    let .Some(r) = scene.rect_of(id) else { assert false; return }
+    wheel_scroll_at(mut scene, mut p, r.x + r.w * 0.5f32, r.y + r.h * 0.5f32, dx, dy, precise)
+}
+
+test "Issue 21 wheel scrolling defers during fader drags and Gate clip holds without losing release" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+
+            // Roll sidebar fader drag: wheel must not scroll the fader out from under the pointer.
+            let p = StudioProbe { state: StudioState.new(false) }
+            fill_tracks(mut p.state, 16)?
+            let cmds0 = ui.Cmds.new<StudioMsg>()
+            update_studio(mut p.state, .SelectTrack { idx: 0 }, mut cmds0)
+            open_page(mut p.state, .Roll)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let side = root.child("center").child("sidebar")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(fr) = scene.rect_of(side.index(0).child("fader")) else { assert false; return }
+            let fx = fr.x + fr.w * 0.4f32
+            let fy = fr.y + fr.h * 0.5f32
+            studio_input(mut scene, mut p, .Down { x: fx, y: fy })
+            studio_input(mut scene, mut p, .Move { x: fx + 12.0f32, y: fy })
+            assert p.state.session.in_gesture() && scene.is_dragging()
+            wheel_over(mut scene, mut p, side, 0.0f32, 120.0f32)
+            assert p.state.roll_track_first == 0 && p.state.session.in_gesture() && scene.is_dragging()
+            studio_input(mut scene, mut p, .Up { x: fx + 12.0f32, y: fy })
+            assert !p.state.session.in_gesture() && !scene.is_dragging()
+            let _ = tick_redraw(mut p.state)
+            for _ in 0..16u64 { assert !tick_redraw(mut p.state) }
+
+            // Mixer fader drag: the release still lands on the original strip.
+            let mp = StudioProbe { state: light_test_state() }
+            mixer_fixture(mut mp.state)
+            fill_tracks(mut mp.state, 16)?
+            let mcmds = ui.Cmds.new<StudioMsg>()
+            update_studio(mut mp.state, .SelectTrack { idx: 0 }, mut mcmds)
+            open_page(mut mp.state, .Mixer)
+            let mscene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let mixer = root.child("mixer")
+            let strips = mixer.child("console").child("strips")
+            let _ = mscene.step(mp.state, mut shell, ui.OutlineText {})
+            let .Some(mf) = mscene.rect_of(strips.index(0).child("levels").child("fader")) else { assert false; return }
+            let mx = mf.x + mf.w * 0.4f32
+            let my = mf.y + mf.h * 0.5f32
+            studio_input(mut mscene, mut mp, .Down { x: mx, y: my })
+            studio_input(mut mscene, mut mp, .Move { x: mx + 10.0f32, y: my })
+            assert mp.state.session.in_gesture() && mscene.is_dragging()
+            wheel_over(mut mscene, mut mp, strips, 0.0f32, 120.0f32)
+            assert mp.state.mixer_first == 0 && mp.state.session.in_gesture() && mscene.is_dragging()
+            studio_input(mut mscene, mut mp, .Up { x: mx + 10.0f32, y: my })
+            assert !mp.state.session.in_gesture() && !mscene.is_dragging()
+            let _ = tick_redraw(mut mp.state)
+            for _ in 0..16u64 { assert !tick_redraw(mut mp.state) }
+        }
+
+        // Gate clip hold: wheel must not scroll the held cell away before release or cancel.
+        for cancel in [false, true] {
+            let shell = ui.FakeShell {}
+            let p = StudioProbe { state: StudioState.new(false) }
+            set_follow(mut p.state.session, FollowArgs { track_idx: 0,
+                rule: FollowRule { start_bar: 0, action: .Off, mode: .Gate } })?
+            open_page(mut p.state, .Clips)
+            let size = ui.Size.new(1024.0, 720.0)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let clips = ui.Id.root().child("root").child("clips")
+            let rows = clips.child("rows")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(cr) = scene.rect_of(rows.index(0).child("cell0")) else { assert false; return }
+            let x = cr.x + cr.w * 0.5f32
+            let y = cr.y + cr.h * 0.5f32
+            studio_input(mut scene, mut p, .Down { x, y })
+            assert p.state.clip_hold && scene.is_dragging() && requested_clips(p.state.session).picks[0] == 0
+            let before = p.state.clips_first
+            wheel_over(mut scene, mut p, rows, 0.0f32, 120.0f32)
+            assert p.state.clips_first == before && p.state.clip_hold && scene.is_dragging()
+            if cancel { studio_input(mut scene, mut p, .Cancel) }
+            else { studio_input(mut scene, mut p, .Up { x, y }) }
+            assert !p.state.clip_hold && !scene.is_dragging()
+            assert requested_clips(p.state.session).picks[0] == CLIP_STOP
+        }
+    }
+}
+
+test "Issue 21 wheel input keeps Touch and Latch automation recording active" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: light_test_state() }
+        mixer_fixture(mut p.state)
+        fill_tracks(mut p.state, 16)?
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut p.state, .SelectTrack { idx: 0 }, mut cmds)
+        open_page(mut p.state, .Mixer)
+        let size = ui.Size.new(1024.0, 720.0)
+        let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let shell = ui.FakeShell {}
+        let root = ui.Id.root().child("root")
+        let strips = root.child("mixer").child("console").child("strips")
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        update_studio(mut p.state, .RideMode, mut cmds)
+        assert p.state.ride.mode == .Touch
+        update_studio(mut p.state, .TogglePlay, mut cmds)
+        assert p.state.session.playing
+        let .Some(f) = scene.rect_of(strips.index(0).child("levels").child("fader")) else { assert false; return }
+        let x = f.x + f.w * 0.37f32
+        let y = f.y + f.h * 0.5f32
+        studio_input(mut scene, mut p, .Down { x, y })
+        studio_input(mut scene, mut p, .Move { x, y: y - 8.0f32 })
+        assert p.state.ride.active && p.state.ride.mode == .Touch && p.state.session.in_gesture()
+        let revision = p.state.session.revision()
+        let undo = p.state.session.history.undo.len()
+        let first = p.state.mixer_first
+        wheel_scroll_over(mut scene, mut p, strips, 0.0f32, 1.0f32, true)
+        assert p.state.ride.active && p.state.ride.mode == .Touch
+        assert p.state.session.revision() == revision && p.state.session.history.undo.len() == undo
+        assert p.state.mixer_first == first
+        studio_input(mut scene, mut p, .Up { x, y })
+        assert !p.state.ride.active && !p.state.session.in_gesture()
+        assert p.state.session.revision() == revision + 1 && p.state.session.history.undo.len() == undo + 1
+
+        update_studio(mut p.state, .RideMode, mut cmds)
+        assert p.state.ride.mode == .Latch
+        let .Some(f2) = scene.rect_of(strips.index(0).child("levels").child("fader")) else { assert false; return }
+        let x2 = f2.x + f2.w * 0.37f32
+        let y2 = f2.y + f2.h * 0.5f32
+        studio_input(mut scene, mut p, .Down { x: x2, y: y2 })
+        studio_input(mut scene, mut p, .Move { x: x2, y: y2 - 8.0f32 })
+        studio_input(mut scene, mut p, .Up { x: x2, y: y2 })
+        assert p.state.ride.active && p.state.ride.mode == .Latch && p.state.session.in_gesture()
+        let latch_rev = p.state.session.revision()
+        let latch_undo = p.state.session.history.undo.len()
+        wheel_scroll_over(mut scene, mut p, strips, 0.0f32, 1.0f32, true)
+        assert p.state.ride.active && p.state.session.revision() == latch_rev
+        assert p.state.session.history.undo.len() == latch_undo && p.state.mixer_first == 0
+        wheel_scroll_over(mut scene, mut p, strips, 0.0f32, 24.0f32, true)
+        assert p.state.ride.active && p.state.session.revision() == latch_rev
+        assert p.state.session.history.undo.len() == latch_undo && p.state.mixer_first == 1
+        studio_input(mut scene, mut p, .Key { key: .Escape })
+        assert !p.state.ride.active && !p.state.session.in_gesture() && p.state.session.revision() == latch_rev
+    }
+}
+
+test "Issue 21 mixed precise and discrete wheel input never reverses and Mixer uses the dominant axis" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        fill_tracks(mut p.state, 16)?
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut p.state, .SelectTrack { idx: 0 }, mut cmds)
+        open_page(mut p.state, .Roll)
+        let size = ui.Size.new(1024.0, 720.0)
+        let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let shell = ui.FakeShell {}
+        let side = ui.Id.root().child("root").child("center").child("sidebar")
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        wheel_over(mut scene, mut p, side, 0.0f32, 120.0f32)
+        wheel_over(mut scene, mut p, side, 0.0f32, 120.0f32)
+        assert p.state.roll_track_first == 2
+        wheel_scroll_over(mut scene, mut p, side, 0.0f32, 10.0f32, true)
+        assert p.state.roll_track_first == 2
+        wheel_over(mut scene, mut p, side, 0.0f32, -120.0f32)
+        assert p.state.roll_track_first == 1
+        wheel_scroll_over(mut scene, mut p, side, 0.0f32, 1.0f32, true)
+        assert p.state.roll_track_first == 1
+
+        let mp = StudioProbe { state: light_test_state() }
+        mixer_fixture(mut mp.state)
+        fill_tracks(mut mp.state, 16)?
+        let mcmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut mp.state, .SelectTrack { idx: 0 }, mut mcmds)
+        open_page(mut mp.state, .Mixer)
+        let mscene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let strips = ui.Id.root().child("root").child("mixer").child("console").child("strips")
+        let _ = mscene.step(mp.state, mut shell, ui.OutlineText {})
+        wheel_scroll_over(mut mscene, mut mp, strips, 3.0f32, 120.0f32, false)
+        assert mp.state.mixer_first == 1
+        wheel_scroll_over(mut mscene, mut mp, strips, -120.0f32, 3.0f32, false)
+        assert mp.state.mixer_first == 0
+    }
+}
+
+test "Issue 21 Arranger final bank header fits all controls for 16 tracks at every row size and both window sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            for mix in [false, true] {
+                let p = StudioProbe { state: StudioState.new(false) }
+                fill_tracks(mut p.state, 16)?
+                p.state.arrange.mix = mix
+                open_page(mut p.state, .Arrange)
+                let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+                let shell = ui.FakeShell {}
+                let head = ui.Id.root().child("root").child("arrange").child("ruler").child("head")
+                let tracks = head.child("tracks")
+                let controls = tracks.child("controls")
+                for row_size in 0..4u64 {
+                    p.state.arrange.row_size = row_size
+                    select_track(mut p.state, 15)
+                    scene.invalidate()
+                    let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                    let .Some(head_r) = scene.rect_of(head) else { assert false; return }
+                    let .Some(count_r) = scene.rect_of(tracks.child("count")) else { assert false; return }
+                    let .Some(copy_r) = scene.rect_of(controls.child("copy")) else { assert false; return }
+                    assert count_r.x >= head_r.x - 0.5f32 && copy_r.x + copy_r.w <= head_r.x + head_r.w + 0.5f32
+                    assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "Issue 21 MCP page navigation dismisses the track menu and rejects stale actions" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: light_test_state() }
+        open_page(mut p.state, .Roll)
+        let size = ui.Size.new(1024.0, 720.0)
+        let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let shell = ui.FakeShell {}
+        let side = ui.Id.root().child("root").child("center").child("sidebar")
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let .Some(card) = scene.rect_of(side.index(2)) else { assert false; return }
+        studio_right(mut scene, mut p.state, card.x + 12.0f32, card.y + 12.0f32)
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        assert p.state.popup.kind == .TrackMenu && p.state.popup.origin_page == .Roll
+        // A direct page mutation still invalidates the originating page before execution.
+        let count = p.state.session.tracks.len()
+        p.state.page = .Arrange
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut p.state, .TrackMenu { action: .Pick { index: 1u64 } }, mut cmds)
+        assert p.state.popup.kind == .Closed && p.state.session.tracks.len() == count
+        assert p.state.session.status_msg.contains("Page changed")
+
+        // MCP launch_clips switches to Clips and dismisses an open menu.
+        open_page(mut p.state, .Roll)
+        scene.invalidate()
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_right(mut scene, mut p.state, card.x + 12.0f32, card.y + 12.0f32)
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        assert p.state.popup.kind == .TrackMenu
+        let args = LaunchClips { mix: ClipMix { clip_bars: 1,
+            sources: [ClipChoice { track_idx: 0, start_bar: .Some(0) }] }, quantize: .Now }
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(std.json.encode(LinkCall { tool: "launch_clips", arguments: std.json.encode(args) }))
+        assert link_result(mut p.state, raw) is .Some(reply) && reply.ok
+        assert p.state.page == .Clips && p.state.popup.kind == .Closed
+        update_studio(mut p.state, .TrackMenu { action: .Pick { index: 1u64 } }, mut cmds)
+        assert p.state.popup.kind == .Closed && p.state.session.tracks.len() == count
+    }
+}
+
+test "Issue 21 Roll sidebar wheel scrolling covers gaps header tabs and edit rows without stealing pitch scroll" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        fill_tracks(mut p.state, 16)?
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut p.state, .SelectTrack { idx: 0 }, mut cmds)
+        open_page(mut p.state, .Roll)
+        let size = ui.Size.new(1024.0, 720.0)
+        let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let shell = ui.FakeShell {}
+        let root = ui.Id.root().child("root")
+        let side = root.child("center").child("sidebar")
+        let grid = root.child("center").child("piano_panel").child("roll_stack")
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+
+        wheel_over(mut scene, mut p, side.child("tracks").child("count"), 0.0f32, 120.0f32)
+        assert p.state.roll_track_first == 1
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let .Some(c0) = scene.rect_of(side.index(1)) else { assert false; return }
+        let .Some(c1) = scene.rect_of(side.index(2)) else { assert false; return }
+        wheel_scroll_at(mut scene, mut p, c0.x + c0.w * 0.5f32, (c0.y + c0.h + c1.y) * 0.5f32, 0.0f32, 120.0f32, false)
+        assert p.state.roll_track_first == 2
+
+        wheel_over(mut scene, mut p, side.child("note_tabs").child("tracks"), 0.0f32, 120.0f32)
+        assert p.state.roll_track_first == 3
+        wheel_over(mut scene, mut p, side.child("edit").child("dup"), 0.0f32, 120.0f32)
+        assert p.state.roll_track_first == 4
+
+        let first = p.state.roll_track_first
+        let pitch = p.state.scroll_top_midi
+        wheel_over(mut scene, mut p, grid, 0.0f32, 120.0f32)
+        assert p.state.roll_track_first == first && p.state.scroll_top_midi != pitch
+
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        click_studio_control(mut scene, mut p, side.child("note_tabs").child("transform"), size)
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        assert p.state.roll.inspector.is_some() && scene.rect_of(side.child("transforms")).is_some()
+        let before = p.state.roll_track_first
+        wheel_over(mut scene, mut p, side, 0.0f32, 120.0f32)
+        assert p.state.roll_track_first == before
+    }
+}
+
+test "Issue 21 Mix workspace keeps Mixer-only hints and proposal-withdrawal notices" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: light_test_state() }
+        open_page(mut p.state, .Mixer)
+        let size = ui.Size.new(1024.0, 720.0)
+        let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let shell = ui.FakeShell {}
+        let root = ui.Id.root().child("root")
+        let mixer = root.child("mixer")
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        assert editor_hint(p.state, mixer.child("toolbar").child("track_nav").child("add")) == "Add track"
+        let selected = p.state.session.selected_track
+        let fader = mixer.child("console").child("strips").index(selected).child("levels").child("fader")
+        let .Some(fr) = scene.rect_of(fader) else { assert false; return }
+        studio_input(mut scene, mut p, .Move { x: fr.x + fr.w * 0.5f32, y: fr.y + fr.h * 0.5f32 })
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        assert scene.hovered() == fader
+        let hint = editor_hint(p.state, scene.hovered())
+        assert hint.is_empty() && !hint.contains("Tools") && !hint.contains("Select all")
+        p.state.session.status_msg = "Proposal withdrawn · loop changed"
+        scene.invalidate()
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        assert scene.rect_of(root.child("subnav").child("notice").child("reason")).is_some()
+    }
+}
+
+test "Issue 21 keyboard track navigation during Gate hold or Touch/Latch drag never locks scrolling" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let sizes = [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)]
+        for size in sizes {
+            // 1. Gate clip held on track 16 -> wheel -> Ctrl+PageDown -> release / cancel -> wheel still works.
+            for cancel in [false, true] {
+                let p = StudioProbe { state: light_test_state() }
+                fill_tracks(mut p.state, 16)?
+                set_follow(mut p.state.session, FollowArgs { track_idx: 15,
+                    rule: FollowRule { start_bar: 0, action: .Off, mode: .Gate } })?
+                let cmds = ui.Cmds.new<StudioMsg>()
+                update_studio(mut p.state, .SelectTrack { idx: 15 }, mut cmds)
+                open_page(mut p.state, .Clips)
+                let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+                let shell = ui.FakeShell {}
+                let rows = ui.Id.root().child("root").child("clips").child("rows")
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(cr) = scene.rect_of(rows.index(15).child("cell0")) else { assert false; return }
+                let x = cr.x + cr.w * 0.5f32
+                let y = cr.y + cr.h * 0.5f32
+                studio_input(mut scene, mut p, .Down { x, y })
+                assert p.state.clip_hold && scene.is_dragging() && requested_clips(p.state.session).picks[15] == 0
+                let before = p.state.clips_first
+                wheel_over(mut scene, mut p, rows, 0.0f32, -120.0f32)
+                studio_input(mut scene, mut p, .Key { key: .PageDown, mods: ui.Mods { ctrl: true } })
+                assert p.state.session.selected_track == 15 && p.state.clips_first == before
+                assert p.state.clip_hold && scene.rect_of(rows.index(15).child("cell0")).is_some()
+                if cancel { studio_input(mut scene, mut p, .Cancel) }
+                else { studio_input(mut scene, mut p, .Up { x, y }) }
+                assert !p.state.clip_hold && !scene.is_dragging()
+                assert requested_clips(p.state.session).picks[15] == CLIP_STOP
+                wheel_over(mut scene, mut p, rows, 0.0f32, -120.0f32)
+                assert !p.state.clips_follow
+                let after_first = p.state.clips_first
+                wheel_over(mut scene, mut p, rows, 0.0f32, -120.0f32)
+                assert p.state.clips_first + 1u64 == after_first
+            }
+
+            // 2. Mixer Touch and Latch fader drag on track 16 -> wheel -> Ctrl+PageDown -> release/Esc -> wheel works.
+            for latch in [false, true] {
+                let p = StudioProbe { state: light_test_state() }
+                mixer_fixture(mut p.state)
+                fill_tracks(mut p.state, 16)?
+                let cmds = ui.Cmds.new<StudioMsg>()
+                update_studio(mut p.state, .SelectTrack { idx: 15 }, mut cmds)
+                open_page(mut p.state, .Mixer)
+                update_studio(mut p.state, .RideMode, mut cmds)
+                if latch { update_studio(mut p.state, .RideMode, mut cmds) }
+                update_studio(mut p.state, .TogglePlay, mut cmds)
+                let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+                let shell = ui.FakeShell {}
+                let strips = ui.Id.root().child("root").child("mixer").child("console").child("strips")
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(f) = scene.rect_of(strips.index(15).child("levels").child("fader")) else { assert false; return }
+                let x = f.x + f.w * 0.37f32
+                let y = f.y + f.h * 0.5f32
+                studio_input(mut scene, mut p, .Down { x, y })
+                studio_input(mut scene, mut p, .Move { x, y: y - 8.0f32 })
+                assert p.state.ride.active && p.state.pointer_drag && scene.is_dragging()
+                let before = p.state.mixer_first
+                wheel_over(mut scene, mut p, strips, 0.0f32, -120.0f32)
+                studio_input(mut scene, mut p, .Key { key: .PageDown, mods: ui.Mods { ctrl: true } })
+                assert p.state.session.selected_track == 15 && p.state.mixer_first == before
+                assert p.state.pointer_drag && scene.rect_of(strips.index(15).child("levels").child("fader")).is_some()
+                studio_input(mut scene, mut p, .Up { x, y })
+                if latch {
+                    assert p.state.ride.active && !p.state.pointer_drag
+                    studio_input(mut scene, mut p, .Key { key: .Escape })
+                }
+                assert !p.state.ride.active && !p.state.pointer_drag && !p.state.session.in_gesture()
+                wheel_over(mut scene, mut p, strips, 0.0f32, -120.0f32)
+                assert !p.state.mixer_follow
+                let after_mix = p.state.mixer_first
+                wheel_over(mut scene, mut p, strips, 0.0f32, -120.0f32)
+                assert p.state.mixer_first + 1u64 == after_mix
+            }
+        }
+    }
+}

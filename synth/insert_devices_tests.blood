@@ -1,0 +1,379 @@
+namespace tympanic.synth
+
+test "new insert readouts report physical units and short control labels" {
+    assert InsertKind.Phaser.defaults().value_text(2) == "33%"
+    assert InsertKind.AutoWah.defaults().value_text(0) == "6.0 dB"
+    assert InsertKind.AutoWah.defaults().value_text(2) == "140 ms"
+    assert InsertKind.BitCrusher.defaults().value_text(0) == "8 bit"
+    assert InsertKind.BitCrusher.defaults().value_text(1) == "25.0%"
+    assert InsertKind.Amp.defaults().value_text(2) == "0.0 dB"
+    assert InsertKind.DeEsser.defaults().value_text(0) == "6000 Hz"
+    assert InsertKind.DeEsser.defaults().value_text(2) == "9.0 dB"
+    assert InsertKind.Plate.defaults().value_text(0) == "0.85 s"
+    for kind in [InsertKind.Phaser, .AutoWah, .BitCrusher, .Amp, .DeEsser, .Plate,
+        .BellEQ, .TiltEQ, .Doubler, .Rotary, .Resonator, .RingMod] {
+        for label in kind.param_labels() { assert label.len() <= 8 }
+    }
+}
+
+// Measure the last 50 ms after a 100 ms preroll. Every frequency in these
+// tests has an integer number of cycles in the measurement window.
+priv fn insert_tone_gain(mut rack: InsertRack, cfg: InsertConfig, hz: f32, level: f32) -> f32 {
+    rack.reset()
+    let l = [0.0f32; 2400]
+    let r = [0.0f32; 2400]
+    let tone = [0.0f32; 2400]
+    for i in 0..2400u64 { tone[i] = level * audio.fast_sin01(hz * i.to_f32() / 48000.0) }
+    for _ in 0..3u64 {
+        l = tone
+        rack.process_block(mut l, mut r, [], [], 2400, 120.0, insert_single(cfg))
+    }
+    let sum = 0.0f32
+    for i in 0..2400u64 {
+        assert r[i] == 0.0
+        sum += l[i] * l[i]
+    }
+    std.f32.sqrt(sum / 1200.0) / level
+}
+
+test "phaser centers a deep notch at 900 Hz, preserves wet power and sweeps in stereo" {
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .Phaser, params: [0.0, 0.0, 0.5, 0.5] }
+    assert insert_tone_gain(mut rack, cfg, 900.0, 0.25) < 0.001
+    assert insert_tone_gain(mut rack, cfg, 1560.0, 0.25) > 0.99
+    cfg.params[3] = 1.0
+    assert (insert_tone_gain(mut rack, cfg, 900.0, 0.25) - 1.0).abs() < 0.001
+    rack.reset()
+    let l = [0.0f32; 2400]
+    for i in 0..2400u64 { l[i] = audio.fast_sin01(i.to_f32() * 900.0 / 48000.0) }
+    let r = l
+    cfg.params = [0.0, 0.4, 0.5, 0.5]
+    rack.process_block(mut l, mut r, [], [], 2400, 120.0, insert_single(cfg))
+    let left = 0.0f32
+    let right = 0.0f32
+    for i in 1200..2400u64 {
+        left += l[i] * l[i]
+        right += r[i] * r[i]
+    }
+    assert left < 2.0 && right > 500.0
+}
+
+test "auto wah opens on louder notes and tracks the louder channel without stereo drift" {
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .AutoWah, params: [0.625, 0.7, 0.5, 1.0] }
+    assert insert_tone_gain(mut rack, cfg, 1600.0, 0.015) < 0.15
+    assert insert_tone_gain(mut rack, cfg, 1600.0, 0.22) > 1.5
+    rack.reset()
+    let l = [0.0f32; 4800]
+    let r = [0.0f32; 4800]
+    for i in 0..4800u64 {
+        r[i] = 0.22 * audio.fast_sin01(i.to_f32() / 30.0)
+        l[i] = -0.125 * r[i]
+    }
+    rack.process_block(mut l, mut r, [], [], 4800, 120.0, insert_single(cfg))
+    let peak = 0.0f32
+    for i in 2400..4800u64 {
+        assert l[i] == -0.125 * r[i]
+        peak = std.f32.max(peak, l[i].abs())
+    }
+    assert peak > 0.04 && rack.reduction_db(0) == 0.0
+}
+
+test "crusher latches both channels immediately and holds exact steps on a fractional clock" {
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .BitCrusher, params: [0.07142857, 0.5, 1.0, 1.0] }
+    let l = [0.29f32; 24]
+    let r = [-0.71f32; 24]
+    l[1] = 0.8
+    r[1] = 0.0
+    l[8] = -0.68
+    r[8] = 0.6
+    rack.process_block(mut l, mut r, [], [], 24, 120.0, insert_single(cfg))
+    for i in 0..24u64 {
+        if i >= 8 && i < 16 {
+            assert l[i] == -0.75 && r[i] == 0.5
+        } else {
+            assert l[i] == 0.25 && r[i] == -0.75
+        }
+    }
+    // 2^4.5 samples per cycle. Rounding the hold duration once drifts by
+    // one sample at the third recapture.
+    rack.reset()
+    cfg.params = [1.0, 0.25, 1.0, 1.0]
+    let x = [0.0f32; 96]
+    let y = [0.0f32; 96]
+    for i in 0..96u64 { x[i] = i.to_f32() / 128.0 }
+    rack.process_block(mut x, mut y, [], [], 96, 120.0, insert_single(cfg))
+    for i in 0..96u64 {
+        let held: u64 = if i < 23 { 0 } else if i < 46 { 23 } else if i < 68 { 46 } else if i < 91 { 68 } else { 91 }
+        assert x[i] == held.to_f32() / 128.0 && y[i] == 0.0
+    }
+    rack.reset()
+    cfg.params[2] = 0.0
+    x = [0.5; 96]
+    rack.process_block(mut x, mut y, [], [], 96, 120.0, insert_single(cfg))
+    assert x[0] > 0.0 && x[0] < 0.1 && x[95] > 0.49
+}
+
+test "amp cabinet rolls off sub bass and treble while drive compresses and adds even harmonics" {
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .Amp, params: [0.0, 0.0, 0.5, 1.0] }
+    assert insert_tone_gain(mut rack, cfg, 20.0, 0.01) < 0.05
+    assert insert_tone_gain(mut rack, cfg, 1000.0, 0.01) > 0.75
+    assert insert_tone_gain(mut rack, cfg, 6000.0, 0.01) < 0.1
+    cfg.params[1] = 1.0
+    assert insert_tone_gain(mut rack, cfg, 6000.0, 0.01) > 0.75
+    cfg.params[0] = 1.0
+    assert insert_tone_gain(mut rack, cfg, 1000.0, 0.01) > 8.0
+    assert insert_tone_gain(mut rack, cfg, 1000.0, 0.8) < 0.4
+    rack.reset()
+    let l = [0.0f32; 4800]
+    let r = [0.5f32; 4800]
+    for i in 0..4800u64 { l[i] = 0.1 * audio.fast_sin01(i.to_f32() / 48.0) }
+    rack.process_block(mut l, mut r, [], [], 4800, 120.0, insert_single(cfg))
+    let real = 0.0f32
+    let imag = 0.0f32
+    let bias = 0.0f32
+    for i in 2400..4800u64 {
+        let phase = i.to_f32() / 24.0
+        real += l[i] * audio.fast_sin01(phase)
+        imag += l[i] * audio.fast_sin01(phase + 0.25)
+        bias += l[i]
+        assert r[i].abs() < 0.00001
+    }
+    assert std.f32.sqrt(real * real + imag * imag) / 1200.0 > 0.002
+    assert (bias / 2400.0).abs() < 0.00001
+}
+
+test "de-esser targets only the sibilant band, links channels and meters post-mix reduction" {
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertKind.DeEsser.defaults()
+    let l = [0.0f32; 2400]
+    let r = [0.0f32; 2400]
+    for i in 0..2400u64 { l[i] = 0.5 * audio.fast_sin01(i.to_f32() / 240.0) }
+    let bass = l
+    rack.process_block(mut l, mut r, [], [], 2400, 120.0, insert_single(cfg))
+    assert rack.reduction_db(0) == 0.0
+    for i in 0..2400u64 { assert l[i] == bass[i] }
+    for i in 0..2400u64 { r[i] = 0.5 * audio.fast_sin01(i.to_f32() / 8.0) }
+    let hiss = r
+    rack.process_block(mut l, mut r, [], [], 2400, 120.0, insert_single(cfg))
+    assert (rack.reduction_db(0) - 9.0).abs() < 0.01
+    for i in 1200..2400u64 {
+        assert (l[i] - bass[i]).abs() < 0.01
+        assert (r[i] - 0.35481 * hiss[i]).abs() < 0.001
+    }
+    cfg.params[3] = 0.5
+    rack.reset()
+    for i in 0..2400u64 {
+        r[i] = hiss[i]
+        l[i] = -r[i] / 64.0
+    }
+    rack.process_block(mut l, mut r, [], [], 2400, 120.0, insert_single(cfg))
+    assert (rack.reduction_db(0) - 3.383).abs() < 0.01
+    for i in 1200..2400u64 {
+        assert l[i] == -r[i] / 64.0 && (r[i] - 0.67741 * hiss[i]).abs() < 0.001
+    }
+    for _ in 0..6u64 {
+        l = bass
+        r = [0.0; 2400]
+        rack.process_block(mut l, mut r, [], [], 2400, 120.0, insert_single(cfg))
+    }
+    assert rack.reduction_db(0) == 0.0
+    for i in 0..2400u64 { assert l[i] == bass[i] }
+}
+
+test "plate responds to a single channel, spreads the tail and folds it to mono at zero width" {
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .Plate, params: [0.625, 0.35, 1.0, 1.0] }
+    let l = [0.0f32; 9600]
+    let r = [0.0f32; 9600]
+    l[0] = 1.0
+    rack.process_block(mut l, mut r, [], [], 9600, 120.0, insert_single(cfg))
+    for i in 0..421u64 { assert l[i] == 0.0 && r[i] == 0.0 }
+    assert l[421] > 0.03 && r[421] == 0.0
+    let left = 0.0f32
+    let right = 0.0f32
+    let cross = 0.0f32
+    let dense = 0u64
+    for i in 2400..9600u64 {
+        left += l[i] * l[i]
+        right += r[i] * r[i]
+        cross += l[i] * r[i]
+        if l[i].abs() + r[i].abs() > 0.00001 { dense += 1 }
+    }
+    assert left > 0.01 && right > 0.01 && dense > 7000
+    assert cross.abs() < 0.25 * std.f32.sqrt(left * right)
+    let mono = [0.0f32; 9600]
+    for i in 0..9600u64 { mono[i] = 0.5 * (l[i] + r[i]) }
+    rack.reset()
+    cfg.params[2] = 0.0
+    l = [0.0; 9600]
+    r = [0.0; 9600]
+    l[0] = 1.0
+    rack.process_block(mut l, mut r, [], [], 9600, 120.0, insert_single(cfg))
+    for i in 0..9600u64 {
+        assert l[i] == r[i] && (l[i] - mono[i]).abs() < 0.000001
+    }
+}
+
+// Compare the energy and first-difference energy in successive 100 ms
+// windows. The initial reflection is deliberately excluded from damping QA.
+priv fn insert_plate_tail(mut rack: InsertRack, decay: f32, damp: f32) -> (f32, f32, f32) {
+    rack.reset()
+    let cfg = InsertConfig { kind: .Plate, params: [decay, damp, 1.0, 1.0] }
+    let early = 0.0f32
+    let late = 0.0f32
+    let treble = 0.0f32
+    for block in 0..7u64 {
+        let l = [0.0f32; 4800]
+        let r = [0.0f32; 4800]
+        if block == 0 { l[0] = 1.0; r[0] = -1.0 }
+        rack.process_block(mut l, mut r, [], [], 4800, 120.0, insert_single(cfg))
+        for i in 1..4800u64 {
+            let energy = l[i] * l[i] + r[i] * r[i]
+            if block == 1 {
+                let dl = l[i] - l[i - 1]
+                let dr = r[i] - r[i - 1]
+                treble += dl * dl + dr * dr
+                early += energy
+            }
+            if block == 6 { late += energy }
+        }
+    }
+    (early, late, treble / early)
+}
+
+test "plate decay controls tail length and damping preferentially removes treble" {
+    let rack = InsertRack.new(48000.0)
+    let (short, gone, _) = insert_plate_tail(mut rack, 0.0, 0.0)
+    let (bright, tail, air) = insert_plate_tail(mut rack, 1.0, 0.0)
+    let (dark, _, muted) = insert_plate_tail(mut rack, 1.0, 1.0)
+    assert short < bright * 0.01 && gone < 1.0e-12
+    assert bright > 0.01 && tail > 0.003 * bright && tail < 0.1 * bright
+    assert dark > 0.001 && muted < 0.1 * air
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn insert_plate_budget(mut rack: InsertRack) {
+    let cfg = InsertConfig { kind: .Plate, params: [1.0, 0.0, 1.0, 1.0] }
+    let l = [0.0f32; 256]
+    let r = [0.0f32; 256]
+    for block in 0..64u64 {
+        for i in 0..256u64 {
+            l[i] = audio.fast_sin01(i.to_f32() / 16.0)
+            r[i] = -0.5 * l[i]
+        }
+        rack.process_block(mut l, mut r, [], [], 256, 120.0, [cfg; 4])
+        for i in 0..256u64 { assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i]) }
+    }
+    rack.reset()
+    for _ in 0..32u64 {
+        l = [0.0; 256]
+        r = [0.0; 256]
+        rack.process_block(mut l, mut r, [], [], 256, 120.0, [cfg; 4])
+        for i in 0..256u64 { assert l[i] == 0.0 && r[i] == 0.0 }
+    }
+}
+
+// One reservation for each of the four existing stereo histories.
+@budget(max_heap_allocs: 4, max_buffer_copies: 0)
+priv fn insert_budgeted_rack(sr: f32) -> InsertRack {
+    InsertRack.new(sr)
+}
+
+test "four cold plates wrap at 192 kHz and discard all taps on reset with no new storage" {
+    let rack = insert_budgeted_rack(192000.0)
+    assert std.mem.size_of<InsertRack>() < 4096
+    insert_plate_budget(mut rack)
+    for slot in rack.slots {
+        assert slot.history.samples.len() == 8 * 1613 * 4
+    }
+}
+
+test "switching plate and beat delay in a running slot never recalls stale history" {
+    let rack = InsertRack.new(8000.0)
+    let plate = InsertConfig { kind: .Plate, params: [1.0, 0.1, 1.0, 1.0] }
+    let echo = InsertConfig { kind: .BeatDelay, params: [0.0, 0.5, 0.0, 1.0] }
+    for first in [plate, echo] {
+        rack.reset()
+        let l = [0.5f32; 4096]
+        let r = [-0.25f32; 4096]
+        rack.process_block(mut l, mut r, [], [], 4096, 120.0, insert_single(first))
+        let next = if first == plate { echo } else { plate }
+        l = [0.0; 4096]
+        r = [0.0; 4096]
+        rack.process_block(mut l, mut r, [], [], 4096, 120.0, insert_single(next))
+        for i in 48..4096u64 { assert l[i] == 0.0 && r[i] == 0.0 }
+    }
+}
+
+test "new inserts match one-frame callbacks through ramps, bypass reversals and reassignment" {
+    let whole = InsertRack.new(48000.0)
+    let split = InsertRack.new(48000.0)
+    for kind in [InsertKind.Phaser, .AutoWah, .BitCrusher, .Amp, .DeEsser, .Plate,
+        .BellEQ, .TiltEQ, .Doubler, .Rotary, .Resonator, .RingMod] {
+        whole.reset()
+        split.reset()
+        let cfg = kind.defaults()
+        let frame = 0u64
+        for block in 0..16u64 {
+            if block == 4 { cfg.params = [1.0, 0.1, 0.85, 0.7] }
+            if block == 6 { cfg.params[1] = 0.95 }
+            if block == 7 || block == 10 { cfg.bypass = true }
+            if block == 8 || block == 12 { cfg.bypass = false }
+            if block == 14 { cfg = InsertKind.BeatDelay.defaults() }
+            let n: u64 = if block == 7 { 37 } else { 503 }
+            let l = [0.0f32; 503]
+            let r = [0.0f32; 503]
+            for i in 0..n {
+                l[i] = audio.fast_sin01((frame + i).to_f32() / 49.0) * 0.2
+                r[i] = audio.fast_sin01((frame + i).to_f32() / 8.0) * 0.1
+            }
+            frame += n
+            let dry_l = l
+            let dry_r = r
+            let slots = insert_single(cfg)
+            whole.process_block(mut l, mut r, [], [], n, 120.0, slots)
+            for i in 0..n {
+                let a = [dry_l[i]]
+                let b = [dry_r[i]]
+                split.process_block(mut a, mut b, [], [], 1, 120.0, slots)
+                assert a[0] == l[i] && b[0] == r[i]
+                if block == 11 { assert a[0] == dry_l[i] && b[0] == dry_r[i] }
+            }
+            assert whole.reduction_db(0) == split.reduction_db(0)
+        }
+    }
+}
+
+test "plate bypass follows the six millisecond mix ramp then drops the tail" {
+    let rack = InsertRack.new(48000.0)
+    let reference = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .Plate, params: [0.7, 0.35, 0.9, 1.0] }
+    let l = [0.0f32; 1024]
+    let r = [0.0f32; 1024]
+    l[0] = 1.0
+    let x = l
+    let y = r
+    rack.process_block(mut l, mut r, [], [], 1024, 120.0, insert_single(cfg))
+    reference.process_block(mut x, mut y, [], [], 1024, 120.0, insert_single(cfg))
+    l = [0.1; 1024]
+    r = [-0.3; 1024]
+    x = l
+    y = r
+    reference.process_block(mut x, mut y, [], [], 1024, 120.0, insert_single(cfg))
+    cfg.bypass = true
+    rack.process_block(mut l, mut r, [], [], 1024, 120.0, insert_single(cfg))
+    for i in 0..288u64 {
+        let dry = (i + 1).to_f32() / 288.0
+        assert (l[i] - (0.1 * dry + x[i] * (1.0 - dry))).abs() < 0.000001
+        assert (r[i] - (-0.3 * dry + y[i] * (1.0 - dry))).abs() < 0.000001
+    }
+    for i in 288..1024u64 { assert l[i] == 0.1 && r[i] == -0.3 }
+    cfg.bypass = false
+    l = [0.0; 1024]
+    r = [0.0; 1024]
+    rack.process_block(mut l, mut r, [], [], 1024, 120.0, insert_single(cfg))
+    for i in 0..1024u64 { assert l[i] == 0.0 && r[i] == 0.0 }
+}

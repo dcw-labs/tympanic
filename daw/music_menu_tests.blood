@@ -1,0 +1,171 @@
+namespace tympanic.daw
+
+test "UX9C control bar menus use real pointer targets, function keys and one-step Undo at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let top = ui.Id.root().child("root").child("topbar")
+        let scale = top.child("scale_grp")
+        let panel = ui.Id.root().child("overlay").child("music").child("anchor").child("menu")
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: light_test_state() }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            for (button, field, key, row, index) in [
+                ("root_pc", MusicField.Key, 6u8, 2u64, 11u64), ("mode", .Mode, 7, 8, 8), ("grid", .Grid, 8, 5, 17)
+            ] {
+                let before = p.state.session.revision()
+                click_studio_control(mut scene, mut p, scale.child(button), size)
+                assert p.state.popup.kind == .Music && p.state.popup.music.field == field
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(box) = scene.rect_of(panel) else { assert false; return }
+                assert box.y >= 36.0 && box.y + box.h < size.h && box.x >= 0.0 && box.x + box.w <= size.w
+                let (count, cols) = music_layout(p.state.session, field)
+                for i in 0..count {
+                    let .Some(r) = scene.rect_of(panel.child("row${i / cols}").child("pick$i")) else { assert false; return }
+                    assert r.x >= box.x && r.x + r.w <= box.x + box.w && r.y + r.h <= box.y + box.h && r.h >= 24.0
+                }
+                click_studio_control(mut scene, mut p, panel.child("row$row").child("pick$index"), size)
+                assert p.state.popup.kind == .Closed && music_selection(p.state.session, field) == index
+                assert p.state.session.revision() == before + 1 && p.state.session.history.undo.len() == 1
+                studio_key(mut scene, mut p, .Char { ch: 'z' }, ui.Mods { cmd: true })
+                assert !p.state.session.modified() && !p.state.session.can_undo()
+                studio_key(mut scene, mut p, .F { n: key })
+                let start = music_selection(p.state.session, field)
+                assert p.state.popup.kind == .Music && p.state.popup.music.cursor == start
+                studio_key(mut scene, mut p, .Left)
+                studio_key(mut scene, mut p, .Escape)
+                assert p.state.popup.kind == .Closed && p.state.session.can_redo()
+                studio_key(mut scene, mut p, .F { n: key })
+                studio_key(mut scene, mut p, .Enter)
+                assert p.state.popup.kind == .Closed && p.state.session.revision() == before + 2 && p.state.session.can_redo()
+                studio_key(mut scene, mut p, .F { n: key })
+                studio_key(mut scene, mut p, .Down)
+                studio_key(mut scene, mut p, .Enter)
+                assert music_selection(p.state.session, field) == start + cols && p.state.session.revision() == before + 3
+                studio_key(mut scene, mut p, .Char { ch: 'z' }, ui.Mods { cmd: true })
+            }
+            click_studio_control(mut scene, mut p, top.child("timeline").child("tempo").child("bpm"), size)
+            let input = panel.child("entry").child("bpm")
+            click_studio_control(mut scene, mut p, input, size)
+            let input_keys: [u32; 5] = ['1', '3', '2', '.', '5']
+            for ch in input_keys { studio_key(mut scene, mut p, .Char { ch }) }
+            assert p.state.popup.music.draft == "132.5" && !p.state.session.modified()
+            studio_key(mut scene, mut p, .Enter)
+            assert p.state.session.bpm == 132.5 && p.state.session.history.undo.len() == 1
+            studio_key(mut scene, mut p, .F { n: 9 })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.popup.kind == .Music
+            studio_input(mut scene, mut p, .Down { x: 25.0, y: 24.0 })
+            studio_input(mut scene, mut p, .Up { x: 25.0, y: 24.0 })
+            assert !p.state.session.take.active && p.state.popup.kind == .Closed
+        }
+    }
+}
+
+test "UX9C widening the control bar expands short and long modes without shrinking again" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = light_test_state()
+        let shell = ui.FakeShell {}
+        let fold = ui.Id.root().child("root").child("topbar").child("scale_grp").child("fold")
+        s.session.set_bpm(219.75)
+        s.session.grid_ticks = 40
+        s.session.set_song_bars(64)
+        s.session.loop_enabled = false
+        for mode in [tympanic.theory.Mode.Dorian, .PhrygianDominant] {
+            s.session.mode = mode
+            let first = 0.0f32
+            let previous = 0.0f32
+            for w in [1024.0f32, 1090.0, 1180.0, 1209.0, 1210.0, 1250.0, 1280.0, 1320.0, 1350.0, 1440.0] {
+                let scene = ui.Scene.open<StudioMsg>(2048, w, 720.0)
+                let _ = scene.step(s, mut shell, ui.OutlineText {})
+                let .Some(r) = scene.rect_of(fold) else { assert false; return }
+                if w == 1024.0 { first = r.w }
+                assert r.w >= previous
+                previous = r.w
+            }
+            assert previous > first
+        }
+    }
+}
+
+test "UX9C a custom division keeps the last straight grid choice aligned" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: light_test_state() }
+        p.state.session.grid_ticks = 1919
+        let size = ui.Size.new(1024.0, 720.0)
+        let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let shell = ui.FakeShell {}
+        let panel = ui.Id.root().child("overlay").child("music").child("anchor").child("menu")
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_key(mut scene, mut p, .F { n: 8 })
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let .Some(a) = scene.rect_of(panel.child("row5").child("pick15")) else { assert false; return }
+        let .Some(b) = scene.rect_of(panel.child("row6").child("pick18")) else { assert false; return }
+        assert a.x == b.x && a.w == b.w
+        click_studio_control(mut scene, mut p, panel.child("row6").child("pick19"), size)
+        assert p.state.popup.kind == .Closed && p.state.session.grid_ticks == 1919 && !p.state.session.modified()
+    }
+}
+
+test "UX9C typed tempo rejects invalid values and preserves the addressed point across playhead changes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = light_test_state()
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let points: Vec<TempoPoint> = [TempoPoint { tick: 480, bpm: 90.5 }, TempoPoint { tick: 960, bpm: 135.0 }]
+        s.session.edit_conductor(ConductorEdit { tempos: .Some(points.clone()), meters: .Some([MeterPoint { bar: 1, num: 3, den: 4 }]) })?
+        s.session.seek(480)
+        update_studio(mut s, music_msg(.Open { field: .Tempo }), mut cmds)
+        assert s.popup.music.tick == 480
+        for text in ["", "hello", "49.9", "220.01", "nan", "inf", "-inf", "1e999", "-66", "123.45.6", "49.99999999", "220.00000001"] {
+            assert accept_field_edit(mut s, .TempoDraft { text: text.clone() }, mut cmds)
+            update_studio(mut s, music_msg(.Accept), mut cmds)
+            assert s.popup.kind == .Music && s.popup.music.invalid && !s.session.can_undo()
+        }
+        assert accept_field_edit(mut s, .TempoDraft { text: " 117.25 " }, mut cmds)
+        s.session.seek(1100)
+        update_studio(mut s, music_msg(.Accept), mut cmds)
+        assert s.session.bpm == 126.0 && s.session.tempo_now() == 135.0 && s.session.conductor.tempo_at(480) == 117.25
+        assert s.session.playhead_tick == 1100.0 && s.session.conductor.meter_at(1).num == 3
+        assert s.session.revision() == 1 && s.session.history_step(false)
+        assert s.session.conductor.tempo_points() == points.view_of()
+        s.session.seek(0)
+        for text in ["50", "220"] {
+            update_studio(mut s, music_msg(.Open { field: .Tempo }), mut cmds)
+            assert accept_field_edit(mut s, .TempoDraft { text: text.clone() }, mut cmds)
+            update_studio(mut s, music_msg(.Accept), mut cmds)
+            assert tempo_label(s.session.bpm) == text && s.session.conductor.tempo_points() == points.view_of()
+        }
+    }
+}
+
+test "UX9C menus protect a stale edit, preserve a custom grid and keep proposal review on either side" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = light_test_state()
+        let cmds = ui.Cmds.new<StudioMsg>()
+        s.session.grid_ticks = 77
+        update_studio(mut s, music_msg(.Open { field: .Grid }), mut cmds)
+        assert s.popup.music.cursor == GRID_CHOICES.len()
+        update_studio(mut s, music_msg(.Accept), mut cmds)
+        assert s.session.grid_ticks == 77 && !s.session.modified()
+        update_studio(mut s, music_msg(.Open { field: .Tempo }), mut cmds)
+        assert accept_field_edit(mut s, .TempoDraft { text: "150" }, mut cmds)
+        assert handle_session_tool(mut s.session, "propose_edits", PAN_REVIEW) is .Ok(_)
+        update_studio(mut s, music_msg(.Accept), mut cmds)
+        assert s.session.bpm == 126.0 && !s.session.modified() && !music_current(s)
+        update_studio(mut s, .Panel { action: .Cancel }, mut cmds)
+        s.session.review(1, .Preview)?
+        update_studio(mut s, music_msg(.Open { field: .Mode }), mut cmds)
+        update_studio(mut s, music_msg(.Pick { index: 4 }), mut cmds)
+        assert s.session.mode == .Dorian && s.session.auditioning()
+        update_studio(mut s, .Panel { action: .Cancel }, mut cmds)
+        update_studio(mut s, music_msg(.Open { field: .Grid }), mut cmds)
+        update_studio(mut s, music_msg(.Pick { index: 11 }), mut cmds)
+        assert s.session.auditioning() && s.session.grid_ticks == 160 && s.session.revision() == 1
+        s.session.review(1, .Original)?
+        assert s.session.grid_ticks == 160
+        update_studio(mut s, music_msg(.Open { field: .Key }), mut cmds)
+        update_studio(mut s, music_msg(.Pick { index: 3 }), mut cmds)
+        assert s.session.root_pc == 3 && s.session.revision() == 2 && s.session.proposal.is_none()
+        assert s.session.last_review is .Some(r) && r.action == .Superseded
+        assert s.session.history_step(false) && s.session.history_step(false) && s.session.grid_ticks == 77
+    }
+}

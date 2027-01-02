@@ -1,0 +1,175 @@
+/// The mix bus, monitor-only audition settings and finite project renders.
+/// Both the assistant and the exporter start at the same dry master input.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MasterMonitor {
+    /// Audition latency-aligned dry audio with the limiter still protecting peaks.
+    pub dry: bool = false
+    pub gain_match: bool = false
+    pub mono: bool = false
+    /// Full, small or phone speaker, sides, mono bass or wet minus delayed dry.
+    pub listen: MasterListen = .Full
+    /// Listen to the latest analysis without changing the committed chain.
+    pub suggestion: bool = false
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum RenderMode { Preview, Project, Mix }
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct RenderArgs {
+    out_path: str
+    /// Number of bars. Omit to render to the end of the arrangement.
+    bars: Option<u32> = .None
+    /// Zero-based bar. Independent of the active loop brace.
+    start_bar: u32 = 0
+    /// Additional seconds of instrument releases and effects, 0..12.
+    tail_seconds: f32 = 0.0
+    /// Project prints the committed chain. Mix is pre-master. Preview normalizes if the chain is off.
+    mode: RenderMode = .Preview
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct AnalyzeArgs {
+    pub style: tympanic.synth.MasterStyle = .Balanced
+    pub target_lufs: f32 = -14.0
+    pub ceiling_dbtp: f32 = -1.2
+    pub strength: f32 = 0.75
+    pub start_bar: u32 = 0
+    pub bars: Option<u32> = .None
+}
+
+@derive(std.Json)
+pub struct MasterAnalysis {
+    pub revision: u64
+    pub style: tympanic.synth.MasterStyle
+    pub strength: f32
+    pub start_bar: u32
+    pub bars: u32
+    pub report: tympanic.synth.MasterReport
+    pub timeline: MasterTimeline
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MasterArgs {
+    /// Complete chain. Copy from get_master or analyze_master.report.config.
+    config: tympanic.synth.MasterConfig
+}
+
+@derive(std.Json)
+priv struct MasterStatus {
+    config: tympanic.synth.MasterConfig
+    monitor: MasterMonitor
+    latency_frames: u64
+    reduction_db: f32
+    dynamic_reduction_db: Vec<f32>
+    momentary_lufs: f32
+    short_term_lufs: f32
+    hold_dbfs: f32
+    correlation: f32
+    clipped: bool
+    analysis_current: bool
+}
+
+priv fn check_master(cfg: tympanic.synth.MasterConfig) fails { StudioError } {
+    if !cfg.valid() { fail StudioError { detail: "Master parameter outside its range" } }
+    if cfg.bypass || cfg.gain_match { fail StudioError { detail: "Use monitor_master for dry or loudness-matched listening" } }
+}
+
+pub fn DawSession.current_analysis(s: DawSession) -> bool {
+    s.analysis is .Some(a) && a.revision == s.revision() && !s.auditioning()
+}
+
+pub fn DawSession.monitor_config(s: DawSession) -> tympanic.synth.MasterConfig {
+    let config = if s.monitor.suggestion && s.current_analysis() && s.analysis is .Some(a) && a.report.config.enabled {
+        a.report.config.clone()
+    } else { s.master.clone() }
+    config.bypass = s.monitor.dry
+    config.gain_match = s.monitor.gain_match
+    config
+}
+
+priv fn return_to_project_master(mut s: DawSession) {
+    s.monitor.suggestion = false
+    if !s.master.enabled && s.monitor.listen == .Delta { s.monitor.listen = .Full }
+}
+
+pub fn DawSession.monitor_master(mut s: DawSession, cfg: MasterMonitor) fails { StudioError } {
+    if cfg.suggestion && !(s.current_analysis() && s.analysis is .Some(a) && a.report.config.enabled) {
+        fail StudioError { detail: "Analyze this revision before auditioning a suggestion" }
+    }
+    if cfg.listen == .Delta && (cfg.dry || !(cfg.suggestion || s.master.enabled)) {
+        fail StudioError { detail: "Delta requires a wet master or a current suggestion" }
+    }
+    s.monitor = cfg
+}
+
+priv fn master_status(s: DawSession) -> str {
+    let latency = if s.monitor_config().enabled { s.master_chain.latency_frames() } else { 0u64 }
+    std.json.encode(MasterStatus {
+        config: s.master.clone(), monitor: s.monitor, latency_frames: latency, reduction_db: s.master_chain.reduction_db(),
+        dynamic_reduction_db: [s.master_chain.band_reduction_db(0), s.master_chain.band_reduction_db(1), s.master_chain.band_reduction_db(2)],
+        momentary_lufs: s.loudness.momentary, short_term_lufs: s.loudness.short_term,
+        hold_dbfs: s.loudness.hold_db, correlation: s.loudness.correlation,
+        clipped: s.loudness.clipped, analysis_current: s.current_analysis()
+    })
+}
+
+priv fn range_bars(doc: StudioSessionDoc, start: u32, bars: Option<u32>) -> u32 fails { StudioError } {
+    if start >= doc.loop_bars { fail StudioError { detail: "Start bar outside the song" } }
+    let count = bars ?? (doc.loop_bars - start)
+    if count == 0 || count > doc.loop_bars - start { fail StudioError { detail: "Render range must fit inside the song" } }
+    count
+}
+
+/// Preroll from the song origin, respecting sustained notes and feedback paths.
+/// Render a partial final block to avoid retriggering the beginning in the tail.
+priv fn raw_mix(doc: StudioSessionDoc, start: u32, bars: u32, tail_seconds: f32) -> audio.Buffer fails { StudioError } {
+    let (s, pass) = begin_mix_pass(doc, start, bars, tail_seconds)?
+    let samples: Vec<f32> = Vec.with_capacity(2 * (pass.length - pass.offset))
+    while next_mix_block(mut s, mut pass)? is .Some(span) {
+        let (skip, n) = span
+        for i in skip..n {
+            samples.push(s.mix_l[i])
+            samples.push(s.mix_r[i])
+        }
+    }
+    audio.Buffer { sample_rate: audio.SR, samples }
+}
+
+priv fn analyze_doc(doc: StudioSessionDoc, revision: u64, args: AnalyzeArgs) -> MasterAnalysis fails { StudioError } {
+    let bars = range_bars(doc, args.start_bar, args.bars)?
+    let limits = tympanic.synth.MasterConfig { target_lufs: args.target_lufs, ceiling_dbtp: args.ceiling_dbtp }
+    check_master(limits)?
+    if !(args.strength >= 0.0 && args.strength <= 1.0) { fail StudioError { detail: "Strength must be in [0, 1]" } }
+    let raw = raw_mix(doc, args.start_bar, bars, 0.0)?
+    let print = audio.Buffer.silent(audio.SR, 0)
+    let report = tympanic.synth.suggest_master_into(raw, args.style, args.target_lufs, args.ceiling_dbtp, args.strength, mut print)
+    let clock = Conductor.new(doc.bpm, doc.tempos.view_of(), doc.meters.view_of())?
+    let timeline = master_timeline(raw, print, clock, args.start_bar, bars)?
+    MasterAnalysis { revision, style: args.style, strength: args.strength, start_bar: args.start_bar, bars, report, timeline }
+}
+
+priv fn render_doc(doc: StudioSessionDoc, args: RenderArgs) -> PreviewInfo
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError, audio.Error }
+{
+    let (info, wav) = render_wav(doc, args)?
+    std.sys.Fs.write_atomic(args.out_path, wav.view_of())?
+    info
+}
+
+priv fn render_wav(doc: StudioSessionDoc, args: RenderArgs) -> (PreviewInfo, Vec<u8>)
+    fails { StudioError, audio.Error }
+{
+    check_path(args.out_path)?
+    let mastered = stereo_print_buffer(doc, args)?
+    let info = stereo_print_info(args.out_path, mastered)
+    let wav = audio.encode_wav_f32(mastered)?
+    (info, wav)
+}

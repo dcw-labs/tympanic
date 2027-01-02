@@ -1,0 +1,266 @@
+/// Automation lane drawing and control picker. Each canvas is bounded by the
+/// renderer's independent triangle and stroke budgets, even on dense imports.
+namespace tympanic.daw
+
+priv const LANE_TOOLS_H: f32 = 26.0
+
+priv fn lane_btn(mut v: ui.View<StudioMsg>, key: str, label: str, active: bool, accent: u32, action: LaneAction) {
+    pill_btn(mut v, key, label, active, accent, .Lane { action })
+}
+
+priv fn lane_height(s: StudioState, h: f32) -> f32 {
+    if s.lane.picker { return if s.session.tracks[s.session.selected_track].parallel.chains.is_empty() { 142.0 } else { 172.0 } }
+    if s.lane.target.is_none() { return 50.0 }
+    audio.clamp_f32(h * 0.135f32, 78.0, 155.0)
+}
+
+priv fn lane_picker(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32, label: ui.StyleId) {
+    let tr = s.session.tracks[s.session.selected_track]
+    let targets = tr.lane_targets()
+    let inserts = for j in 18..targets.len() { if targets[j].control == .Insert { break j } } else { targets.len() }
+    let rack = for j in 18..inserts { if targets[j].control != .Macro { break j } } else { inserts }
+    let edges = [0u64, 9, 18, rack, inserts, std.num.min(inserts + 8, targets.len()), targets.len()]
+    v.col("lane_options", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), gap: 4.0f32, justify: .Center }) { mut v =>
+        for row in 0..6u64 {
+            let start = edges[row]
+            let end = edges[row + 1]
+            if start >= end { continue }
+            let key = if rack == inserts && row > 3 { row - 1 } else { row }
+            v.row_ix(key, ui.Box { w: .Fill, gap: 3.0f32, align: .Center }) { mut v =>
+                if w > 850.0f32 {
+                    let name = ["MIX & MIDI", "DEVICE", "MACROS", "RACK", "INSERTS", "INSERTS"][row]
+                    v.text("group", name, label)
+                }
+                for i in start..end {
+                    let id = targets[i]
+                    let active = s.lane.target == .Some(id)
+                    let present = tr.lane_index(id).is_some()
+                    let name = match id.control {
+                        .RackMacro => "R${id.slot + 1}"
+                        .ChainSelector => "Select"
+                        .Variation => "Morph"
+                        _ => tr.lane_label(id)
+                    }
+                    let limit = if row == 0 || w >= 845.0 { 16u64 } else { 11u64 }
+                    let display = if present { "• ${short_text(name, limit - 1)}" } else { short_text(name, limit) }
+                    lane_btn(mut v, "pick-$i", display, active, ACCENT_CYAN, .Choose { target: .Some(id) })
+                }
+            }
+        }
+        if targets.len() == inserts { v.text("tip", "Right-click a device knob to open its lane. Add an insert for more targets.", label) }
+    }
+}
+
+priv fn lane_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, label: ui.StyleId, mono: ui.StyleId) {
+    let tr = s.session.tracks[s.session.selected_track]
+    let id = s.lane.target ?? s.lane.last
+    let name = short_text(tr.lane_label(id), if w < 850.0 { 13 } else { 22 })
+    let slot = tr.lane_index(id)
+    let enabled = if slot is .Some(i) { tr.automation[i].enabled } else { true }
+    let automated = s.lane.target.is_some()
+    v.row("lane_tools", ui.Box { w: .Fill, h: ui.Sizing.fixed(LANE_TOOLS_H), align: .Center, justify: .SpaceBetween, gap: 4.0f32 }) { mut v =>
+        v.row("target", ui.Box { w: .Hug, align: .Center, gap: 4.0f32 }) { mut v =>
+            lane_btn(mut v, "velocity", "Velocity", !automated && !s.lane.picker, tr.color_rgb, .Choose { target: .None })
+            lane_btn(mut v, "automation", if automated && w < 850.0 { "Auto  A" } else { "Automation  A" }, automated, ACCENT_CYAN, .Toggle)
+            if automated {
+                lane_btn(mut v, "prev", "<", false, BORDER_HI, .Step { delta: -1 })
+                lane_btn(mut v, "pick", if s.lane.picker { "Close" } else { "$name  v" }, s.lane.picker, ACCENT_GOLD, .Pick)
+                lane_btn(mut v, "next", ">", false, BORDER_HI, .Step { delta: 1 })
+            } else {
+                lane_btn(mut v, "vol", "Volume", false, BORDER_HI, .Choose { target: .Some(LaneId { control: .Volume }) })
+                lane_btn(mut v, "pan", "Pan", false, BORDER_HI, .Choose { target: .Some(LaneId { control: .Pan }) })
+                lane_btn(mut v, "pick", if s.lane.picker { "Close" } else { "More lanes  v" }, s.lane.picker, ACCENT_GOLD, .Pick)
+            }
+        }
+        if automated && !s.lane.picker {
+            let tick = if s.lane.selected is .Some(t) { t.to_f32() } else { s.session.visual_playhead_tick() }
+            let value = live_value(tr, id) ?? tr.control_at(id, tick, tr.lane_base(id))
+            if w > 1080.0 { v.text("reading", "${tick.to_u32()}t   ${lane_value_text(id, value)}", mono) }
+            v.row("draw", ui.Box { w: .Hug, align: .Center, gap: 4.0f32 }) { mut v =>
+                let armed = s.keys.learn.is_some()
+                let bind = binding_for(tr, id)
+                let caption = if armed { "Move CC…" } else if bind is .Some(m) { "CC ${m.cc}" } else { "Learn MIDI" }
+                lane_btn(mut v, "learn", caption, armed || bind.is_some(), ACCENT_VIOLET, .Learn)
+                if bind.is_some() && !armed { lane_btn(mut v, "unmap", "×", false, ACCENT_MUTE, .Unlearn) }
+                lane_btn(mut v, "pen", if s.lane.pencil { "Draw  B" } else { "Point  B" }, s.lane.pencil, ACCENT_GOLD, .Pencil)
+                lane_btn(mut v, "shapes", "Shapes", s.brush.active, ACCENT_VIOLET, .Shapes)
+                lane_btn(mut v, "snap", "Snap", s.lane.snap, ACCENT_CYAN, .Snap)
+                if !s.brush.active { lane_btn(mut v, "curve", s.lane.shape.label(), false, BORDER_HI, .Shape) }
+                if w > 900.0 { lane_btn(mut v, "add", "+ Point", false, BORDER_HI, .AddAtPlayhead) }
+                lane_btn(mut v, "bypass", if enabled { "Read" } else { "Off" }, enabled && slot.is_some(), ACCENT_PLAY, .Bypass)
+                lane_btn(mut v, "clear", "Clear", false, ACCENT_MUTE, .Clear)
+            }
+        } else if !s.lane.picker {
+            if w > 770.0 { v.text("guide", "Drag velocity  •  Right-click any knob to automate", label) }
+            else { v.text("count", "${tr.automation.len()} lanes", label) }
+        }
+    }
+}
+
+priv fn shape_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, mono: ui.StyleId) {
+    let selected = s.brush.form
+    v.row("shape_tools", ui.Box { w: .Fill, h: ui.Sizing.fixed(LANE_TOOLS_H), align: .Center, justify: .SpaceBetween, gap: 3.0 }) { mut v =>
+        v.row("tools", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+            lane_btn(mut v, "select", "Range", selected.is_none(), ACCENT_CYAN, .Form { form: .None })
+            for form in [EnvelopeForm.Line, .Smooth, .Sine, .Triangle, .Saw, .Pulse, .Stairs] {
+                let name = form.label()
+                lane_btn(mut v, name, name, selected == .Some(form), ACCENT_VIOLET, .Form { form: .Some(form) })
+            }
+            if selected != .Some(.Line) && selected != .Some(.Smooth) && selected.is_some() {
+                lane_btn(mut v, "less", "−", false, BORDER_HI, .Cycles { up: false })
+                v.text("count", "${s.brush.cycles}x", mono)
+                lane_btn(mut v, "more", "+", false, BORDER_HI, .Cycles { up: true })
+            }
+        }
+        v.row("edits", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+            lane_btn(mut v, "loop", "Loop", false, BORDER_HI, .SelectLoop)
+            lane_btn(mut v, "copy", "Copy", false, BORDER_HI, .Range { op: .Copy })
+            lane_btn(mut v, "paste", "Paste", s.brush.clipboard.is_some(), ACCENT_CYAN, .Range { op: .Paste })
+            lane_btn(mut v, "dup", if w < 880.0 { "Dup" } else { "Duplicate" }, false, BORDER_HI, .Range { op: .Duplicate })
+            lane_btn(mut v, "flip", "Flip", false, BORDER_HI, .Range { op: .Flip })
+            lane_btn(mut v, "reverse", if w < 880.0 { "Rev" } else { "Reverse" }, false, BORDER_HI, .Range { op: .Reverse })
+            lane_btn(mut v, "reset", "Reset", false, ACCENT_MUTE, .Range { op: .Reset })
+        }
+    }
+}
+
+// Tessellate the visible portion only. Always visit each authored tick and
+// both corners of a step, even when the step is narrower than a screen pixel.
+priv fn lane_vertices(s: StudioState, lane: AutomationLane, w: f32, h: f32) -> Vec<ui.canvas.Pt> {
+    let left = s.view_start_tick
+    let right = left + s.view_span_ticks
+    let vertices: Vec<ui.canvas.Pt> = [ui.canvas.Pt.new(KEY_GUTTER_W, lane_y(lane.curve_at(left), h))]
+    let start = left
+    let k = lane.points.view_of().partition_point { p => p.tick.to_f32() <= left }
+    while start < right {
+        let stop = if k < lane.points.len() { std.num.min(lane.points[k].tick.to_f32(), right) } else { right }
+        let shape = if k == 0 || k == lane.points.len() { Curve.Linear } else { lane.points[k - 1].curve }
+        let x = tick_to_x(s, stop, w)
+        if shape == .Hold {
+            vertices.push(ui.canvas.Pt.new(x, lane_y(lane.points[k - 1].value, h)))
+        } else if shape != .Linear {
+            let width = x - tick_to_x(s, start, w)
+            let steps = std.num.clamp((width / 6.0f32).to_u64(), 1u64, 48u64)
+            for j in 1..steps {
+                let t = std.f32.lerp(start, stop, j.to_f32() / steps.to_f32())
+                vertices.push(ui.canvas.Pt.new(tick_to_x(s, t, w), lane_y(lane.curve_at(t), h)))
+            }
+        }
+        vertices.push(ui.canvas.Pt.new(x, lane_y(lane.curve_at(stop), h)))
+        start = stop
+        k += 1
+    }
+    vertices
+}
+
+priv fn paint_curve(mut c: ui.canvas.Ctx, pts: [ui.canvas.Pt], h: f32, start: u64, ink: ui.Color) {
+    let fill = ink.with_alpha(0.17f32)
+    let floor = ink.with_alpha(0.015f32)
+    for j in start..std.num.min(start + 64, pts.len() - 1) {
+        let a = pts[j]
+        let b = pts[j + 1]
+        let x = ui.canvas.Pt.new(a.x, h)
+        let y = ui.canvas.Pt.new(b.x, h)
+        if b.x > a.x {
+            c.tri(a, b, x, fill, fill, floor, 0)
+            c.tri(x, b, y, floor, fill, floor, 0)
+        }
+        c.line(a, b, ui.canvas.StrokeStyle { width: 1.75, ink })
+    }
+}
+
+priv fn paint_points(mut c: ui.canvas.Ctx, s: StudioState, lane: AutomationLane, w: f32, h: f32, first: u64, ink: ui.Color) {
+    for i in first..std.num.min(lane.points.len(), first + 120) {
+        let p = lane.points[i]
+        let px = tick_to_x(s, p.tick.to_f32(), w)
+        if px < KEY_GUTTER_W || px > w { continue }
+        let pt = ui.canvas.Pt.new(std.num.min(px, w - 3.0f32), lane_y(p.value, h))
+        let chosen = s.lane.selected == .Some(p.tick)
+        if !chosen && i > 0 && i + 1 < lane.points.len() {
+            let a = lane.points[i - 1]
+            let b = lane.points[i + 1]
+            let width = (b.tick - a.tick).to_f32() * grid_w(w) / s.view_span_ticks
+            if width < 18.0 {
+                // Leave extrema visible. At overview zoom crowded handles
+                // would cover both the line and the shape of the gesture.
+                if width < 3.0 || (p.value - a.value) * (p.value - b.value) <= 0.0 { continue }
+            }
+        }
+        c.ring(pt, if chosen { 4.3 } else { 3.4 }, 0.0, std.f32.TAU, 1.0,
+            ui.canvas.StrokeStyle { width: 2.1, ink: if chosen { ui.Color.from_rgb(INK_TEXT, 1.0) } else { ink } })
+        c.ring(pt, 1.6, 0.0, std.f32.TAU, 1.0, ui.canvas.StrokeStyle { width: 3.0,
+            ink: ui.Color.from_rgb(if chosen { ACCENT_GOLD } else { BG_ROOT }, 1.0) })
+    }
+}
+
+priv fn draw_lane(mut v: ui.View<StudioMsg>, s: StudioState, id: LaneId, w: f32, h: f32, label: ui.StyleId) {
+    let tr = s.session.tracks[s.session.selected_track]
+    let slot = tr.lane_index(id)
+    let base = tr.lane_base(id)
+    let size = ui.Size.new(w, h)
+    v.canvas_static("automation_grid", size) { mut c =>
+        paint_measures(mut c, s, w, h, true)
+        if shape_tools(s) && s.brush.selection is .Some(b) {
+            let l = audio.clamp_f32(tick_to_x(s, b.start.to_f32(), w), KEY_GUTTER_W, w)
+            let r = audio.clamp_f32(tick_to_x(s, b.end.to_f32(), w), KEY_GUTTER_W, w)
+            if r > l {
+                canvas_rect(mut c, l, 0.0, r - l, h, ui.Color.from_rgb(ACCENT_VIOLET, 0.15))
+                canvas_rect(mut c, l, 0.0, r - l, 2.0, ui.Color.from_rgb(ACCENT_VIOLET, 0.9))
+            }
+        }
+        for i in 0..5u64 {
+            let y = lane_y(i.to_f32() * 0.25f32, h)
+            stroke_line(mut c, KEY_GUTTER_W, y, w, y, 0.7, ui.Color.from_rgb(BORDER_DIM, 0.75))
+        }
+        let y = lane_y(base, h)
+        let count = std.num.clamp((grid_w(w) / 12.0f32).to_u64(), 1u64, 80u64)
+        let dx = grid_w(w) / count.to_f32()
+        for i in 0..count {
+            let x = KEY_GUTTER_W + i.to_f32() * dx
+            stroke_line(mut c, x, y, x + dx * 0.55f32, y, 1.0, ui.Color.from_rgb(INK_MUTED, 0.65))
+        }
+    }
+    let live = live_value(tr, id)
+    let top = if id.control == .Pan { "R" } else { lane_value_text(id, 1.0) }
+    let bottom = if id.control == .Pan { "L" } else { lane_value_text(id, 0.0) }
+    v.col("axis", ui.Box { w: ui.Sizing.fixed(KEY_GUTTER_W), h: ui.Sizing.fixed(h), align: .Center, justify: .SpaceBetween, pad: ui.Insets.all(4.0f32) }) { mut v =>
+        v.text("top", top, label)
+        v.text("mark", lane_value_text(id, live ?? tr.control_at(id, s.session.visual_playhead_tick(), base)), label)
+        v.text("base", bottom, label)
+    }
+    if slot is .Some(k) && !tr.automation[k].points.is_empty() {
+        let lane = tr.automation[k]
+        let ink = ui.Color.from_rgb(if lane.enabled { ACCENT_CYAN } else { INK_MUTED }, 1.0)
+        let vertices = lane_vertices(s, lane, w, h)
+        let first = 0u64
+        while first + 1 < vertices.len() {
+            v.canvas_static("segment-$first", size) { mut c => paint_curve(mut c, vertices.view_of(), h, first, ink) }
+            first += 64
+        }
+        first = lane.points.view_of().partition_point { p => p.tick.to_f32() < s.view_start_tick }
+        while first < lane.points.len() && lane.points[first].tick.to_f32() <= s.view_start_tick + s.view_span_ticks {
+            v.canvas_static("points-$first", size) { mut c => paint_points(mut c, s, lane, w, h, first, ink) }
+            first += 120
+        }
+    } else {
+        v.row("guide", ui.Box { pad: ui.Insets { left: KEY_GUTTER_W + 12.0f32, top: if base >= 0.5 { h - 24.0f32 } else { 12.0f32 } } }) { mut v =>
+            let hint = if s.brush.active { "Drag to draw a shape or select a time range" }
+                else if s.lane.pencil { "Drag to draw a curve" } else { "Click to add a point   •   Drag to move   •   Right-click to remove" }
+            v.text("hint", hint, label)
+        }
+    }
+    v.canvas_static("cursor", size) { mut c =>
+        if live is .Some(x) {
+            let y = lane_y(x, h)
+            stroke_line(mut c, KEY_GUTTER_W, y, w, y, 1.8, ui.Color.from_rgb(ACCENT_VIOLET, 0.88))
+        }
+        paint_head(mut c, s, w, h)
+    }
+}
+
+priv fn lane_input(move ev: ui.InputEvent) -> ui.Reply<StudioMsg> {
+    if ev.kind is .Down { button: .Right, .. } {
+        return .Send(.Lane { action: .Remove { x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h } })
+    }
+    .Pass
+}

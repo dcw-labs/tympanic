@@ -1,0 +1,238 @@
+namespace tympanic.daw
+
+test "Note tools preserve source IDs and chord releases through strum, ornament and span" {
+    let s = DawSession.new_project()
+    let top = s.add_note(0,100,300,67,96)
+    let bottom = s.add_note(0,100,200,60,90)
+    let other = s.add_note(0,600,100,64,88)
+    let a = NoteToolArgs { track_idx: 0, start_tick: 100, end_tick: 700, ids: .Some([top,bottom]),
+        config: NoteToolConfig { kind: .StrumUp, amount: 50, step_ticks: 120 } }
+    apply_note_tool(mut s,a)?
+    assert s.tracks[0].notes[0].id == bottom && s.tracks[0].notes[0].start_tick == 100
+    assert s.tracks[0].notes[1].id == top && s.tracks[0].notes[1].start_tick == 160 && s.tracks[0].notes[1].dur_tick == 240
+    a.config = default_note_tool(.Span)
+    apply_note_tool(mut s,a)?
+    assert s.tracks[0].notes[0].dur_tick == 60 && s.tracks[0].notes[1].dur_tick == 120
+    a.config = default_note_tool(.Ornament)
+    a.ids = .Some([bottom])
+    let next = s.next_note_id
+    apply_note_tool(mut s,a)?
+    let notes = s.tracks[0].notes
+    assert notes.len() == 4 && notes[0].id == next && notes[0].pitch == 59 && notes[0].dur_tick == 30
+    assert notes[1].id == bottom && notes[1].start_tick == 130 && notes[1].dur_tick == 30
+    assert notes[3].id == other && notes[3].start_tick == 600 && notes[3].dur_tick == 100
+    let _ = StudioSessionDoc.from_session(s).validate()?
+}
+
+test "Note tools warp paired endpoints, anchor phrase limits and leave held tails intact" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0,100,200,60,100)
+    let _ = s.add_note(0,300,200,62,100)
+    let _ = s.add_note(0,300,300,65,100)
+    let a = NoteToolArgs { track_idx: 0, start_tick: 100, end_tick: 500, config: NoteToolConfig { kind: .TimeWarp,amount: 75 } }
+    apply_note_tool(mut s,a)?
+    let notes = s.tracks[0].notes
+    assert notes[0].start_tick == 100 && notes[0].dur_tick == 250
+    assert notes[1].start_tick == 350 && notes[1].dur_tick == 150
+    assert notes[2].start_tick == 350 && notes[2].dur_tick == 250
+}
+
+test "Note tools rotate Euclidean pulses from a sub-bar boundary, clip ends and skip occupied keys" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0,0,180,60,100)
+    let _ = s.add_note(0,30,30,60,70)
+    let a = NoteToolArgs { track_idx: 0, start_tick: 37, end_tick: 900,
+        config: NoteToolConfig { kind: .Euclidean, rotation: 1, gate: 100 } }
+    apply_note_tool(mut s,a)?
+    let notes = s.tracks[0].notes
+    assert notes.len() == 4 && notes[2].start_tick == 517 && notes[3].start_tick == 877 && notes[3].dur_tick == 23
+    assert (try apply_note_tool(mut s,a)).is_err()
+    for steps in 1u32..=32u32 {
+        for pulses in 1u32..=steps {
+            let cfg = NoteToolConfig { kind: .Euclidean, steps, pulses, rotation: steps-1 }
+            let hits = 0u32
+            for i in 0u32..steps { if pulse_at(cfg,i) { hits += 1 } }
+            assert hits == pulses
+        }
+    }
+}
+
+test "Note tools generate repeatable in-scale seeds and stacks at keyboard edges" {
+    for kind in [NoteTool.Seed, .Stacks] {
+        let a = NoteToolArgs { track_idx: 0, start_tick: 45, end_tick: 1965,
+            config: NoteToolConfig { kind, pitch: 108, seed: 19, voices: 5 } }
+        let first = DawSession.new_project()
+        first.root_pc = 11
+        first.mode = .Dorian
+        let second = StudioSessionDoc.from_session(first).to_session()?
+        apply_note_tool(mut first,a)?
+        apply_note_tool(mut second,a)?
+        let notes = first.tracks[0].notes
+        assert !notes.is_empty() && notes == second.tracks[0].notes
+        if kind == .Stacks { assert notes.len() == 80 }
+        let pitches = fx_scale(first.root_pc,first.mode)
+        for n in notes {
+            assert pitches.contains(n.pitch) && n.start_tick >= 45 && n.start_tick+n.dur_tick <= 1965
+        }
+        let _ = StudioSessionDoc.from_session(first).validate()?
+    }
+}
+
+test "Note tools reject stale selections, invalid values, impossible grids and capacity overflow atomically" {
+    let s = DawSession.new_project()
+    let id = s.add_note(0,200,90,60,90)
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    let a = NoteToolArgs { track_idx: 0, start_tick: 0, end_tick: 480, config: default_note_tool(.Ornament) }
+    let invalid: Vec<Vec<u64>> = [[],[id,id],[id+1]]
+    for ids in invalid {
+        a.ids = .Some(ids.clone())
+        assert (try apply_note_tool(mut s,a)).is_err()
+    }
+    a.ids = .Some([id])
+    a.start_tick = 240
+    assert (try apply_note_tool(mut s,a)).is_err()
+    a.config = default_note_tool(.Seed)
+    assert (try apply_note_tool(mut s,a)).is_err()
+    a.ids = .None
+    a.end_tick = s.song_ticks()
+    for config in [NoteToolConfig { kind: .Seed,step_ticks: 0 },NoteToolConfig { kind: .Seed,step_ticks: 1 },
+            NoteToolConfig { kind: .Euclidean,steps: 2,pulses: 3 },NoteToolConfig { kind: .Euclidean,rotation: 8 },
+            NoteToolConfig { kind: .Stacks,step_ticks: 5 },NoteToolConfig { kind: .TimeWarp,amount: 101 }] {
+        a.config = config
+        assert (try apply_note_tool(mut s,a)).is_err()
+    }
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == before
+}
+
+test "Note tools Ask uses frozen selection and request bars and rejects invented parameters" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0,0,90,60,90)
+    let _ = s.add_note(0,2160,90,67,90)
+    let _ = s.add_note(0,1920,90,64,90)
+    post_brief(mut s,"Add an ornament",MusicRange { start_bar: 1,bars: .Some(1) })?
+    s.select_only(0,0)
+    let bad = mock_model(r#"{"reply":"oops","note_tool":{"kind":"ornament","track_idx":1}}"#)
+    assert (try accept_model_reply(mut s,1,0,bad.view_of())).is_err() && s.proposal.is_none()
+    let ok = mock_model(r#"{"reply":"Grace note","note_tool":{"kind":"ornament","amount":25}}"#)
+    accept_model_reply(mut s,1,0,ok.view_of())?
+    assert s.tracks[0].notes.len() == 3 && !s.modified()
+    s.review(1,.Preview)?
+    assert s.tracks[0].notes.len() == 4 && s.tracks[0].notes[0].dur_tick == 90 && s.tracks[0].notes[1].pitch == 62
+    s.review(1,.Reject)?
+    assert s.tracks[0].notes.len() == 3 && !s.modified()
+}
+
+test "Note tools inspector at both sizes previews exact loop, switches A/B, cancels and applies one undo" {
+    provide { std.sys.Process.Test, LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: light_test_state() }
+            p.state.session = DawSession.new_project()
+            p.state.session.set_loop_ticks(37,997)
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let shell = ui.FakeShell {}
+            let panel = ui.Id.root().child("root").child("center").child("sidebar")
+            let tabs = panel.child("note_tabs")
+            click_studio_control(mut scene,mut p,tabs.child("transform"),size)
+            click_studio_control(mut scene,mut p,panel.child("transforms").child("Ornament"),size)
+            assert p.state.roll.inspector is .Some(c) && c.kind == .Ornament
+            click_studio_control(mut scene,mut p,tabs.child("generate"),size)
+            click_studio_control(mut scene,mut p,panel.child("Pulses").child("adjust").child("plus"),size)
+            assert p.state.roll.inspector is .Some(c) && c.pulses == 4
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+            for decision in ["cancel","apply"] {
+                click_studio_control(mut scene,mut p,panel.child("try_notes"),size)
+                assert p.state.offline.busy && !p.state.session.modified()
+                let .Some(job) = std.mem.replace(mut p.state.offline.pending,.None) else { assert false; return }
+                offline_done(mut p.state,run_offline(move job))
+                assert p.state.session.auditioning() && p.state.session.tracks[0].notes.len() == 4
+                assert p.state.session.tracks[0].notes[0].start_tick == 37
+                click_studio_control(mut scene,mut p,panel.child("compare").child("a"),size)
+                assert p.state.session.tracks[0].notes.is_empty()
+                click_studio_control(mut scene,mut p,panel.child("compare").child("b"),size)
+                assert p.state.session.tracks[0].notes.len() == 4
+                click_studio_control(mut scene,mut p,panel.child("decision").child(decision),size)
+                if decision == "cancel" { assert p.state.session.tracks[0].notes.is_empty() && !p.state.session.modified() }
+            }
+            assert p.state.session.revision() == 1 && p.state.session.history_step(false)
+            assert p.state.session.tracks[0].notes.is_empty() && p.state.session.history_step(true)
+            assert p.state.session.tracks[0].notes.len() == 4
+            click_studio_control(mut scene,mut p,tabs.child("tracks"),size)
+            assert p.state.roll.inspector.is_none()
+        }
+    }
+}
+
+test "Note tools local worker carries exact loop edges through the brief and never auto-auditions Ask" {
+    let s = light_test_state()
+    s.session = DawSession.new_project()
+    s.session.set_loop_ticks(300,960)
+    let _ = s.session.add_note(0,0,60,70,90)
+    s.co.loop_only = true
+    s.co.request = "Generate a Euclidean pattern"
+    s.model.name = "test:local"
+    ask_model(mut s)?
+    let input = model_input(s.session,assist_range(s),.None)?
+    assert input.selected_note_count == 0 && input.source_notes.is_empty()
+    assert input.note_start_tick == 300 && input.note_end_tick == 960
+    let bytes = mock_model(r#"{"reply":"Try this.","note_tool":{"kind":"euclidean","pulses":8,"gate":100}}"#)
+    accept_studio_reply(mut s,1,0,bytes.view_of())?
+    let .Some(job) = std.mem.replace(mut s.offline.pending,.None) else { assert false; return }
+    provide { std.sys.Process.Test, std.sys.MemFs } { offline_done(mut s,run_offline(move job)) }
+    assert !s.session.auditioning() && s.session.tracks[0].notes.len() == 1
+    s.session.review(1,.Preview)?
+    let notes = s.session.tracks[0].notes
+    assert notes.len() == 7 && notes[1].start_tick == 300 && notes[6].start_tick + notes[6].dur_tick == 960
+}
+
+test "Note tools stale roll preparation cannot replace a newer edit or preview an outside proposal" {
+    let s = light_test_state()
+    s.session = DawSession.new_project()
+    s.roll.inspector = .Some(default_note_tool(.Stacks))
+    preview_notes(mut s)?
+    let .Some(job) = std.mem.replace(mut s.offline.pending,.None) else { assert false; return }
+    s.session.begin_edit("pitch")
+    let _ = s.session.add_note(0,0,60,60,90)
+    assert s.session.finish_edit()
+    provide { std.sys.Process.Test, std.sys.MemFs } { offline_done(mut s,run_offline(move job)) }
+    assert !s.offline.roll_preview && !s.session.auditioning() && s.session.proposal.is_none()
+    assert s.session.tracks[0].notes.len() == 1 && s.session.revision() == 1
+}
+
+test "Note tools warp rejects a collision with an unselected key without moving either note" {
+    let s = DawSession.new_project()
+    let first = s.add_note(0,0,120,60,90)
+    let _ = s.add_note(0,140,60,60,90)
+    let last = s.add_note(0,360,120,62,90)
+    let before = s.tracks[0].notes.clone()
+    let a = NoteToolArgs { track_idx: 0,start_tick: 0,end_tick: 480,ids: .Some([first,last]),
+        config: NoteToolConfig { kind: .TimeWarp,amount: 100 } }
+    assert (try apply_note_tool(mut s,a)).is_err()
+    assert s.tracks[0].notes == before
+}
+
+test "Note tools Ask rejects unrelated edits copied from another turn even alongside the requested notes" {
+    let s = light_test_state()
+    s.co.request = "Add a short ornament to the selected note."
+    s.model.name = "test:local"
+    ask_model(mut s)?
+    assert !s.model.turns[0].content.contains("loop_enabled")
+    assert s.model.turns[2].content.contains("ornament")
+    for bad in [r#"{"reply":"Try this loop.","loop_start_tick":240,"loop_end_tick":720}"#,
+        r#"{"reply":"Unrelated","note_tool":{"kind":"ornament"},"loop_start_tick":240,"loop_end_tick":960}"#,
+        r#"{"reply":"Repeat","note_tool":{"kind":"euclidean"}}"#] {
+        let bytes = mock_model(bad)
+        assert (try accept_studio_reply(mut s,1,0,bytes.view_of())).is_err()
+        assert !s.offline.busy && s.session.proposal.is_none()
+    }
+    let no_selection = mock_model(note_plan_example(.Ornament))
+    assert (try accept_studio_reply(mut s,1,0,no_selection.view_of())).is_err()
+    assert !s.offline.busy && s.session.proposal.is_none()
+    assert focused_note_tool("Set clip launch to legato").is_none()
+    assert focused_note_tool("Change the instrument").is_none()
+    assert focused_note_tool("Add a Euclidean rhythm and pan left").is_none()
+    for kind in [NoteTool.StrumUp, .StrumDown, .Span, .Ornament, .TimeWarp, .Euclidean, .Seed, .Stacks] {
+        let plan: ModelPlan = std.json.decode(note_plan_example(kind))?
+        assert plan.note_tool is .Some(config) && config.kind == kind
+    }
+}

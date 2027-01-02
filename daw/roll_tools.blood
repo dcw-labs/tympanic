@@ -1,0 +1,331 @@
+/// Piano-roll tools operate on stable note IDs, independent of the displayed
+/// track order, scroll position and zoom level. Clipboard contents are MIDI.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum RollTool { Draw, Box, Slice, Erase }
+
+@derive(Copy, Eq)
+pub enum RollAction {
+    Tool { tool: RollTool }
+    Inspector { config: Option<NoteToolConfig> }
+    TryNotes
+    Snap
+    Family
+    Expand
+    Ghosts
+    Fit
+    Deselect
+    Invert
+    Copy
+    Cut
+    Paste { at_source: bool }
+    Split
+    Join
+    Velocity { delta: i32 }
+}
+
+priv struct NoteClipboard {
+    first: u32 = 0
+    span: u32 = 0
+    notes: Vec<DawNote> = []
+}
+
+priv struct RollPanel {
+    inspector: Option<NoteToolConfig> = .None
+    tool: RollTool = .Draw
+    snap: bool = true
+    expanded: bool = false
+    ghosts: bool = true
+    box_rect: Option<ui.Rect> = .None
+    clipboard: NoteClipboard = NoteClipboard {}
+    originals: Vec<(u64, DawNote)> = []
+    prev_x: f32 = 0.0
+    prev_y: f32 = 0.0
+}
+
+priv fn note_amount(n: u64) -> str {
+    if n == 1 { "1 note" } else { "$n notes" }
+}
+
+priv fn changed_notes(s: StudioState, count: u64) -> str {
+    let selected = note_scope(s).selected
+    if count == selected { note_amount(count) } else { "$count of $selected notes" }
+}
+
+// One pass for the header and all the action rows. A shorter song can
+// leave selected notes past its end. Only Clear all reaches those notes.
+@derive(Copy)
+priv struct NoteScope {
+    visible: u64 = 0
+    selected: u64 = 0
+    low: u8 = 108
+    high: u8 = 24
+    softer: bool = false
+    louder: bool = false
+    split: bool = false
+    join: bool = false
+}
+
+priv fn note_scope(s: StudioState) -> NoteScope {
+    let scope = NoteScope {}
+    let end = s.session.song_ticks()
+    let head = s.session.playhead_tick.to_u32()
+    let pitches = [false; 128]
+    for n in s.session.tracks[s.session.selected_track].notes {
+        if n.start_tick >= end { continue }
+        scope.visible += 1
+        if !n.selected { continue }
+        scope.selected += 1
+        scope.low = std.num.min(scope.low, n.pitch)
+        scope.high = std.num.max(scope.high, n.pitch)
+        if n.velocity > 1 { scope.softer = true }
+        if n.velocity < 127 { scope.louder = true }
+        if n.start_tick < head && head < n.start_tick + n.dur_tick { scope.split = true }
+        if pitches[n.pitch.to_u64()] { scope.join = true }
+        pitches[n.pitch.to_u64()] = true
+    }
+    scope
+}
+
+// Also checked at dispatch so keyboard or delayed activation uses the current selection.
+priv fn note_issue(s: StudioState, scope: NoteScope, msg: StudioMsg) -> str {
+    let tr = s.session.tracks[s.session.selected_track]
+    if tr.bus { return "Choose an instrument track for MIDI" }
+    match msg {
+        .SelectAll | .Roll { action: .Invert } => return if scope.visible == 0 { "No notes in the song on this track" } else { "" }
+        .Panel { action: .Clear } => return if tr.notes.is_empty() { "No notes to clear" } else { "" }
+        .Roll { action: .Paste { .. } } => return if s.roll.clipboard.notes.is_empty() { "Copy or cut notes first" } else { "" }
+        _ => ()
+    }
+    if scope.selected == 0 { return "Select notes on track ${s.session.selected_track + 1} first" }
+    match msg {
+        .Roll { action: .Split } => if !scope.split { "Place the playhead inside a selected note" } else { "" }
+        .Roll { action: .Join } => if !scope.join { "Select repeated pitches to join" } else { "" }
+        .Roll { action: .Velocity { delta } } => {
+            if (delta > 0 && !scope.louder) || (delta < 0 && !scope.softer) { "Velocity at limit" } else { "" }
+        }
+        .TransposeSel { semis } => {
+            if (semis > 0 && scope.high == 108) || (semis < 0 && scope.low == 24) { "Selection at pitch limit" } else { "" }
+        }
+        _ => ""
+    }
+}
+
+priv fn note_command(msg: StudioMsg) -> bool {
+    match msg {
+        .NudgeSel { .. } | .TransposeSel { .. } | .DeleteSel | .DuplicateSel | .QuantizeSel | .LegatoSel | .SelectAll |
+        .Roll { action: .Invert } | .Roll { action: .Cut } | .Roll { action: .Copy } | .Roll { action: .Paste { .. } } |
+        .Roll { action: .Join } | .Roll { action: .Split } | .Roll { action: .Velocity { .. } } => true
+        _ => false
+    }
+}
+
+priv fn roll_selection(s: DawSession) -> NoteClipboard fails { StudioError } {
+    let notes: Vec<DawNote> = []
+    let first = s.song_ticks()
+    let last = 0u32
+    let end = s.song_ticks()
+    for n in s.tracks[s.selected_track].notes {
+        if !n.selected || n.start_tick >= end { continue }
+        first = std.num.min(first, n.start_tick)
+        last = std.num.max(last, n.start_tick + n.dur_tick)
+        notes.push(n)
+    }
+    if notes.is_empty() { fail StudioError { detail: "Select notes first" } }
+    for n in mut notes { n.start_tick -= first }
+    let g = s.grid_ticks
+    NoteClipboard { notes, first, span: (last - first + g - 1) / g * g }
+}
+
+priv fn room_for_notes(s: DawSession, count: u64) fails { StudioError } {
+    if s.tracks[s.selected_track].notes.len() + count > STUDIO_MAX_NOTES {
+        fail StudioError { detail: "The edit would exceed $STUDIO_MAX_NOTES notes" }
+    }
+    if s.next_note_id >= std.u64.MAX - count { fail StudioError { detail: "Note IDs exhausted" } }
+}
+
+priv fn place_notes(mut s: DawSession, clip: NoteClipboard, at: u32) fails { StudioError } {
+    if clip.notes.is_empty() { fail StudioError { detail: "Copy notes first" } }
+    room_for_notes(s, clip.notes.len())?
+    let end = at
+    for n in clip.notes { end = std.num.max(end, at + n.start_tick + n.dur_tick) }
+    if end > s.bar_start(STUDIO_MAX_BARS) { fail StudioError { detail: "Paste would exceed 64 bars" } }
+    if end > s.song_ticks() { s.set_song_bars(s.bar_index(end - 1) + 1) }
+    let i = s.selected_track
+    s.select_only(i, 0)
+    for n in clip.notes {
+        s.tracks[i].notes.push(DawNote { id: s.next_note_id, start_tick: at + n.start_tick, dur_tick: n.dur_tick,
+            pitch: n.pitch, velocity: n.velocity, selected: true })
+        s.next_note_id += 1
+    }
+    s.status_msg = "Pasted ${note_amount(clip.notes.len())} at bar ${s.bar_index(at) + 1}"
+}
+
+priv fn reveal_notes(mut s: StudioState, at: u32, span: u32) {
+    let width = std.num.max(s.view_span_ticks, span.to_f32())
+    let left = s.view_start_tick
+    if at.to_f32() < left || (at + span).to_f32() > left + width { left = at.to_f32() }
+    set_view(mut s, left, width)
+}
+
+priv fn duplicate_roll_notes(mut s: StudioState) fails { StudioError } {
+    let clip = roll_selection(s.session)?
+    let at = clip.first + clip.span
+    place_notes(mut s.session, clip, at)?
+    s.session.status_msg = "Duplicated ${note_amount(clip.notes.len())}"
+    reveal_notes(mut s, at, clip.span)
+}
+
+priv fn split_notes(mut s: DawSession, tick: u32, id: Option<u64>) fails { StudioError } {
+    let ti = s.selected_track
+    let parts: Vec<(u64, DawNote)> = []
+    for i in 0..s.tracks[ti].notes.len() {
+        let n = s.tracks[ti].notes[i]
+        if id is .Some(single) { if single != n.id { continue } } else if !n.selected { continue }
+        if n.start_tick < tick && tick < n.start_tick + n.dur_tick { parts.push((i, n)) }
+    }
+    if parts.is_empty() { fail StudioError { detail: "Split inside a note" } }
+    room_for_notes(s, parts.len())?
+    if id.is_some() { s.select_only(ti, 0) }
+    for (i, n) in parts {
+        s.tracks[ti].notes[i].dur_tick = tick - n.start_tick
+        s.tracks[ti].notes[i].selected = true
+        s.tracks[ti].notes.push(DawNote { id: s.next_note_id, start_tick: tick, dur_tick: n.start_tick + n.dur_tick - tick,
+            pitch: n.pitch, velocity: n.velocity, selected: true })
+        s.next_note_id += 1
+    }
+    s.status_msg = "Split ${note_amount(parts.len())} at tick $tick"
+}
+
+// Join each pitch independently, keeping its earliest attack and velocity.
+priv fn join_notes(mut s: DawSession) fails { StudioError } {
+    let ti = s.selected_track
+    let end = s.song_ticks()
+    let kept: Vec<DawNote> = []
+    let merge: Vec<DawNote> = []
+    for n in s.tracks[ti].notes {
+        if n.selected && n.start_tick < end { merge.push(n) } else { kept.push(n) }
+    }
+    sort_fx_notes(mut merge)
+    let pitch_slot = [0u64; 128]
+    let joined = [false; 128]
+    let groups = 0u64
+    for n in merge {
+        let p = n.pitch.to_u64()
+        if pitch_slot[p] == 0 {
+            kept.push(n)
+            pitch_slot[p] = kept.len()
+        } else {
+            if !joined[p] { joined[p] = true; groups += 1 }
+            let idx = pitch_slot[p] - 1
+            let start = kept[idx].start_tick
+            kept[idx].dur_tick = std.num.max(kept[idx].dur_tick, n.start_tick + n.dur_tick - start)
+        }
+    }
+    let count = s.tracks[ti].notes.len() - kept.len()
+    if count == 0 { fail StudioError { detail: "Select repeated pitches to join" } }
+    sort_fx_notes(mut kept)
+    s.tracks[ti].notes = move kept
+    s.status_msg = "Joined ${note_amount(groups + count)} into $groups"
+}
+
+priv fn roll_velocity(mut s: DawSession, delta: i32) {
+    let end = s.song_ticks()
+    let ti = s.selected_track
+    let changed = 0u64
+    for i in 0..s.tracks[ti].notes.len() {
+        let n = s.tracks[ti].notes[i]
+        if !n.selected || n.start_tick >= end { continue }
+        let next = std.num.clamp(n.velocity.to_i32() + delta, 1i32, 127i32).to_u8()
+        if next == n.velocity { continue }
+        changed += 1
+        s.tracks[ti].notes[i].velocity = next
+    }
+    let verb = if delta > 0 { "Raised" } else { "Lowered" }
+    s.status_msg = if changed == 0 { "Velocity unchanged" } else { "$verb velocity · ${note_amount(changed)}" }
+}
+
+priv fn roll_action(mut s: StudioState, action: RollAction) fails { StudioError } {
+    let ti = s.session.selected_track
+    match action {
+        .Tool { tool } => {
+            s.roll.tool = tool
+            s.lane.selected = .None
+            s.session.status_msg = match tool {
+                .Draw => "Draw   •   drag edges to resize"
+                .Box => "Box   •   drag across notes"
+                .Slice => "Split   •   click inside a note"
+                .Erase => "Erase   •   drag to remove"
+            }
+        }
+        .Inspector { config } => {
+            if inspector_available(s) { s.roll.inspector = config }
+        }
+        .TryNotes => preview_notes(mut s)?
+        .Snap => s.roll.snap = !s.roll.snap
+        .Family => {
+            s.session.grid_ticks = other_grid_family(s.session.grid_ticks)
+            s.session.status_msg = "Grid ${grid_label(s.session.grid_ticks)} · ${grid_family(s.session.grid_ticks)}"
+        }
+        .Expand => {
+            if midi_docked(s) {
+                s.arrange.tall = !s.arrange.tall
+                s.arrange.dock_offset = if s.arrange.tall { 82.0 } else { 0.0 }
+            }
+            else { s.roll.expanded = !s.roll.expanded }
+        }
+        .Ghosts => s.roll.ghosts = !s.roll.ghosts
+        .Fit => {
+            let span = s.session.song_ticks().to_f32()
+            set_view(mut s, 0.0, span)
+        }
+        .Deselect => {
+            s.session.select_only(ti, 0)
+            s.lane.selected = .None
+            s.session.status_msg = "Selection cleared"
+        }
+        .Invert => {
+            let end = s.session.song_ticks()
+            for n in mut s.session.tracks[ti].notes { n.selected = !n.selected && n.start_tick < end }
+            s.lane.selected = .None
+            let selected = note_scope(s).selected
+            s.session.status_msg = if selected == 0 { "Selection cleared" } else { "Selected ${note_amount(selected)}" }
+        }
+        .Copy | .Cut => {
+            s.roll.clipboard = roll_selection(s.session)?
+            let count = s.roll.clipboard.notes.len()
+            if action == .Cut {
+                let _ = s.session.delete_selected(ti)
+                s.session.status_msg = "Cut ${note_amount(count)}"
+            } else { s.session.status_msg = "Copied ${note_amount(count)}" }
+        }
+        .Paste { at_source } => {
+            let tick = s.session.playhead_tick.to_u32()
+            let clip = s.roll.clipboard
+            let at = if at_source { clip.first } else if s.roll.snap { s.session.snap_tick(tick) } else { tick }
+            let span = clip.span
+            place_notes(mut s.session, clip, at)?
+            s.lane.selected = .None
+            reveal_notes(mut s, at, span)
+        }
+        .Split => {
+            let tick = s.session.playhead_tick.to_u32()
+            split_notes(mut s.session, tick, .None)?
+        }
+        .Join => join_notes(mut s.session)?
+        .Velocity { delta } => roll_velocity(mut s.session, delta)
+    }
+}
+
+priv fn roll_label(action: RollAction) -> str {
+    match action {
+        .Family => "grid"
+        .Cut => "cut notes"
+        .Paste { .. } => "paste notes"
+        .Split => "split notes"
+        .Join => "join notes"
+        .Velocity { .. } => "velocity"
+        _ => ""
+    }
+}

@@ -1,0 +1,205 @@
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum GrooveAction {
+    Source { back: bool }
+    Bar { back: bool }
+    Here, Length, Pitch, Grid
+    Depth { timing: bool, ev: ui.DragEvent }
+    Review
+}
+
+@derive(Copy)
+priv struct GroovePanel {
+    guide: GrooveGuide = GrooveGuide { track_idx: 0 }
+    timing: u32 = 85
+    accents: u32 = 50
+}
+
+priv fn current_guide(s: StudioState) -> GrooveGuide {
+    let g = s.co.feel.guide
+    g.track_idx = std.num.min(g.track_idx, s.session.tracks.len() - 1)
+    g.start_bar = std.num.min(g.start_bar, s.session.song_bars - 1)
+    g.bars = std.num.min(g.bars, s.session.song_bars - g.start_bar)
+    g
+}
+
+priv fn next_guide_pitch(s: DawSession, guide: GrooveGuide) -> Option<u8> {
+    let start = s.bar_start(guide.start_bar)
+    let end = s.bar_start(guide.start_bar + guide.bars)
+    let after = guide.pitch ?? 0u8
+    let next = 127u8
+    for n in s.tracks[guide.track_idx].notes {
+        if n.start_tick >= start && n.start_tick < end && n.pitch > after { next = std.num.min(n.pitch, next) }
+    }
+    if next == 127 { .None } else { .Some(next) }
+}
+
+priv fn stage_groove(mut s: DawSession, panel: GroovePanel, scope: NoteRange) fails { StudioError } {
+    check_proposal(s, s.revision())?
+    let ti = s.selected_track
+    let span = if scope == .Loop { loop_range(s) } else { MusicRange {} }
+    if scope == .Selected {
+        let first = s.song_ticks()
+        for n in s.tracks[ti].notes { if n.selected { first = std.num.min(first, n.start_tick) } }
+        if first < s.song_ticks() { span.start_bar = s.bar_index(first) }
+    }
+    let args = GrooveArgs { track_idx: ti, guide: panel.guide, start_bar: span.start_bar, bars: span.bars,
+        timing: panel.timing, accents: panel.accents, ids: if scope == .Selected { assist_notes(s, scope) } else { .None } }
+    let (notes, stats) = groove_notes(s, args)?
+    let original = StudioSessionDoc.from_session(s)
+    let proposed = original.clone()
+    proposed.tracks[ti].notes = move notes
+    let why = "${stats.matched} matched · ${stats.moved} moved · ${stats.accented} accents · ${stats.shortened} shorter · ${stats.protected} timing limits"
+    let label = "Track ${ti + 1}  /  ${effect_scope(scope)}  /  ${args.timing}% timing, ${args.accents}% accents"
+    let _ = stage_proposal(mut s, "Groove from ${short_text(s.tracks[panel.guide.track_idx].name, 28)}", why, [label],
+        move original, move proposed)?
+}
+
+priv fn groove_action(mut s: StudioState, act: GrooveAction) fails { StudioError } {
+    let g = current_guide(s)
+    match act {
+        .Source { back } => {
+            let n = s.session.tracks.len()
+            g.track_idx = (g.track_idx + if back { n - 1 } else { 1u64 }) % n
+            g.pitch = .None
+        }
+        .Bar { back } => {
+            let count = s.session.song_bars - g.bars + 1
+            g.start_bar = (g.start_bar + if back { count - 1 } else { 1u32 }) % count
+        }
+        .Here => {
+            let t = s.session.playhead_tick.to_u32()
+            g.start_bar = std.num.min(s.session.bar_index(t), s.session.song_bars - 1)
+            g.bars = std.num.min(g.bars, s.session.song_bars - g.start_bar)
+        }
+        .Length => g.bars = g.bars % std.num.min(4u32, s.session.song_bars - g.start_bar) + 1
+        .Pitch => g.pitch = next_guide_pitch(s.session, g)
+        .Grid => g.step_ticks = if g.step_ticks == 480 { 60 } else { next_division(g.step_ticks) }
+        .Depth { timing, ev } => {
+            if ev.kind == .Start { s.drag_knob_start = (if timing { s.co.feel.timing } else { s.co.feel.accents }).to_f32() }
+            let t = audio.clamp_f32((ev.x - ev.rect.x) / std.num.max(1.0f32, ev.rect.w), 0.0, 1.0)
+            let val = if ev.kind == .Cancel { s.drag_knob_start.to_u32() } else { std.f32.round(t * 100.0).to_u32() }
+            if timing { s.co.feel.timing = val } else { s.co.feel.accents = val }
+        }
+        .Review => {
+            let panel = s.co.feel
+            panel.guide = g
+            stage_groove(mut s.session, panel, s.co.scope)?
+            s.co.change_page = 0
+        }
+    }
+    s.co.feel.guide = g
+}
+
+priv fn groove_btn(mut v: ui.View<StudioMsg>, key: str, label: str, act: GrooveAction, active: bool = false, color: u32 = ACCENT_CYAN) {
+    co_button(mut v, key, label, active, color, .Groove { act })
+}
+
+priv fn groove_depth(mut v: ui.View<StudioMsg>, timing: bool, value: u32, w: f32) {
+    let accent = if timing { ACCENT_CYAN } else { ACCENT_GOLD }
+    let text = studio_text(mut v, .Body, INK_TEXT)
+    let number = studio_text(mut v, .Body, accent, true)
+    let name = if timing { "Timing" } else { "Accents" }
+    v.col(name, ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+            v.text("name", name, text)
+            v.text("value", "$value%", number)
+        }
+        v.canvas_static("amount", ui.Size.new(w, 20.0)) { mut c =>
+            let x = (w - 4.0) * value.to_f32() * 0.01 + 2.0
+            canvas_rect(mut c, 0.0, 7.0, w, 6.0, ui.Color.from_rgb(BG_ROOT, 1.0))
+            canvas_rect(mut c, 0.0, 7.0, x, 6.0, ui.Color.from_rgb(accent, 0.9))
+            canvas_rect(mut c, x - 2.0, 2.0, 4.0, 16.0, ui.Color.from_rgb(INK_TEXT, 1.0))
+        }
+        v.on_drag { ev => .Some(StudioMsg.Assist { action: .Groove { act: .Depth { timing, ev } } }) }
+    }
+}
+
+priv fn groove_plot(mut v: ui.View<StudioMsg>, s: DawSession, g: GrooveGuide, w: f32, h: f32) {
+    let note = studio_text(mut v, .Caption, INK_MUTED)
+    let p = measure_groove(s, g) catch {
+        StudioError { detail } => {
+            v.col("empty", ui.Box { w: .Fill, h: ui.Sizing.fixed(h), align: .Center, justify: .Center }) { mut v =>
+                studio_lines(mut v, "error", detail, note, w)
+            }
+            return
+        }
+    }
+    let early = studio_text(mut v, .Caption, ACCENT_CYAN)
+    let late = studio_text(mut v, .Caption, ACCENT_GOLD)
+    let low = 0i32
+    let high = 0i32
+    for cell in p.cells { low = std.num.min(low, cell.offset); high = std.num.max(high, cell.offset) }
+    v.col("plot", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+        v.row("legend", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+            v.text("early", "Early   ${-low} ticks", early)
+            v.text("hits", "${p.used} cells    /    mean velocity ${audio.fmt_fixed(p.mean, 0)}", note)
+            v.text("late", "Late   $high ticks", late)
+        }
+        v.canvas_static("map", ui.Size.new(w, h)) { mut c =>
+            let measure = w / g.bars.to_f32()
+            let mid = h * 0.38
+            let ink = ui.Color.from_rgb(INK_TEXT, 0.8)
+            let line = ui.Color.from_rgb(BORDER_HI, 0.8)
+            canvas_rect(mut c, 0.0, 0.0, w, h, ui.Color.from_rgb(BG_ROOT, 1.0))
+            canvas_rect(mut c, 0.0, mid, w, 1.0, line)
+            for b in 0..g.bars {
+                let span = beat_span(s, g.start_bar + b, g.step_ticks)
+                let step = measure / span.count.to_f32()
+                let width = std.num.clamp(step * 0.55, 1.0f32, 16.0f32)
+                for i in 0..span.count {
+                    let left = measure * b.to_f32() + step * i.to_f32()
+                    if i == 0 || (i * g.step_ticks) % 480 == 0 {
+                        canvas_rect(mut c, left, 0.0, 1.0, h, ui.Color.from_rgb(BORDER_HI, if i == 0 { 1.0 } else { 0.4 }))
+                    }
+                    let cell = p.cells[(b * 64 + i).to_u64()]
+                    if cell.attacks == 0 { continue }
+                    let x = left + (step - width) * 0.5
+                    let y = mid + cell.offset.to_f32() * (mid - 3.0) * 2.0 / g.step_ticks.to_f32()
+                    let color = if cell.offset == 0 { ink } else { ui.Color.from_rgb(if cell.offset < 0 { ACCENT_CYAN } else { ACCENT_GOLD }, 1.0) }
+                    canvas_rect(mut c, x, std.num.min(mid, y), width, std.num.max(1.0f32, std.f32.abs(y - mid)), color)
+                    canvas_rect(mut c, x, y - 1.0, width, 2.0, color)
+                    let level = h * 0.22 * cell.velocity.to_f32() / 127.0
+                    canvas_rect(mut c, x, h - level, width, level, ui.Color.from_rgb(ACCENT_VIOLET, 0.92))
+                }
+            }
+        }
+        v.text("key", "Timing above    /    velocity below    /    gaps leave notes untouched", note)
+    }
+}
+
+priv fn groove_composer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
+    let g = current_guide(s)
+    let tr = s.session.tracks[g.track_idx]
+    let dest = s.session.tracks[s.session.selected_track]
+    let heading = studio_text(mut v, .Heading, INK_TEXT)
+    let from = studio_text(mut v, .Body, tr.color_rgb)
+    let to = studio_text(mut v, .Body, dest.color_rgb)
+    let data = studio_text(mut v, .Body, INK_TEXT)
+    let pitch = if g.pitch is .Some(p) { "${pitch_label(p)}  $p" } else { "All keys" }
+    v.row("source", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        v.text("name", "Guide", heading)
+        groove_btn(mut v, "prev", "<", .Source { back: true })
+        v.text("track", "${g.track_idx + 1}   ${short_text(tr.name, 20)}", from)
+        groove_btn(mut v, "next", ">", .Source { back: false })
+        groove_btn(mut v, "pitch", pitch, .Pitch, g.pitch.is_some(), ACCENT_GOLD)
+    }
+    v.row("pattern", ui.Box { w: .Fill, gap: 7.0, align: .Center }) { mut v =>
+        groove_btn(mut v, "prev", "<", .Bar { back: true })
+        v.text("bar", "Bar ${g.start_bar + 1}", data)
+        groove_btn(mut v, "next", ">", .Bar { back: false })
+        groove_btn(mut v, "here", "At cursor", .Here)
+        groove_btn(mut v, "length", if g.bars == 1 { "1 bar" } else { "${g.bars} bars" }, .Length)
+        groove_btn(mut v, "grid", "Grid   ${division_text(g.step_ticks)}", .Grid, true, ACCENT_VIOLET)
+    }
+    groove_plot(mut v, s.session, g, w, std.num.clamp(h - 560.0f32, 110.0f32, 202.0f32))
+    v.col("depth", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        groove_depth(mut v, true, s.co.feel.timing, w)
+        groove_depth(mut v, false, s.co.feel.accents, w)
+    }
+    v.row("print", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        groove_btn(mut v, "stage", "Review groove", .Review, true, ACCENT_PLAY)
+        v.text("target", "→   ${s.session.selected_track + 1}   ${short_text(dest.name, 26)}", to)
+    }
+}

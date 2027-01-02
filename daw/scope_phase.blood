@@ -1,0 +1,163 @@
+/// Audio-rate goniometer with a short fading trail, projected in mid/side
+/// coordinates. A mono signal is vertical and opposite polarity is horizontal.
+namespace tympanic.daw
+
+priv const SCOPE_TRAIL: u64 = 2048
+priv const SCOPE_TRACE_CHUNK: u64 = ui.canvas.CTX_TRIS / 2
+
+@inline
+priv fn scope_recent(m: StudioScope, age: u64) -> ScopePair {
+    m.samples[(m.write + SCOPE_N - 1 - age) & (SCOPE_N - 1)]
+}
+
+priv fn scope_trace_gain(m: StudioScope) -> f32 {
+    let maximum = 0.0f32
+    for i in 0..std.num.min(m.valid, SCOPE_TRAIL + 1) {
+        let a = scope_recent(m, i)
+        maximum = std.num.max(maximum, a.l * a.l + a.r * a.r)
+    }
+    // Skip thousands of coincident strokes when the transport is silent.
+    if maximum <= 1.0e-12 { return 0.0 }
+    if m.magnify != 0 { return m.magnify.to_f32() }
+    0.94f32 / std.f32.sqrt(std.num.max(maximum * 0.5, 1.0f32 / 256.0))
+}
+
+priv fn scope_point(a: ScopePair, center: ui.canvas.Pt, radius: f32, gain: f32) -> ui.canvas.Pt {
+    let x = (a.r - a.l) * 0.5f32 * gain
+    let y = -(a.l + a.r) * 0.5f32 * gain
+    let power = x * x + y * y
+    let scale = if power > 1.0 { radius / std.f32.sqrt(power) } else { radius }
+    ui.canvas.Pt.new(center.x + x * scale, center.y + y * scale)
+}
+
+priv fn scope_phase_grid(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, r: f32) {
+    let dim = ui.Color.from_rgb(BORDER_HI, 0.6)
+    let dash = ui.Color.from_rgb(INK_MUTED, 0.62)
+    let tau = 2.0f32 * std.f32.PI
+    for i in 1..4u64 {
+        c.arc(center, r * i.to_f32() / 4.0, 0.0, tau, ui.canvas.StrokeStyle { width: 0.8, ink: dim })
+    }
+    for i in 0..4u64 {
+        let start = (i.to_f32() - 0.5f32) * tau / 4.0
+        let color = if i % 2 == 0 { ACCENT_MUTE } else { ACCENT_PLAY }
+        c.arc(center, r, start + 0.025, start + tau / 4.0 - 0.025,
+            ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(color, 0.6) })
+    }
+    for i in 0..48u64 {
+        let angle = tau * i.to_f32() / 48.0
+        let dx = std.f32.cos(angle)
+        let dy = std.f32.sin(angle)
+        let inner = if i % 6 == 0 { r - 7.0f32 } else { r - 3.0f32 }
+        stroke_line(mut c, center.x + dx * inner, center.y + dy * inner, center.x + dx * r, center.y + dy * r, 1.0, dash)
+    }
+    let d = r * 0.7071068f32
+    stroke_line(mut c, center.x - d, center.y - d, center.x + d, center.y + d, 1.0, dash)
+    stroke_line(mut c, center.x - d, center.y + d, center.x + d, center.y - d, 1.0, dash)
+    stroke_line(mut c, center.x, center.y - r, center.x, center.y + r, 0.9, dim)
+    stroke_line(mut c, center.x - r, center.y, center.x + r, center.y, 0.9, dim)
+}
+
+// An analytic stroke shades its entire bounding rectangle. Tight triangles
+// keep the shaded area proportional to length for long diagonal transients.
+priv fn scope_segment(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, ink: ui.Color) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let length2 = dx * dx + dy * dy
+    if length2 < 16.0 {
+        stroke_line(mut c, a.x, a.y, b.x, b.y, 1.2, ink)
+        return
+    }
+    let scale = 0.6f32 / std.f32.sqrt(length2)
+    let nx = -dy * scale
+    let ny = dx * scale
+    let v0 = a.translate(nx, ny)
+    let v1 = a.translate(-nx, -ny)
+    let v2 = b.translate(-nx, -ny)
+    let v3 = b.translate(nx, ny)
+    c.tri_solid(v0, v1, v2, ink, 0)
+    c.tri_solid(v0, v2, v3, ink, 0)
+}
+
+priv fn scope_phase_trace(mut c: ui.canvas.Ctx, m: StudioScope, center: ui.canvas.Pt, r: f32, gain: f32, first: u64) {
+    let n = std.num.min(m.valid - 1, first + SCOPE_TRACE_CHUNK)
+    if n <= first { return }
+    let from = scope_point(scope_recent(m, n), center, r, gain)
+    for j in first..n {
+        let age = n - 1 - (j - first)
+        let to = scope_point(scope_recent(m, age), center, r, gain)
+        let strength = 1.0f32 - age.to_f32() / SCOPE_TRAIL.to_f32()
+        let ink = ui.Color.from_rgb(ACCENT_CYAN, 0.07 + 0.66 * strength * strength)
+        scope_segment(mut c, from, to, ink)
+        from = to
+    }
+}
+
+priv fn scope_phase_plot(mut v: ui.View<StudioMsg>, m: StudioScope, w: f32, h: f32) {
+    let size = ui.Size.new(w, h)
+    let bg = scope_background(mut v, w, h)
+    let center = ui.canvas.Pt.new(w * 0.5, h * 0.5)
+    let r = std.num.max(1.0f32, std.num.min(w, h) * 0.5 - 21.0)
+    let d = r * 0.7071068f32 + 10.0
+    let gain = scope_trace_gain(m)
+    v.stack("graph", bg) { mut v =>
+        scope_tick(mut v, "L", center.x - d, center.y - d, INK_TEXT)
+        scope_tick(mut v, "R", center.x + d, center.y - d, INK_TEXT)
+        scope_tick(mut v, "MID", center.x, center.y - r - 11.0)
+        scope_tick(mut v, "SIDE", center.x + r + 18.0, center.y)
+        scope_tick(mut v, "SIDE", center.x - r - 18.0, center.y)
+        v.canvas_static("grid", size) { mut c => scope_phase_grid(mut c, center, r) }
+        if m.valid >= 2 && gain > 0.0 {
+            for i in 0..SCOPE_TRAIL / SCOPE_TRACE_CHUNK {
+                let first = SCOPE_TRAIL - (i + 1) * SCOPE_TRACE_CHUNK
+                if first >= m.valid - 1 { continue }
+                v.canvas_static("trail$i", size) { mut c => scope_phase_trace(mut c, m, center, r, gain, first) }
+            }
+        }
+    }
+}
+
+priv fn scope_correlation(mut v: ui.View<StudioMsg>, m: StudioScope, width: f32) {
+    let label = studio_text(mut v, .Caption, INK_MUTED)
+    let corr = if m.phase_valid { m.bus.correlation } else { 0.0f32 }
+    let color = if corr < 0.0 { ACCENT_MUTE } else { ACCENT_PLAY }
+    let data = studio_text(mut v, .Heading, if m.phase_valid { color } else { INK_MUTED }, true)
+    let value = if !m.phase_valid { "–" } else if corr > 0.0 { "+${audio.fmt_fixed(corr, 2)}" } else { audio.fmt_fixed(corr, 2) }
+    v.col("phase", ui.Box { w: .Fill, h: ui.Sizing.fixed(44.0), justify: .SpaceBetween }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("label", "Correlation  ·  100 ms", label)
+            v.text("value", value, data)
+        }
+        let box = ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(21.0) }
+        v.stack("scale", box) { mut v =>
+            scope_tick(mut v, "-1", 9.0, 10.5)
+            scope_tick(mut v, "+1", width - 9.0, 10.5)
+            v.canvas_static("bar", ui.Size.new(width, 21.0)) { mut c =>
+                let mid = width * 0.5f32
+                let span = mid - 24.0f32
+                let x = mid + span * corr
+                canvas_rect(mut c, 24.0, 7.0, span, 7.0, ui.Color.from_rgb(ACCENT_MUTE, 0.18))
+                canvas_rect(mut c, mid, 7.0, span, 7.0, ui.Color.from_rgb(ACCENT_PLAY, 0.18))
+                canvas_rect(mut c, std.num.min(mid, x), 7.0, (mid - x).abs(), 7.0, ui.Color.from_rgb(color, 0.88))
+                stroke_line(mut c, mid, 4.0, mid, 17.0, 1.0, ui.Color.from_rgb(INK_MUTED, 1.0))
+                if m.phase_valid { stroke_line(mut c, x, 3.0, x, 18.0, 2.4, ui.Color.from_rgb(INK_TEXT, 1.0)) }
+            }
+        }
+    }
+}
+
+priv fn scope_phase_card(mut v: ui.View<StudioMsg>, m: StudioScope, w: f32, h: f32) {
+    let panel = studio_card(mut v)
+    v.col("stereo", ui.Box { w: ui.Sizing.fixed(w), h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            scope_heading(mut v, "Stereo image")
+            v.row("gain", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                for gain in [0u64, 1, 2, 4] {
+                    let name = if gain == 0 { "Auto" } else { "${gain}×" }
+                    scope_button(mut v, "x$gain", name, m.magnify == gain, ACCENT_CYAN, .Magnify { gain })
+                }
+            }
+        }
+        scope_phase_plot(mut v, m, w - 2.0f32 * PANEL_PAD, h - 114.0)
+        scope_correlation(mut v, m, w - 2.0f32 * PANEL_PAD)
+    }
+}

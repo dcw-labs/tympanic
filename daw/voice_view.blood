@@ -1,0 +1,108 @@
+/// Expand one module without copying the track, controls or automation bindings.
+namespace tympanic.daw
+
+priv fn voice_navigation(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let color = palette(s.theme).accent
+    let focused = s.device.focused
+    let tab = visible_device_tab(s)
+    let module = s.device.modules[module_bank(tab)]
+    if tab != .Chains {
+        device_button(mut v, "overview", "Overview", !focused && !s.device.drawer, color, .Focus { target: .Section { tab, index: .None } })
+        device_button(mut v, "focus", "Focus", focused && !s.device.drawer, color, .Focus { target: .Section { tab, index: .Some(module) } })
+        patch_btn(mut v, "browse", "Patches", s.device.drawer, ACCENT_GOLD, .ToggleDrawer)
+        if !focused && !s.device.drawer { patch_btn(mut v, "keys", "Keys", s.device.show_keys, ACCENT_CYAN, .ToggleKeys) }
+        device_button(mut v, "fine", "Fine", s.device.fine, ACCENT_GOLD, .Focus { target: .Fine })
+    }
+    pill_btn(mut v,"notes","Piano Roll",false,BORDER_HI,.Page { page: .Roll })
+    if tab != .Chains && !s.device.drawer && !s.device.saving && !s.session.auditioning() && s.device.entry.is_none() {
+        pill_btn(mut v, "type", if s.device.pick { "Pick a control" } else { "Type value" },
+            s.device.pick, color, .Value { action: .Pick })
+    }
+}
+
+priv fn voice_sections(d: DawInstrument) -> [str;4] {
+    match d.kind {
+        .Wavetable => ["Oscillator A","Oscillator B","Filter and layers","Envelopes"]
+        .Fm => ["Operator","Envelope","Phase matrix","Carrier mix"]
+        .Analog => ["Oscillator 1","Oscillator 2","Filter and drive","Envelopes"]
+        .Modal => ["Resonator","Velocity","EQ","Space"]
+        .Drums => ["Kit","Pads","EQ","Space"]
+    }
+}
+
+priv fn voice_audition(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let base = notes_base(s)
+    let label = studio_text(mut v,.Body,INK_SECONDARY)
+    let keys = w - 220.0
+    v.row("audition",ui.Box { w: .Fill, h: ui.Sizing.fixed(68.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.col("range",ui.Box { w: ui.Sizing.fixed(212.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.text("title",if s.session.playing { "Stop to audition" } else if s.session.auditioning() { "Preview · Play to listen" } else { "Audition   ·   ${pitch_label(base)} – ${pitch_label(base + 24)}" },label)
+            if s.session.tracks[s.session.selected_track].inst.kind != .Drums {
+                v.row("octaves",ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    perform_button(mut v,"lower","− Oct",false,BORDER_HI,.Octave { up: false })
+                    perform_button(mut v,"higher","+ Oct",false,BORDER_HI,.Octave { up: true })
+                }
+            }
+        }
+        v.canvas_static("keyboard",ui.Size.new(keys,68.0)) { mut c => perform_keyboard(mut c,s,keys,68.0,base) }
+        v.on_input { move ev =>
+            if ev.kind is .Down { button: .Left, .. } && key_under_pointer(ev.x,ev.y,ev.rect.w,ev.rect.h,base) is .Some(pitch) {
+                let height = if is_black_key(pitch) { ev.rect.h * 0.62 } else { ev.rect.h }
+                let velocity = (34.0f32 + 93.0 * audio.clamp_f32(ev.y / height,0.0,1.0)).to_u8()
+                ui.Reply<StudioMsg>.Send(.Device { action: .Play { pitch, velocity } })
+            } else { .Pass }
+        }
+    }
+}
+
+priv fn focused_device(mut v: ui.View<StudioMsg>, s: StudioState, tab: DeviceTab, slot: u64, w: f32, h: f32, panel: ui.StyleId) {
+    let track = s.session.selected_track
+    let tr = s.session.tracks[track]
+    let d = tr.inst
+    let names = match tab {
+        .Effects => ["Color and phaser", "Dynamics", "Equalizer", "Echo and reverb"]
+        .Motion => ["LFO editor", "Routing", "Patch macros", ""]
+        _ => voice_sections(d)
+    }
+    let accents = [ACCENT_CYAN,ACCENT_VIOLET,ACCENT_GOLD,ACCENT_PLAY]
+    let base = if tab == .Motion { 184.0f32 } else { 130.0f32 }
+    let plot = audio.clamp_f32(base + (h - 720.0) * 0.65, 90.0, 410.0)
+    let g = DeviceSize { track, width: w - 264.0, plot, color: accents[slot], large: true, pick: s.device.pick }
+    let title = studio_text(mut v,.Caption,INK_SECONDARY)
+    v.row("focus",ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        v.col("modules",ui.Box { w: ui.Sizing.fixed(212.0), h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
+            for i in 0..4u64 {
+                if names[i].is_empty() { continue }
+                let style = pill_style(mut v,i == slot,accents[i],false)
+                v.button_box("module$i",names[i],.Fill,ui.Sizing.fixed(30.0),style,
+                    .Device { action: .Focus { target: .Section { tab, index: .Some(i) } } })
+            }
+            if tab == .Voice && d.kind == .Fm {
+                for row in 0..2u64 {
+                    v.row("ops$row",ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+                        for col in 0..3u64 {
+                            let i = row * 3 + col
+                            device_button(mut v,"op$i","OP ${i + 1}",i == s.device.op,tr.color_rgb,.Focus { target: .Operator { index: i } })
+                        }
+                    }
+                }
+            }
+            v.text("title","Voice controls",title)
+            let labels = d.synth_knob_labels()
+            for i in 0..5u64 {
+                let diff = if s.session.proposal is .Some(p) {
+                    for item in p.controls {
+                        if item.track == track && item.target.control == .Synth && item.target.slot.to_u64() == i {
+                            break Option<ControlDifference>.Some(item)
+                        }
+                    } else { Option<ControlDifference>.None }
+                } else { Option<ControlDifference>.None }
+                device_slider(mut v, "knob$i", dial(labels[i], .Panel { slot: i }, d.get_synth_knob(i)), 188.0, g, diff)
+            }
+        }
+        v.col("detail",ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: panel }) { mut v =>
+            device_card(mut v,s,tab,slot,g)
+        }
+    }
+    voice_audition(mut v,s,w - 20.0)
+}

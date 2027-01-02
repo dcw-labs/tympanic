@@ -1,0 +1,123 @@
+namespace tympanic.daw
+
+test "User sounds round-trip every engine and both DX7 identities with device effects and no project dependencies" {
+    provide { std.sys.MemFs } {
+        let path = "music/settings/sounds.json"
+        let originals: Vec<str> = []
+        let presets = device_test_presets()
+        for i in 0..presets.len() {
+            let s = device_test_state(presets[i]).session
+            s.tracks[0].inst.set_synth_knob(1, 0.27)
+            s.tracks[0].inst.set_fx_knob(2, 0.17)
+            s.tracks[0].inst.set_macro(7, 0.57)
+            originals.push(s.tracks[0].inst.to_compact_preset_json())
+            let user = capture_sound(s.tracks[0], "Studio voice $i")?
+            let bank = change_bank(path, .Save { item: move user })?
+            assert bank.sounds.len() == i + 1
+        }
+        let bank = read_sounds(path)?
+        assert bank.sounds.len() == 7
+        for i in 0..presets.len() {
+            let s = DawSession.new_project()
+            let _ = s.add_note(0, 0, 400, 64, 106)
+            s.tracks[0].inserts[2] = tympanic.synth.InsertKind.Rotary.defaults()
+            s.tracks[0].send_room = 0.19
+            let _ = use_sound(mut s, 0, bank.sounds[i], false)?
+            let loaded = device_reload(s)?
+            assert loaded.tracks[0].inst.preset == presets[i] && loaded.tracks[0].inst.to_compact_preset_json() == originals[i]
+            assert loaded.tracks[0].notes.len() == 1 && loaded.tracks[0].inserts[2].kind == .Rotary && loaded.tracks[0].send_room == 0.19
+        }
+    }
+}
+
+test "User sounds save, favorite, search and audition without dirtying the project, then undo a load or add" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = light_test_state()
+        s.session.sounds_path = "personal/sounds.json"
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let before = std.json.encode(StudioSessionDoc.from_session(s.session))
+        update_studio(mut s, .Page { page: .Library }, mut cmds)
+        update_studio(mut s, .Browse { action: .Favorite }, mut cmds)
+        update_studio(mut s, .Input { field: .SoundName, value: " Rain on slate " }, mut cmds)
+        update_studio(mut s, .Browse { action: .Save }, mut cmds)
+        assert s.browser.bank == 8 && s.browser.selected == 135 && s.browser.matches.len() == 1
+        assert s.browser.entries[135].name == "Rain on slate"
+        update_studio(mut s, .Browse { action: .Favorite }, mut cmds)
+        update_studio(mut s, .Page { page: .Roll }, mut cmds)
+        s.browser = instrument_browser()
+        update_studio(mut s, .Page { page: .Library }, mut cmds)
+        update_studio(mut s, .Browse { action: .Bank { index: 9 } }, mut cmds)
+        assert s.browser.matches.len() == 2
+        update_studio(mut s, .Input { field: .Search, value: "ON SLATE" }, mut cmds)
+        assert s.browser.selected == 135 && s.browser.matches.len() == 1
+        update_studio(mut s, .Browse { action: .Select { index: 135 } }, mut cmds)
+        let energy = 0.0f32
+        for _ in 0..16 { energy += playback_budget(mut s.session) }
+        assert energy > 0.0001 && std.json.encode(StudioSessionDoc.from_session(s.session)) == before && !s.session.modified()
+        update_studio(mut s, .Browse { action: .Add }, mut cmds)
+        assert s.session.tracks.len() == 5 && s.session.tracks[4].name == "Rain on slate"
+        update_studio(mut s, .Undo, mut cmds)
+        assert !s.session.modified() && s.session.tracks.len() == 4
+        select_track(mut s, 1)
+        update_studio(mut s, .Browse { action: .Load }, mut cmds)
+        assert s.session.tracks[1].name == "Rain on slate" && s.session.tracks[1].preset == s.session.tracks[3].preset
+        update_studio(mut s, .Undo, mut cmds)
+        assert !s.session.modified() && s.browser.user.sounds.len() == 1
+    }
+}
+
+test "User sounds MCP preview freezes a validated patch, rejects collisions and protects corrupt banks" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: light_test_session() }
+        studio.session.sounds_path = "user/sounds.json"
+        let ask = r#"{"track_idx":2,"name":"Snow drop"}"#
+        let _ = call_studio(mut studio, "save_user_sound", ask)?
+        let book: UserCatalog = std.json.decode(call_studio(mut studio, "list_user_sounds", "{}")?)?
+        assert book.sounds.len() == 1 && book.sounds[0].name == "Snow drop"
+        let duplicate = r#"{"track_idx":3,"name":"snow DROP"}"#
+        assert handle_mcp_tool(mut studio, "save_user_sound", duplicate) is .Err(_)
+        assert !studio.session.modified()
+        let _ = call_studio(mut studio, "propose_edits", r#"{"expected_revision":0,"title":"Load","reason":"Texture","edits":[{"tool":"load_user_sound","arguments":{"track_idx":0,"name":"Snow drop"}}]}"#)?
+        let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"preview"}"#)?
+        assert studio.session.tracks[0].name == "Snow drop"
+        assert handle_mcp_tool(mut studio, "save_user_sound", r#"{"track_idx":0,"name":"Audition"}"#) is .Err(_)
+        let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"reject"}"#)?
+        assert studio.session.tracks[0].name != "Snow drop"
+        let original = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        std.sys.Fs.write_atomic("user/sounds.json", "broken")?
+        assert handle_mcp_tool(mut studio, "load_user_sound", ask) is .Err(_)
+        assert handle_mcp_tool(mut studio, "save_user_sound", ask) is .Err(_)
+        assert std.sys.Fs.read_text("user/sounds.json")? == "broken"
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == original
+    }
+}
+
+test "User sounds store and favorite stay clickable at both window sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            p.state.session.sounds_path = "ui-${size.w}/sounds.json"
+            let cmds = ui.Cmds.new<StudioMsg>()
+            update_studio(mut p.state, .Page { page: .Library }, mut cmds)
+            update_studio(mut p.state, .Input { field: .SoundName, value: "Paper piano" }, mut cmds)
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root").child("library")
+            let side = root.child("inspect")
+            for id in [root.child("sounds").index(7).index(15), side.child("store").child("save"), side.child("choice").child("star"), root.child("sounds").child("banks").child("bank9")] {
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(box) = scene.rect_of(id) else { assert false; return }
+                assert box.w > 40.0 && box.x + box.w <= size.w && box.y + box.h <= size.h
+                let x = box.x + 0.5f32 * box.w
+                let y = box.y + 0.5f32 * box.h
+                studio_input(mut scene, mut p, .Down { x, y })
+                studio_input(mut scene, mut p, .Up { x, y })
+                if id == root.child("sounds").index(7).index(15) { assert p.state.browser.selected == 15 }
+            }
+            assert p.state.browser.bank == 9 && p.state.browser.selected == 135 && p.state.browser.matches.len() == 1
+            let bank = read_sounds(p.state.session.sounds_path)?
+            assert bank.sounds[0].favorite && bank.sounds[0].preset == p.state.session.tracks[3].preset
+            assert !p.state.session.modified()
+        }
+    }
+}

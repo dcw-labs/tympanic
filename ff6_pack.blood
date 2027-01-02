@@ -12,78 +12,42 @@ namespace tympanic.ff6_pack
 // with our ear-verified Tympanic JRPG Surge XT & Dexed CLAP presets + Dragonfly Hall!
 // =============================================================================
 
-priv const PPQN: u16 = 480u16
-priv const QTR: u32 = 480u32
-priv const EIGHTH: u32 = 240u32
-priv const SIXTEENTH: u32 = 120u32
-priv const BAR: u32 = 1920u32
+priv const PPQN: u16 = tympanic.arrange.PPQN
+priv const EIGHTH: u32 = tympanic.arrange.EIGHTH
+priv const SIXTEENTH: u32 = tympanic.arrange.SIXTEENTH
+priv const BAR: u32 = tympanic.arrange.BAR_4_4
 
 // -----------------------------------------------------------------------------
-// Shared Musical Composition Helpers
+// Shared Musical Composition Helpers (delegating to tympanic.arrange)
 // -----------------------------------------------------------------------------
 
 priv fn n(mut dst: Vec<tympanic.midi.MidiNote>, tick: u32, dur: u32, pitch: u8, vel: u8) {
-    dst.push(tympanic.midi.MidiNote {
-        start_tick: tick
-        dur_tick: if dur == 0u32 { 60u32 } else { dur }
-        channel: 0u8
-        note: pitch
-        velocity: vel
-    })
+    let p = tympanic.arrange.Part { notes: std.mem.take(mut dst) }
+    p.note(tick, dur, pitch, vel)
+    dst = p.notes
 }
 
 priv fn chord(mut dst: Vec<tympanic.midi.MidiNote>, tick: u32, dur: u32, pitches: [u8], vel: u8, strum: u32) {
-    for i in 0..pitches.len() {
-        let off = i.to_u32() * strum
-        let v = if vel > (i.to_u8() * 2u8) { vel - i.to_u8() * 2u8 } else { 40u8 }
-        n(mut dst, tick + off, dur, pitches[i], v)
-    }
+    let p = tympanic.arrange.Part { notes: std.mem.take(mut dst) }
+    p.chord(tick, dur, pitches, vel, strum)
+    dst = p.notes
 }
 
 priv fn arp8(mut dst: Vec<tympanic.midi.MidiNote>, bar: u32, seq: [u8; 8], dur: u32, base_vel: u8) {
-    let bt = bar * BAR
-    for s in 0..8u64 {
-        let acc: i32 = if s == 0u64 { 8i32 } else if s == 4u64 { 4i32 } else { -6i32 }
-        let raw = base_vel.to_i32() + acc
-        let vel = if raw < 24i32 { 24u8 } else if raw > 125i32 { 125u8 } else { raw.to_u8() }
-        n(mut dst, bt + s.to_u32() * EIGHTH, dur, seq[s], vel)
-    }
+    let p = tympanic.arrange.Part { notes: std.mem.take(mut dst) }
+    p.arp8(bar * BAR, seq, dur, base_vel)
+    dst = p.notes
 }
 
 priv fn arp16(mut dst: Vec<tympanic.midi.MidiNote>, bar: u32, pat4: [u8; 4], dur: u32, base_vel: u8) {
-    let bt = bar * BAR
-    for s in 0..16u64 {
-        let acc: i32 = if (s & 3u64) == 0u64 { 10i32 } else if (s & 1u64) == 0u64 { 0i32 } else { -8i32 }
-        let raw = base_vel.to_i32() + acc
-        let vel = if raw < 24i32 { 24u8 } else if raw > 125i32 { 125u8 } else { raw.to_u8() }
-        n(mut dst, bt + s.to_u32() * SIXTEENTH, dur, pat4[s & 3u64], vel)
-    }
+    let p = tympanic.arrange.Part { notes: std.mem.take(mut dst) }
+    p.arp16(bar * BAR, pat4, dur, base_vel)
+    dst = p.notes
 }
 
-/// Builds smooth CC11 + CC1 dynamic phrase curves across `bars` bars from per-4-bar target levels (0..127).
+/// Builds smooth CC11 + CC1 dynamic phrase curves across 32 bars (holding final level over bars 28..32).
 priv fn build_section_cc(levels_4bar: [u8; 8]) -> Vec<tympanic.midi.MidiCc> {
-    let out: Vec<tympanic.midi.MidiCc> = []
-    let total_ticks = 32u32 * BAR
-    let step = 240u32
-    let t = 0u32
-    let last_v = 255u8
-    while t <= total_ticks {
-        let seg_f = t.to_f64() / (4.0 * BAR.to_f64())
-        let i0 = std.num.min(7u64, seg_f.to_u64())
-        let i1 = std.num.min(7u64, i0 + 1u64)
-        let frac = seg_f - i0.to_f64()
-        let sm = 0.5 - 0.5 * std.f64.cos(frac * 3.14159265359)
-        let v0 = levels_4bar[i0].to_f64()
-        let v1 = levels_4bar[i1].to_f64()
-        let v = std.f64.round(v0 + (v1 - v0) * sm).to_u8()
-        if v != last_v {
-            out.push(tympanic.midi.MidiCc { tick: t, channel: 0u8, cc: 11u8, value: v })
-            out.push(tympanic.midi.MidiCc { tick: t, channel: 0u8, cc: 1u8, value: v })
-            last_v = v
-        }
-        t += step
-    }
-    out
+    tympanic.arrange.expression_curve(28u32 * BAR, levels_4bar)
 }
 
 priv struct PackPalette {
@@ -118,8 +82,8 @@ priv struct PackPalette {
 
 priv fn load_jrpg_palette() -> PackPalette needs { std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "."
-    let s = "$home/Documents/Surge XT/Patches/Tympanic JRPG"
-    let d = "$home/.var/app/fm.reaper.Reaper/data/DigitalSuburban/Dexed/Cartridges/Tympanic/Tympanic_JRPG_Uematsu.syx"
+    let s = std.sys.Env.var("TYMPANIC_SURGE_JRPG_DIR") ?? "$home/Documents/Surge XT/Patches/Tympanic JRPG"
+    let d = std.sys.Env.var("TYMPANIC_DEXED_JRPG_SYX") ?? "$home/.var/app/fm.reaper.Reaper/data/DigitalSuburban/Dexed/Cartridges/Tympanic/Tympanic_JRPG_Uematsu.syx"
     PackPalette {
         surge_harp:     tympanic.reaper.surge_xt_preset_fx("$s/01 - Prelude Crystal Harp.fxp")
         surge_strings:  tympanic.reaper.surge_xt_preset_fx("$s/02 - Overworld Strings.fxp")
@@ -235,14 +199,7 @@ priv fn hall_reverb_track(sends: [f64; 10], bus_vol: f64) -> tympanic.reaper.Rpp
 }
 
 priv fn default_master_fx() -> Vec<tympanic.reaper.RppClapFx> {
-    [
-        tympanic.reaper.RppClapFx {
-            display_name: "CLAP: CHOWTapeModel (chowdsp)"
-            clap_id: "org.chowdsp.CHOWTapeModel"
-            bypassed: true
-            state_bytes: []
-        }
-    ]
+    [tympanic.reaper.chow_tape_fx(true)]
 }
 
 priv fn export_song_pair(out_dir: str, stem: str, proj: tympanic.reaper.RppProject, key_sharps: i8, is_minor: bool)

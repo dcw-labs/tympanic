@@ -1,0 +1,245 @@
+/// The drum editor shares the same coordinate calculation for hit tests and
+/// drawing. A row shows the loudest hit per cell and a stripe per attack.
+namespace tympanic.daw
+
+priv const PAD_W: f32 = 162.0
+
+priv fn beat_btn(mut v: ui.View<StudioMsg>, key: str, title: str, action: BeatAction, active: bool = false, color: u32 = ACCENT_CYAN) {
+    pill_btn(mut v, key, title, active, color, .Beat { action })
+}
+
+priv fn choose_kit(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let title = studio_text(mut v, .Readout, INK_TEXT, true)
+    let hint = studio_text(mut v, .Body, INK_MUTED)
+    let head = studio_text(mut v, .Caption, ACCENT_CYAN, true)
+    let colors = [ACCENT_PLAY, ACCENT_MUTE, ACCENT_GOLD, ACCENT_VIOLET]
+    let names = ["Kick", "Snare", "Hat"]
+    let pitches = [36u8, 38u8, 42u8]
+    let kits = drum_factory_list()
+    let card_w = (std.num.min(w, 1216.0f32) - 100.0) / 4.0f32
+    v.col("choose", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 18.0 }) { mut v =>
+        v.text("overline", "TympDrums  ·  47 MIDI pads", head)
+        v.text("title", "Choose a kit", title)
+        v.text("lead", "Audition individual drums or add a kit to start a blank pattern.", hint)
+        v.row("kits", ui.Box { w: .Hug, gap: 12.0 }) { mut v =>
+            for i in 0..4 {
+                let kit = kits[i]
+                let col = colors[i]
+                let label = studio_text(mut v, .Title, col, true)
+                let style = v.style(ui.Style {
+                    bg: .Some(ui.Color.from_rgb(BG_CARD, 1.0)), radius: PANEL_RADIUS,
+                    border: .Some(ui.Color.from_rgb(col, 0.4)), border_w: 1.0, pad: ui.Insets.all(14.0)
+                })
+                v.col("kit$i", ui.Box { w: ui.Sizing.fixed(card_w), style, gap: 16.0, align: .Center }) { mut v =>
+                    v.text("name", kit.label(), label)
+                    v.row("pads", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                        for j in 0..3 { beat_btn(mut v, "p$j", names[j], .Hear { kit, pitch: pitches[j] }) }
+                    }
+                    beat_btn(mut v, "add", "+ Add kit", .Add { kit }, true, col)
+                }
+            }
+        }
+        if s.session.drums_on {
+            pill_btn(mut v, "starter", "Make starter beat editable", false, ACCENT_GOLD, .Track { action: .PrintGroove })
+            v.text("explain", "Converts the backing rhythm to MIDI on a new kit track.", hint)
+        }
+        v.text("status", short_text(s.session.status_msg, 90), hint)
+    }
+}
+
+priv fn step_label(step: u32) -> str {
+    match step { 60 => "1/32", 80 => "1/16 T", 120 => "1/16", 160 => "1/8 T", 240 => "1/8", 320 => "1/4 T", _ => "1/4" }
+}
+
+priv fn beat_toolbar(mut v: ui.View<StudioMsg>, s: StudioState, bar: u32) {
+    let b = s.beats
+    let i = s.session.selected_track
+    let tr = s.session.tracks[i]
+    let strong = studio_text(mut v, .Body, tr.color_rgb, true)
+    let main = studio_text(mut v, .Body, INK_TEXT, true)
+    let hint = studio_text(mut v, .Caption, INK_MUTED)
+    let one = s.session.loop_start_bar == bar && s.session.loop_end_bar == bar + 1
+    let row = ui.Box { w: .Fill, h: ui.Sizing.fixed(34.0), align: .Center, justify: .SpaceBetween }
+    let group = ui.Box { w: .Hug, gap: 6.0, align: .Center }
+    v.row("track", row) { mut v =>
+        v.row("kit", group) { mut v =>
+            beat_btn(mut v, "prev", "<", .Select { back: true })
+            v.text("name", "${i + 1}   ${short_text(tr.name, 15)}", strong)
+            beat_btn(mut v, "next", ">", .Select { back: false })
+            pill_btn(mut v, "mute", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: i }, true)
+            pill_btn(mut v, "solo", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: i }, true)
+            pill_btn(mut v, "sound", "Kit    ${short_text(tr.inst.patch_name(), 14)}   >", false, BORDER_HI, .StepPreset { delta: 1i64 })
+        }
+        v.row("time", group) { mut v =>
+            beat_btn(mut v, "back", "<", .Bar { delta: -1 })
+            v.text("bar", "Bar  ${bar + 1} / ${s.session.song_bars}", main)
+            beat_btn(mut v, "next", ">", .Bar { delta: 1 })
+            beat_btn(mut v, "follow", "Follow", .Follow, b.follow)
+            beat_btn(mut v, "loop", "Loop bar", .Loop, one)
+            beat_btn(mut v, "copy", "Copy to next", .RepeatBar)
+            beat_btn(mut v, "roll", "Open roll", .ToRoll)
+        }
+    }
+    v.row("tools", row) { mut v =>
+        v.row("paint", group) { mut v =>
+            beat_btn(mut v, "draw", "1   Draw", .Tool { mode: .Draw }, b.tool == .Draw)
+            beat_btn(mut v, "levels", "2   Velocity", .Tool { mode: .Levels }, b.tool == .Levels, ACCENT_GOLD)
+            beat_btn(mut v, "erase", "3   Erase", .Tool { mode: .Erase }, b.tool == .Erase, ACCENT_MUTE)
+            beat_btn(mut v, "preview", "Audition", .Audition, b.audition, ACCENT_PLAY)
+        }
+        v.row("params", group) { mut v =>
+            v.text("head", "New hits", hint)
+            beat_btn(mut v, "step", "Grid    ${step_label(b.step)}", .Step)
+            beat_btn(mut v, "weaker", "−", .Velocity { delta: -8 })
+            v.text("velocity", "Vel  ${b.velocity}", main)
+            beat_btn(mut v, "stronger", "+", .Velocity { delta: 8 })
+            beat_btn(mut v, "less", "−", .Swing { delta: -5 })
+            v.text("swing", "Swing  ${b.swing}%", main)
+            beat_btn(mut v, "more", "+", .Swing { delta: 5 })
+            beat_btn(mut v, "repeat", "Repeat  ×${b.repeat}", .Repeats, b.repeat > 1, ACCENT_GOLD)
+        }
+    }
+}
+
+priv fn beat_footer(mut v: ui.View<StudioMsg>, s: StudioState, g: BeatSpan, width: f32) {
+    if s.beats.pad_panel { draw_pad_settings(mut v,s); return }
+    let b = s.beats
+    let hint = studio_text(mut v, .Caption, INK_MUTED)
+    let main = studio_text(mut v, .Body, INK_TEXT)
+    let tag = studio_text(mut v, .Body, ACCENT_GOLD, true)
+    v.row("pattern", ui.Box { w: .Fill, h: ui.Sizing.fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+        beat_btn(mut v,"rack","Drum Rack",.PadPanel,false,ACCENT_GOLD)
+        v.text("name", "Pad ${b.pitch}  ·  ${short_text(tympanic.synth.gm_drum_name(b.pitch), 20)}", tag)
+        v.spacer("pad", .Fill, .Hug)
+        if width >= 1180.0 { v.text("head", "Even fill", hint) }
+        beat_btn(mut v, "fewer", "−", .Pulses { delta: -1 })
+        v.text("pulses", "${std.num.min(g.count, b.pulses)} of ${g.count} steps", main)
+        beat_btn(mut v, "extra", "+", .Pulses { delta: 1 })
+        beat_btn(mut v, "left", "<", .Rotate { delta: -1 })
+        v.text("offset", "Rotate  ${b.rotate % g.count}", main)
+        beat_btn(mut v, "right", ">", .Rotate { delta: 1 })
+        beat_btn(mut v, "fill", "Replace row", .Fill, true, ACCENT_GOLD)
+        beat_btn(mut v, "clear", "Clear row", .Clear)
+    }
+    v.row("footer", ui.Box { w: .Fill, h: ui.Sizing.fixed(22.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("status", short_text(s.session.status_msg, if width < 1180.0 { 56u64 } else { 84u64 }), main)
+        v.text("hint", if b.tool == .Levels { "Drag up or down over hits   •   Right-click to erase   •   G   Grid" }
+            else { "Drag to paint   •   Right-click to erase   •   G   Grid   •   ← →   Bar" }, hint)
+    }
+}
+
+priv fn beat_header(mut v: ui.View<StudioMsg>, s: StudioState, g: BeatSpan, w: f32) {
+    let start = s.beats.first
+    let ink = studio_text(mut v, .Caption, INK_MUTED, true)
+    let lit = studio_text(mut v, .Caption, ACCENT_CYAN, true)
+    let dx = w / g.count.to_f32()
+    let stride = if dx < 20.0 { 2u64 } else { 1u64 }
+    v.row("ruler", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.row("pads", ui.Box { w: ui.Sizing.fixed(PAD_W), align: .Center, justify: .SpaceBetween }) { mut v =>
+            beat_btn(mut v, "prev", "<", .Page { start: (start + 40) % 48 })
+            v.text("range", "Pads   ${start + 1}–${std.num.min(47u64, start + 8)}", ink)
+            beat_btn(mut v, "next", ">", .Page { start: (start + 8) % 48 })
+        }
+        v.stack("steps", ui.Box.fixed(w, 30.0)) { mut v =>
+            for i in 0..g.count.to_u64() {
+                if i % stride == 0 {
+                    let x = dx * (i.to_f32() + 0.5) - (if i < 9 { 3.0f32 } else { 6.0f32 })
+                    v.row_ix(i, ui.Box { pad: ui.Insets { left: x, top: 9.0 } }) { mut v =>
+                        v.text("step", "${i + 1}", if s.session.conductor.beat_start(g.first + i.to_u32() * g.step) == g.first + i.to_u32() * g.step { lit } else { ink })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn beat_color(pitch: u8) -> u32 {
+    match pitch {
+        35 | 36 => ACCENT_CYAN, 37 | 38 | 39 | 40 => ACCENT_MUTE,
+        42 | 44 | 46 => ACCENT_GOLD, 41 | 43 | 45 | 47 | 48 | 50 => ACCENT_PLAY,
+        _ => ACCENT_VIOLET
+    }
+}
+
+priv fn beat_cells(mut c: ui.canvas.Ctx, s: StudioState, g: BeatSpan, pitch: u8, w: f32, h: f32) {
+    let dx = w / g.count.to_f32()
+    let levels = [0u8; 64]
+    let hits = [0u8; 64]
+    let tint = ui.Color.from_rgb(beat_color(pitch), 1.0)
+    for n in s.session.tracks[s.session.selected_track].notes {
+        if pitch != n.pitch { continue }
+        if g.cell(n.start_tick) is .Some(col) {
+            levels[col] = std.num.max(levels[col], n.velocity)
+            hits[col] = std.num.min(4u8, hits[col] + 1)
+        }
+    }
+    let now = g.cell(s.session.visual_playhead_tick().to_u32())
+    for k in 0..g.count.to_u64() {
+        let x = k.to_f32() * dx
+        let beat = position_beat(s.session.conductor, g.first + k.to_u32() * g.step) - 1
+        let rgb = if beat % 2 == 0 { BG_CARD_HI } else { BG_CARD }
+        let vel = levels[k].to_f32() / 127.0
+        let active = now == .Some(k) && s.session.playing
+        let bg = if hits[k] > 0 { tint.with_alpha(0.18f32 + 0.54 * vel) } else { ui.Color.from_rgb(rgb, 1.0) }
+        canvas_rect(mut c, x + 1.5, 0.0, dx - 3.0, h, bg)
+        if hits[k] > 0 {
+            let size = (dx - 6.0) / hits[k].to_f32()
+            let y = h - 2.0 - (h - 5.0) * vel
+            for j in 0..hits[k].to_u64() {
+                let x0 = x + 3.0 + j.to_f32() * size
+                let ink = if active && hits[k] == 4 { ui.Color.from_rgb(INK_TEXT, 1.0) } else { tint }
+                stroke_line(mut c, x0, y, x0 + std.num.max(0.5f32, size - 1.5), y, 2.5, ink)
+            }
+        }
+        if active && hits[k] < 4 {
+            stroke_line(mut c, x + 1.5, h - 1.5, x + dx - 1.5, h - 1.5, 3.0, ui.Color.from_rgb(INK_TEXT, 1.0))
+        }
+    }
+}
+
+priv fn beat_pad(mut v: ui.View<StudioMsg>, s: StudioState, bar: u32, g: BeatSpan, pitch: u8, w: f32, h: f32) {
+    let active = s.beats.pitch == pitch
+    let col = beat_color(pitch)
+    let label = studio_text(mut v, .Caption, INK_TEXT, true)
+    let number = studio_text(mut v, .Caption, col, true)
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(if active { col } else { BG_CARD }, if active { 0.18f32 } else { 1.0f32 })),
+        border: .Some(ui.Color.from_rgb(if active { col } else { BORDER_DIM }, 1.0)), border_w: 1.0,
+        radius: CONTROL_RADIUS, pad: ui.Insets.xy(8.0, 4.0)
+    })
+    v.row("pad$pitch", ui.Box { w: .Fill, h: ui.Sizing.fixed(h), align: .Center, gap: 8.0 }) { mut v =>
+        v.row("name", ui.Box { w: ui.Sizing.fixed(PAD_W), h: .Fill, align: .Center, gap: 10.0, style }) { mut v =>
+            v.text("pitch", "$pitch", number)
+            v.text("label", tympanic.synth.gm_drum_name(pitch), label)
+        }
+        v.on_click(.Beat { action: .Preview { pitch } })
+        v.canvas_static("steps", ui.Size.new(w, h)) { mut c => beat_cells(mut c, s, g, pitch, w, h) }
+        v.on_input { move ev =>
+            if ev.kind is .Down { button: .Right, .. } {
+                ui.Reply<StudioMsg>.Send(.Beat { action: .Erase { bar, pitch, step: g.column(ev.x, ev.rect.w) } })
+            } else { .Pass }
+        }
+        v.on_drag { ev => .Some(StudioMsg.Beat { action: .Stroke { bar, pitch, ev: local_drag(ev) } }) }
+    }
+}
+
+priv fn draw_beats(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height: f32) {
+    if s.session.tracks[s.session.selected_track].inst.kind != .Drums {
+        choose_kit(mut v, s, width)
+        return
+    }
+    let w = std.num.max(240.0f32, width - 28.0 - 8.0 - PAD_W)
+    let area = height - NAV_H - 48.0 - 20.0 - 154.0 - 30.0
+    let h = std.num.clamp((area - 35.0) / 8.0, 27.0f32, 100.0f32)
+    let bar = visible_beat_bar(s)
+    let g = beat_span(s.session, bar, s.beats.step)
+    v.col("beats", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+        beat_toolbar(mut v, s, bar)
+        beat_header(mut v, s, g, w)
+        v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
+            let start = s.beats.first
+            for i in start..std.num.min(47u64, start + 8) { beat_pad(mut v, s, bar, g, BEAT_PITCHES[i], w, h) }
+        }
+        beat_footer(mut v, s, g, width)
+    }
+}

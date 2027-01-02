@@ -1,0 +1,260 @@
+/// Studio's musical clock. Compile editable points off the audio thread.
+/// The pump only borrows this map, including at loop and tempo boundaries.
+namespace tympanic.daw
+
+/// Exclusive global bound. The actual 64-bar limit is c.bar_start(64).
+pub const CONDUCTOR_END: u32 = STUDIO_MAX_BARS * 8 * DAW_PPQN
+pub const MAX_TEMPO_POINTS: u64 = 4096
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct TempoPoint {
+    /// Positive absolute 480 PPQN tick. Session BPM supplies tick zero.
+    pub tick: u32
+    pub bpm: f32
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MeterPoint {
+    /// Zero-based bar. The denominator is literal, e.g. 8 for 6/8.
+    pub bar: u32
+    pub num: u8
+    pub den: u8
+}
+
+pub fn MeterPoint.valid(m: MeterPoint) -> bool {
+    m.bar < STUDIO_MAX_BARS && m.num > 0 && ((m.den == 4 && m.num <= 8) || (m.den == 8 && m.num <= 16))
+}
+
+pub fn MeterPoint.ticks_per_bar(m: MeterPoint) -> u32 {
+    if !m.valid() { return BAR_TICKS }
+    m.num.to_u32() * (4 * DAW_PPQN / m.den.to_u32())
+}
+
+/// [start, end) of the metronome group. Odd eighth meters finish with three
+/// eighths, e.g. 7/8 = 2+2+3. Compound meters use dotted quarters throughout.
+pub fn MeterPoint.beat_bounds(m: MeterPoint, in_bar: u32) -> (u32, u32) {
+    let end = m.ticks_per_bar()
+    if in_bar >= end { return (end, end) }
+    let width = DAW_PPQN
+    if m.den == 8 && m.valid() {
+        if m.num <= 3 { width = DAW_PPQN / 2 }
+        else if m.num % 3 == 0 { width = DAW_PPQN * 3 / 2 }
+        else if m.num % 2 == 1 && in_bar >= end - DAW_PPQN * 3 / 2 {
+            return (end - DAW_PPQN * 3 / 2, end)
+        }
+    }
+    let start = in_bar / width * width
+    (start, start + width)
+}
+
+/// Local onset for a fixed-meter count-in. At the bar end returns the end.
+pub fn MeterPoint.beat_offset(m: MeterPoint, in_bar: u32) -> u32 {
+    m.beat_bounds(in_bar).0
+}
+
+@derive(Copy)
+priv struct TempoSpan {
+    tick: u32 = 0
+    onset: u64 = 0
+    // Distance in samples from the exact change to the first whole frame.
+    overshoot: f64 = 0.0
+    bpm: f64
+}
+
+priv const FRAME_SCALE: f64 = audio.SR_F64 * 60.0 / DAW_PPQN.to_f64()
+// Only the fractional sample accumulates error. Allow one double-precision
+// epsilon per possible segment at a mathematically integral join.
+priv const PHASE_EPSILON: f64 = (MAX_TEMPO_POINTS + 1).to_f64() * std.f64.EPSILON
+
+// For integer ticks these products are exact: 6000 * ticks is below 2^31,
+// and a whole-frame count (25 bits) times an f32 BPM (24 bits) fits in f64.
+// Never add a tiny fractional remainder to a large absolute sample index.
+priv fn TempoSpan.advance(s: TempoSpan, ticks: f64) -> (u64, f64) {
+    let scaled = ticks * FRAME_SCALE
+    let whole = std.f64.floor(scaled / s.bpm)
+    let phase = (scaled - whole * s.bpm) / s.bpm - s.overshoot
+    let frame = s.onset + whole.to_u64()
+    // With no incoming fraction there can be no cancellation error. Even
+    // a tiny positive fractional tick belongs after the current sample.
+    let tolerance = if s.overshoot == 0.0 { 0.0f64 } else { PHASE_EPSILON }
+    if phase > tolerance { return (frame + 1, 1.0 - phase) }
+    (frame, if phase < -PHASE_EPSILON { -phase } else { 0.0f64 })
+}
+
+pub struct Conductor {
+    priv base_bpm: f32 = 126.0
+    priv tempos: Vec<TempoPoint> = []
+    priv meters: Vec<MeterPoint> = []
+    priv spans: Vec<TempoSpan> = []
+    priv starts: [u32; 65] = [0; 65]
+}
+
+// Preserve the original DawSession expression, including operation order.
+priv fn conductor_tpf(bpm: f32) -> f64 {
+    (bpm.to_f64() / 60.0) * DAW_PPQN.to_f64() / audio.SR_F64
+}
+
+priv fn valid_conductor_bpm(bpm: f32) -> bool {
+    std.f32.is_finite(bpm) && bpm >= 50.0 && bpm <= 220.0
+}
+
+// Input must already be ordered. Also used by the A/B project thumbnails.
+priv fn meter_starts(meters: [MeterPoint]) -> [u32; 65] {
+    let starts = [0u32; 65]
+    let length = BAR_TICKS
+    let next = 0u64
+    for bar in 0..STUDIO_MAX_BARS.to_u64() {
+        if next < meters.len() && meters[next].bar == bar.to_u32() {
+            length = meters[next].ticks_per_bar()
+            next += 1
+        }
+        starts[bar + 1] = starts[bar] + length
+    }
+    starts
+}
+
+/// Validate a complete candidate before replacing a live map. Keep hidden
+/// changes when the song shrinks, but never beyond its 64-bar capacity.
+pub fn Conductor.new(bpm: f32, tempos: [TempoPoint], meters: [MeterPoint]) -> Conductor fails { StudioError } {
+    if !valid_conductor_bpm(bpm) { fail StudioError { detail: "Set the initial tempo to 50–220 BPM" } }
+    if meters.len() > STUDIO_MAX_BARS.to_u64() {
+        fail StudioError { detail: "Use at most one meter per bar within 64 bars" }
+    }
+    if tempos.len() > MAX_TEMPO_POINTS {
+        fail StudioError { detail: "Use at most $MAX_TEMPO_POINTS tempo changes" }
+    }
+    for i in 0..meters.len() {
+        let m = meters[i]
+        if m.bar >= STUDIO_MAX_BARS || (i > 0 && m.bar <= meters[i - 1].bar) {
+            fail StudioError { detail: "Keep meter changes in strictly increasing bars 0–63" }
+        }
+        if !m.valid() { fail StudioError { detail: "Unsupported meter ${m.num}/${m.den}. Use 1–8 over 4 or 1–16 over 8." } }
+    }
+    let c = Conductor { meters: meters.to_vec() }
+    if !meters.is_empty() { c.starts = meter_starts(meters) }
+    let end = c.bar_start(STUDIO_MAX_BARS)
+    for i in 0..tempos.len() {
+        let p = tempos[i]
+        if !valid_conductor_bpm(p.bpm) { fail StudioError { detail: "Tempo at tick ${p.tick} must be 50–220 BPM" } }
+        if p.tick == 0 || p.tick >= end || (i > 0 && p.tick <= tempos[i - 1].tick) {
+            fail StudioError { detail: "Keep tempo changes in strictly increasing ticks from 1 to ${end - 1}" }
+        }
+    }
+    c.tempos = tempos.to_vec()
+    c.spans = Vec.filled(tempos.len(), TempoSpan { bpm: bpm.to_f64() })
+    c.set_base_bpm(bpm)
+    c
+}
+
+pub fn Conductor.tempo_points(c: Conductor) -> [TempoPoint] { c.tempos.view_of() }
+pub fn Conductor.meter_points(c: Conductor) -> [MeterPoint] { c.meters.view_of() }
+
+/// Refresh the phase cache in place, including when a formerly redundant
+/// first anchor becomes audible. This is safe on a cloned map too.
+pub fn Conductor.set_base_bpm(mut c: Conductor, bpm: f32) {
+    if !std.f32.is_finite(bpm) { return }
+    c.base_bpm = std.num.clamp(bpm, 50.0f32, 220.0f32)
+    let span = TempoSpan { bpm: c.base_bpm.to_f64() }
+    for i in 0..c.tempos.len() {
+        let p = c.tempos[i]
+        // Repeated tempos reuse the same origin as an uninterrupted take.
+        if p.bpm.to_f64() != span.bpm {
+            let (onset, overshoot) = span.advance((p.tick - span.tick).to_f64())
+            span = TempoSpan { tick: p.tick, onset, overshoot, bpm: p.bpm.to_f64() }
+        }
+        c.spans[i] = span
+    }
+}
+
+priv fn Conductor.tempo_index(c: Conductor, tick: u32) -> u64 {
+    c.tempos.view_of().partition_point { p => p.tick <= tick }
+}
+
+pub fn Conductor.tempo_at(c: Conductor, tick: u32) -> f32 {
+    let i = c.tempo_index(tick)
+    if i == 0 { c.base_bpm } else { c.tempos[i - 1].bpm }
+}
+
+/// Strictly later authored boundary. CONDUCTOR_END means no more changes.
+pub fn Conductor.next_tempo_tick(c: Conductor, tick: u32) -> u32 {
+    let i = c.tempo_index(tick)
+    if i < c.tempos.len() { c.tempos[i].tick } else { CONDUCTOR_END }
+}
+
+pub fn Conductor.ticks_per_frame(c: Conductor, tick: u32) -> f64 {
+    conductor_tpf(c.tempo_at(tick))
+}
+
+priv fn Conductor.constant_tempo(c: Conductor) -> bool {
+    c.spans.is_empty() || c.spans[c.spans.len() - 1].tick == 0
+}
+
+priv fn Conductor.span(c: Conductor, index: u64) -> TempoSpan {
+    if index == 0 { TempoSpan { bpm: c.base_bpm.to_f64() } } else { c.spans[index - 1] }
+}
+
+/// The first sample at or after the requested musical time.
+pub fn Conductor.frame_at(c: Conductor, tick: f64) -> u64 {
+    if !(tick > 0.0) { return 0 }
+    let t = std.num.min(tick, CONDUCTOR_END.to_f64())
+    if c.constant_tempo() { return std.f64.ceil(t / conductor_tpf(c.base_bpm)).to_u64() }
+    let span = c.span(c.tempo_index(t.to_u32()))
+    span.advance(t - span.tick.to_f64()).0
+}
+
+/// Continuous tick, including the sub-tick overshoot after a rounded onset.
+pub fn Conductor.tick_at(c: Conductor, frame: u64) -> f64 {
+    let tick = if c.constant_tempo() { frame.to_f64() * conductor_tpf(c.base_bpm) } else {
+        let i = c.spans.view_of().partition_point { span => span.onset <= frame }
+        let span = c.span(i)
+        let elapsed = (frame - span.onset).to_f64()
+        span.tick.to_f64() + (elapsed * span.bpm + span.overshoot * span.bpm) / FRAME_SCALE
+    }
+    std.num.min(tick, CONDUCTOR_END.to_f64())
+}
+
+/// First integer tick whose onset is >= frame. Invert the previous sample,
+/// then check the closest integer against the actual scheduling rule to
+/// resolve floating-point ties. A block owns [next_tick(f), next_tick(f+n)).
+pub fn Conductor.next_tick(c: Conductor, frame: u64) -> u32 {
+    if frame == 0 { return 0 }
+    let near = std.f64.round(c.tick_at(frame - 1)).to_u32()
+    if c.frame_at(near.to_f64()) >= frame { near } else { near + 1 }
+}
+
+/// Bar 64 is the exclusive end. Out-of-range queries saturate there.
+pub fn Conductor.bar_start(c: Conductor, bar: u32) -> u32 {
+    let b = std.num.min(bar, STUDIO_MAX_BARS)
+    if c.meters.is_empty() { b * BAR_TICKS } else { c.starts[b.to_u64()] }
+}
+
+pub fn Conductor.bar_index(c: Conductor, tick: u32) -> u32 {
+    if c.meters.is_empty() { return std.num.min(tick / BAR_TICKS, STUDIO_MAX_BARS) }
+    c.starts[1..65].partition_point { start => start <= tick }.to_u32()
+}
+
+/// Returns the most recent point, or the implicit 4/4 at bar zero.
+pub fn Conductor.meter_at(c: Conductor, bar: u32) -> MeterPoint {
+    let i = c.meters.view_of().partition_point { m => m.bar <= bar }
+    if i == 0 { MeterPoint { bar: 0, num: 4, den: 4 } } else { c.meters[i - 1] }
+}
+
+pub fn Conductor.ticks_per_bar(c: Conductor, bar: u32) -> u32 {
+    c.meter_at(bar).ticks_per_bar()
+}
+
+pub fn Conductor.beat_start(c: Conductor, tick: u32) -> u32 {
+    let bar = c.bar_index(tick)
+    let start = c.bar_start(bar)
+    if bar == STUDIO_MAX_BARS { return start }
+    start + c.meter_at(bar).beat_offset(tick - start)
+}
+
+pub fn Conductor.next_beat_tick(c: Conductor, tick: u32) -> u32 {
+    let bar = c.bar_index(tick)
+    let start = c.bar_start(bar)
+    if bar == STUDIO_MAX_BARS { return start }
+    start + c.meter_at(bar).beat_bounds(tick - start).1
+}

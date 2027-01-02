@@ -1,0 +1,80 @@
+/// Whole-mix delivery shares the source and listening modes of render_wav.
+/// Meter the actual converted PCM. Never publish over a pre-existing path.
+namespace tympanic.daw
+
+priv fn stereo_print_buffer(doc: StudioSessionDoc, args: RenderArgs) -> audio.Buffer fails { StudioError } {
+    let bars = range_bars(doc, args.start_bar, args.bars)?
+    let raw = raw_mix(doc, args.start_bar, bars, args.tail_seconds)?
+    if args.mode == .Mix { return move raw }
+    if doc.master.enabled { return tympanic.synth.process_master(raw, doc.master) }
+    if args.mode == .Preview { return audio.master_buffer_lufs(raw, -14.0, -1.2) }
+    move raw
+}
+
+priv fn stereo_print_info(path: str, buf: audio.Buffer) -> PreviewInfo {
+    let snap = tympanic.synth.analyze_interleaved(buf.samples.view_of(), audio.SR)
+    PreviewInfo {
+        out_path: path.clone(), sample_rate: audio.SR, frames: buf.frames(),
+        lufs_i: snap.lufs_i, true_peak_dbtp: snap.true_peak_dbtp, rms_db: snap.rms_db,
+        crest_db: snap.crest_db, correlation: snap.correlation,
+        band_names: tympanic.synth.METER_BAND_NAMES[0..6].to_vec(),
+        bands_db: snap.bands_db[0..6].to_vec(), spectrum_64: snap.spectrum_64
+    }
+}
+
+priv fn encode_stereo_flac(mut buf: audio.Buffer, path: str) -> Vec<u8> fails { StudioError } {
+    if buf.sample_rate != audio.SR || buf.samples.is_empty() || buf.samples.len() % 2 != 0 {
+        fail StudioError { detail: "Expected complete stereo frames at the Studio sample rate" }
+    }
+    let enc = new_flac_encoder()?
+    let block = 2 * enc.block_size()
+    let pcm: Vec<u8> = Vec.with_capacity(3 * block)
+    let packet: Vec<u8> = Vec.with_capacity(enc.max_encoded_frame_bytes())
+    // Budget for frame headers too, avoiding a final buffer doubling on
+    // incompressible material that slightly exceeds the raw PCM byte count.
+    let blocks = (buf.samples.len() + block - 1) / block
+    let out: Vec<u8> = Vec.with_capacity(42 + blocks * enc.max_encoded_frame_bytes())
+    out.push_bytes(enc.stream_header())
+    let start = 0u64
+    while start < buf.samples.len() {
+        let end = std.num.min(start + block, buf.samples.len())
+        pcm.clear()
+        for i in start..end {
+            let q = pcm24(buf.samples[i], path)?
+            pcm.push_u24_le((q & 0xffffff).to_u32())
+            buf.samples[i] = q.to_f32() / 8388608.0f32
+        }
+        flac_packet(mut enc, pcm.view_of(), mut packet)?
+        out.push_bytes(packet.view_of())
+        start = end
+    }
+    let header = enc.stream_header()
+    for i in 0..header.len() { out[i] = header[i] }
+    out
+}
+
+priv fn render_flac(doc: StudioSessionDoc, args: RenderArgs) -> (PreviewInfo, Vec<u8>) fails { StudioError } {
+    check_flac_path(args.out_path)?
+    if !std.f32.is_finite(doc.bpm) { fail StudioError { detail: "Non-finite tempo" } }
+    let buf = stereo_print_buffer(doc, args)?
+    let bytes = encode_stereo_flac(mut buf, args.out_path)?
+    (stereo_print_info(args.out_path, buf), bytes)
+}
+
+priv fn publish_flac(path: str, bytes: [u8]) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    check_flac_path(path)?
+    publish_delivery(path, bytes)?
+}
+
+priv fn render_flac_doc(doc: StudioSessionDoc, args: RenderArgs) -> PreviewInfo
+    needs { std.sys.Fs } fails { StudioError }
+{
+    check_flac_path(args.out_path)?
+    check_export_destination(args.out_path)?
+    let (info, bytes) = render_flac(doc, args)?
+    publish_flac(args.out_path, bytes.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail delivery_error(kind, args.out_path)
+        _ => ?
+    }
+    info
+}

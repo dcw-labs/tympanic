@@ -1,0 +1,465 @@
+namespace tympanic.daw
+
+priv fn call_studio(mut studio: McpStudio, name: str, args: str) -> str
+    needs { std.sys.Fs } fails { StudioError }
+{
+    match handle_mcp_tool(mut studio, name, args) {
+        .Ok(text) => text
+        .Err(detail) => fail StudioError { detail: "$name failed: $detail" }
+    }
+}
+
+priv const STUDIO_TEST_NOTES: str = r#"{"track_idx":4,"notes":[
+    {"start_tick":95,"dur_tick":120,"pitch":64,"velocity":93},
+    {"start_tick":365,"dur_tick":240,"pitch":71,"velocity":87}
+]}"#
+
+test "MCP stdio frames initialization, complete tool schemas, ping, stateful calls, errors and EOF" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Denied, std.sys.Stdio.Capture, std.sys.SystemFs } {
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","method":"tools/list","id":2}
+{"jsonrpc":"2.0","method":"ping","id":3}
+{"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"set_session","arguments":{"bpm":145}}}
+{"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"list_notes","arguments":{"track_idx":99}}}
+{"jsonrpc":"2.0","method":"tools/call","id":6,"params":{"name":"session_info"}}"#)
+        run_mcp_server()?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 6
+        for i in 0..lines.len() {
+            let msg = std.json.Value.parse(lines[i])?
+            assert msg.get("id")?.as_u64() == .Some(i + 1)
+            assert msg.get("jsonrpc")?.as_str() == .Some("2.0")
+        }
+        let init = std.json.Value.parse(lines[0])?.get("result")?
+        assert init.get("protocolVersion")?.as_str() == .Some("2025-11-25")
+        assert init.get("capabilities")?.get("tools")?.is_object()
+        let tools = std.json.Value.parse(lines[1])?.get("result")?.get("tools")?
+        let expected: Vec<(str, Vec<str>, Vec<str>)> = [
+            ("session_info", [], [])
+            ("get_brief", [], [])
+            ("reply_to_artist", ["id", "expected_revision", "message"], [])
+            ("analyze_track_spectrum", [], ["track_idx", "start_bar", "bars"])
+            ("inspect_arrangement", [], ["start_bar", "bars"])
+            ("inspect_groove", ["track_idx"], ["start_bar", "bars", "step_ticks", "pitch"])
+            ("apply_groove", ["track_idx", "guide"], ["start_bar", "bars", "ids", "timing", "accents"])
+            ("edit_chords", ["changes"], [])
+            ("suggest_game_music", ["style", "expected_revision"], ["track_idx", "second_track_idx", "start_bar", "bars"])
+            ("suggest_part", ["kind", "expected_revision"], ["track_idx", "start_bar", "bars", "seed", "preset_index"])
+            ("propose_edits", ["title", "reason", "expected_revision", "edits"], ["brief_id"])
+            ("review_edits", ["id", "action"], [])
+            ("list_user_sounds", [], [])
+            ("load_user_sound", ["track_idx", "name"], [])
+            ("save_user_sound", ["track_idx", "name"], [])
+            ("list_library", [], [])
+            ("edit_track", ["action"], ["track_idx", "position", "name", "preset_index"])
+            ("edit_region", ["action", "start_bar"], ["bars", "track_idx", "to_bar", "to_track", "automation", "label"])
+            ("set_group_fold", ["track_idx","folded"], [])
+            ("create_group_track", ["name","members"], [])
+            ("set_track_group", ["track_idx","group_idx"], [])
+            ("set_clip_follow_action", ["track_idx","rule"], [])
+            ("list_takes", ["track_idx"], [])
+            ("comp_takes", ["track_idx","take_idx"], ["start_tick","end_tick","controllers"])
+            ("delete_take", ["track_idx","take_idx"], [])
+            ("get_clips", [], ["clip_bars"])
+            ("launch_clips", ["mix"], ["quantize"])
+            ("print_clips", ["mix"], ["new_section"])
+            ("edit_beats", ["track_idx", "bar", "pitch", "hits"], ["step_ticks", "swing", "replace"])
+            ("get_conductor", [], [])
+            ("set_conductor", [], ["bpm", "tempos", "meters", "merge"])
+            ("get_midi_fx", ["track_idx"], [])
+            ("set_midi_fx", ["track_idx", "devices"], ["arpeggiator"])
+            ("print_midi_fx", ["track_idx"], [])
+            ("get_drum_rack", ["track_idx"], [])
+            ("set_drum_pad", ["track_idx", "pad"], ["remove"])
+            ("get_capture_midi", ["track_idx"], [])
+            ("capture_midi", ["track_idx"], ["start_tick","seconds","detect_tempo"])
+            ("get_hum_input", [], [])
+            ("set_hum_input", [], ["noise_gate","sensitivity","scale_snap","expression"])
+            ("set_arpeggiator", ["track_idx", "config"], [])
+            ("print_arpeggiator", ["track_idx"], [])
+            ("apply_note_tool", ["track_idx", "start_tick", "end_tick", "config"], ["ids"])
+            ("apply_midi_fx", ["track_idx", "config"], ["ids"])
+            ("get_automation", ["track_idx"], [])
+            ("set_automation", ["track_idx", "target", "points"], ["enabled", "merge"])
+            ("draw_automation", ["track_idx", "target", "start_tick", "end_tick", "form", "from_value", "to_value"], ["cycles"])
+            ("set_midi_mapping", ["track_idx", "target"], ["cc", "low", "high", "remove", "reassign"])
+            ("set_knob", ["track_idx", "target", "value"], [])
+            ("get_rack", ["track_idx"], [])
+            ("set_rack", ["track_idx", "rack"], [])
+            ("add_rack_chain", ["track_idx", "chain"], [])
+            ("set_chain_zones", ["track_idx", "chain", "zones"], [])
+            ("map_macro", ["track_idx", "mapping"], ["remove"])
+            ("set_macro", ["track_idx", "macro_idx", "value"], [])
+            ("save_macro_variation", ["track_idx", "name"], [])
+            ("recall_macro_variation", ["track_idx", "name"], [])
+            ("set_macro_randomization", ["track_idx", "macro_idx", "mode"], [])
+            ("randomize_macros", ["track_idx", "seed"], ["amount", "save_as"])
+            ("morph_variations", ["track_idx", "from_name", "to_name", "amount"], [])
+            ("get_inserts", ["track_idx"], [])
+            ("set_insert", ["track_idx", "slot"], ["kind", "bypass", "params", "swap_with"])
+            ("set_returns", [], ["room_level", "decay_s", "predelay_ms", "damping", "echo_level", "division", "feedback", "crossfeed"])
+            ("transport", [], ["seek_tick", "playing", "rewind"])
+            ("record_midi", ["action"], ["settings", "click"])
+            ("history", ["action"], [])
+            ("list_notes", ["track_idx"], [])
+            ("add_notes", ["track_idx", "notes"], [])
+            ("delete_notes", ["track_idx", "ids"], [])
+            ("clear_track", ["track_idx"], [])
+            ("edit_clip", ["track_idx", "action"], ["semitones"])
+            ("set_session", [], ["title", "bpm", "root", "mode", "loop_bars", "loop_start_bar", "loop_end_bar", "loop_enabled", "loop_start_tick", "loop_end_tick", "grid_ticks", "drum_vol", "drums_on", "scale_fold"])
+            ("set_track_mix", ["track_idx"], ["color", "volume", "pan", "muted", "soloed", "send_room", "send_echo", "sidechain", "preset", "daw_preset"])
+            ("get_patch_json", ["track_idx"], [])
+            ("update_patch_json", ["track_idx", "patch_json"], [])
+            ("get_master", [], [])
+            ("analyze_mix", ["track_idx"], ["start_bar", "bars", "max_cut_db", "max_tracks", "propose", "expected_revision", "brief_id"])
+            ("analyze_master", [], ["style", "target_lufs", "ceiling_dbtp", "strength", "start_bar", "bars"])
+            ("set_master", ["config"], [])
+            ("monitor_master", [], ["dry", "gain_match", "mono", "listen", "suggestion"])
+            ("render_preview_wav", ["out_path"], ["bars", "start_bar", "tail_seconds", "mode"])
+            ("export_flac", ["out_path"], ["bars", "start_bar", "tail_seconds", "mode"])
+            ("transcribe_audio_neural", ["in_path", "expected_revision"], ["model", "split", "beat_this", "tracks", "new_project"])
+            ("transcribe_stem", ["in_path", "expected_revision"], ["track_idx", "new_track", "pitch_bend", "expression", "snap_scale", "strength"])
+            ("export_stems", ["out_dir"], ["bars", "start_bar", "tail_seconds", "format"])
+            ("export_midi", ["out_path"], [])
+            ("import_midi", ["in_path"], [])
+            ("save_session_json", ["out_path"], ["overwrite"])
+            ("load_session_json", ["in_path"], [])
+        ]
+        assert tools.len() == expected.len()
+        for (name, required, optional) in expected {
+            let tool = for i in 0..tools.len() {
+                let row = tools.at(i)?
+                if row.get("name")?.as_str() == .Some(name.clone()) { break row }
+            } else { assert false; return }
+            assert tool.get("description")?.as_str() is .Some(desc) && !desc.is_empty()
+            let schema = tool.get("inputSchema")?
+            assert schema.get("type")?.as_str() == .Some("object")
+            assert schema.get("additionalProperties")?.as_bool() == .Some(false)
+            let props = schema.get("properties")?
+            assert props.len() == required.len() + optional.len()
+            for key in required { assert props.get(key)?.is_object() }
+            for key in optional { assert props.get(key)?.is_object() }
+            if schema.get_view("required") is .Some(keys) {
+                assert keys.encode() == std.json.encode(required)
+            } else { assert required.is_empty() }
+            if name == "add_notes" {
+                let items = props.get("notes")?.get("items")?
+                assert items.get("required")?.encode() == r#"["start_tick","dur_tick","pitch","velocity"]"#
+                assert items.get("properties")?.get("pitch")?.get("type")?.as_str() == .Some("integer")
+            }
+            if name == "edit_clip" {
+                assert props.get("action")?.get("enum")?.encode() == r#"["transpose","quantize","legato","duplicate","undo"]"#
+            }
+            if name == "set_track_mix" {
+                let presets = props.get("preset")?.get("enum")?
+                let registered = wt_factory_list()
+                assert presets.len() == registered.len()
+                let kinds: Vec<tympanic.synth.WtFactoryPatch> = std.json.decode(presets.encode())?
+                for i in 0..kinds.len() {
+                    assert kinds[i] == registered[i]
+                    for j in 0..i { assert kinds[i] != kinds[j] }
+                }
+            }
+        }
+        assert std.json.Value.parse(lines[2])?.get("result")?.is_object()
+        let failed = std.json.Value.parse(lines[4])?.get("result")?
+        assert failed.get("isError")?.as_bool() == .Some(true)
+        let result = std.json.Value.parse(lines[5])?.get("result")?
+        let .Some(text) = result.get("content")?.at(0)?.get("text")?.as_str() else { assert false; return }
+        let info: SessionInfo = std.json.decode(text)?
+        assert info.bpm == 145.0
+        assert result.get("structuredContent")? == std.json.Value.parse(text)?
+    }
+}
+
+test "MCP co-producer edits TympWT, masters a WAV, exports MIDI and reopens an editable session" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let info: SessionInfo = std.json.decode(call_studio(mut studio, "session_info", "{}")?)?
+        assert info.tracks.len() == 6 && info.tracks[4].index == 4 && info.tracks[4].note_count == 0 && info.tracks[5].daw_preset == .Drums { kind: .DeepCircuit }
+        assert info.bpm == 126.0 && info.root_pc == 6 && info.mode == "Dorian"
+        assert info.tracks[4].preset == .HyperSupersawLead && info.ppqn == 480 && info.grid_ticks == 120
+        let settings = r#"{"bpm":150,"root":"Eb","mode":"minor","loop_bars":2,"scale_fold":true}"#
+        let changed: SessionInfo = std.json.decode(call_studio(mut studio, "set_session", settings)?)?
+        assert changed.root_pc == 3 && changed.mode == "Aeolian" && changed.scale_fold && changed.loop_bars == 2
+        assert studio.session.tracks[1].inst.bpm() == 150.0 && studio.session.tracks[2].inst.fx_bpm() == 150.0
+        let mix = r#"{"track_idx":4,"volume":0.57,"pan":-0.31,"muted":false,"soloed":false,"preset":"NeuroGrowlBass"}"#
+        let tr: TrackInfo = std.json.decode(call_studio(mut studio, "set_track_mix", mix)?)?
+        assert tr.preset == .NeuroGrowlBass && tr.volume == 0.57 && tr.pan == -0.31
+        let created: NoteIds = std.json.decode(call_studio(mut studio, "add_notes", STUDIO_TEST_NOTES)?)?
+        let idx = r#"{"track_idx":4}"#
+        let listed: NoteList = std.json.decode(call_studio(mut studio, "list_notes", idx)?)?
+        assert created.ids.len() == 2 && created.ids[1] == created.ids[0] + 1
+        assert listed.notes.len() == 2 && listed.notes[0].id == created.ids[0] && listed.notes[1].id == created.ids[1]
+        assert listed.notes[0].start_tick == 95 && listed.notes[0].dur_tick == 120
+        assert listed.notes[0].pitch == 64 && listed.notes[0].velocity == 93 && listed.notes[0].selected
+
+        let raw = call_studio(mut studio, "get_patch_json", idx)?
+        let patch: tympanic.synth.WtPresetDoc = std.json.decode(raw)?
+        assert patch.osc_a.warp_mode == .FmFromB && patch.ott.enabled
+        let old_response = studio.session.tracks[4].inst.eq_response_db(290.0)
+        patch.ott.depth = 0.38
+        patch.eq_bands[1].gain_db = 2.0
+        patch.name = "Copper \"growl\""
+        let patch_args = PatchArgs { track_idx: 4, patch_json: .Str(std.json.encode(patch)) }
+        let _ = call_studio(mut studio, "update_patch_json", std.json.encode(patch_args))?
+        assert studio.session.tracks[4].inst.wt[0].fx.cfg.ott.depth == 0.38
+        assert studio.session.tracks[4].inst.eq_response_db(290.0) > old_response + 4.0
+        assert call_studio(mut studio, "get_patch_json", idx)? == std.json.encode(patch)
+
+        let before = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        let bounce = r#"{"out_path":"mix.wav","bars":1}"#
+        let preview: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav", bounce)?)?
+        let bytes = std.sys.Fs.read("mix.wav")?
+        let wav = audio.decode_wav(bytes.view_of())?
+        assert wav.frames() == 76800 && wav.frames() == preview.frames && wav.sample_rate == audio.SR
+        let measured = audio.measure_lufs(wav.samples.view_of(), wav.sample_rate)
+        assert std.f32.is_finite(preview.lufs_i) && std.f32.abs(preview.lufs_i + 14.0) < 0.5
+        assert preview.lufs_i == measured.integrated_lufs && preview.true_peak_dbtp == measured.true_peak_dbtp
+        assert preview.true_peak_dbtp <= -1.19 && preview.crest_db > 0.0 && std.f32.abs(preview.correlation) <= 1.0
+        assert preview.band_names.len() == 6 && preview.bands_db.len() == 6 && preview.spectrum_64.len() == 64
+        for band in preview.bands_db { assert std.f32.is_finite(band) && band <= 0.0 }
+        assert studio.session.playhead_frames == 0 && !studio.session.playing
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == before
+
+        let _ = call_studio(mut studio, "export_midi", r#"{"out_path":"take.mid"}"#)?
+        let midi = tympanic.midi.read_midi("take.mid")?
+        assert midi.bpm == 150.0 && midi.tracks.len() == 6 && midi.ppqn == 480
+        assert midi.tracks[5].channel == 9 && !midi.tracks[5].notes.is_empty()
+        assert midi.tracks[4].notes.len() == 2 && midi.tracks[4].notes[1].note == 71
+        assert midi.tracks[4].notes[0].start_tick == 95 && midi.tracks[4].notes[1].velocity == 87
+        let _ = call_studio(mut studio, "save_session_json", r#"{"out_path":"take.json"}"#)?
+        assert std.sys.Fs.read_text("take.json")? == before
+        let _ = call_studio(mut studio, "clear_track", idx)?
+        let _ = call_studio(mut studio, "set_session", r#"{"bpm":100,"mode":"Ionian","drums_on":false}"#)?
+        let _ = call_studio(mut studio, "set_track_mix", r#"{"track_idx":4,"muted":true,"preset":"QuantumArpBell"}"#)?
+        let _ = call_studio(mut studio, "load_session_json", r#"{"in_path":"take.json"}"#)?
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == before
+        assert studio.session.tracks[4].inst.eq_response_db(290.0) > old_response + 4.0
+        let more: NoteIds = std.json.decode(call_studio(mut studio, "add_notes", STUDIO_TEST_NOTES)?)?
+        assert more.ids[0] == created.ids[1] + 1
+    }
+}
+
+test "MCP edits entire clips and restores each batch including selection with a single undo" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let idx = r#"{"track_idx":4}"#
+        let undo = r#"{"track_idx":4,"action":"undo"}"#
+        let added = call_studio(mut studio, "add_notes", STUDIO_TEST_NOTES)?
+        let ids: NoteIds = std.json.decode(added)?
+        studio.session.select_only(4, ids.ids[1])
+        let original = studio.session.tracks[4].notes.clone()
+        // The clip and desktop paths both clamp the group, preserving the interval.
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"transpose","semitones":84}"#)?
+        assert studio.session.tracks[4].notes[0].pitch == 101 && studio.session.tracks[4].notes[1].pitch == 108
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"transpose","semitones":-84}"#)?
+        assert studio.session.tracks[4].notes[0].pitch == 24 && studio.session.tracks[4].notes[1].pitch == 31
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes == original
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"transpose","semitones":-2}"#)?
+        assert studio.session.tracks[4].notes[0].pitch == 62 && studio.session.tracks[4].notes[1].pitch == 69
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes == original
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"quantize"}"#)?
+        assert studio.session.tracks[4].notes[0].start_tick == 120 && studio.session.tracks[4].notes[1].start_tick == 360
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"legato"}"#)?
+        assert studio.session.tracks[4].notes[0].dur_tick == 230
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"duplicate"}"#)?
+        assert studio.session.tracks[4].notes.len() == 4
+        assert studio.session.tracks[4].notes[2].id > ids.ids[1] && studio.session.tracks[4].notes[2].start_tick == 600
+        let four = studio.session.tracks[4].notes.clone()
+        let _ = call_studio(mut studio, "delete_notes", added)?
+        assert studio.session.tracks[4].notes.len() == 2 && studio.session.tracks[4].notes[0].id == four[2].id
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes == four
+        let _ = call_studio(mut studio, "clear_track", idx)?
+        assert studio.session.tracks[4].notes.is_empty()
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes == four
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes == original
+        let _ = call_studio(mut studio, "edit_clip", undo)?
+        assert studio.session.tracks[4].notes.is_empty()
+        assert handle_mcp_tool(mut studio, "edit_clip", undo).is_err()
+    }
+}
+
+test "MCP rejects malformed calls and corrupt handoffs without partial changes" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let doc = StudioSessionDoc.from_session(studio.session)
+        let before = std.json.encode(doc)
+        let invalid: Vec<(str, str)> = [
+            ("unknown", "{}")
+            ("session_info", "{")
+            ("list_notes", "{}")
+            ("clear_track", r#"{"track_idx":999}"#)
+            ("add_notes", r#"{"track_idx":0,"notes":[{"start_tick":0,"dur_tick":120,"pitch":54,"velocity":93},{"start_tick":4294967295,"dur_tick":2,"pitch":69,"velocity":98}]}"#)
+            ("add_notes", r#"{"track_idx":1,"notes":[{"start_tick":0,"dur_tick":120,"pitch":255,"velocity":12}]}"#)
+            ("delete_notes", r#"{"track_idx":0,"ids":[1,999]}"#)
+            ("delete_notes", r#"{"track_idx":0,"ids":[1,1]}"#)
+            ("edit_clip", r#"{"track_idx":1,"action":"transpose","semitones":2147483647}"#)
+            ("edit_clip", r#"{"track_idx":1,"action":"erase"}"#)
+            ("set_session", r#"{"bpm":170,"mode":"bogus","root":"A"}"#)
+            ("set_session", r#"{"loop_bars":0}"#)
+            ("set_session", r#"{"bpm":123,"scale_fod":true}"#)
+            ("set_track_mix", r#"{"track_idx":0,"preset":"QuantumArpBell","pan":-9}"#)
+            ("set_track_mix", r#"{"track_idx":0,"preset":"bogus","muted":true}"#)
+            ("update_patch_json", r#"{"track_idx":0,"patch_json":{}}"#)
+            ("render_preview_wav", r#"{"out_path":"mix.wav","bars":4294967295}"#)
+            ("save_session_json", r#"{"out_path":""}"#)
+            ("load_session_json", r#"{"in_path":"absent.json"}"#)
+        ]
+        for (name, args) in invalid {
+            let result = handle_mcp_tool(mut studio, name, args)
+            assert result.is_err()
+        }
+        doc.tracks[4].patch.eq_bands = Vec.filled(9, tympanic.synth.VisualEqBand {})
+        let args = PatchArgs { track_idx: 4, patch_json: std.json.Value.parse(std.json.encode(doc.tracks[4].patch))? }
+        assert handle_mcp_tool(mut studio, "update_patch_json", std.json.encode(args)).is_err()
+        let load = r#"{"in_path":"bad.json"}"#
+        std.sys.write_text("bad.json", std.json.encode(doc))?
+        assert handle_mcp_tool(mut studio, "load_session_json", load).is_err()
+        doc.tracks[4].patch.eq_bands.clear()
+        doc.tracks[3].notes[0].id = doc.tracks[0].notes[0].id
+        std.sys.write_text("bad.json", std.json.encode(doc))?
+        assert handle_mcp_tool(mut studio, "load_session_json", load).is_err()
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == before
+        assert !studio.session.can_undo()
+        assert !std.sys.Fs.exists("mix.wav")?
+    }
+}
+
+test "MCP quantize keeps hidden bars and clips a rounded onset at the loop boundary" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":1}"#)?
+        let hidden = studio.session.tracks[3].notes[5]
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":3,"action":"quantize"}"#)?
+        assert studio.session.tracks[3].notes[5] == hidden
+        let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":32}"#)?
+        let end = r#"{"track_idx":4,"notes":[{"start_tick":61295,"dur_tick":145,"pitch":66,"velocity":88}]}"#
+        let _ = call_studio(mut studio, "add_notes", end)?
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"quantize"}"#)?
+        let last = studio.session.tracks[4].notes[0]
+        assert last.start_tick == 61320 && last.dur_tick == 120
+        assert handle_mcp_tool(mut studio, "edit_clip", r#"{"track_idx":4,"action":"duplicate"}"#).is_err()
+        let _ = call_studio(mut studio, "edit_clip", r#"{"track_idx":4,"action":"undo"}"#)?
+        assert studio.session.tracks[4].notes[0].start_tick == 61295
+        let _ = call_studio(mut studio, "clear_track", r#"{"track_idx":4}"#)?
+        let _ = call_studio(mut studio, "export_midi", r#"{"out_path":"loop.mid"}"#)?
+        assert tympanic.midi.read_midi("loop.mid")?.end_tick == 61440
+    }
+}
+
+test "MCP rejects a patch that would push the saved session over 16 MiB" {
+    let studio = McpStudio.new()
+    let before = track_patch(studio.session.tracks[0])
+    let patch = before.clone()
+    patch.name.push(" extended")
+    let size = std.json.encode(StudioSessionDoc.from_session(studio.session)).len()
+    let padding = Vec.filled(STUDIO_JSON_BYTES - size, 65u8)
+    studio.session.title.push(std.text.from_utf8_slice(padding.view_of())?)
+    let args = PatchArgs { track_idx: 0, patch_json: .Str(std.json.encode(patch)) }
+    let _ = update_patch(mut studio.session, args) catch {
+        std.json.Bad { .. } => { assert false; return }
+        StudioError { detail } => {
+            assert detail.contains("16 MiB") && track_patch(studio.session.tracks[0]).name == before.name
+            return
+        }
+    }
+    assert false
+}
+
+test "MCP accepts object patches and default preview length honors solo, mute and drums" {
+    provide { std.sys.MemFs } {
+        let wt = DawTrack.new("Neuro Growl Bass", 0xE85D75u32, .NeuroGrowlBass, 0.39f32, 126.0f32, 4u64)
+        let keys = DawTrack.new_with_preset("Felt Piano", 0x4CC9F0u32, .Modal { kind: .FeltPiano }, 0.55f32, 126.0f32, 8u64)
+        let single = DawSession.from_tracks([wt, keys])
+        for b in 0..4u64 {
+            let bt = (b * 1920u64).to_u32()
+            let _ = single.add_note(0u64, bt, 660u32, 42u8, 118u8)
+            let _ = single.add_note(1u64, bt, 960u32, 60u8, 112u8)
+        }
+        let studio = McpStudio { session: single }
+        let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":1,"bpm":200,"drums_on":true}"#)?
+        let patch = track_patch(studio.session.tracks[0])
+        patch.osc_a.wt = .VocalChoir
+        patch.lfo1.points[1].y = 0.42
+        patch.mod_slots[0].amount = 0.45
+        let args = PatchArgs { track_idx: 0, patch_json: std.json.Value.parse(std.json.encode(patch))? }
+        let _ = call_studio(mut studio, "update_patch_json", std.json.encode(args))?
+        assert studio.session.tracks[0].inst.wt[0].synth.patch.osc_a.wt == .VocalChoir
+        assert call_studio(mut studio, "get_patch_json", r#"{"track_idx":0}"#)? == std.json.encode(patch)
+        let _ = call_studio(mut studio, "set_track_mix", r#"{"track_idx":0,"soloed":true,"muted":true}"#)?
+        let args_wav = r#"{"out_path":"solo.wav"}"#
+        let quiet: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav", args_wav)?)?
+        assert quiet.frames == 57600 && quiet.lufs_i <= -100.0 && quiet.true_peak_dbtp <= -100.0
+        let _ = call_studio(mut studio, "set_track_mix", r#"{"track_idx":0,"muted":false}"#)?
+        let solo: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav", args_wav)?)?
+        assert solo.lufs_i > -20.0 && solo.true_peak_dbtp <= -1.19
+        assert call_studio(mut studio, "render_preview_wav", args_wav)? == std.json.encode(solo)
+        // Compare the soloed WT track against a session without the audible
+        // Modal track: any bleed through solo would change the rendered bytes.
+        let solo_doc = StudioSessionDoc.from_session(studio.session)
+        let reference = solo_doc.clone()
+        reference.tracks.truncate(1)
+        let render = RenderArgs { out_path: "solo.wav", bars: .None, start_bar: 0, tail_seconds: 0.0, mode: .Preview }
+        let (_, solo_wav) = render_wav(solo_doc, render)?
+        let (_, reference_wav) = render_wav(reference, RenderArgs { out_path: "solo.wav", bars: .None, start_bar: 0, tail_seconds: 0.0, mode: .Preview })?
+        assert solo_wav == reference_wav
+    }
+}
+
+test "MCP switches tracks across TympFM, 64-voice DX7 JRPG, and TympVA with JSON round-trip and WAV render" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":1,"bpm":160}"#)?
+        let fm_mix = r#"{"track_idx":3,"daw_preset":{"Dx7":{"cart":"SnesJrpg","voice_idx":0}}}"#
+        let fm_info: TrackInfo = std.json.decode(call_studio(mut studio, "set_track_mix", fm_mix)?)?
+        assert fm_info.engine == "DX7 SNES"
+        let fm_raw = call_studio(mut studio, "get_patch_json", r#"{"track_idx":3}"#)?
+        assert fm_raw.contains("tympanic.fm.v1")
+        let va_mix = r#"{"track_idx":2,"daw_preset":{"Va":{"kind":"JunoWarmPad"}}}"#
+        let va_info: TrackInfo = std.json.decode(call_studio(mut studio, "set_track_mix", va_mix)?)?
+        assert va_info.engine == "TYMPVA"
+        let va_raw = call_studio(mut studio, "get_patch_json", r#"{"track_idx":2}"#)?
+        assert va_raw.contains("tympanic.va.v1")
+        let va_up = PatchArgs { track_idx: 2, patch_json: .Str(va_raw.clone()) }
+        let _ = call_studio(mut studio, "update_patch_json", std.json.encode(va_up))?
+        let _ = call_studio(mut studio, "save_session_json", r#"{"out_path":"trio.json"}"#)?
+        let _ = call_studio(mut studio, "set_track_mix", r#"{"track_idx":3,"preset":"SubPunch808"}"#)?
+        let _ = call_studio(mut studio, "load_session_json", r#"{"in_path":"trio.json"}"#)?
+        assert studio.session.tracks[3].inst.bank_label() == "DX7 SNES"
+        assert studio.session.tracks[2].inst.bank_label() == "TYMPVA"
+        let prev: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav", r#"{"out_path":"trio.wav","bars":1}"#)?)?
+        assert std.f32.abs(prev.lufs_i + 14.0) < 0.8 && prev.true_peak_dbtp <= -1.19
+    }
+}
+
+test "MCP factory patch updates recover WT identity across engine swaps, renames, project recall and undo" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        let original = studio.session.tracks[0].preset
+        for kind in wt_factory_list() {
+            let doc = tympanic.synth.factory_patch(kind).to_doc()
+            let print = std.json.encode(doc)
+            let result: TrackInfo = std.json.decode(call_studio(mut studio, "update_patch_json",
+                "{\"track_idx\":0,\"patch_json\":$print}")?)?
+            assert result.daw_preset == .Wt { kind } && result.preset == kind
+            assert studio.session.tracks[0].inst.preset == result.daw_preset
+            doc.name = "Artist custom voice"
+            let custom = std.json.encode(doc)
+            let _ = call_studio(mut studio, "update_patch_json", "{\"track_idx\":0,\"patch_json\":$custom}")?
+            let restored = StudioSessionDoc.from_session(studio.session).to_session()?
+            assert restored.tracks[0].preset == .Wt { kind } && restored.tracks[0].inst.patch_name() == "Artist custom voice"
+            assert studio.session.history_step(false) && studio.session.history_step(false)
+            assert studio.session.tracks[0].preset == original
+        }
+    }
+}

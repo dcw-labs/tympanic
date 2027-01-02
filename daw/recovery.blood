@@ -1,0 +1,297 @@
+/// Crash recovery for native windows. Each live process holds an advisory
+/// lock on a separate slot. It never reuses an abandoned snapshot or writes
+/// through the project's Save path. The worker receives committed data only.
+namespace tympanic.daw
+
+priv const RECOVERY_SLOTS: u64 = 24
+priv const RECOVERY_IDLE: u64 = 2_000_000_000
+priv const RECOVERY_LIMIT: u64 = 15_000_000_000
+
+pub fn recovery_directory() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if dir.starts_with("/") { return "$dir/tympanic/recovery" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { return "$home/.local/state/tympanic/recovery" }
+    ""
+}
+
+priv struct RecoveryCard {
+    path: str
+    title: str
+    stamp: std.sys.Stat
+}
+
+priv struct RecoveryShelf {
+    dir: str = ""
+    cards: Vec<RecoveryCard> = []
+    index: u64 = 0
+    visible: bool = false
+    clean_exit: bool = false
+    status: str = "Recovery off"
+    error: str = ""
+}
+
+priv struct SnapshotJob {
+    path: str
+    stamp: Option<std.sys.Stat>
+    doc: Option<StudioSessionDoc>
+}
+
+priv struct SnapshotResult {
+    stamp: Option<std.sys.Stat>
+    error: str = ""
+}
+
+priv linear struct RecoveryLog {
+    lock: Option<std.os.Fd>
+    path: str
+    worker: Option<std.sys.Thread<SnapshotResult>>
+    stamp: Option<std.sys.Stat> = .None
+    observed: u64 = std.u64.MAX
+    changed_at: u64 = 0
+    pending_since: Option<u64> = .None
+    retry_at: u64 = 0
+}
+
+priv fn snapshot_path(dir: str, slot: u64) -> str { "$dir/window-$slot.tympanic.json" }
+
+priv fn snapshot_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.lock"), .ReadWriteCreateNoFollow, 0o600)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    move fd
+}
+
+priv fn snapshot_title(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 2048, mut head)?
+    std.json.Cursor.new(head.view_of()).field("title")?.as_str()?
+}
+
+priv fn scan_recovery(mut shelf: RecoveryShelf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<RecoveryCard> = []
+    if shelf.dir.is_empty() { return }
+    for i in 1..RECOVERY_SLOTS + 1 {
+        let path = snapshot_path(shelf.dir, i)
+        if !std.sys.Fs.exists(path)? { continue }
+        let fd = snapshot_lock(path) catch { std.sys.IoError { .. } => continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        let stamp = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if stamp.kind != .File { continue }
+        let title = snapshot_title(path) catch { std.json.Bad { .. } => "Recovery $i", std.sys.IoError { .. } => "Unreadable copy $i" }
+        found.push(RecoveryCard { path, title, stamp })
+    }
+    found.sort_by { a, b => std.Ord.cmp(b.stamp.modified, a.stamp.modified) }
+    shelf.cards = move found
+    shelf.index = 0
+}
+
+priv fn claim_recovery(mut shelf: RecoveryShelf) -> RecoveryLog needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(shelf.dir)?
+    scan_recovery(mut shelf)?
+    for i in 1..RECOVERY_SLOTS + 1 {
+        let path = snapshot_path(shelf.dir, i)
+        let fd = snapshot_lock(path) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            _ => ?
+        }
+        let taken = std.sys.Fs.exists(path) catch {
+            e => { std.sys.Fs.close_quiet(move fd); fail e }
+        }
+        if taken { std.sys.Fs.close_quiet(move fd); continue }
+        shelf.status = "Recovery on"
+        return RecoveryLog { lock: .Some(move fd), path, worker: .None }
+    }
+    shelf.error = "All recovery slots are occupied. Save or clear an old copy and restart Studio."
+    RecoveryLog { lock: .None, path: "", worker: .None }
+}
+
+priv fn start_recovery(mut s: StudioState, dir: str, show: bool) -> RecoveryLog needs { std.sys.Fs } {
+    if dir.is_empty() { return RecoveryLog { lock: .None, path: "", worker: .None } }
+    s.recovery.dir = dir.clone()
+    let log = claim_recovery(mut s.recovery) catch {
+        std.sys.IoError { .. } => {
+            s.recovery.error = "Recovery storage unavailable. Save your project manually."
+            return RecoveryLog { lock: .None, path: "", worker: .None }
+        }
+    }
+    if show && !s.recovery.cards.is_empty() {
+        open_page(mut s, .Project)
+        s.recovery.visible = true
+        s.session.status_msg = "Unsaved work from an earlier session is available"
+    }
+    move log
+}
+
+priv fn verify_snapshot(path: str, stamp: Option<std.sys.Stat>) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    let current: Option<std.sys.Stat> = if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.stat(path)?) } else { .None }
+    if current != stamp { fail StudioError { detail: "Recovery file changed outside Studio. Refresh the list." } }
+}
+
+priv fn write_snapshot(path: str, stamp: Option<std.sys.Stat>, doc: StudioSessionDoc) -> std.sys.Stat
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    let _ = doc.validate()?
+    let data = std.json.encode(doc)
+    if data.len() > STUDIO_JSON_BYTES { fail StudioError { detail: "Recovery exceeds the 16 MiB project limit" } }
+    verify_snapshot(path, stamp)?
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    file.write_all(data) catch { e => { file.abort(); fail e } }
+    file.commit_durable(.Ordered)?
+    std.sys.Fs.stat(path)?
+}
+
+priv fn remove_snapshot(path: str, stamp: std.sys.Stat) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    verify_snapshot(path, .Some(stamp))?
+    std.sys.Fs.remove(path)?
+}
+
+priv fn snapshot_worker(move job: SnapshotJob) -> SnapshotResult needs { std.sys.Fs } {
+    try {
+        if job.doc is .Some(doc) {
+            let stamp = write_snapshot(job.path, job.stamp, doc)?
+            return SnapshotResult { stamp: .Some(stamp) }
+        }
+        if job.stamp is .Some(stamp) { remove_snapshot(job.path, stamp)? }
+        SnapshotResult { stamp: .None }
+    } catch {
+        StudioError { detail } => SnapshotResult { stamp: job.stamp, error: detail }
+        std.sys.IoError { .. } => SnapshotResult { stamp: job.stamp, error: "Cannot write recovery data. Check free space and file permissions." }
+    }
+}
+
+// Dirty edits settle for two seconds. Continuous editing still gets a
+// checkpoint every 15 seconds between gestures, takes and A/B auditions.
+priv fn recovery_due(mut log: RecoveryLog, s: DawSession, now: u64) -> bool {
+    if log.path.is_empty() || s.in_gesture() || s.take.active || s.auditioning() || now < log.retry_at { return false }
+    if !s.modified() {
+        log.observed = std.u64.MAX
+        log.pending_since = .None
+        return log.stamp.is_some()
+    }
+    if log.observed != s.revision() {
+        log.observed = s.revision()
+        log.changed_at = now
+        if log.pending_since.is_none() { log.pending_since = .Some(now) }
+    }
+    let .Some(first) = log.pending_since else { return false }
+    now - log.changed_at >= RECOVERY_IDLE || now - first >= RECOVERY_LIMIT
+}
+
+priv fn pump_recovery(mut log: RecoveryLog, mut s: StudioState) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Threads }
+{
+    if log.path.is_empty() { return false }
+    let changed = false
+    let now = std.sys.Clock.now()
+    if log.worker is .Some(task) {
+        if !task.is_finished() { return false }
+        changed = true
+        let done = std.mem.replace(mut log.worker, .None)
+        if move done is .Some(thread) {
+            let result = thread.join()
+            log.stamp = result.stamp
+            s.recovery.error = move result.error
+            if !s.recovery.error.is_empty() {
+                log.retry_at = now + RECOVERY_LIMIT
+                log.observed = std.u64.MAX
+                s.recovery.status = "Recovery failed"
+                return true
+            }
+            s.recovery.status = if log.stamp.is_some() { "Recovery saved" } else { "Recovery on" }
+        }
+    }
+    if !recovery_due(mut log, s.session, now) { return changed }
+    let doc: Option<StudioSessionDoc> = if s.session.modified() { .Some(StudioSessionDoc.from_session(s.session)) } else { .None }
+    let job = SnapshotJob { path: log.path.clone(), stamp: log.stamp, doc }
+    let opts = std.sys.Thread.Options { name: .Some("Tympanic save") }
+    match std.sys.Thread.spawn(move job, opts, snapshot_worker) {
+        .Ok(thread) => {
+            let old = std.mem.replace(mut log.worker, .Some(move thread))
+            if move old is .Some(stale) { let _ = stale.join() }
+            log.pending_since = .None
+            s.recovery.status = "Saving recovery…"
+        }
+        .Err(_) => {
+            s.recovery.error = "Cannot start the recovery worker"
+            log.retry_at = now + RECOVERY_LIMIT
+        }
+    }
+    true
+}
+
+// A clean exit follows Save, Discard or an untouched session. Only remove
+// this process's own checkpoint, after any final in-flight write has landed.
+priv fn close_recovery(move log: RecoveryLog, clean: bool) -> bool needs { std.sys.Fs } {
+    let RecoveryLog { lock, path, worker, stamp, .. } = move log
+    if move worker is .Some(task) { stamp = task.join().stamp }
+    if move lock is .Some(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        if clean && stamp is .Some(own) {
+            remove_snapshot(path, own) catch { std.sys.IoError { .. } => return false, StudioError { .. } => return false }
+        }
+    }
+    true
+}
+
+priv fn recovery_action(mut s: StudioState, restore: bool)
+    needs { LiveAudio, std.sys.Fs } fails { StudioError, std.sys.IoError, std.json.Bad }
+{
+    if !s.recovery.visible || s.recovery.index >= s.recovery.cards.len() { fail StudioError { detail: "Choose a recovery copy first" } }
+    let card = s.recovery.cards[s.recovery.index].clone()
+    let fd = snapshot_lock(card.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    verify_snapshot(card.path, .Some(card.stamp))?
+    if restore {
+        let session = load_project(card.path)?
+        session.history.saved = std.u64.MAX
+        adopt_project(mut s, move session, "")
+        s.session.status_msg = "Recovered a copy. Use Save As to choose its path."
+    } else {
+        remove_snapshot(card.path, card.stamp)?
+        let _ = s.recovery.cards.remove(s.recovery.index) catch { NotFound { .. } => return }
+        s.recovery.index = 0
+        s.session.status_msg = "Recovery copy deleted"
+    }
+}
+
+priv fn draw_recovery(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let label = studio_text(mut v, .Body, INK_TEXT)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let title = studio_text(mut v, .Title, ACCENT_CYAN)
+    let warn = studio_text(mut v, .Body, ACCENT_MUTE)
+    let group = studio_card(mut v, BG_CARD, 12.0)
+    let count = s.recovery.cards.len()
+    let width = w / 2.0f32 - 82.0f32
+    v.row("backups", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("status", s.recovery.status, label)
+        pill_btn(mut v, "refresh", "Refresh", false, BORDER_HI, .File { action: .RefreshRecovery })
+    }
+    if !s.recovery.error.is_empty() { studio_lines(mut v, "err", s.recovery.error, warn, width) }
+    if s.recovery.index < count {
+        let card = s.recovery.cards[s.recovery.index]
+        v.col("recovery_card", ui.Box { w: .Fill, style: group, gap: 12.0 }) { mut v =>
+            v.row("navigation", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+                pill_btn(mut v, "prev", "<", false, BORDER_HI, .File { action: .PrevRecovery })
+                v.text("index", "Unsaved copy   ${s.recovery.index + 1} / $count", caption)
+                pill_btn(mut v, "next", ">", false, BORDER_HI, .File { action: .NextRecovery })
+            }
+            v.text("title", short_text(card.title, if w < 1180.0 { 33 } else { 45 }), title)
+            let dt = std.time.format_rfc3339(card.stamp.modified)
+            v.text("when", "${dt[0..10]}  ${dt[11..19]} UTC    •    ${(card.stamp.len + 1023) / 1024} KiB", label)
+            v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                pill_btn(mut v, "recover", "Open a copy", true, ACCENT_CYAN, .File { action: .Recover })
+                pill_btn(mut v, "discard", "Delete backup", false, ACCENT_MUTE, .File { action: .DeleteRecovery })
+            }
+        }
+        studio_lines(mut v, "about", "Recovery opens an unsaved project. The backup stays here until you delete it.", label, width)
+        studio_lines(mut v, "path", card.path, caption, width)
+    } else {
+        v.text("none", "No interrupted sessions", title)
+        if !s.recovery.dir.is_empty() {
+            studio_lines(mut v, "help", "Studio keeps a private copy of unsaved edits after a short pause. Saving the project or discarding edits clears this window’s copy.", label, width)
+        }
+    }
+}

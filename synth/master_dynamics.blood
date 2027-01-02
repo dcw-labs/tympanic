@@ -1,0 +1,103 @@
+/// Stereo-linked downward dynamic EQ for the 48 kHz master bus.
+namespace tympanic.synth
+
+// Band order throughout is low, mid, high. The detector integrates stereo
+// power every 48 frames. Gain follows its target on every sample.
+priv const MASTER_KNEE_DB: [f32; 3] = [-24.0, -21.0, -28.0]
+priv const MASTER_RMS_MS: [f32; 3] = [20.0, 10.0, 5.0]
+priv const MASTER_ATTACK_MS: [f32; 3] = [18.0, 9.0, 4.0]
+priv const MASTER_RELEASE_MS: [f32; 3] = [120.0, 90.0, 65.0]
+
+@derive(Copy)
+priv struct MasterBand {
+    energy: f32 = 0.0
+    power: f32 = 0.0
+    target: f32 = 0.0
+    db: f32 = 0.0
+}
+
+// A 6 dB soft knee rounds into 1 dB of cut per 4 dB of excess.
+priv fn MasterBand.update(mut band: MasterBand, i: u64) {
+    band.power = audio.denorm_guard(band.power + (band.energy / 96.0 - band.power) / MASTER_RMS_MS[i])
+    band.energy = 0.0
+    let over = audio.lin_to_db(std.f64.sqrt(band.power.to_f64())) - MASTER_KNEE_DB[i]
+    band.target = if over <= -3.0 { 0.0 }
+        else if over < 3.0 { (over + 3.0) * (over + 3.0) / 48.0 }
+        else { std.num.min(3.0f32, 0.25 * over) }
+}
+
+@inline
+priv fn MasterBand.follow(mut band: MasterBand, i: u64, amount: f32) -> f32 {
+    let ms = if band.target > band.db { MASTER_ATTACK_MS[i] } else { MASTER_RELEASE_MS[i] }
+    band.db = audio.denorm_guard(band.db + (band.target - band.db) / (48.0 * ms))
+    band.db * amount
+}
+
+priv struct MasterBandChannel {
+    low: audio.CytomicSvf = audio.CytomicSvf.new(250.0, 0.70710678)
+    detector: audio.CytomicSvf = audio.CytomicSvf.new(4000.0, 0.70710678)
+    high: audio.CytomicSvf = audio.CytomicSvf.new(4000.0, 0.70710678)
+}
+
+// Only the detector splits into bands. Reuse the first split in the low
+// shelf. A separate high shelf sees the corrected signal, keeping both
+// detector crossovers independent of their own gain changes.
+@inline
+priv fn MasterBandChannel.split(mut ch: MasterBandChannel, x: f32) -> (f32, f32, f32, f32) {
+    let (low, rest) = ch.low.step_lp_hp(x)
+    let (mid, high) = ch.detector.step_lp_hp(rest)
+    ch.low.flush_denorm()
+    ch.detector.flush_denorm()
+    (low, rest, mid, high)
+}
+
+// Both shelves are relative to the mid gain. As in MasterTone, each
+// correction is proportional to sqrt(shelf gain) - 1. Equal band gains
+// leave just a scalar, with no crossover phase shift or additional delay.
+@inline
+priv fn MasterBandChannel.shape(mut ch: MasterBandChannel, x: f32, low: f32, rest: f32, bass: f32, mid: f32, air: f32) -> f32 {
+    let y = x + bass * (x - rest + (1.0 + bass) * low)
+    let (lp, hp) = ch.high.step_lp_hp(y)
+    ch.high.flush_denorm()
+    mid * (y + air * (y - lp + (1.0 + air) * hp))
+}
+
+priv struct MasterDynamics {
+    left: MasterBandChannel = MasterBandChannel {}
+    right: MasterBandChannel = MasterBandChannel {}
+    bands: [MasterBand; 3] = [MasterBand {}; 3]
+    elapsed: u64 = 0
+    active: bool = false
+}
+
+@inline
+priv fn master_detect_bands(mut d: MasterDynamics, l: f32, r: f32) -> (f32, f32, f32, f32) {
+    let (ll, left, ml, hl) = d.left.split(l)
+    let (lr, right, mr, hr) = d.right.split(r)
+    d.bands[0].energy += ll * ll + lr * lr
+    d.bands[1].energy += ml * ml + mr * mr
+    d.bands[2].energy += hl * hl + hr * hr
+    d.elapsed += 1
+    if d.elapsed == 48 {
+        d.elapsed = 0
+        for i in 0..3u64 { d.bands[i].update(i) }
+    }
+    (ll, left, lr, right)
+}
+
+@inline
+priv fn master_dynamics(mut d: MasterDynamics, l: f32, r: f32, control: [f32; 3]) -> (f32, f32) {
+    if control[0] == 0.0 && control[1] == 0.0 && control[2] == 0.0 {
+        if d.active { d = MasterDynamics {} }
+        return (l, r)
+    }
+    d.active = true
+    let (ll, left, lr, right) = master_detect_bands(mut d, l, r)
+    let low = d.bands[0].follow(0, control[0])
+    let mid = d.bands[1].follow(1, control[1])
+    let high = d.bands[2].follow(2, control[2])
+    let bass = audio.db_to_lin((mid - low) * 0.5) - 1.0
+    let gain = audio.db_to_lin(-mid)
+    let air = audio.db_to_lin((mid - high) * 0.5) - 1.0
+    (d.left.shape(l, ll, left, bass, gain, air), d.right.shape(r, lr, right, bass, gain, air))
+}

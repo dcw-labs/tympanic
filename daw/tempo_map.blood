@@ -1,0 +1,114 @@
+/// Changes to the bar grid retain absolute MIDI tick positions. If the new
+/// grid would hide visible attacks, releases or controls, extend the song.
+/// Reject a change that would strand even hidden material past bar 64.
+namespace tympanic.daw
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ConductorEdit {
+    /// Initial quarter-note tempo. Later changes have strictly positive ticks.
+    pub bpm: Option<f32> = .None
+    /// Replace only this map. [] clears it. Omission keeps it.
+    pub tempos: Option<Vec<TempoPoint>> = .None
+    /// Bar zero overrides 4/4. Denominators are literal 4 or 8.
+    pub meters: Option<Vec<MeterPoint>> = .None
+    /// Update listed ticks and bars in place, retaining unspecified changes.
+    pub merge: bool = false
+}
+
+@derive(std.Json)
+priv struct ConductorInfo {
+    bpm: f32
+    current_bpm: f32
+    ppqn: u32
+    tempos: Vec<TempoPoint>
+    meters: Vec<MeterPoint>
+    /// Starts of visible bars plus the exclusive song end.
+    bar_ticks: Vec<u32>
+    duration_frames: u64
+}
+
+priv fn conductor_info(s: DawSession) -> str {
+    let ticks: Vec<u32> = []
+    for bar in 0..s.song_bars.to_u64() + 1 { ticks.push(s.bar_start(bar.to_u32())) }
+    std.json.encode(ConductorInfo { bpm: s.bpm, current_bpm: s.tempo_now(), ppqn: DAW_PPQN,
+        tempos: s.conductor.tempo_points().to_vec(), meters: s.conductor.meter_points().to_vec(),
+        bar_ticks: ticks, duration_frames: s.frame_at(s.song_ticks().to_f64()) })
+}
+
+priv fn merge_tempos(existing: [TempoPoint], updates: [TempoPoint]) -> Vec<TempoPoint> fails { StudioError } {
+    if updates.is_empty() || updates.len() > MAX_TEMPO_POINTS { fail StudioError { detail: "Merge one to $MAX_TEMPO_POINTS tempo changes" } }
+    let result: Vec<TempoPoint> = []
+    let j = 0u64
+    for i in 0..updates.len() {
+        let p = updates[i]
+        if i > 0 && updates[i - 1].tick >= p.tick { fail StudioError { detail: "Tempo ticks must be strictly increasing" } }
+        while j < existing.len() && existing[j].tick < p.tick { result.push(existing[j]); j += 1 }
+        if j < existing.len() && existing[j].tick == p.tick { j += 1 }
+        result.push(p)
+    }
+    for k in j..existing.len() { result.push(existing[k]) }
+    result
+}
+
+priv fn merge_meters(existing: [MeterPoint], updates: [MeterPoint]) -> Vec<MeterPoint> fails { StudioError } {
+    if updates.is_empty() || updates.len() > STUDIO_MAX_BARS.to_u64() { fail StudioError { detail: "Merge one to 64 meter changes" } }
+    let result: Vec<MeterPoint> = []
+    let j = 0u64
+    for i in 0..updates.len() {
+        let p = updates[i]
+        if i > 0 && updates[i - 1].bar >= p.bar { fail StudioError { detail: "Meter bars must be strictly increasing" } }
+        while j < existing.len() && existing[j].bar < p.bar { result.push(existing[j]); j += 1 }
+        if j < existing.len() && existing[j].bar == p.bar { j += 1 }
+        result.push(p)
+    }
+    for k in j..existing.len() { result.push(existing[k]) }
+    result
+}
+
+priv fn rebar_length(s: DawSession, c: Conductor) -> u32 fails { StudioError } {
+    let limit = c.bar_start(STUDIO_MAX_BARS)
+    let old_end = s.song_ticks()
+    let last = 1u32
+    check_markers(s.markers.view_of(), limit)?
+    for m in s.markers {
+        if m.tick < old_end { last = std.num.max(last, m.tick + 1) }
+    }
+    for p in c.tempo_points() {
+        if p.tick < old_end { last = std.num.max(last, p.tick + 1) }
+    }
+    for tr in s.tracks {
+        for n in tr.notes {
+            let end = n.start_tick + n.dur_tick
+            if end > limit { fail StudioError { detail: "The new meter would put a note beyond bar 64. Check later and hidden notes." } }
+            if n.start_tick < old_end { last = std.num.max(last, std.num.min(end, old_end)) }
+        }
+        for lane in tr.automation {
+            check_lane_end(lane, limit)?
+            for pt in lane.points {
+                if pt.tick <= old_end { last = std.num.max(last, std.num.min(pt.tick + 1, old_end)) }
+            }
+        }
+    }
+    std.num.max(s.song_bars, c.bar_index(last - 1) + 1)
+}
+
+pub fn DawSession.edit_conductor(mut s: DawSession, args: ConductorEdit) fails { StudioError } {
+    if args.bpm.is_none() && args.tempos.is_none() && args.meters.is_none() { fail StudioError { detail: "Provide bpm, tempos or meters" } }
+    let tempos = if args.tempos is .Some(points) {
+        if args.merge { merge_tempos(s.conductor.tempo_points(), points.view_of())? } else { points.clone() }
+    } else { s.conductor.tempo_points().to_vec() }
+    let meters = if args.meters is .Some(points) {
+        if args.merge { merge_meters(s.conductor.meter_points(), points.view_of())? } else { points.clone() }
+    } else { s.conductor.meter_points().to_vec() }
+    let bpm = args.bpm ?? s.bpm
+    let c = Conductor.new(bpm, tempos.view_of(), meters.view_of())?
+    let meter = meters.view_of() != s.conductor.meter_points()
+    let bars = if meter { rebar_length(s, c)? } else { s.song_bars }
+    s.conductor = move c
+    s.bpm = bpm
+    s.set_song_bars(bars)
+    if meter { s.set_loop(s.loop_start_bar, s.loop_end_bar) }
+    s.playhead_frames = s.frame_at(s.playhead_tick.to_f64())
+    s.sync_tempo(s.tempo_now())
+}

@@ -1,0 +1,177 @@
+/// Pitch doubling, two-band rotary cabinet and balanced ring modulation.
+namespace tympanic.synth
+
+// Twin heads follow the same straight-line delay slope half a cycle apart.
+// Limit their overlap to 40 ms even for very small pitch shifts. Otherwise
+// out-of-phase tones can cancel for most of a sustained note.
+@inline
+priv fn insert_double_voice(h: InsertHistory, ch: u64, center: u64, span: f32,
+    phase: f32, fade: f32, shift: f32) -> f32 {
+    if shift == 0.0 { return insert_read(h, center)[ch] }
+    let value = insert_moving_tap(h, ch, center.to_f32() + span * phase)
+    if fade > 0.0 {
+        let other = if ch == 0 { phase - 0.5 } else { phase + 0.5 }
+        let sample = insert_moving_tap(h, ch, center.to_f32() + span * other)
+        value += std.f32.smoothstep(0.0, 1.0, fade) * (sample - value)
+    }
+    // Returning to zero detune must not freeze two taps into a comb filter.
+    if shift < 1.0 {
+        let fixed = insert_read(h, center)[ch]
+        value = fixed + shift * (value - fixed)
+    }
+    value
+}
+
+priv fn insert_doubler(mut s: InsertState, mut h: InsertHistory, clock: InsertClock,
+    p: [f32; 4], l: f32, r: f32) -> (f32, f32) {
+    let (center, next, blend) = insert_delay_positions(mut s.delay, clock.tap_step)
+    // Unequal spans stagger the two channels' handovers. Opposite delay
+    // slopes yield pitch ratios R and 1/R, independent of sample rate.
+    let span_l = clock.sr * 0.020
+    let span_r = clock.sr * 0.026
+    let shift = p[1]
+    let left = insert_double_voice(h, 0, center, span_l, s.phase.to_f32(), s.grain_fade[0], shift)
+    let right = insert_double_voice(h, 1, center, span_r, s.phase_aux.to_f32(), s.grain_fade[1], shift)
+    if next != 0 {
+        left += blend * (insert_double_voice(h, 0, next, span_l, s.phase.to_f32(), s.grain_fade[0], shift) - left)
+        right += blend * (insert_double_voice(h, 1, next, span_r, s.phase_aux.to_f32(), s.grain_fade[1], shift) - right)
+    }
+    if shift == 0.0 {
+        s.phase = 0.0
+        s.phase_aux = 0.0
+        s.grain_fade = [0.0; 2]
+    } else {
+        for fade in mut s.grain_fade { fade = std.f32.max(0.0, fade - 0.5 * clock.tap_step) }
+        s.phase -= (p[0] / span_l).to_f64()
+        s.phase_aux += (p[0] / ((1.0 + p[0]) * span_r)).to_f64()
+        if s.phase < -0.25 {
+            s.phase += 0.5
+            s.grain_fade[0] = 1.0
+        }
+        if s.phase_aux >= 0.25 {
+            s.phase_aux -= 0.5
+            s.grain_fade[1] = 1.0
+        }
+    }
+    insert_write(mut h, l, r)
+    if p[2] == 1.0 { return (left, right) }
+    let mid = 0.5 * (left + right)
+    let side = 0.5 * (left - right) * p[2]
+    (mid + side, mid - side)
+}
+
+@derive(Copy)
+priv struct InsertRotor {
+    horn: f32 = 0.0
+    drum: f32 = 0.0
+}
+
+@inline
+priv fn insert_rotor_mic(h: InsertHistory, ch: u64, sr: f32, hi: f32, lo: f32,
+    treble_gain: f32, bass_gain: f32) -> f32 {
+    // A rotor approaching the mic shortens the acoustic path as its beam
+    // grows louder. The horn is more directional than the bass drum.
+    let bass = insert_moving_tap(h, ch, sr * (0.0016 - 0.00038 * lo), 2, 0)
+    let treble = insert_moving_tap(h, ch, sr * (0.0016 - 0.00060 * hi), 2, 1)
+    bass_gain * (1.0 + 0.27 * lo) * bass + treble_gain * (1.0 + 0.57 * hi) * treble
+}
+
+priv fn insert_rotary(mut s: InsertState, mut h: InsertHistory, clock: InsertClock,
+    p: [f32; 4], l: f32, r: f32) -> (f32, f32) {
+    let horn = s.phase.to_f32()
+    let drum = s.phase_aux.to_f32()
+    let angles = std.simd.f32x4.from_array([horn + p[2], drum + p[2], horn - p[2], drum - p[2]])
+    let beam = std.simd.f32x4.to_array(audio.fast_sin01_x4(angles) * std.simd.f32x4.splat(p[1]))
+    // Normalize each beam's mean square over a revolution, with additional
+    // headroom for coincident peaks as the two rotors move independently.
+    let gain = 1.0 / (1.0 + 0.30 * p[1])
+    let bg = gain / std.f32.sqrt(1.0 + 0.03645 * p[1] * p[1])
+    let tg = gain / std.f32.sqrt(1.0 + 0.16245 * p[1] * p[1])
+    let left = insert_rotor_mic(h, 0, clock.sr, beam[0], beam[1], tg, bg)
+    let right = insert_rotor_mic(h, 1, clock.sr, beam[2], beam[3], tg, bg)
+    // Second-order Linkwitz-Riley crossover. Inverting the high band aligns
+    // both paths at 800 Hz and their static sum has flat magnitude.
+    let (bass_l, horn_l) = s.filter_l.step_lp_hp(l)
+    let (bass_r, horn_r) = s.filter_r.step_lp_hp(r)
+    s.filter_l.flush_denorm()
+    s.filter_r.flush_denorm()
+    insert_write(mut h, bass_l, bass_r)
+    insert_write(mut h, -horn_l, -horn_r)
+    // Separate finite motor slews and opposite directions. On assignment both
+    // motors are already at the requested speed, like an open mic on a cab.
+    let step = 4.0 / clock.sr
+    s.rotor.horn += audio.clamp_f32(p[0] - s.rotor.horn, -3.0 * step, 3.0 * step)
+    s.rotor.drum += audio.clamp_f32(0.8 * p[0] - s.rotor.drum, -step, step)
+    s.phase += (s.rotor.horn / clock.sr).to_f64()
+    s.phase_aux -= (s.rotor.drum / clock.sr).to_f64()
+    if s.phase >= 1.0 { s.phase -= 1.0 }
+    if s.phase_aux < 0.0 { s.phase_aux += 1.0 }
+    (left, right)
+}
+
+// 2x polyphase halfband with a narrow transition around host Nyquist.
+// Fit alternating allpass coefficients to minimize peak phase error:
+// sum_i (-1)^i atan(t * (1-a_i)/(1+a_i)) = w/4, t = tan(w/2),
+// 0 <= w <= 0.98*pi at the host rate. Each pair is (even, odd).
+priv const RING_PHASES: [[f32; 2]; 6] = [
+    [0.036681503, 0.13654763], [0.27463177, 0.42313862],
+    [0.5610987, 0.67754006], [0.76974183, 0.83988965],
+    [0.8922608, 0.931542], [0.96209455, 0.9878164],
+]
+
+priv struct InsertHalfband {
+    state: [simd<f32, 4>; 6] = [std.simd.f32x4.splat(0.0); 6]
+}
+
+@inline
+priv fn InsertHalfband.step(mut h: InsertHalfband, input: simd<f32, 4>) -> simd<f32, 4> {
+    // Even and odd phases of each channel run side by side. Transposed
+    // first-order allpasses need just one state per section and lane.
+    let zero = std.simd.f32x4.splat(0.0)
+    let floor = std.simd.f32x4.splat(1.0e-18)
+    let x = input
+    for i in 0..6u64 {
+        let a = RING_PHASES[i][0]
+        let b = RING_PHASES[i][1]
+        let coeff = std.simd.f32x4.from_array([a, b, a, b])
+        let y = coeff * x + h.state[i]
+        let next = x - coeff * y
+        h.state[i] = std.simd.f32x4.select(std.simd.f32x4.abs(next) < floor, zero, next)
+        x = y
+    }
+    x
+}
+
+priv struct InsertRing {
+    up: InsertHalfband = InsertHalfband {}
+    down: InsertHalfband = InsertHalfband {}
+    previous_odd: [f32; 2] = [0.0; 2]
+    dc: [f32; 2] = [0.0; 2]
+}
+
+priv fn insert_ring_mod(mut s: InsertState, clock: InsertClock, p: [f32; 4], l: f32, r: f32) -> (f32, f32) {
+    let phase = s.phase.to_f32()
+    let right = phase + p[1]
+    let half = 0.5 * p[0]
+    let carrier = audio.fast_sin01_x4(std.simd.f32x4.from_array([phase, phase + half, right, right + half]))
+    s.phase += p[0].to_f64()
+    if s.phase >= 1.0 { s.phase -= 1.0 }
+    // Limit the incoming spectrum and multiply at 2x. The decimator sums
+    // the current even path with the previous odd path to reject images.
+    let a = s.filter_l.step(.LowPass, l)
+    let b = s.filter_r.step(.LowPass, r)
+    s.filter_l.flush_denorm()
+    s.filter_r.flush_denorm()
+    let up = s.ring.up.step(std.simd.f32x4.from_array([a, a, b, b]))
+    let product = std.simd.f32x4.to_array(up * carrier)
+    let down = std.simd.f32x4.from_array([product[0], s.ring.previous_odd[0], product[2], s.ring.previous_odd[1]])
+    s.ring.previous_odd = [audio.denorm_guard(product[1]), audio.denorm_guard(product[3])]
+    let wet = std.simd.f32x4.to_array(s.ring.down.step(down))
+    // A partial exactly at the carrier would otherwise generate DC.
+    let out = [0.5 * (wet[0] + wet[1]), 0.5 * (wet[2] + wet[3])]
+    for ch in 0..2u64 {
+        s.ring.dc[ch] = audio.denorm_guard(s.ring.dc[ch] + clock.ring_hp * (out[ch] - s.ring.dc[ch]))
+        out[ch] -= s.ring.dc[ch]
+    }
+    (out[0], out[1])
+}

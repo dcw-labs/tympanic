@@ -1,0 +1,61 @@
+/// Origin is supplied by the caller, never by a proposed edit or model output.
+/// Display names are self-reported and have no bearing on access.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ProposalSource { BuiltIn, LocalModel, Mcp }
+
+priv struct ProposalOrigin {
+    source: ProposalSource = .BuiltIn
+    client: str = ""
+    brief_id: Option<u64> = .None
+}
+
+priv fn display_client(name: str) -> str {
+    let clean = name.trim()
+    for c in clean.chars() {
+        let n: u32 = c
+        if n < 32 || (n >= 127 && n <= 159) || (n >= 0x2028 && n <= 0x202e) ||
+            (n >= 0x2066 && n <= 0x2069) { return "" }
+    }
+    short_text(clean, 64)
+}
+
+priv fn mcp_origin(client: str) -> ProposalOrigin {
+    ProposalOrigin { source: .Mcp, client: display_client(client) }
+}
+
+priv fn source_label(info: ProposalInfo) -> str {
+    let kind = match info.source { .Mcp => "MCP", .LocalModel => "Local model", .BuiltIn => "Built-in" }
+    if info.source_client.is_empty() { kind } else { "$kind · ${short_text(info.source_client, 32)}" }
+}
+
+// Describe validated differences, independently of the assistant's rationale.
+priv fn proposal_summary(a: StudioSessionDoc, b: StudioSessionDoc, rows: [ProjectChange], changed: u64, first: u64, last: u64, globals: u64) -> str {
+    let old = a.tracks.len()
+    let next = b.tracks.len()
+    let parts: Vec<str> = []
+    if next > old {
+        if next == old + 1 {
+            let tr = b.tracks[old]
+            let detail = if tr.notes.is_empty() { "" } else if tr.notes.len() == 1 { " with 1 note" } else { " with ${tr.notes.len()} notes" }
+            parts.push("Adds ${short_text(tr.name, 32)}$detail")
+        } else { parts.push("Adds ${next - old} tracks") }
+    }
+    if old > next { parts.push("Reduces the track count from $old to $next") }
+    if changed == 1 {
+        let track = short_text(a.tracks[first].name, 28)
+        let item = rows[globals].item
+        let prefix = "${first + 1}  "
+        let detail = if rows.len() == globals + 1 && item.starts_with(prefix) { item[prefix.len()..] } else { "settings" }
+        parts.push("Changes $track · $detail")
+    } else if changed == 2 {
+        parts.push("Edits ${short_text(a.tracks[first].name, 22)} and ${short_text(a.tracks[last].name, 22)}")
+    } else if changed > 2 { parts.push("Edits $changed tracks") }
+    if globals == 1 {
+        let row = rows[0]
+        parts.push("Changes ${row.item} to ${short_text(row.after, 30)}")
+    } else if globals > 1 { parts.push("Changes $globals song settings") }
+    std.text.join(parts, ". ")
+}

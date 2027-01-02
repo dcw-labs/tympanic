@@ -1,0 +1,96 @@
+/// One entry point for the two opt-in ways to work with another producer.
+namespace tympanic.daw
+
+priv fn setup_message(msg: StudioMsg) -> bool {
+    match msg {
+        .Input { field: .ModelPort, .. } => true
+        .Assist { action } => action is .Connect { .. } | .CopyConfig | .Discover | .NextModel | .Forget
+        _ => false
+    }
+}
+
+priv fn connection_label(s: StudioState) -> str {
+    let n = s.linked_clients.len()
+    let mode = if s.review_only { "Review" } else { "Full access" }
+    if s.mcp_live {
+        if n == 1 { return "MCP · ${short_text(s.linked_clients[0], 14)} · $mode" }
+        if n > 1 { return "MCP · $n clients · $mode" }
+        return "MCP · $mode · Waiting"
+    }
+    if s.model.discovering { return "Local model · Scanning…" }
+    if !s.model.name.is_empty() { return "Local · ${short_text(s.model.name, 19)}" }
+    "Connections · Offline"
+}
+
+priv fn connection_button(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let color = if s.mcp_live && !s.review_only { ACCENT_GOLD }
+        else if !s.linked_clients.is_empty() || !s.model.name.is_empty() { ACCENT_PLAY } else { ACCENT_CYAN }
+    pill_btn(mut v, "link", "${connection_label(s)}   ▾", true, color, .Panel { action: .Connections })
+}
+
+priv fn draw_connections(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let cfg = ui.kit.PopoverConfig { side: .Top, align: .End, width: 532.0, max_height: 696.0, pad: 16.0 }
+    let title = studio_text(mut v, .Title, INK_TEXT)
+    let text = studio_text(mut v, .Body, INK_TEXT)
+    let note = studio_text(mut v, .Caption, INK_MUTED)
+    let local = studio_text(mut v, .Heading, ACCENT_VIOLET)
+    let mcp = studio_text(mut v, .Heading, ACCENT_CYAN)
+    let gold = studio_text(mut v, .Body, ACCENT_GOLD)
+    let field = studio_text(mut v, .Caption, INK_TEXT, true)
+    let inset = studio_card(mut v, palette(s.theme).panel, 12.0)
+    ui.kit.popover(mut v, "connections", true, .Dark, cfg, StudioMsg.Panel { action: .Cancel }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("title", "Connections", title)
+            pill_btn(mut v, "close", "Done", true, ACCENT_CYAN, .Panel { action: .Cancel })
+        }
+        v.col("model", ui.Box { w: .Fill, gap: 9.0, style: inset }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("local", "Local model", local)
+                let status = if s.model.discovering { "Scanning…" } else if s.model.name.is_empty() { "No model selected" }
+                    else { short_text(s.model.name, 40) }
+                v.text("name", status, text)
+            }
+            studio_lines(mut v, "privacy", "Ask sends musical context and up to three earlier turns to this computer. Use a port you trust.", note, 465.0)
+            v.row("models", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                v.text("ip", "127.0.0.1", field)
+                v.col("port", ui.Box { w: ui.Sizing.fixed(80.0) }) { mut v =>
+                    project_field(mut v, s, "number", "Port", s.model.port_text, .ModelPort)
+                }
+                co_button(mut v, "scan", if s.model.discovering { "Scanning…" } else { "Scan" }, false, ACCENT_CYAN, .Discover)
+                if s.model.models.len() > 1 { co_button(mut v, "pick", "Next model", false, ACCENT_VIOLET, .NextModel) }
+                if !s.model.history.is_empty() { co_button(mut v, "clear", "Clear chat", false, BORDER_HI, .Forget) }
+            }
+        }
+        v.col("external", ui.Box { w: .Fill, gap: 9.0, style: inset }) { mut v =>
+            v.text("mcp", "MCP clients", mcp)
+            v.text("review", "Review lets clients inspect the song and suggest changes.", text)
+            v.text("full", "Full access also allows direct edits and file operations.", gold)
+            v.row("link", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                co_button(mut v, "off", "Off", !s.mcp_live, BORDER_HI, .Connect { mode: .Off })
+                co_button(mut v, "review", "Review", s.mcp_live && s.review_only, ACCENT_CYAN, .Connect { mode: .Review })
+                co_button(mut v, "full", if s.full_warning { "Allow full access" } else { "Full access" }, s.mcp_live && !s.review_only, ACCENT_MUTE, .Connect { mode: .Full })
+                if s.mcp_live { co_button(mut v, "copy", "Copy config", false, ACCENT_GOLD, .CopyConfig) }
+            }
+            if s.full_warning { v.text("alert", "Allow full access to let clients edit without your approval?", gold) }
+            if s.mcp_live {
+                let n = s.linked_clients.len()
+                let count = if n == 1 { "1 connected client" } else { "$n connected clients" }
+                let listeners = if s.listeners == 1 { "1 listener" } else { "${s.listeners} listeners" }
+                v.text("count", "$count    ·    $listeners    ·    ${s.peers} active requests", text)
+                if n == 0 { v.text("setup", "Paste the copied configuration into your MCP host to connect.", note) }
+                else {
+                    for i in 0..((n + 1) / 2) {
+                        let a = short_text(s.linked_clients[2 * i], 29)
+                        let b = if 2 * i + 1 < n { "    /    ${short_text(s.linked_clients[2 * i + 1], 29)}" } else { "" }
+                        v.text("client$i", "$a$b", field)
+                    }
+                    v.text("trust", "Clients supply their own names. Any linked client can read requests.", note)
+                }
+                studio_lines(mut v, "path", s.socket_path, field, 460.0, 2)
+            } else { v.text("off", "Choose Review, then copy the configuration into your MCP host.", note) }
+        }
+        let request = if s.session.brief is .Some(b) { "Request ${b.id}" } else { "No request" }
+        v.text("details", "$request   ·   Revision ${s.session.revision()}   ·   ${s.model.chunks} chunks   ·   ${s.model.reads} reads", note)
+        studio_lines(mut v, "status", s.session.status_msg, text, 472.0, 2)
+    }
+}

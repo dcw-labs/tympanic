@@ -1,0 +1,98 @@
+namespace tympanic.daw
+
+test "Studio MIDI exchange preserves channel ten, GM programs, ports, static faders and maximum tempo" {
+    let s = DawSession.new_project()
+    s.set_bpm(220.0)
+    s.tracks[0].pan = -1.0
+    s.tracks[0].volume = 1.25
+    for i in 0..16 {
+        if i > 0 { let _ = s.add_track(.Modal { kind: .ConcertFlute }, "Part $i")? }
+        let _ = s.add_note(i, 120, 440, 60 + i.to_u8(), 84)
+    }
+    let wire = tympanic.midi.decode_smf(tympanic.midi.encode_smf(s.to_midi_file()))?
+    assert wire.tracks.len() == 16 && wire.tracks[0].program == .Some(0)
+    assert wire.tracks[15].program == .Some(73) && wire.tracks[15].port == 1 && wire.tracks[15].channel == 0
+    for tr in wire.tracks { assert tr.channel != 9 && tr.notes[0].channel == tr.channel }
+    let imported = import_studio_midi(wire)?
+    assert imported.tracks.len() == 16 && imported.bpm == 220.0 && imported.tracks[15].notes[0].pitch == 75
+    assert imported.tracks[0].volume == 1.25 && imported.tracks[0].pan == -1.0 && imported.tracks[1].pan == 0.0
+    assert imported.tracks[0].automation.is_empty()
+    for tr in imported.tracks { assert tr.inst.kind == .Modal }
+}
+
+test "Studio MIDI exchange uses parent signatures and exports starter drums exactly once" {
+    let s = starter_session()
+    assert !s.drums_on && s.tracks[5].preset == .Drums { kind: .DeepCircuit } && !s.tracks[5].notes.is_empty()
+    let direct = s.to_midi_file()
+    assert direct.key_sharps == 4 && !direct.is_minor
+    assert direct.tracks.len() == 6 && direct.tracks[5].channel == 9 && direct.tracks[5].program.is_none()
+    // A legacy hidden starter beat still prints beside existing MIDI tracks.
+    s.drums_on = true
+    let legacy = s.to_midi_file()
+    assert legacy.tracks.len() == 7 && legacy.tracks[6].channel == 9 && legacy.tracks[6].notes == direct.tracks[5].notes
+    s.print_groove()?
+    let printed = s.to_midi_file()
+    assert printed.tracks.len() == 7 && printed.tracks[6].notes == direct.tracks[5].notes
+    for pc in 0..12 {
+        let root = pc.to_u8()
+        let major = studio_signature(root, .Ionian)
+        let minor = studio_signature((root + 9) % 12, .Aeolian)
+        assert major.0 == minor.0 && !major.1 && minor.1
+        assert (84 + major.0.to_i32() * 7) % 12 == pc.to_i32()
+        assert studio_signature((root + 5) % 12, .Lydian) == major
+        assert studio_signature((root + 4) % 12, .PhrygianDominant) == minor
+    }
+}
+
+test "Studio MIDI exchange protects dirty work, handles bad input atomically and never quicksaves over a MIDI file" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let state = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let src = import_test_take()
+        src.title = "Small step"
+        let bytes = tympanic.midi.encode_smf(src)
+        std.sys.Fs.write("small.MID", bytes)?
+        std.sys.Fs.write("broken.mid", [77, 84, 104, 100])?
+        update_studio(mut state, .Track { action: .Duplicate }, mut cmds)
+        let original = std.json.encode(StudioSessionDoc.from_session(state.session))
+        state.files.midi = "broken.mid"
+        update_studio(mut state, .File { action: .ImportMidi }, mut cmds)
+        assert state.files.confirm == .Some(.ImportMidi)
+        update_studio(mut state, .File { action: .Confirm }, mut cmds)
+        assert !state.files.error.is_empty() && std.json.encode(StudioSessionDoc.from_session(state.session)) == original
+        state.files.midi = "small.MID"
+        update_studio(mut state, .File { action: .ImportMidi }, mut cmds)
+        update_studio(mut state, .File { action: .Confirm }, mut cmds)
+        assert state.session.title == src.title && state.session.modified() && !state.session.can_undo()
+        assert state.files.saved_path.is_empty() && state.page == .Roll && state.session.status_msg.contains("Imported MIDI")
+        update_studio(mut state, .File { action: .QuickSave }, mut cmds)
+        assert state.picker is .Some(dialog) && dialog.save && state.files.path != "small.MID"
+        state.picker = .None
+        let rejected = false
+        save_project(state.session, "small.MID") catch { StudioError { .. } => { rejected = true }, _ => ? }
+        assert rejected
+        assert std.sys.Fs.read_regular_bounded("small.MID", 4096)? == bytes
+        save_project(state.session, "small.json")?
+        launch_project(mut state, "small.json")?
+        assert !state.session.modified() && state.files.saved_path == "small.json"
+        launch_project(mut state, "small.MID")?
+        assert state.session.modified() && state.files.saved_path.is_empty()
+    }
+}
+
+test "Studio MIDI exchange opens an unsaved session through MCP and leaves rejected imports alone" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let s = StudioState.new(false)
+        let bytes = smf_take([0, 0x90, 60, 66, 60, 0x80, 60, 0, 0, 0xB0, 2, 7, 0, 0xFF, 0x2F, 0])
+        std.sys.Fs.write("test.mid", bytes)?
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(std.json.encode(LinkCall { tool: "import_midi", arguments: r#"{"in_path":"test.mid"}"# }))
+        let .Some(first) = link_result(mut s, raw) else { assert false; return }
+        assert first.ok && first.text.contains("Skipped 1 CC")
+        assert s.session.status_msg.contains("Skipped 1 CC") && s.session.tracks.len() == 1
+        assert s.session.revision() == 1 && s.session.modified() && s.files.saved_path.is_empty()
+        assert link_result(mut s, raw) is .Some(second) && !second.ok && s.session.revision() == 1
+        let bad = handle_session_tool(mut s.session, "import_midi", r#"{"in_path":"missing.mid"}"#)
+        assert bad is .Err(_) && s.session.revision() == 1
+    }
+}

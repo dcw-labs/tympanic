@@ -1,0 +1,292 @@
+/// Shared project operations for the native editor and typed MCP commands.
+namespace tympanic.daw
+
+@derive(std.Json)
+pub struct FactoryEntry {
+    pub name: str
+    pub bank: str
+    pub preset: DawPresetId
+}
+
+priv fn append_synth_banks(
+    mut out: Vec<FactoryEntry>, wt: [tympanic.synth.WtFactoryPatch],
+    fm: [tympanic.synth.FmFactoryPatch], va: [tympanic.synth.VaFactoryPatch],
+) {
+    for kind in wt {
+        out.push(FactoryEntry { name: tympanic.synth.factory_patch(kind).core.name, bank: "WT", preset: .Wt { kind } })
+    }
+    for kind in fm {
+        out.push(FactoryEntry { name: tympanic.synth.factory_fm_patch(kind).core.name, bank: "FM", preset: .Fm { kind } })
+    }
+    for kind in va {
+        out.push(FactoryEntry { name: tympanic.synth.factory_va_patch(kind).core.name, bank: "VA", preset: .Va { kind } })
+    }
+}
+
+/// Stable indices for all banks. Listing sounds never constructs a DSP engine.
+pub fn factory_library() -> Vec<FactoryEntry> {
+    let out: Vec<FactoryEntry> = []
+    let wt = wt_factory_list()
+    let fm = fm_factory_list()
+    let va = va_factory_list()
+    // Bank navigation is contiguous per engine. The public catalog keeps the
+    // original 8 + 6 + 6 voices at 0..19 and appends the rest after Arco Cello.
+    append_synth_banks(mut out, wt[0..8], fm[0..6], va[0..6])
+    for kind in initial_model_bank() {
+        out.push(FactoryEntry { name: kind.label(), bank: "Model", preset: .Modal { kind } })
+    }
+    for kind in drum_factory_list() {
+        out.push(FactoryEntry { name: kind.label(), bank: "Kit", preset: .Drums { kind } })
+    }
+    for cart in [Dx7CartKind.SnesJrpg, .Ps1Jrpg] {
+        let names = dx7_voice_names(cart)
+        for i in 0..names.len() {
+            out.push(FactoryEntry {
+                name: names[i].clone(), bank: if cart == .SnesJrpg { "SNES" } else { "PS1" }
+                preset: .Dx7 { cart, voice_idx: i.to_u8() }
+            })
+        }
+    }
+    // Keep the kit and DX7 library indices stable when expanding the model bank.
+    for kind in tympanic.synth.orchestral_factory_list() {
+        out.push(FactoryEntry { name: kind.label(), bank: "Model", preset: .Modal { kind } })
+    }
+    append_synth_banks(mut out, wt[8..16], fm[6..14], va[6..14])
+    // 128..134. Keep all previous public and favorite IDs intact.
+    append_synth_banks(mut out, wt[16..20], [], va[14..17])
+    out
+}
+
+priv fn track_color(index: u64) -> u32 {
+    let palette = [0xE85D75u32, 0x4CC9F0u32, 0xA078FFu32, 0xF6BD60u32,
+        0x4AD69Du32, 0xFE8E68u32, 0x73A2FFu32, 0xE589D2u32]
+    palette[index % 8]
+}
+
+priv fn check_name(name: str) fails { StudioError } {
+    if name.trim().is_empty() || name.len() > 128 || name.contains("\n") || name.contains("\r") || name.contains("\0") {
+        fail StudioError { detail: "Expected a nonempty single-line name up to 128 bytes" }
+    }
+}
+
+priv fn check_preset(preset: DawPresetId) fails { StudioError } {
+    if preset is .Dx7 { voice_idx, .. } && voice_idx >= 32 {
+        fail StudioError { detail: "DX7 patch number must be in 0..31" }
+    }
+}
+
+pub fn DawSession.new_project() -> DawSession {
+    let bpm = 120.0f32
+    let tr = DawTrack.new_with_preset("Felt Piano", track_color(0), .Modal { kind: .FeltPiano }, 0.78, bpm, 12)
+    let s = DawSession.from_tracks([tr])
+    s.title = "Untitled"
+    s.set_bpm(bpm)
+    s.root_pc = 0
+    s.mode = .Ionian
+    s.drums_on = false
+    s.set_song_bars(8)
+    s
+}
+
+pub fn DawSession.add_track(mut s: DawSession, preset: DawPresetId, name: str) -> u64 fails { StudioError } {
+    let ti = s.tracks.len()
+    if ti >= STUDIO_MAX_TRACKS { fail StudioError { detail: "A project holds up to $STUDIO_MAX_TRACKS tracks" } }
+    if !name.is_empty() { check_name(name)? }
+    check_preset(preset)?
+    let voices = if preset is .Drums { .. } || preset is .Modal { .. } { 16u64 } else { 8u64 }
+    let tr = DawTrack.new_with_preset(name, track_color(ti), preset, 0.68, s.bpm, voices)
+    if name.is_empty() { tr.name = tr.inst.patch_name() }
+    invalidate_hum(mut s)
+    s.tracks.push(move tr)
+    s.selected_track = ti
+    ti
+}
+
+/// Reordering a strip changes every index along the path. Update the compressor
+/// key indices in the same transaction so routing stays attached to its source.
+pub fn DawSession.move_track(mut s: DawSession, from: u64, dest: u64) fails { StudioError } {
+    let _ = checked_track(s, from)?
+    let _ = checked_track(s, dest)?
+    invalidate_hum(mut s)
+    let at = from
+    while at != dest {
+        let other = if at > dest { at - 1 } else { at + 1 }
+        s.tracks.swap(at, other)
+        if s.recent.track == at { s.recent.track = other } else if s.recent.track == other { s.recent.track = at }
+        for tr in mut s.tracks {
+            if tr.group == .Some(at) { tr.group = .Some(other) }
+            else if tr.group == .Some(other) { tr.group = .Some(at) }
+            if tr.sidechain == .Some(at) { tr.sidechain = .Some(other) }
+            else if tr.sidechain == .Some(other) { tr.sidechain = .Some(at) }
+        }
+        at = other
+    }
+    s.selected_track = dest
+}
+
+pub fn DawSession.remove_track(mut s: DawSession, index: u64) fails { StudioError } {
+    let _ = checked_track(s, index)?
+    if !(for i in 0..s.tracks.len() { if i != index && !s.tracks[i].bus { break true } } else { false }) { fail StudioError { detail: "Keep at least one instrument track" } }
+    invalidate_hum(mut s)
+    let _ = s.tracks.remove(index) catch { NotFound { .. } => fail StudioError { detail: "Missing track" } }
+    for tr in mut s.tracks {
+        if tr.group is .Some(g) {
+            if g == index { tr.group = .None }
+            else if g > index { tr.group = .Some(g - 1) }
+        }
+        if tr.sidechain is .Some(key) {
+            if key == index { tr.sidechain = .None }
+            else if key > index { tr.sidechain = .Some(key - 1) }
+        }
+    }
+    if s.recent.track == index { s.recent.keys.clear(); s.recent.first = 0 }
+    else if s.recent.track > index { s.recent.track -= 1 }
+    if s.selected_track > index { s.selected_track -= 1 }
+    s.selected_track = std.num.min(s.selected_track, s.tracks.len() - 1)
+}
+
+pub fn DawSession.duplicate_track(mut s: DawSession, index: u64) fails { StudioError } {
+    let _ = checked_track(s, index)?
+    if s.tracks.len() >= STUDIO_MAX_TRACKS { fail StudioError { detail: "Track limit reached" } }
+    let doc = StudioSessionDoc.from_session(s)
+    let copy = restore_track(doc.tracks[index], s.bpm)?
+    if s.next_note_id >= std.u64.MAX - copy.notes.len() { fail StudioError { detail: "Note IDs exhausted" } }
+    let limit = copy.name.floor_char_boundary(std.num.min(copy.name.len(), 121u64))
+    copy.name = "${copy.name[0..limit]} copy"
+    copy.color_rgb = track_color(s.tracks.len())
+    for note in mut copy.notes {
+        note.id = s.next_note_id
+        s.next_note_id += 1
+    }
+    let last = s.tracks.len()
+    invalidate_hum(mut s)
+    s.tracks.push(move copy)
+    s.move_track(last, index + 1)?
+}
+
+priv fn append_hit(mut notes: Vec<DawNote>, mut next: u64, tick: u32, pitch: u8, velocity: u8) {
+    notes.push(DawNote { id: next, start_tick: tick, dur_tick: 60, pitch, velocity })
+    next += 1
+}
+
+/// Commit the metronomic starter groove as editable MIDI. The one-shot
+/// drum synth replaces the automatic groove and exports on GM channel 10.
+pub fn DawSession.print_groove(mut s: DawSession) fails { StudioError } {
+    if s.next_note_id >= std.u64.MAX - STUDIO_MAX_NOTES { fail StudioError { detail: "Note IDs exhausted" } }
+    let i = s.add_track(.Drums { kind: .DeepCircuit }, "Circuit drums")?
+    s.tracks[i].volume = s.drum_vol
+    s.tracks[i].notes = starter_beats(s.conductor, s.song_bars, mut s.next_note_id)
+    s.drums_on = false
+}
+
+// Real-time guide and exported MIDI restart the pattern on every bar line.
+priv fn groove_step(c: Conductor, tick: u32) -> u64 {
+    let bar = c.bar_index(tick)
+    let cell = (tick - c.bar_start(bar)) / 120
+    (bar * 16 + cell).to_u64()
+}
+
+priv fn starter_beats(c: Conductor, bars: u32, mut next: u64) -> Vec<DawNote> {
+    let notes: Vec<DawNote> = []
+    for step in 0..(c.bar_start(bars) / 120).to_u64() {
+        let tick = step.to_u32() * 120
+        let pattern = groove_step(c, tick)
+        let grid = pattern % 16
+        if grid == 0 || grid == 6 || grid == 10 || (grid == 14 && (pattern / 16) % 2 == 1) {
+            append_hit(mut notes, mut next, tick, 36, if grid == 0 { 118 } else { 106 })
+        }
+        if grid == 4 || grid == 12 { append_hit(mut notes, mut next, tick, 38, 108) }
+        let vel = if grid % 4 == 2 { 90u8 } else if grid % 2 == 0 { 66u8 } else { 40u8 }
+        append_hit(mut notes, mut next, tick, 42, vel)
+    }
+    notes
+}
+
+/// Source IDs are optional. An omitted list uses all audible-time notes on
+/// the strip. A supplied list must be nonempty, distinct and entirely visible.
+priv fn transformed_notes(s: DawSession, ti: u64, cfg: MidiFxConfig, ids: Option<Vec<u64>>) -> (Vec<DawNote>, u64) fails { StudioError } {
+    let _ = checked_track(s, ti)?
+    let wanted: Set<u64> = Set.new()
+    if ids is .Some(keys) {
+        if keys.is_empty() { fail StudioError { detail: "Select at least one note" } }
+        for key in keys {
+            if !wanted.insert(key) { fail StudioError { detail: "Duplicate MIDI effect note ID" } }
+        }
+    }
+    let end = s.song_ticks()
+    let source: Vec<DawNote> = []
+    let kept: Vec<DawNote> = []
+    for n in s.tracks[ti].notes {
+        if n.start_tick < end && (ids.is_none() || wanted.remove(n.id)) { source.push(n) }
+        else { kept.push(n) }
+    }
+    if source.is_empty() || !wanted.is_empty() { fail StudioError { detail: "No matching notes or invalid ID" } }
+    let result = process_midi_fx(source.view_of(), cfg, s.root_pc, s.mode, end)?
+    if kept.len() + result.len() > STUDIO_MAX_NOTES || s.next_note_id >= std.u64.MAX - result.len() {
+        fail StudioError { detail: "MIDI effect would exceed track capacity" }
+    }
+    let next = s.next_note_id
+    for n in result {
+        let output = n
+        if output.id == 0 { output.id = next; next += 1 }
+        output.selected = true
+        kept.push(output)
+    }
+    (kept, next)
+}
+
+pub fn DawSession.apply_midi_fx(mut s: DawSession, ti: u64, cfg: MidiFxConfig, ids: Option<Vec<u64>>) fails { StudioError } {
+    let (kept, next) = transformed_notes(s, ti, cfg, ids)?
+    s.tracks[ti].notes = move kept
+    reset_track_voices(mut s.tracks[ti])
+    s.next_note_id = next
+}
+
+test "Studio track reorder, duplication, delete and history preserve compressor keys and distinct IDs" {
+    let s = starter_session()
+    s.tracks[0].sidechain = .Some(1)
+    s.tracks[1].sidechain = .Some(0)
+    s.begin_edit("copy")
+    s.duplicate_track(0)?
+    assert s.finish_edit() && s.tracks[0].sidechain == .Some(2) && s.tracks[1].sidechain == .Some(2)
+    assert s.tracks[0].notes[0].id != s.tracks[1].notes[0].id && s.tracks[2].sidechain == .Some(0)
+    s.move_track(2, 5)?
+    assert s.tracks[0].sidechain == .Some(5) && s.tracks[5].sidechain == .Some(0)
+    s.remove_track(5)?
+    assert s.tracks[0].sidechain.is_none() && s.tracks[1].sidechain.is_none()
+    assert s.history_step(false) && s.tracks[0].sidechain == .Some(1) && s.tracks[1].sidechain == .Some(0)
+    assert (try StudioSessionDoc.from_session(s).validate()).is_ok()
+    let bank = factory_library()
+    assert bank.len() == 135
+    assert bank[30].preset == .Drums { kind: .DeepCircuit }
+    assert bank[97].preset == .Dx7 { cart: .Ps1Jrpg, voice_idx: 31 }
+    assert bank[98].preset == .Modal { kind: .ConcertFlute }
+    assert bank[103].preset == .Modal { kind: .ArcoCello }
+    assert bank[104].preset == .Wt { kind: .KestrelLead }
+    assert bank[112].preset == .Fm { kind: .CopperReed }
+    assert bank[120].preset == .Va { kind: .BeaconLead }
+    assert bank[127].preset == .Va { kind: .VectorBrass }
+    assert bank[128].preset == .Wt { kind: .HorizonSaw }
+    assert bank[134].preset == .Va { kind: .NightTide }
+}
+
+test "Studio MIDI effects process only a chosen voice and assign stable fresh IDs atomically" {
+    let s = DawSession.new_project()
+    let a = s.add_note(0, 0, 480, 60, 100)
+    let b = s.add_note(0, 960, 480, 64, 90)
+    let snap = s.tracks[0].notes.clone()
+    let cfg = MidiFxKind.Repeat.defaults()
+    assert (try s.apply_midi_fx(0, cfg, .Some([a, 888]))).is_err()
+    assert s.tracks[0].notes == snap
+    s.begin_edit("repeat")
+    s.apply_midi_fx(0, cfg, .Some([a]))?
+    assert s.finish_edit() && s.tracks[0].notes.len() == 5
+    assert s.tracks[0].notes[0].id == b
+    let _ = StudioSessionDoc.from_session(s).validate()?
+    assert s.history_step(false) && s.tracks[0].notes == snap
+    s.set_song_bars(64)
+    s.print_groove()?
+    assert s.tracks[1].notes.len() > 1024 && !s.drums_on
+    assert s.to_midi_file().tracks[1].channel == 9
+    let _ = StudioSessionDoc.from_session(s).validate()?
+}

@@ -1,0 +1,133 @@
+/// A bounded ring in the live session only. Time comes from the UI's
+/// monotonic input clock even with transport stopped and no audio device.
+namespace tympanic.daw
+
+priv const MEMORY_NOTES: u64 = 256
+priv const MEMORY_NS: u64 = 30_000_000_000
+
+@derive(Copy)
+priv struct PlayedKey {
+    at: u64
+    off: Option<u64> = .None
+    tick: u32
+    end_tick: Option<u32> = .None
+    pitch: u8
+    velocity: u8
+}
+
+priv struct RecentPerformance {
+    now: u64 = 0
+    track: u64 = 0
+    rolling: bool = false
+    first: u64 = 0
+    keys: Vec<PlayedKey> = Vec.with_capacity(MEMORY_NOTES)
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct CaptureArgs {
+    track_idx: u64
+    /// Relocate the first onset. Omit to retain the original position.
+    start_tick: Option<u32> = .None
+    seconds: u32 = 30
+    detect_tempo: bool = true
+}
+
+priv fn remember_key(mut s: DawSession, ti: u64, pitch: u8, velocity: u8, latency: u64, age_ns: u64) {
+    // Preview notes never enter Capture. An outstanding original-side note
+    // may still need its final timestamp when the document changes.
+    if s.take.active || (velocity > 0 && s.auditioning()) { return }
+    let now = s.recent.now - std.num.min(s.recent.now, age_ns)
+    let frame = s.playhead_frames - std.num.min(latency,s.playhead_frames)
+    let tick = if s.playing { s.conductor.next_tick(frame+1)-1 } else { s.playhead_tick.to_u32() }
+    if ti != s.recent.track || (velocity > 0 && s.recent.rolling != s.playing) {
+        if velocity == 0 { return }
+        s.recent.track = ti
+        s.recent.rolling = s.playing
+        s.recent.first = 0
+        s.recent.keys.clear()
+    }
+    for k in mut s.recent.keys {
+        if k.off.is_none() && k.pitch == pitch { k.off = .Some(std.num.max(now, k.at)); k.end_tick = .Some(tick) }
+    }
+    if velocity == 0 { return }
+    let key = PlayedKey { at: now, tick, pitch, velocity }
+    if s.recent.keys.len() < MEMORY_NOTES { s.recent.keys.push(key) }
+    else {
+        s.recent.keys[s.recent.first] = key
+        s.recent.first = (s.recent.first + 1) % MEMORY_NOTES
+    }
+}
+
+priv fn capture_size(s: DawSession, i: u64) -> u64 {
+    if i != s.recent.track { return 0 }
+    let n = 0u64
+    for key in s.recent.keys { if key.at + MEMORY_NS >= s.recent.now { n += 1 } }
+    n
+}
+
+// Reject chord flams and long pauses. Require at least three pulse onsets,
+// then use the median inter-onset interval, folded into a playable octave.
+priv fn pulse_bpm(keys: [PlayedKey]) -> Option<f32> {
+    let intervals: Vec<u64> = []
+    let last = keys[0].at
+    for key in keys {
+        let gap = key.at - last
+        if gap < 125_000_000 { continue }
+        if gap <= 2_000_000_000 { intervals.push(gap) }
+        last = key.at
+    }
+    if intervals.len() < 2 { return .None }
+    intervals.sort_by { a,b => std.Ord.cmp(a,b) }
+    let median = intervals[intervals.len()/2]
+    let consistent = 0u64
+    for gap in intervals { if gap*10 >= median*8 && gap*10 <= median*12 { consistent += 1 } }
+    if consistent*3 < intervals.len()*2 { return .None }
+    let bpm = 60_000_000_000.0f64 / median.to_f64()
+    while bpm > 180.0 { bpm *= 0.5 }
+    while bpm < 80.0 { bpm *= 2.0 }
+    .Some(std.f32.round(bpm.to_f32()))
+}
+
+priv fn capture_recent(mut s: DawSession, args: CaptureArgs) -> str fails { StudioError } {
+    let i = checked_track(s,args.track_idx)?
+    if args.seconds < 1 || args.seconds > 30 || s.take.active { fail StudioError { detail: "Capture 1–30 seconds outside a recording" } }
+    let keys: Vec<PlayedKey> = []
+    let recent = s.recent
+    if recent.track == i {
+        for j in 0..recent.keys.len() {
+            let k = recent.keys[(recent.first+j)%MEMORY_NOTES]
+            if k.at + args.seconds.to_u64()*1_000_000_000 >= recent.now { keys.push(k) }
+        }
+    }
+    if keys.is_empty() { fail StudioError { detail: "Play some notes on this track first" } }
+    // A microphone poll can report earlier onsets than an interleaved MIDI
+    // event. Order by capture time before choosing the anchor or pulse.
+    keys.sort_by_key { key => key.at }
+    check_capacity(s,i,keys.len())?
+    let empty = !s.drums_on && s.conductor.tempo_points().is_empty() &&
+        for tr in s.tracks { if !tr.notes.is_empty() { break false } } else { true }
+    let detected: Option<f32> = if empty && !recent.rolling && args.detect_tempo { pulse_bpm(keys.view_of()) } else { .None }
+    let origin = keys[0].tick
+    let anchor = args.start_tick ?? origin
+    if anchor >= s.song_ticks() { fail StudioError { detail: "Choose a capture position inside the song" } }
+    let rate = (detected ?? s.conductor.tempo_at(anchor)).to_f64() * 480.0 / 60_000_000_000.0
+    let notes: Vec<NoteInput> = []
+    let needed = s.song_ticks()
+    for k in keys {
+        let start = anchor.to_i64() + if recent.rolling { k.tick.to_i64() - origin.to_i64() }
+            else { std.f64.round((k.at - keys[0].at).to_f64() * rate).to_i64() }
+        if start < 0 || start >= s.conductor.bar_start(STUDIO_MAX_BARS).to_i64() {
+            fail StudioError { detail: "Capture falls outside the project" }
+        }
+        let end = k.end_tick ?? k.tick
+        let dur = if recent.rolling && end > k.tick { end - k.tick }
+            else { std.num.max(1u32,std.f64.round(((k.off ?? recent.now) - k.at).to_f64() * rate).to_u32()) }
+        needed = std.num.max(needed,start.to_u32()+dur)
+        notes.push(NoteInput { start_tick: start.to_u32(),dur_tick: dur,pitch: k.pitch,velocity: k.velocity })
+    }
+    if needed > s.conductor.bar_start(STUDIO_MAX_BARS) { fail StudioError { detail: "Shorten the captured range" } }
+    if detected is .Some(bpm) { s.set_bpm(bpm) }
+    if needed > s.song_ticks() { s.set_song_bars(s.bar_index(needed-1)+1) }
+    add_notes(mut s,AddArgs { track_idx: i, notes })?
+}

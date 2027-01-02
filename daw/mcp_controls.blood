@@ -1,0 +1,276 @@
+/// Typed commands for MIDI transformations, envelopes and routing. These are
+/// also the validated building blocks of a multi-command assistant proposal.
+namespace tympanic.daw
+
+@derive(std.Json)
+priv struct LibraryInfo {
+    presets: Vec<FactoryEntry>
+    insert_kinds: Vec<tympanic.synth.InsertKind>
+    midi_fx: Vec<MidiFxKind>
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct TrackEditArgs {
+    action: TrackEdit
+    /// Defaults to the selected track. Add and print_groove append a track.
+    track_idx: Option<u64> = .None
+    /// Destination index for move.
+    position: Option<u64> = .None
+    name: Option<str> = .None
+    /// Zero-based index from list_library for add. Defaults to Felt Piano.
+    preset_index: Option<u64> = .None
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum TrackEdit { Add, Duplicate, Rename, Move, Delete, Select, PrintGroove }
+
+priv fn edit_track(mut s: DawSession, args: TrackEditArgs) fails { StudioError } {
+    let i = checked_track(s, args.track_idx ?? s.selected_track)?
+    match args.action {
+        .Add => {
+            let preset = DawPresetId.Modal { kind: .FeltPiano }
+            if args.preset_index is .Some(j) {
+                let lib = factory_library()
+                if j >= lib.len() { fail StudioError { detail: "Preset index out of range" } }
+                preset = lib[j].preset
+            }
+            let _ = s.add_track(preset, args.name ?? "")?
+        }
+        .Duplicate => s.duplicate_track(i)?
+        .Rename => {
+            let name = args.name ?? ""
+            check_name(name)?
+            s.tracks[i].name = name.clone()
+        }
+        .Move => {
+            let .Some(dest) = args.position else { fail StudioError { detail: "Supply a destination position" } }
+            s.move_track(i, dest)?
+        }
+        .Delete => s.remove_track(i)?
+        .Select => {
+            if i != s.selected_track { invalidate_hum(mut s) }
+            s.selected_track = i
+        }
+        .PrintGroove => s.print_groove()?
+    }
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MidiFxArgs {
+    track_idx: u64
+    config: MidiFxConfig
+    /// Omit to process all visible notes. Otherwise pass the selected IDs.
+    ids: Option<Vec<u64>> = .None
+}
+
+@derive(std.Json)
+priv struct TargetInfo {
+    target: LaneId
+    label: str
+    base: f32
+    current: f32
+}
+
+@derive(std.Json)
+priv struct LaneInfo {
+    track_idx: u64
+    targets: Vec<TargetInfo>
+    lanes: Vec<AutomationLane>
+    mappings: Vec<MidiMapping>
+}
+
+priv fn lane_info(s: DawSession, i: u64) -> str {
+    let tr = s.tracks[i]
+    let targets: Vec<TargetInfo> = []
+    for target in tr.lane_targets() {
+        let base = tr.lane_base(target)
+        targets.push(TargetInfo { target, label: tr.lane_label(target), base, current: live_value(tr, target) ?? tr.control_at(target, s.playhead_tick, base) })
+    }
+    std.json.encode(LaneInfo { track_idx: i, targets, lanes: tr.automation.clone(), mappings: tr.mappings.clone() })
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct LaneArgs {
+    track_idx: u64
+    target: LaneId
+    /// Explicit [] removes the lane. Ticks must strictly increase.
+    points: Vec<ControlPoint>
+    enabled: bool = true
+    /// Merge by tick instead of replacing the whole envelope.
+    merge: bool = false
+}
+
+priv fn set_envelope(mut s: DawSession, args: LaneArgs) -> str fails { StudioError } {
+    let i = checked_track(s, args.track_idx)?
+    let lane = AutomationLane { target: args.target, points: args.points.clone(), enabled: args.enabled }
+    if !lane.valid() { fail StudioError { detail: "Invalid lane, point order or value" } }
+    if args.merge {
+        if args.points.is_empty() { fail StudioError { detail: "Merge requires at least one point" } }
+        if s.tracks[i].lane_index(args.target) is .Some(old) {
+            lane.points = s.tracks[i].automation[old].points.clone()
+            for p in args.points {
+                if !lane.put(p) && point_at(lane, p.tick).is_none() {
+                    fail StudioError { detail: "Merged lane would exceed the point limit" }
+                }
+            }
+        }
+    }
+    check_lane_end(lane, s.bar_start(STUDIO_MAX_BARS))?
+    s.tracks[i].replace_lane(move lane)?
+    lane_info(s, i)
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct SetKnobArgs {
+    track_idx: u64
+    /// A normalized target returned by get_automation. Performance messages require a lane.
+    target: LaneId
+    /// Normalized 0..1. Pan center 0.5, unity volume 0.8.
+    value: f32
+}
+
+priv fn apply_control(mut s: DawSession, args: SetKnobArgs) fails { StudioError } {
+    let i = checked_track(s, args.track_idx)?
+    let id = args.target
+    let value = args.value
+    if !id.valid() || !(value >= 0.0 && value <= 1.0) { fail StudioError { detail: "Invalid target or value" } }
+    let k = id.slot.to_u64()
+    match id.control {
+        .Volume => s.tracks[i].volume = 1.25f32 * value
+        .Pan => s.tracks[i].pan = 2.0f32 * value - 1.0f32
+        .RackMacro => s.tracks[i].parallel.macros[k] = value
+        .ChainSelector => s.tracks[i].parallel.selector = value
+        .Variation => select_variation(mut s.tracks[i].parallel, value)?
+        .Macro => {
+            if !s.tracks[i].inst.has_macros() { fail StudioError { detail: "Use WT, FM, DX7 or VA for macros" } }
+            s.tracks[i].inst.set_macro(k, value)
+        }
+        .Synth => s.tracks[i].inst.set_synth_knob(k, value)
+        .Fx => s.tracks[i].inst.set_fx_knob(k, value)
+        .Insert => s.tracks[i].inserts[k / 4].params[k % 4] = value
+        .Send => {
+            if k == 0 { s.tracks[i].send_room = value }
+            else { s.tracks[i].send_echo = value }
+        }
+        _ => fail StudioError { detail: "Use set_automation for MIDI performance controls" }
+    }
+}
+
+priv fn set_base_control(mut s: DawSession, args: SetKnobArgs) -> str fails { StudioError } {
+    apply_control(mut s, args)?
+    let i = args.track_idx
+    let id = args.target
+    let value = args.value
+    std.json.encode(TargetInfo {
+        target: id, label: s.tracks[i].lane_label(id), base: s.tracks[i].lane_base(id)
+        current: s.tracks[i].control_at(id, s.playhead_tick, value)
+    })
+}
+
+@derive(std.Json)
+priv struct InsertRow {
+    slot: u64
+    config: tympanic.synth.InsertConfig
+    parameters: Vec<str>
+    values: Vec<str>
+    reduction_db: f32
+}
+
+@derive(std.Json)
+priv struct RackInfo {
+    track_idx: u64
+    inserts: Vec<InsertRow>
+    sidechain: Option<u64>
+    send_room: f32
+    send_echo: f32
+    returns: ReturnSettings
+}
+
+priv fn rack_info(s: DawSession, i: u64) -> str {
+    let tr = s.tracks[i]
+    let rows: Vec<InsertRow> = []
+    for slot in 0..4u64 {
+        let config = tr.inserts[slot]
+        let labels = config.kind.param_labels()
+        let values: Vec<str> = []
+        for j in 0..4u64 { values.push(config.value_text(j)) }
+        rows.push(InsertRow { slot, config, parameters: labels[0..4].to_vec(), values, reduction_db: tr.insert_reduction(slot) })
+    }
+    std.json.encode(RackInfo {
+        track_idx: i, inserts: rows, sidechain: tr.sidechain, send_room: tr.send_room,
+        send_echo: tr.send_echo, returns: s.returns
+    })
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct InsertArgs {
+    track_idx: u64
+    /// Zero-based serial slot, 0..3.
+    slot: u64
+    /// Sets a fresh device with musical defaults.
+    kind: Option<tympanic.synth.InsertKind> = .None
+    bypass: Option<bool> = .None
+    /// Exactly four normalized controls. Last is always dry/wet mix.
+    params: Option<Vec<f32>> = .None
+    /// Exclusive operation. Move both devices' automation with them.
+    swap_with: Option<u64> = .None
+}
+
+priv fn set_insert(mut s: DawSession, args: InsertArgs) -> str fails { StudioError } {
+    let i = checked_track(s, args.track_idx)?
+    if args.slot >= 4 { fail StudioError { detail: "Insert slot must be 0..3" } }
+    if args.swap_with is .Some(j) {
+        if j >= 4 || args.kind.is_some() || args.bypass.is_some() || args.params.is_some() {
+            fail StudioError { detail: "Specify just swap_with and two valid slots" }
+        }
+        s.tracks[i].swap_inserts(args.slot, j)
+    } else {
+        let cfg = if args.kind is .Some(kind) { kind.defaults() } else { s.tracks[i].inserts[args.slot] }
+        cfg.bypass = args.bypass ?? cfg.bypass
+        if args.params is .Some(params) {
+            if params.len() != 4 { fail StudioError { detail: "Expected four normalized controls" } }
+            for j in 0..4u64 { cfg.params[j] = params[j] }
+        }
+        if !cfg.valid() { fail StudioError { detail: "Insert parameters must be in [0, 1]" } }
+        s.tracks[i].inserts[args.slot] = cfg
+    }
+    rack_info(s, i)
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct HistoryArgs { action: HistoryAction }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum HistoryAction { Undo, Redo }
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct TransportArgs {
+    /// Absolute song tick. Set position before play or stop.
+    seek_tick: Option<u32> = .None
+    playing: Option<bool> = .None
+    rewind: bool = false
+}
+
+priv fn move_transport(mut s: DawSession, args: TransportArgs) -> str fails { StudioError } {
+    if s.take.active {
+        if args.seek_tick.is_some() || args.rewind { fail StudioError { detail: "Finish recording before seeking" } }
+        if args.playing == .Some(false) { finish_recording(mut s, false)? }
+        return session_info(s)
+    }
+    if args.seek_tick is .Some(tick) {
+        if tick >= s.song_ticks() || args.rewind { fail StudioError { detail: "Invalid seek tick or conflicting rewind" } }
+        if tick < s.bar_start(s.loop_start_bar) || tick >= s.bar_start(s.loop_end_bar) { reset_clips(mut s) }
+        s.seek(tick)
+    } else if args.rewind { s.rewind() }
+    if args.playing is .Some(on) && on != s.playing { s.toggle_play() }
+    session_info(s)
+}

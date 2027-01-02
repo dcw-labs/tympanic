@@ -1,0 +1,343 @@
+/// The Studio master bus. Stereo, 48 kHz, with no transport or file I/O.
+namespace tympanic.synth
+
+/// Neutral, hard-bypassed by default. Target loudness is a suggestion parameter.
+/// Only trim drives the bus. Enabling a flat config engages just peak protection.
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MasterConfig {
+    pub enabled: bool = false
+    /// Integrated loudness target for the assistant, -30..-6 LUFS.
+    pub target_lufs: f32 = -14.0
+    /// Output ceiling, -12..0 dBTP.
+    pub ceiling_dbtp: f32 = -1.2
+    /// Input gain, -36..24 dB.
+    pub trim_db: f32 = 0.0
+    /// 120 Hz low shelf, +/-4 dB.
+    pub low_db: f32 = 0.0
+    /// 360 Hz bell, +/-4 dB.
+    pub body_db: f32 = 0.0
+    /// 3.2 kHz bell, +/-4 dB.
+    pub presence_db: f32 = 0.0
+    /// 8 kHz high shelf, +/-4 dB.
+    pub air_db: f32 = 0.0
+    /// Low band dynamic cut below 250 Hz, 0..1.
+    pub control_low: f32 = 0.0
+    /// Mid band dynamic cut from 250 Hz to 4 kHz, 0..1.
+    pub control_mid: f32 = 0.0
+    /// High band dynamic cut above 4 kHz, 0..1.
+    pub control_high: f32 = 0.0
+    /// Stereo-linked parallel bus compression, 0..1.
+    pub glue: f32 = 0.0
+    /// Oversampled parallel soft saturation, 0..1.
+    pub excite: f32 = 0.0
+    /// Side multiplier, 0..1.5. Unity preserves the stereo image.
+    pub width: f32 = 1.0
+    /// High-pass cutoff on the side signal, 0..200 Hz. Zero disables it.
+    pub mono_bass_hz: f32 = 0.0
+    /// Audition the dry signal through the same delay and peak protection.
+    pub bypass: bool = false
+    /// Attenuate the louder A/B path for comparison.
+    pub gain_match: bool = false
+    /// Measured wet-minus-dry loudness change excluding trim. Zero assumes trim only.
+    pub match_offset_db: f32 = 0.0
+    /// Source peak for audition headroom. -120 when no source has been analyzed.
+    pub match_source_dbtp: f32 = -120.0
+}
+
+pub fn MasterConfig.valid(c: MasterConfig) -> bool {
+    c.target_lufs >= -30.0 && c.target_lufs <= -6.0
+        && c.ceiling_dbtp >= -12.0 && c.ceiling_dbtp <= 0.0
+        && c.trim_db >= -36.0 && c.trim_db <= 24.0
+        && c.low_db.abs() <= 4.0 && c.body_db.abs() <= 4.0
+        && c.presence_db.abs() <= 4.0 && c.air_db.abs() <= 4.0
+        && c.control_low >= 0.0 && c.control_low <= 1.0
+        && c.control_mid >= 0.0 && c.control_mid <= 1.0
+        && c.control_high >= 0.0 && c.control_high <= 1.0
+        && c.glue >= 0.0 && c.glue <= 1.0 && c.excite >= 0.0 && c.excite <= 1.0
+        && c.width >= 0.0 && c.width <= 1.5
+        && c.mono_bass_hz >= 0.0 && c.mono_bass_hz <= 200.0
+        && c.match_offset_db.abs() <= 60.0
+        && c.match_source_dbtp >= -120.0 && c.match_source_dbtp <= 60.0
+}
+
+@derive(Copy)
+priv struct MasterGains {
+    trim: f32
+    low: f32
+    body: f32
+    presence: f32
+    air: f32
+    control: [f32; 3]
+    glue: f32
+    excite: f32
+    width: f32
+    side_cut: f32
+    side_hz: f32
+    dry: f32
+    wet: f32
+    monitor: f32
+}
+
+priv fn match_levels(c: MasterConfig) -> (f32, f32) {
+    let delta = if c.gain_match { c.trim_db + c.match_offset_db } else { 0.0f32 }
+    let dry = std.num.min(0.0f32, delta)
+    // If even the quieter reference would hit the limiter, pad both auditions
+    // equally. Apply wet attenuation after limiting so its sound stays intact.
+    let pad = if c.gain_match {
+        std.num.min(0.0f32, c.ceiling_dbtp - 0.12 - c.match_source_dbtp - dry)
+    } else { 0.0f32 }
+    (dry + pad, pad - std.num.max(0.0f32, delta))
+}
+
+/// Reference gain for a latency-aligned difference monitor, before limiting.
+pub fn MasterConfig.dry_monitor_gain(c: MasterConfig) -> f32 {
+    if !c.gain_match { return 1.0 }
+    let (reference, _) = match_levels(c)
+    audio.db_to_lin(reference)
+}
+
+priv fn master_gains(c: MasterConfig) -> MasterGains {
+    let (reference, attenuate) = match_levels(c)
+    let monitor = if c.bypass { 1.0f32 } else { audio.db_to_lin(attenuate) }
+    MasterGains {
+        trim: audio.db_to_lin(c.trim_db)
+        low: audio.db_to_lin(c.low_db * 0.5) - 1.0
+        body: audio.db_to_lin(c.body_db) - 1.0
+        presence: audio.db_to_lin(c.presence_db) - 1.0
+        air: audio.db_to_lin(c.air_db * 0.5) - 1.0
+        control: [c.control_low, c.control_mid, c.control_high]
+        glue: c.glue
+        excite: if c.bypass { 0.0 } else { 0.32 * c.excite }
+        width: c.width
+        side_cut: std.num.min(c.mono_bass_hz / 12.0, 1.0f32)
+        side_hz: std.num.max(12.0f32, c.mono_bass_hz)
+        dry: if c.bypass { audio.db_to_lin(reference) } else { 0.0 }
+        wet: if c.bypass { 0.0 } else { monitor }
+        monitor
+    }
+}
+
+// Five millisecond ramps are independent of the host's block size. The wet
+// and dry weights include monitor gain so a level-matched crossfade stays flat.
+priv fn MasterGains.approach(mut g: MasterGains, dest: MasterGains, remaining: u64) {
+    if remaining == 1 { g = dest; return }
+    let k = 1.0f32 / remaining.to_f32()
+    g.trim += k * (dest.trim - g.trim)
+    g.low += k * (dest.low - g.low)
+    g.body += k * (dest.body - g.body)
+    g.presence += k * (dest.presence - g.presence)
+    g.air += k * (dest.air - g.air)
+    for i in 0..3u64 { g.control[i] += k * (dest.control[i] - g.control[i]) }
+    g.glue += k * (dest.glue - g.glue)
+    g.excite += k * (dest.excite - g.excite)
+    g.width += k * (dest.width - g.width)
+    g.side_cut += k * (dest.side_cut - g.side_cut)
+    g.side_hz += k * (dest.side_hz - g.side_hz)
+    g.dry += k * (dest.dry - g.dry)
+    g.wet += k * (dest.wet - g.wet)
+    g.monitor += k * (dest.monitor - g.monitor)
+}
+
+priv struct MasterTone {
+    low: audio.CytomicSvf
+    body: audio.CytomicSvf
+    presence: audio.CytomicSvf
+    air: audio.CytomicSvf
+}
+
+priv fn MasterTone.new() -> MasterTone {
+    MasterTone {
+        low: audio.CytomicSvf.new(120.0, 0.70710678)
+        body: audio.CytomicSvf.new(360.0, 0.85)
+        presence: audio.CytomicSvf.new(3200.0, 0.75)
+        air: audio.CytomicSvf.new(8000.0, 0.70710678)
+    }
+}
+
+// Fixed TPT poles. Move only the feedforward weights when adjusting tone.
+// For a shelf, x = LP + k BP + HP. Weight these by A², A, 1 (reverse
+// for the high shelf). At unity the entire section is exactly x.
+@inline
+priv fn MasterTone.step(mut tone: MasterTone, sample: f32, g: MasterGains) -> f32 {
+    let (lp, hp) = tone.low.step_lp_hp(sample)
+    let x = sample + g.low * (sample - hp + (1.0 + g.low) * lp)
+    x += g.body * tone.body.k * tone.body.step(.BandPass, x)
+    x += g.presence * tone.presence.k * tone.presence.step(.BandPass, x)
+    let (low, high) = tone.air.step_lp_hp(x)
+    tone.low.flush_denorm()
+    tone.body.flush_denorm()
+    tone.presence.flush_denorm()
+    tone.air.flush_denorm()
+    x + g.air * (x - low + (1.0 + g.air) * high)
+}
+
+// The fractional branch of a 2x linear-phase halfband filter. Twelve
+// Blackman-windowed sinc taps at half-integer offsets, normalized for DC.
+// Its integer branch is a delay. The two passes together cost 11 frames.
+priv const MASTER_EXCITER_DELAY: u64 = 11
+
+@inline
+priv fn master_half_sample(x: [f32; 16], i: u64) -> f32 {
+    0.618781637f32 * (x[(i + 11) & 15] + x[(i + 10) & 15])
+        - 0.164108382f32 * (x[(i + 12) & 15] + x[(i + 9) & 15])
+        + 0.061115067f32 * (x[(i + 13) & 15] + x[(i + 8) & 15])
+        - 0.020121561f32 * (x[(i + 14) & 15] + x[(i + 7) & 15])
+        + 0.004698855f32 * (x[(i + 15) & 15] + x[(i + 6) & 15])
+        - 0.0003656163f32 * (x[i] + x[(i + 5) & 15])
+}
+
+priv struct MasterExciter {
+    source: [f32; 16] = [0.0; 16]
+    odd: [f32; 16] = [0.0; 16]
+    pos: u64 = 0
+}
+
+@inline
+priv fn MasterExciter.step(mut ex: MasterExciter, x: f32, mix: f32) -> f32 {
+    let p = ex.pos
+    ex.source[p] = x
+    ex.pos = (p + 1) & 15
+    let even = ex.source[(p + 16 - MASTER_EXCITER_DELAY) & 15]
+    // Only interpolate and decimate the nonlinear residual. This leaves the
+    // linear path at unity, including near Nyquist and at arbitrarily low drive.
+    if mix == 0.0 {
+        ex.odd[p] = 0.0
+        return even
+    }
+    let half = master_half_sample(ex.source, p)
+    ex.odd[p] = audio.tanh7(half * 2.0) * 0.5 - half
+    let residual = audio.tanh7(even * 2.0) * 0.5 - even + master_half_sample(ex.odd, p)
+    even + 0.5 * mix * residual
+}
+
+/// Stateful, fixed-storage processor. Construct once per stereo master bus.
+pub struct MasterChain {
+    priv active: bool = false
+    priv cfg: MasterConfig = MasterConfig {}
+    priv gains: MasterGains
+    priv destination: MasterGains
+    priv remaining: u64 = 0
+    priv tone_l: MasterTone
+    priv tone_r: MasterTone
+    priv side: audio.CytomicSvf
+    priv dynamics: MasterDynamics = MasterDynamics {}
+    priv glue: audio.GlueCompressor
+    priv exciter_l: MasterExciter = MasterExciter {}
+    priv exciter_r: MasterExciter = MasterExciter {}
+    priv limiter: MasterLimiter = MasterLimiter {}
+    // Delay the monitor gain with the source. Initial zeros also mute the
+    // fractional branch's pre-ringing before the first valid output frame.
+    priv monitor: [f32; 192] = [0.0; 192]
+    priv pos: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MasterChain.new() -> MasterChain {
+    let gains = master_gains(MasterConfig {})
+    MasterChain {
+        gains, destination: gains, tone_l: MasterTone.new(), tone_r: MasterTone.new()
+        side: audio.CytomicSvf.new(12.0, 0.70710678)
+        glue: audio.GlueCompressor.new(-18.0, 1.8, 0.0, 1.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MasterChain.reset(mut chain: MasterChain) {
+    chain = MasterChain.new()
+}
+
+/// Frames to discard at the front and drain at the end of an enabled render.
+pub fn MasterChain.latency_frames(chain: MasterChain) -> u64 {
+    chain.monitor.len()
+}
+
+/// Current positive limiter attenuation in dB, excluding band cuts, glue and audition gain.
+pub fn MasterChain.reduction_db(chain: MasterChain) -> f32 {
+    -audio.lin_to_db(chain.limiter.gain.to_f64())
+}
+
+/// Current dynamic EQ attenuation in dB, 0 = low, 1 = mid, 2 = high.
+/// Reads zero for an invalid band, a fully dry monitor or an inactive chain.
+pub fn MasterChain.band_reduction_db(chain: MasterChain, band: u64) -> f32 {
+    if band >= 3 || chain.gains.wet == 0.0 { return 0.0 }
+    chain.dynamics.bands[band].db * chain.gains.control[band]
+}
+
+priv fn master_prepare(mut chain: MasterChain, cfg: MasterConfig) {
+    if chain.active && chain.cfg == cfg { return }
+    chain.cfg = cfg.clone()
+    chain.destination = master_gains(cfg)
+    if chain.active {
+        chain.remaining = 240
+    } else {
+        chain.active = true
+        chain.gains = chain.destination
+        chain.side.set_params(chain.gains.side_hz, 0.70710678)
+    }
+}
+
+@inline
+priv fn master_input(x: f32) -> f32 {
+    if std.f32.is_finite(x) { audio.clamp_f32(x, -64.0, 64.0) } else { 0.0 }
+}
+
+@inline
+priv fn master_band_input(mut chain: MasterChain, l: f32, r: f32) -> (f32, f32) {
+    if chain.remaining > 0 {
+        let last_hz = chain.gains.side_hz
+        chain.gains.approach(chain.destination, chain.remaining)
+        chain.remaining -= 1
+        if last_hz != chain.gains.side_hz { chain.side.set_params(chain.gains.side_hz, 0.70710678) }
+    }
+    let g = chain.gains
+    let a = chain.tone_l.step(l * g.trim, g)
+    let b = chain.tone_r.step(r * g.trim, g)
+    let side = 0.5f32 * (a - b)
+    let high = chain.side.step(.HighPass, side)
+    chain.side.flush_denorm()
+    let change = (side + g.side_cut * (high - side)) * g.width - side
+    (a + change, b - change)
+}
+
+@inline
+priv fn MasterChain.shape(mut chain: MasterChain, l: f32, r: f32) -> (f32, f32) {
+    let (left, right) = master_band_input(mut chain, l, r)
+    let g = chain.gains
+    let (a, b) = master_dynamics(mut chain.dynamics, left, right, g.control)
+    let (gl, gr) = chain.glue.step(a, b)
+    a += g.glue * (gl - a)
+    b += g.glue * (gr - b)
+    if g.wet != g.monitor {
+        a = (a * g.wet + l * g.dry) / g.monitor
+        b = (b * g.wet + r * g.dry) / g.monitor
+    }
+    (chain.exciter_l.step(a, g.excite), chain.exciter_r.step(b, g.excite))
+}
+
+/// In-place planar stereo. Disabled or invalid configurations pass through and
+/// clear pending audio. Keep enabled for latency-aligned, peak-protected A/B.
+@budget(max_heap_allocs: 0)
+pub fn MasterChain.process_block(mut chain: MasterChain, mut l: [f32], mut r: [f32], frames: u64, cfg: MasterConfig) {
+    let n = std.num.min(frames, std.num.min(l.len(), r.len()))
+    if n == 0 { return }
+    if !cfg.enabled || !cfg.valid() {
+        if chain.active { chain.reset() }
+        return
+    }
+    master_prepare(mut chain, cfg)
+    // Retain the native detector's 0.10 dB margin. Only intervene with
+    // the longer filter when it sees a materially larger peak.
+    let ceiling = audio.db_to_lin(cfg.ceiling_dbtp - 0.10)
+    let wide_ceiling = audio.db_to_lin(cfg.ceiling_dbtp - 0.06)
+    for i in 0..n {
+        let (a, b) = chain.shape(master_input(l[i]), master_input(r[i]))
+        let (ml, mr) = master_limit(mut chain.limiter, a, b, ceiling, wide_ceiling)
+        let p = chain.pos
+        let monitor = chain.monitor[p]
+        chain.monitor[p] = chain.gains.monitor
+        chain.pos = if p + 1 == MASTER_LOOKAHEAD + MASTER_EXCITER_DELAY { 0 } else { p + 1 }
+        l[i] = ml * monitor
+        r[i] = mr * monitor
+    }
+}

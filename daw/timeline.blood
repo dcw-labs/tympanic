@@ -1,0 +1,228 @@
+/// Transactional bar edits shared by Arrange, MCP and proposal previews.
+/// All pieces read the original session, including during overlapping moves.
+namespace tympanic.daw
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum RegionAction {
+    Copy, Move, Clear, InsertTime, DeleteTime, DuplicateTime, Loop, Mark, RemoveMarker
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct RegionEdit {
+    pub action: RegionAction
+    /// Zero-based bar. Insert time before this bar, or at song length to append.
+    pub start_bar: u32
+    pub bars: u32 = 1
+    /// Omit for all tracks. Time, marker and loop edits always affect the song.
+    pub track_idx: Option<u64> = .None
+    /// Copy and move replace this destination. The project grows if needed.
+    pub to_bar: Option<u32> = .None
+    pub to_track: Option<u64> = .None
+    /// Set false to edit notes only. Time edits always carry automation.
+    pub automation: bool = true
+    pub label: Option<str> = .None
+}
+
+priv fn check_markers(markers: [tympanic.midi.MidiMarker], limit: u32) fails { StudioError } {
+    if markers.len() > 256 { fail StudioError { detail: "Studio supports up to 256 markers" } }
+    for i in 0..markers.len() {
+        check_name(markers[i].name)?
+        if markers[i].tick > limit || (i > 0 && markers[i].tick < markers[i - 1].tick) {
+            fail StudioError { detail: "Keep markers in time order within 64 bars" }
+        }
+    }
+}
+
+priv fn check_region_edit(e: RegionEdit, s: DawSession) fails { StudioError } {
+    let placing = e.action == .Copy || e.action == .Move
+    if e.start_bar > s.song_bars || e.bars == 0 || e.bars > STUDIO_MAX_BARS ||
+        (e.action != .InsertTime && e.start_bar + e.bars > s.song_bars) {
+        fail StudioError { detail: "Select a nonempty range inside the song" }
+    }
+    if e.track_idx is .Some(i) { let _ = checked_track(s, i)? }
+    if e.to_track is .Some(i) {
+        let _ = checked_track(s, i)?
+        if e.track_idx.is_none() { fail StudioError { detail: "Choose a source track for cross-track edits" } }
+    }
+    if placing {
+        let .Some(dest) = e.to_bar else { fail StudioError { detail: "Supply to_bar for copy or move" } }
+        if dest > STUDIO_MAX_BARS - e.bars { fail StudioError { detail: "The destination exceeds 64 bars" } }
+        if s.bar_start(dest + e.bars) - s.bar_start(dest) != s.bar_start(e.start_bar + e.bars) - s.bar_start(e.start_bar) {
+            fail StudioError { detail: "Copy or move needs the same duration on both sides. Duplicate time to repeat the meter too." }
+        }
+    } else if e.to_track.is_some() || e.to_bar.is_some() {
+        fail StudioError { detail: "Only copy or move accepts a destination" }
+    }
+    if !placing && e.action != .Clear && (e.track_idx.is_some() || !e.automation) {
+        fail StudioError { detail: "Time, marker and loop operations apply to the entire session" }
+    }
+    if e.action == .Mark { check_name(e.label ?? "")? }
+    else if e.label.is_some() { fail StudioError { detail: "Only mark accepts a label" } }
+    if (e.action == .Mark || e.action == .RemoveMarker) && e.bars != 1 {
+        fail StudioError { detail: "Choose a single bar for the marker" }
+    }
+    if e.action == .DeleteTime && e.bars == s.song_bars { fail StudioError { detail: "Keep at least one bar" } }
+    if (e.action == .InsertTime || e.action == .DuplicateTime) && s.song_bars + e.bars > STUDIO_MAX_BARS {
+        fail StudioError { detail: "The edit would exceed 64 bars" }
+    }
+}
+
+// A half-open source interval mapped onto the destination strip. Gaps
+// represent silence. Keep the tail past the visible end for later expansion.
+@derive(Copy)
+priv struct RegionPiece {
+    track: u64
+    a: u32
+    b: u32
+    dst: u32
+    copy_ids: bool = false
+}
+
+priv fn subtract_span(pieces: [RegionPiece], a: u32, b: u32) -> Vec<RegionPiece> {
+    let kept: Vec<RegionPiece> = []
+    for p in pieces {
+        if p.a < a { kept.push(RegionPiece { track: p.track, a: p.a, b: std.num.min(p.b, a), dst: p.a }) }
+        if p.b > b {
+            let right = std.num.max(p.a, b)
+            kept.push(RegionPiece { track: p.track, a: right, b: p.b, dst: right })
+        }
+    }
+    kept
+}
+
+priv fn region_pieces(s: DawSession, e: RegionEdit, track: u64, updated: Conductor) -> Vec<RegionPiece> {
+    let a = s.bar_start(e.start_bar)
+    let len = if e.action == .InsertTime { updated.bar_start(e.start_bar + e.bars) - a }
+        else { s.bar_start(e.start_bar + e.bars) - a }
+    // Automation and markers may also sit on the release of the last bar.
+    let limit = s.bar_start(STUDIO_MAX_BARS) + 1
+    let b = a + len
+    let pieces: Vec<RegionPiece> = []
+    match e.action {
+        .DeleteTime | .InsertTime | .DuplicateTime => {
+            let at = if e.action == .DuplicateTime { b } else { a }
+            if at > 0 { pieces.push(RegionPiece { track, a: 0, b: at, dst: 0 }) }
+            if e.action == .DuplicateTime { pieces.push(RegionPiece { track, a, b, dst: b, copy_ids: true }) }
+            let right = if e.action == .DeleteTime { b } else { at }
+            let dst = if e.action == .DeleteTime { a } else { at + len }
+            pieces.push(RegionPiece { track, a: right, b: limit, dst })
+        }
+        .Copy | .Move | .Clear => {
+            let src = e.track_idx ?? track
+            let dest = e.to_track ?? src
+            pieces.push(RegionPiece { track, a: 0, b: limit, dst: 0 })
+            if track == src && e.action != .Copy { pieces = subtract_span(pieces.view_of(), a, b) }
+            if track == dest && e.action != .Clear {
+                let dst = s.bar_start(e.to_bar ?? 0)
+                pieces = subtract_span(pieces.view_of(), dst, dst + len)
+                pieces.push(RegionPiece { track: src, a, b, dst, copy_ids: e.action == .Copy })
+                pieces.sort_by_key { p => p.dst }
+            }
+        }
+        _ => {}
+    }
+    pieces
+}
+
+priv fn region_notes(s: DawSession, pieces: [RegionPiece], limit: u32, mut next: u64) -> Vec<DawNote> fails { StudioError } {
+    let notes: Vec<DawNote> = []
+    for p in pieces {
+        for n in s.tracks[p.track].notes {
+            let lo = std.num.max(n.start_tick, p.a)
+            let hi = std.num.min(n.start_tick + n.dur_tick, p.b)
+            if lo >= hi { continue }
+            if p.dst + hi - p.a > limit {
+                fail StudioError { detail: "Moving later notes would exceed 64 bars. Check hidden notes too." }
+            }
+            if notes.len() >= STUDIO_MAX_NOTES { fail StudioError { detail: "The edit exceeds $STUDIO_MAX_NOTES notes on one track" } }
+            let id = n.id
+            // The fragment containing the attack retains the original ID.
+            if p.copy_ids || lo != n.start_tick {
+                if next >= std.u64.MAX - 1 { fail StudioError { detail: "Note IDs exhausted" } }
+                id = next
+                next += 1
+            }
+            notes.push(DawNote { id, start_tick: p.dst + lo - p.a, dur_tick: hi - lo,
+                pitch: n.pitch, velocity: n.velocity, selected: n.selected && !p.copy_ids })
+        }
+    }
+    sort_fx_notes(mut notes)
+    notes
+}
+
+priv fn region_markers(s: DawSession, e: RegionEdit, updated: Conductor) -> Vec<tympanic.midi.MidiMarker> {
+    let cues: Vec<tympanic.midi.MidiMarker> = []
+    if e.action == .Mark || e.action == .RemoveMarker {
+        let tick = s.bar_start(e.start_bar)
+        for cue in s.markers { if cue.tick != tick { cues.push(cue.clone()) } }
+        if e.action == .Mark { cues.push(tympanic.midi.MidiMarker { tick, name: (e.label ?? "").clone() }) }
+        cues.sort_by_key { cue => cue.tick }
+    } else {
+        for p in region_pieces(s, e, 0, updated) {
+            for cue in s.markers {
+                if cue.tick >= p.a && cue.tick < p.b {
+                    cues.push(tympanic.midi.MidiMarker { tick: p.dst + cue.tick - p.a, name: cue.name.clone() })
+                }
+            }
+        }
+    }
+    cues
+}
+
+priv fn collapse_bar(bar: u32, start: u32, bars: u32) -> u32 {
+    if bar <= start { bar } else { std.num.max(start, bar - std.num.min(bar, bars)) }
+}
+
+priv fn region_length(mut doc: StudioSessionDoc, e: RegionEdit) {
+    let whole = doc.loop_start_bar == 0 && (doc.loop_end_bar ?? doc.loop_bars) == doc.loop_bars
+    let start = doc.loop_start_bar
+    let end = doc.loop_end_bar ?? doc.loop_bars
+    match e.action {
+        .Copy | .Move => doc.loop_bars = std.num.max(doc.loop_bars, (e.to_bar ?? 0) + e.bars)
+        .InsertTime | .DuplicateTime => {
+            let at = if e.action == .DuplicateTime { e.start_bar + e.bars } else { e.start_bar }
+            if start >= at { start += e.bars }
+            if end > at || (e.action == .DuplicateTime && end == at) { end += e.bars }
+            doc.loop_bars += e.bars
+        }
+        .DeleteTime => {
+            doc.loop_bars -= e.bars
+            start = collapse_bar(start, e.start_bar, e.bars)
+            end = collapse_bar(end, e.start_bar, e.bars)
+        }
+        _ => {}
+    }
+    doc.loop_start_bar = if whole { 0 } else { std.num.min(start, doc.loop_bars - 1) }
+    doc.loop_end_bar = .Some(if whole { doc.loop_bars } else { std.num.max(end, doc.loop_start_bar + 1) })
+}
+
+pub fn DawSession.edit_region(mut s: DawSession, e: RegionEdit) fails { StudioError } {
+    check_region_edit(e, s)?
+    if e.action == .Loop { s.set_loop(e.start_bar, e.start_bar + e.bars); return }
+    if (e.action == .Copy || e.action == .Move) && e.to_bar == .Some(e.start_bar) &&
+        (e.to_track.is_none() || e.to_track == e.track_idx) { return }
+    let doc = StudioSessionDoc.from_session(s)
+    let updated = s.conductor.edit_time(e)?
+    let limit = updated.bar_start(STUDIO_MAX_BARS)
+    doc.bpm = updated.tempo_at(0)
+    doc.tempos = updated.tempo_points().to_vec()
+    doc.meters = updated.meter_points().to_vec()
+    region_length(mut doc, e)
+    if e.track_idx.is_none() {
+        doc.markers = region_markers(s, e, updated)
+        doc.chords = region_chords(s, e, updated)?
+    }
+    if e.action != .Mark && e.action != .RemoveMarker {
+        for i in 0..s.tracks.len() {
+            let from = e.track_idx ?? i
+            let dest = e.to_track ?? from
+            if i != dest && (i != from || e.action == .Copy) { continue }
+            let pieces = region_pieces(s, e, i, updated)
+            doc.tracks[i].notes = region_notes(s, pieces.view_of(), limit, mut doc.next_note_id)?
+            if e.automation { doc.tracks[i].automation = region_lanes(s, i, pieces.view_of(), limit)? }
+        }
+    }
+    recall_edit(mut s, doc)?
+}

@@ -1,0 +1,149 @@
+/// Shape gestures always rebuild from the pre-drag envelope. Reversing the
+/// mouse direction or shortening a stroke restores the vacated material.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum RangeAction { Copy, Paste, Duplicate, Flip, Reverse, Reset }
+
+priv struct AutomationClip {
+    length: u32
+    points: Vec<ControlPoint>
+}
+
+priv struct ShapeEditor {
+    active: bool = false
+    form: Option<EnvelopeForm> = .Some(.Smooth)
+    cycles: u32 = 2
+    selection: Option<TickRange> = .None
+    clipboard: Option<AutomationClip> = .None
+}
+
+priv fn shape_tools(s: StudioState) -> bool {
+    s.brush.active && !s.lane.picker && s.lane.target.is_some()
+}
+
+priv fn selected_envelope(lane: AutomationLane, b: TickRange) -> AutomationClip fails { StudioError } {
+    if lane.points.is_empty() || b.start >= b.end || b.end > CONDUCTOR_END {
+        fail StudioError { detail: "Select part of an existing envelope" }
+    }
+    let piece = AutomationLane { target: lane.target }
+    let length = b.end - b.start
+    copy_lane_piece(mut piece, lane, RegionPiece { track: 0, a: b.start, b: b.end, dst: 0 }, CONDUCTOR_END)?
+    let tail = piece.points[piece.points.len() - 1]
+    if tail.tick < length - 1 { lane_anchor(mut piece, length - 1, tail.value, .Hold)? }
+    AutomationClip { length, points: move piece.points }
+}
+
+priv fn reverse_clip(clip: AutomationClip) -> AutomationClip fails { StudioError } {
+    let result = AutomationLane { target: LaneId { control: .Expression } }
+    for j in 0..clip.points.len() {
+        let i = clip.points.len() - 1 - j
+        let pt = clip.points[i]
+        let at = clip.length - 1 - pt.tick
+        let curve = if i == 0 { Curve.Hold } else { clip.points[i - 1].curve }
+        let out: Curve = match curve {
+            .EaseIn => Curve.EaseOut
+            .EaseOut => .EaseIn
+            _ => curve
+        }
+        lane_anchor(mut result, at, pt.value, out)?
+        // Reverse an instantaneous step on the next integer tick. Reversing
+        // just the handles would put the jump at the other end of a plateau.
+        if i > 0 && curve == .Hold && pt.tick - clip.points[i - 1].tick > 1 && pt.value != clip.points[i - 1].value {
+            lane_anchor(mut result, at + 1, clip.points[i - 1].value, .Hold)?
+        }
+    }
+    AutomationClip { length: clip.length, points: move result.points }
+}
+
+priv fn place_clip(mut s: StudioState, id: LaneId, move clip: AutomationClip, at: u32) fails { StudioError } {
+    let limit = s.session.song_ticks()
+    if at >= limit || clip.length == 0 || clip.length > limit - at {
+        fail StudioError { detail: "Extend the song or paste earlier" }
+    }
+    let ti = s.session.selected_track
+    let tr = s.session.tracks[ti]
+    let prior = track_envelope(tr, id)
+    let end = at + clip.length
+    let source = AutomationLane { target: id, points: move clip.points }
+    for p in mut source.points {
+        p.tick += at
+        if id.control == .Sustain { p.value = draw_value(id, p.value); p.curve = .Hold }
+    }
+    let result = splice_envelope(prior, source, end, tr.lane_base(id))?
+    s.session.tracks[ti].replace_lane(move result)?
+    s.brush.selection = .Some(TickRange { start: at, end })
+    s.session.status_msg = "Automation  •  $at–${end}t"
+}
+
+priv fn edit_range(mut s: StudioState, id: LaneId, action: RangeAction) fails { StudioError } {
+    let ti = s.session.selected_track
+    s.lane.selected = .None
+    if action == .Paste {
+        let .Some(clip) = s.brush.clipboard.clone() else { fail StudioError { detail: "Copy an automation range first" } }
+        let at = if s.lane.snap { s.session.nearest_tick(s.session.playhead_tick) } else { s.session.playhead_tick.to_u32() }
+        place_clip(mut s, id, move clip, at)?
+        return
+    }
+    let .Some(b) = s.brush.selection else { fail StudioError { detail: "Drag a range first or select the loop" } }
+    if b.start >= b.end || b.end > s.session.song_ticks() { fail StudioError { detail: "Reselect inside the current song" } }
+    let tr = s.session.tracks[ti]
+    let prior = track_envelope(tr, id)
+    if action == .Reset {
+        if prior.points.is_empty() { return }
+        let base = tr.lane_base(id)
+        let clip = AutomationClip { length: b.end - b.start, points: [ControlPoint { tick: 0, value: base, curve: .Hold }] }
+        place_clip(mut s, id, move clip, b.start)?
+        return
+    }
+    let clip = selected_envelope(prior, b)?
+    match action {
+        .Copy => {
+            s.session.status_msg = "Copied ${clip.length} ticks  •  Paste at the playhead"
+            s.brush.clipboard = .Some(move clip)
+        }
+        .Duplicate => place_clip(mut s, id, move clip, b.end)?
+        .Flip => {
+            for p in mut clip.points { p.value = 1.0f32 - p.value }
+            place_clip(mut s, id, move clip, b.start)?
+        }
+        .Reverse => place_clip(mut s, id, reverse_clip(clip)?, b.start)?
+        .Paste | .Reset => ()
+    }
+}
+
+priv fn brush_level(y: f32, h: f32, id: LaneId) -> f32 {
+    let level = (h - 7.0f32 - y) / std.num.max(1.0f32, h - 14.0f32)
+    if (id.control == .PitchBend || id.control == .Pan) && (level - 0.5f32).abs() <= 0.015 { return 0.5 }
+    draw_value(id, level)
+}
+
+priv fn drag_shape(mut s: StudioState, id: LaneId, ev: ui.DragEvent) fails { StudioError } {
+    if ev.start_x < KEY_GUTTER_W { return }
+    let ti = s.session.selected_track
+    let a = lane_tick(s, ev.start_x, ev.rect.w)
+    let b = lane_tick(s, ev.x, ev.rect.w)
+    let span = TickRange { start: std.num.min(a, b), end: std.num.max(a, b) }
+    s.lane.selected = .None
+    s.brush.selection = if a == b { .None } else { .Some(span) }
+    let .Some(form) = s.brush.form else {
+        s.session.status_msg = "Range  •  ${span.start}–${span.end}t"
+        return
+    }
+    let .Some(before) = s.session.history.pending else { return }
+    if ti >= before.doc.tracks.len() || ti != before.doc.selected_track { return }
+    let old = for lane in before.doc.tracks[ti].automation {
+        if lane.target == id { break lane.clone() }
+    } else { AutomationLane { target: id } }
+    // Restore first so a short or over-capacity final stroke cannot commit
+    // an earlier intermediate preview.
+    s.session.tracks[ti].replace_lane(old.clone())?
+    if a == b { return }
+    let y0 = brush_level(ev.start_y, ev.rect.h, id)
+    let y1 = brush_level(ev.y, ev.rect.h, id)
+    let d = DrawEnvelope { track_idx: ti, target: id, start_tick: span.start, end_tick: span.end, form,
+        cycles: s.brush.cycles, from_value: if a < b { y0 } else { y1 }, to_value: if a < b { y1 } else { y0 } }
+    let result = render_shape(old, s.session.tracks[ti].lane_base(id), d, s.session.song_ticks())?
+    s.session.tracks[ti].replace_lane(move result)?
+    s.session.status_msg = "${form.label()}  •  ${span.start}–${span.end}t  •  ${lane_value_text(id, d.from_value)} to ${lane_value_text(id, d.to_value)}"
+}

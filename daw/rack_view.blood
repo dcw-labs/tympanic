@@ -1,0 +1,329 @@
+/// Four Device cards share the selected chain and mapping destination.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+priv enum RackOp {
+    AddAudio, AddSynth, Bypass, Remove, Mute, Solo, NextPreset, PrevPreset
+    Pick { index: u64 }
+    NextSlot, NextFx, NextMacro, Destination, Map, Invert, Curve
+    Save, NextVariation, Recall, Rename
+    Randomize, RandomSave, RandomAmount, RandomDefaults
+    ToggleRandom { index: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum RackAdjust { Gain, Pan, Low, High, Soft, Hard, Start, End, In, Out }
+
+priv fn destinations(c: RackChain, e: DeviceEditor) -> Vec<MacroMap> {
+    let targets: Vec<MacroMap> = []
+    for target in [MacroTarget.Gain, .Pan, .Synth, .Fx, .Insert] {
+        let count = match target {
+            .Gain | .Pan => 1u64
+            .Synth => if c.preset.is_some() { 5u64 } else { 0u64 }
+            .Fx => if c.preset.is_some() { 4u64 } else { 0u64 }
+            .Insert => c.inserts.len() * 4
+        }
+        for k in 0..count {
+            if target == .Insert && c.inserts[k / 4].kind == .Off { continue }
+            targets.push(MacroMap { macro_idx: e.macro_idx, chain: e.chain, target, slot: k.to_u8(), curve: e.curve,
+                min: if e.inverted { 1.0 } else { 0.0 }, max: if e.inverted { 0.0 } else { 1.0 } })
+        }
+    }
+    targets
+}
+
+priv fn owns_map(r: ParallelRack, m: MacroMap) -> bool {
+    for item in r.mappings { if same_destination(item, m) && item.macro_idx == m.macro_idx { return true } }
+    false
+}
+
+// Renaming a variation can leave the next numbered name in use.
+priv fn next_variation_name(r: ParallelRack) -> str {
+    let number = r.variations.len() + 1
+    loop {
+        let candidate = "Variation $number"
+        if !(for v in r.variations { if v.name == candidate { break true } } else { false }) { return candidate }
+        number += 1
+    }
+}
+
+priv fn rack_action(mut s: StudioState, op: RackOp) fails { StudioError } {
+    let ti = s.session.selected_track
+    let r = s.session.tracks[ti].parallel.clone()
+    let e = s.device.clone()
+    let n = r.chains.len()
+    if e.chain >= n { e.chain = 0 }
+    let i = e.chain
+    let count = r.variations.len()
+    if e.variation >= count { e.variation = 0 }
+    match op {
+        .AddAudio | .AddSynth => {
+            if n >= 4 { fail StudioError { detail: "Four chains per rack" } }
+            e.destination = 0
+            e.insert = 0
+            r.enabled = true
+            let synth = op == .AddSynth
+            append_chain(mut r, RackChain { name: if synth { "Layer" } else { "Audio" },
+                preset: if synth { .Some(8) } else { .None }, gain: if n == 0 && !synth { 1.0 } else { 0.5 } })
+            e.chain = r.chains.len() - 1
+        }
+        .Bypass => r.enabled = !r.enabled
+        .Pick { index } => { if index < n { e.chain = index; e.destination = 0 } }
+        .NextMacro => e.macro_idx = (e.macro_idx + 1) % 8
+        .Invert => e.inverted = !e.inverted
+        .Curve => e.curve = e.curve.next()
+        .RandomAmount => {
+            s.device.random_amount = e.random_amount % 100 + 25
+            return
+        }
+        .RandomDefaults => {
+            for mode in mut r.randomization { mode = .Auto }
+            s.session.status_msg = "Auto protects chain gain"
+        }
+        .ToggleRandom { index } => {
+            if index >= 8 { fail StudioError { detail: "Choose M1 to M8" } }
+            let on = macro_randomizable(r, index)
+            r.randomization[index] = if on { .Exclude } else { .Include }
+            s.session.status_msg = "M${index + 1} randomization · ${random_mode_label(r.randomization[index])}"
+        }
+        .Randomize | .RandomSave => {
+            e.random_seed = e.random_seed % 999999 + 1
+            let args = RandomizeMacrosArgs { track_idx: ti, seed: e.random_seed, amount: e.random_amount.to_f32() / 100.0f32 }
+            if op == .RandomSave {
+                args.save_as = .Some(if s.variation_name.trim().is_empty() { next_variation_name(r) } else { s.variation_name.trim() })
+                e.variation = count
+            }
+            randomize_macros(mut r, args)?
+            s.session.status_msg = "Randomized ${e.random_amount}% · Seed ${e.random_seed}"
+        }
+        .Save => {
+            let name = if s.variation_name.trim().is_empty() { next_variation_name(r) } else { s.variation_name.trim() }
+            store_variation(mut r, name)
+            e.variation = find_variation(r, name)?
+        }
+        .NextVariation => { if count > 0 { e.variation = (e.variation + 1) % count } }
+        .Recall => { if count > 0 { r.macros = r.variations[e.variation].values.clone() } }
+        .Rename => { if count > 0 { r.variations[e.variation].name = s.variation_name.trim() } }
+        _ if n == 0 => fail StudioError { detail: "Add a chain first" }
+        .Remove => {
+            let _ = r.chains.remove(i) catch { NotFound { .. } => return }
+            let kept: Vec<MacroMap> = []
+            for m in r.mappings {
+                if m.chain == i { continue }
+                let copy = m
+                if copy.chain > i { copy.chain -= 1 }
+                kept.push(copy)
+            }
+            r.mappings = move kept
+            e.chain = 0
+        }
+        .Mute => r.chains[i].muted = !r.chains[i].muted
+        .Solo => r.chains[i].soloed = !r.chains[i].soloed
+        .PrevPreset | .NextPreset => {
+            let size = factory_library().len()
+            let p = r.chains[i].preset ?? 0
+            r.chains[i].preset = .Some((p + if op == .NextPreset { 1u64 } else { size - 1 }) % size)
+        }
+        .NextSlot => e.insert = (e.insert + 1) % 4
+        .NextFx => {
+            while r.chains[i].inserts.len() <= e.insert { r.chains[i].inserts.push(ChainInsert { kind: .Off }) }
+            let kind = device_cycle(r.chains[i].inserts[e.insert].kind, tympanic.synth.insert_kinds(), false)
+            r.chains[i].inserts[e.insert] = ChainInsert { kind }
+            let kept: Vec<MacroMap> = []
+            for m in r.mappings {
+                if m.chain != i || m.target != .Insert || m.slot.to_u64() / 4 != e.insert { kept.push(m) }
+            }
+            r.mappings = move kept
+        }
+        .Destination => e.destination += 1
+        .Map => {
+            let all = destinations(r.chains[i], e)
+            let m = all[e.destination % all.len()]
+            let remove = owns_map(r, m)
+            map_destination(mut r, m, remove)?
+        }
+    }
+    validate_rack(r)?
+    if op == .Save || op == .Rename || op == .RandomSave { s.variation_name = "" }
+    s.device = move e
+    install_rack(mut s.session.tracks[ti], move r)
+}
+
+priv fn adjust_chain(mut s: StudioState, field: RackAdjust, ev: ui.DragEvent) fails { StudioError } {
+    let ti = s.session.selected_track
+    let r = s.session.tracks[ti].parallel.clone()
+    if r.chains.is_empty() { return }
+    let i = if s.device.chain < r.chains.len() { s.device.chain } else { 0u64 }
+    let t = drag_value(0.0, .Horizontal, ev)
+    let x = std.f32.round(127.0f32 * t).to_u8()
+    let z = r.chains[i].zones
+    match field {
+        .Gain => r.chains[i].gain = t * 2.0
+        .Pan => r.chains[i].pan = 2.0f32 * t - 1.0
+        .Low => z.key_low = std.num.min(x, z.key_high)
+        .High => z.key_high = std.num.max(x, z.key_low)
+        .Soft => z.velocity_low = std.num.clamp(x, 1, z.velocity_high)
+        .Hard => z.velocity_high = std.num.max(x, z.velocity_low)
+        .Start => z.select_low = std.num.min(x, z.select_high)
+        .End => z.select_high = std.num.max(x, z.select_low)
+        .In => z.fade_in = x
+        .Out => z.fade_out = x
+    }
+    let span = z.select_high - z.select_low
+    z.fade_in = std.num.min(z.fade_in, span)
+    z.fade_out = std.num.min(z.fade_out, span - z.fade_in)
+    r.chains[i].zones = z
+    validate_rack(r)?
+    install_rack(mut s.session.tracks[ti], move r)
+}
+
+priv fn rack_button(mut v: ui.View<StudioMsg>, key: str, label: str, op: RackOp, active: bool = false, color: u32 = ACCENT_CYAN) {
+    device_button(mut v, key, label, active, color, .Rack { op })
+}
+
+priv fn chain_slider(mut v: ui.View<StudioMsg>, key: str, label: str, field: RackAdjust, value: f32, w: f32) {
+    v.col(key, ui.Box { w: ui.Sizing.fixed(w), gap: 2.0 }) { mut v =>
+        device_hint(mut v, "name", label)
+        v.canvas_static("range", ui.Size.new(w, 13.0)) { mut c =>
+            canvas_rect(mut c, 0.0, 4.0, w, 5.0, ui.Color.from_rgb(BG_ROOT, 1.0))
+            canvas_rect(mut c, 0.0, 4.0, w * value, 5.0, ui.Color.from_rgb(ACCENT_CYAN, 0.75))
+            stroke_line(mut c, w * value, 1.0, w * value, 12.0, 2.0, ui.Color.from_rgb(INK_TEXT, 1.0))
+        }
+    }
+    v.on_drag { ev => .Some(StudioMsg.Device { action: .Adjust { field, ev } }) }
+}
+
+priv fn chain_card(mut v: ui.View<StudioMsg>, s: StudioState, slot: u64, g: DeviceSize) {
+    let r = s.session.tracks[g.track].parallel
+    let e = s.device.clone()
+    if e.chain >= r.chains.len() { e.chain = 0 }
+    let i = e.chain
+    let half = (g.width - 14.0f32) * 0.5
+    if slot == 0 {
+        v.row("header", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            device_title(mut v, "Parallel  ·  ${r.chains.len()} of 4", g.color)
+            rack_button(mut v, "audio", "+ Audio", .AddAudio)
+            rack_button(mut v, "inst", "+ Instrument", .AddSynth)
+            rack_button(mut v, "on", if r.enabled { "On" } else { "Off" }, .Bypass, r.enabled, ACCENT_PLAY)
+        }
+        if r.chains.is_empty() {
+            device_hint(mut v, "source", "Audio chains share the track sound. Instrument layers receive its MIDI.")
+            device_hint(mut v, "guide", "The first instrument layer keeps the original sound on a Dry chain.")
+        }
+        for j in 0..r.chains.len() {
+            let c = r.chains[j]
+            let name = if c.preset is .Some(p) { s.browser.entries[p].name } else { c.name }
+            v.row_ix(j, ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                rack_button(mut v, "pick", "${j + 1}    ${short_text(name, 22)}", .Pick { index: j }, i == j)
+                let state = if c.muted { "Muted" } else if c.soloed { "Solo" } else { " " }
+                device_hint(mut v, "level", "${audio.fmt_fixed(c.gain,2)}×    /    ${c.inserts.len()} FX    $state")
+            }
+        }
+        let id = StudioParam.Strip { index: g.track, target: LaneId { control: .ChainSelector } }
+        param_slider(mut v, s, "selector", id, "Chain selector", audio.fmt_fixed(param_value(s,id,true)*127.0,0), g.width, g.color)
+    } else if slot == 1 {
+        if r.chains.is_empty() { device_title(mut v, "Chain  ·  Select a signal source", g.color); return }
+        let c = r.chains[i]
+        let z = c.zones
+        v.row("header", ui.Box { w: .Fill, gap: 5.0, align: .Center }) { mut v =>
+            device_title(mut v, "Chain ${i + 1}", g.color)
+            if c.preset.is_some() {
+                rack_button(mut v, "prev", "<", .PrevPreset)
+                rack_button(mut v, "next", "Preset  >", .NextPreset)
+            }
+            rack_button(mut v, "mute", "Mute", .Mute, c.muted, ACCENT_MUTE)
+            rack_button(mut v, "solo", "Solo", .Solo, c.soloed, ACCENT_GOLD)
+            rack_button(mut v, "remove", "Remove", .Remove)
+        }
+        v.row("mix", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+            chain_slider(mut v, "gain", "Gain    ${audio.fmt_fixed(c.gain,2)}×", .Gain, c.gain * 0.5, half)
+            chain_slider(mut v, "pan", "Pan    ${audio.fmt_fixed(c.pan,2)}", .Pan, (c.pan + 1.0) * 0.5, half)
+        }
+        let bounds = [z.key_low,z.key_high,z.velocity_low,z.velocity_high,z.select_low,z.select_high,z.fade_in,z.fade_out]
+        let fields = [RackAdjust.Low,.High,.Soft,.Hard,.Start,.End,.In,.Out]
+        let labels = ["Key low","Key high","Velocity low","Velocity high","Selector low","Selector high","Fade in","Fade out"]
+        for j in 0..4u64 {
+            if j < 2 && c.preset.is_none() { continue }
+            v.row_ix(j, ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+                for k in (j*2)..(j*2+2) {
+                    chain_slider(mut v, "z$k", "${labels[k]}    ${bounds[k]}", fields[k], bounds[k].to_f32()/127.0, half)
+                }
+            }
+        }
+        v.row("effects", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            rack_button(mut v, "slot", "Insert ${e.insert + 1}  >", .NextSlot)
+            let kind = if e.insert < c.inserts.len() { c.inserts[e.insert].kind } else { tympanic.synth.InsertKind.Off }
+            rack_button(mut v, "kind", "${kind.label()}  >", .NextFx)
+            device_hint(mut v, "hint", "Serial before summing")
+        }
+    } else if slot == 2 {
+        v.row("random", ui.Box { w: .Fill, gap: PANEL_GAP, align: .Center }) { mut v =>
+            device_title(mut v, "Rack macros", g.color)
+            rack_button(mut v, "amount", "Amount  ${e.random_amount}%  >", .RandomAmount)
+            rack_button(mut v, "roll", "Randomize", .Randomize)
+            rack_button(mut v, "store", "Randomize + save", .RandomSave)
+        }
+        for j in 0..2u64 {
+            v.row_ix(j, ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                for k in (j*4)..(j*4+4) {
+                    let id = StudioParam.Strip { index: g.track, target: LaneId { control: .RackMacro, slot: k.to_u8() } }
+                    let x = param_value(s, id, true)
+                    let count = 0u64
+                    for m in r.mappings { if m.macro_idx.to_u64() == k { count += 1 } }
+                    param_dial(mut v,s,"m$k",id,"M${k+1}   ·   $count",audio.fmt_fixed(x*100.0,0),g.color,(g.width-24.0)*0.25)
+                }
+            }
+        }
+        v.row("vary", ui.Box { w: .Fill, gap: CONTROL_GAP, align: .Center }) { mut v =>
+            if r.mappings.is_empty() {
+                device_hint(mut v, "hint", "Map a macro to vary it. Gain stays fixed by default.")
+            } else {
+                device_hint(mut v, "label", "Vary")
+                for k in 0..8u64 {
+                    if !(for m in r.mappings { if m.macro_idx.to_u64() == k { break true } } else { false }) { continue }
+                    rack_button(mut v, "m$k", "M${k + 1}", .ToggleRandom { index: k }, macro_randomizable(r,k))
+                }
+                rack_button(mut v, "defaults", "Defaults", .RandomDefaults)
+            }
+        }
+    } else {
+        device_title(mut v, "Mapping  ·  Chain ${i + 1}", g.color)
+        if !r.chains.is_empty() {
+            let choices = destinations(r.chains[i], e)
+            let m = choices[e.destination % choices.len()]
+            let label = match m.target {
+                .Gain => "Gain"
+                .Pan => "Pan"
+                .Synth => "Synth ${m.slot + 1}"
+                .Fx => "FX ${m.slot + 1}"
+                .Insert => "I${m.slot/4 + 1} knob ${m.slot%4 + 1}"
+            }
+            let mapped = owns_map(r,m)
+            v.row("mapping", ui.Box { w: .Fill, gap: 5.0, align: .Center }) { mut v =>
+                rack_button(mut v,"m","M${e.macro_idx+1}  >",.NextMacro)
+                rack_button(mut v,"dest","$label  >",.Destination)
+                rack_button(mut v,"curve",e.curve.label(),.Curve)
+                rack_button(mut v,"inv","Invert",.Invert,e.inverted)
+                rack_button(mut v,"map",if mapped { "Unmap" } else { "Map" },.Map,mapped,ACCENT_PLAY)
+            }
+        }
+        let count = r.variations.len()
+        device_hint(mut v, "snapshots", "Variations  ·  $count of 16    •    Save by name to overwrite")
+        v.row("save", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            v.col("field", ui.Box { w: ui.Sizing.fixed(half) }) { mut v =>
+                project_field(mut v, s, "name",next_variation_name(r),s.variation_name,.VariationName)
+            }
+            rack_button(mut v,"save","Save",.Save)
+            if count > 0 { rack_button(mut v,"rename","Rename",.Rename) }
+        }
+        if count > 0 {
+            let j = if e.variation < count { e.variation } else { 0u64 }
+            v.row("recall", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                rack_button(mut v,"choose","${j+1}   ${short_text(r.variations[j].name,24)}  >",.NextVariation)
+                rack_button(mut v,"recall","Recall",.Recall,true,ACCENT_PLAY)
+            }
+            let id = StudioParam.Strip { index: g.track, target: LaneId { control: .Variation } }
+            param_slider(mut v,s,"morph",id,"Morph   /   first to last",lane_value_text(LaneId { control: .Variation },param_value(s,id,true)),g.width,g.color)
+        }
+    }
+}

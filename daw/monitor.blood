@@ -1,0 +1,121 @@
+/// Audition-only filters on the live output. The dry ring follows the same
+/// stream as the master, including notes previewed outside the transport.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum MasterListen { Full, Small, Phone, Sides, Bass, Delta }
+
+priv fn listen_name(mode: MasterListen) -> str {
+    match mode {
+        .Full => "Full"
+        .Small => "Small"
+        .Phone => "Phone"
+        .Sides => "Sides"
+        .Bass => "Bass"
+        .Delta => "Delta"
+    }
+}
+
+priv fn listen_caption(mode: MasterListen) -> str {
+    match mode {
+        .Full => "Full range"
+        .Small => "Small speaker    /    Mono    •    220 Hz – 7 kHz"
+        .Phone => "Phone    /    Mono    •    450 Hz – 3.5 kHz"
+        .Sides => "Stereo difference    /    (L − R) ÷ 2 in both ears"
+        .Bass => "Low end    /    Mono below 120 Hz"
+        .Delta => "Wet minus aligned dry    /    −6 dB listening pad"
+    }
+}
+
+priv struct MonitorPath {
+    // One 256-frame block plus up to a block of pending master latency.
+    source: [ScopePair; 512] = [ScopePair {}; 512]
+    start: u64 = 0
+    delay: u64 = 0
+    active: bool = false
+    reference: f32 = 1.0
+    small_hi: audio.CytomicSvf = audio.CytomicSvf.new(220.0, 0.70710678)
+    small_lo: audio.CytomicSvf = audio.CytomicSvf.new(7000.0, 0.70710678)
+    phone_hi: audio.CytomicSvf = audio.CytomicSvf.new(450.0, 0.70710678)
+    phone_lo: audio.CytomicSvf = audio.CytomicSvf.new(3500.0, 0.70710678)
+    bass_lo: audio.CytomicSvf = audio.CytomicSvf.new(120.0, 0.70710678)
+    ready: bool = false
+    target: u64 = 0
+    sum: bool = false
+    mono: f32 = 0.0
+    weights: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    fade: u64 = 0
+}
+
+// Keep every source warm, so clicking a different monitor in the middle of
+// a phrase neither shortens the delay nor starts a filter from silence.
+@budget(max_heap_allocs: 0)
+priv fn monitor_start(mut bus: MonitorPath, mon: MasterMonitor, cfg: tympanic.synth.MasterConfig,
+    delay: u64, l: [f32], r: [f32]) {
+    let target = match mon.listen {
+        .Full => 0u64
+        .Small => 1u64
+        .Phone => 2u64
+        .Sides => 3u64
+        .Bass => 4u64
+        .Delta => if cfg.enabled && !cfg.bypass { 5u64 } else { 0u64 }
+    }
+    if !bus.ready || bus.target != target || bus.sum != mon.mono {
+        bus.fade = if bus.ready { 240 } else { 1 }
+        bus.ready = true
+        bus.target = target
+        bus.sum = mon.mono
+    }
+    if !cfg.enabled {
+        if bus.active { bus.source = [ScopePair {}; 512] }
+        bus.active = false
+        return
+    }
+    let gain = cfg.dry_monitor_gain()
+    if !bus.active { bus.reference = gain }
+    bus.active = true
+    bus.delay = delay
+    bus.start = (bus.start + DAW_BLOCK) & 511
+    for i in 0..DAW_BLOCK {
+        if i < 240 { bus.reference += (gain - bus.reference) / (240 - i).to_f32() }
+        let scale = bus.reference
+        bus.source[(bus.start + i) & 511] = ScopePair { l: l[i] * scale, r: r[i] * scale }
+    }
+}
+
+@inline
+priv fn monitor_frame(mut bus: MonitorPath, i: u64, l: f32, r: f32) -> (f32, f32) {
+    if bus.fade > 0 {
+        let k = 1.0f32 / bus.fade.to_f32()
+        for j in 0..6u64 {
+            let wanted = if j == bus.target { 1.0f32 } else { 0.0f32 }
+            bus.weights[j] += k * (wanted - bus.weights[j])
+        }
+        let mono = if bus.sum { 1.0f32 } else { 0.0f32 }
+        bus.mono += k * (mono - bus.mono)
+        bus.fade -= 1
+    }
+    let mid = (l + r) * 0.5f32
+    let side = (l - r) * 0.5f32
+    let small = bus.small_lo.step(.LowPass, bus.small_hi.step(.HighPass, mid))
+    let phone = bus.phone_lo.step(.LowPass, bus.phone_hi.step(.HighPass, mid))
+    let bass = bus.bass_lo.step(.LowPass, mid)
+    if i + 1 == DAW_BLOCK {
+        bus.small_lo.flush_denorm()
+        bus.small_hi.flush_denorm()
+        bus.phone_lo.flush_denorm()
+        bus.phone_hi.flush_denorm()
+        bus.bass_lo.flush_denorm()
+    }
+    let w = bus.weights
+    if w[0] == 1.0 && bus.mono == 0.0 { return (l, r) }
+    let center = w[1] * small + w[2] * phone + w[3] * side + w[4] * bass
+    let dry = bus.source[(bus.start + 512 + i - bus.delay) & 511]
+    let a = w[0] * l + center + w[5] * 0.5 * (l - dry.l)
+    let b = w[0] * r + center + w[5] * 0.5 * (r - dry.r)
+    if bus.mono == 0.0 { return (a, b) }
+    let sum = (a + b) * 0.5f32
+    if bus.mono == 1.0 { return (sum, sum) }
+    (a + bus.mono * (sum - a), b + bus.mono * (sum - b))
+}

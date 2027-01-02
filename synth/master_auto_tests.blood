@@ -1,0 +1,145 @@
+namespace tympanic.synth
+
+priv fn master_test_flat_controls(c: MasterConfig) -> bool {
+    c.low_db == 0.0 && c.body_db == 0.0 && c.presence_db == 0.0 && c.air_db == 0.0
+        && c.control_low == 0.0 && c.control_mid == 0.0 && c.control_high == 0.0
+        && c.glue == 0.0 && c.excite == 0.0 && c.width == 1.0 && c.mono_bass_hz == 0.0
+}
+
+test "master Auto auditions actual chains and verifies the refined render against Studio meters" {
+    let style: MasterStyle = std.json.decode(r#""Auto""#)?
+    assert style == .Auto && style.label() == "Auto"
+    let raw = master_test_bus(0.13)
+    let report = suggest_master(raw, style, -14.0, -1.2, 0.85)
+    let json = std.json.encode(report)
+    assert json == std.json.encode(suggest_master(raw, style, -14.0, -1.2, 0.85))
+    let parsed: MasterReport = std.json.decode(json)?
+    assert parsed.config == report.config && report.usable && report.config.valid()
+    assert report.reasons[0].contains("adjusted EQ") && report.reasons[0].contains("6 chains")
+    assert report.config.control_high > 0.0 && report.config.control_high <= 0.425
+    assert report.after.bass_side_share < report.before.bass_side_share - 0.01
+    assert report.after.bands_db[5] < report.before.bands_db[5] - 0.40
+    assert report.after.crest_db > report.before.crest_db - 0.5
+    assert report.after.true_peak_dbtp <= -1.2 && (report.after.lufs_i + 14.0).abs() <= 0.10
+
+    // The second EQ step must improve on the Balanced chain on this mix.
+    let balanced = suggest_master(raw, .Balanced, -14.0, -1.2, 0.85)
+    let first = master_auto_cost(report.before, balanced.after, -14.0, -1.2, 0.85)
+    let final = master_auto_cost(report.before, report.after, -14.0, -1.2, 0.85)
+    assert final < first - 0.005
+    let out = process_master(raw, parsed.config)
+    let snap = analyze_interleaved(out.samples.view_of(), audio.SR)
+    assert snap.lufs_i == report.after.lufs_i && snap.true_peak_dbtp == report.after.true_peak_dbtp
+    for i in 0..6u64 { assert (snap.bands_db[i] - report.after.bands_db[i]).abs() < 0.001 }
+    let live = audio.Buffer.silent(audio.SR, raw.frames())
+    let _ = master_test_stream(raw, report.config, mut live)
+    assert live.samples == out.samples
+}
+
+test "master Auto leaves an isolated tone uncolored and honors zero and partial strength" {
+    let tone = master_test_tone(440.0, 0.2, 1.0)
+    let plain = suggest_master(tone, .Auto, -14.0, -1.2, 0.85)
+    assert plain.usable && master_test_flat_controls(plain.config)
+    assert plain.reasons[0].contains("trim only")
+    let raw = master_test_bus(0.13)
+    let off = suggest_master(raw, .Auto, -17.0, -1.5, 0.0)
+    assert off.usable && master_test_flat_controls(off.config) && (off.after.lufs_i + 17.0).abs() < 0.1
+    for i in 0..raw.frames() {
+        let x = 0.24f32 * master_test_sine(i, 9100.0)
+        raw.samples[2 * i] += x
+        raw.samples[2 * i + 1] += x
+    }
+    let half = suggest_master(raw, .Auto, -16.0, -1.2, 0.5)
+    let full = suggest_master(raw, .Auto, -16.0, -1.2, 1.0)
+    assert half.usable && full.usable
+    assert half.config.air_db < -0.5 && half.config.air_db >= -1.0
+    assert full.config.air_db < half.config.air_db - 0.5
+    let before = full.before.bands_db[5] - full.before.bands_db[3]
+    let after = full.after.bands_db[5] - full.after.bands_db[3]
+    assert after < before - 1.0 && (full.after.lufs_i + 16.0).abs() < 0.1
+}
+
+test "master Auto scoring penalizes peak pressure, missed loudness, imbalance, mono loss and flattened attacks" {
+    let dry = MasterMetrics {
+        lufs_i: -14.0, true_peak_dbtp: -3.0, crest_db: 12.0, correlation: 0.6
+        bands_db: [-8.51, -8.51, -6.5, -8.0, -11.5, -17.0]
+    }
+    let flat = master_auto_cost(dry, dry, -14.0, -1.2, 1.0)
+    assert flat < 0.001
+    for i in 0..6u64 {
+        let wet = dry.clone()
+        if i == 0 { wet.lufs_i -= 1.0 }
+        if i == 1 { wet.true_peak_dbtp = -1.21 }
+        if i == 2 { wet.bands_db[5] += 2.0 }
+        if i == 3 { wet.correlation = -0.10 }
+        if i == 4 { wet.bass_side_share = 0.25 }
+        if i == 5 { wet.crest_db -= 3.0 }
+        assert master_auto_cost(dry, wet, -14.0, -1.2, 1.0) > flat + 0.10
+    }
+}
+
+test "master Auto bounds the search, finds a late peak and measures the full uncut export" {
+    let raw = audio.Buffer.silent(audio.SR, 336193)
+    let bed = master_test_bus(0.12)
+    for i in 0..raw.frames() {
+        let gain = if i < 80000 { 0.0f32 } else if i < 140000 { 1.0f32 } else { 0.52f32 }
+        let j = 2 * (i % bed.frames())
+        raw.samples[2 * i] = bed.samples[j] * gain
+        raw.samples[2 * i + 1] = bed.samples[j + 1] * gain
+    }
+    raw.samples[raw.samples.len() - 1] = -0.42
+    let excerpt = master_auto_excerpt(raw)
+    assert excerpt.frames() == 144000 && excerpt.samples[excerpt.samples.len() - 1] == -0.42
+    let trial_lufs = audio.measure_lufs(excerpt.samples.view_of(), audio.SR).integrated_lufs
+    let report = suggest_master(raw, .Auto, -18.0, -1.2, 0.75)
+    assert report.reasons[0].contains("three 1 s excerpts")
+    assert report.usable && (report.after.lufs_i + 18.0).abs() < 0.10
+    assert (trial_lufs - report.before.lufs_i).abs() > 0.25
+    let input = audio.measure_lufs(raw.samples.view_of(), audio.SR)
+    assert input.integrated_lufs == report.before.lufs_i && input.true_peak_dbtp == report.before.true_peak_dbtp
+    let out = process_master(raw, report.config)
+    assert out.frames() == raw.frames() && out.all_finite()
+    let measured = master_metrics(out, audio.measure_lufs(out.samples.view_of(), audio.SR))
+    assert std.json.encode(measured) == std.json.encode(report.after)
+}
+
+test "master Auto declines silence and polarity faults and distinguishes estimates from actionable measurements" {
+    let silent = suggest_master(audio.Buffer.silent(audio.SR, 48000), .Auto, -14.0, -1.2, 1.0)
+    assert !silent.usable && !silent.config.enabled && silent.reasons[0].contains("Silence")
+    let residual = suggest_master(master_test_tone(1000.0, 0.0008, 1.0), .Auto, -14.0, -1.2, 1.0)
+    assert residual.before.lufs_i > -70.0 && residual.before.lufs_i < -55.0
+    assert !residual.usable && !residual.config.enabled && residual.config.trim_db == 0.0
+    assert residual.reasons[0].contains("No gain")
+    let quiet = suggest_master(master_test_tone(1000.0, 0.0032, 1.0), .Auto, -30.0, -1.2, 1.0)
+    assert quiet.usable && (quiet.after.lufs_i + 30.0).abs() < 0.1
+    let anti = suggest_master(master_test_tone(440.0, 0.2, -1.0), .Auto, -14.0, -1.2, 1.0)
+    assert !anti.usable && !anti.config.enabled && anti.reasons[0].contains("polarity")
+    let tiny = audio.Buffer.silent(audio.SR, 19199)
+    for i in 0..tiny.frames() {
+        tiny.samples[2 * i] = 0.15 * master_test_sine(i, 1000.0)
+        tiny.samples[2 * i + 1] = tiny.samples[2 * i]
+    }
+    let short = suggest_master(tiny, .Auto, -14.0, -1.2, 0.8)
+    assert !short.usable && short.config.enabled && master_test_flat_controls(short.config)
+    assert (short.after.lufs_i + 14.0).abs() < 0.1 && short.reasons[0].contains("400 ms")
+    tiny.samples.push(0.0)
+    tiny.samples.push(0.0)
+    assert suggest_master(tiny, .Auto, -14.0, -1.2, 0.8).usable
+    let click = audio.Buffer.silent(audio.SR, 24000)
+    click.samples[12000] = 1.0
+    click.samples[12001] = 1.0
+    let sparse = suggest_master(click, .Auto, -10.0, -1.2, 1.0)
+    assert !sparse.usable && sparse.config.trim_db <= 0.81
+    assert sparse.after.true_peak_dbtp <= -1.2 && sparse.after.lufs_i < -25.0
+    let notes = std.text.join(sparse.reasons, " ")
+    assert notes.contains("headroom") && notes.contains("Target missed")
+}
+
+test "master Auto declines overload when minimum trim cannot respect its drive cap" {
+    let raw = master_test_tone(1000.0, 40.0, 1.0)
+    let report = suggest_master(raw, .Auto, -12.0, -12.0, 1.0)
+    assert report.before.true_peak_dbtp > 31.0 && report.before.true_peak_dbtp < 36.0
+    assert !report.usable && !report.config.enabled
+    assert report.reasons[0].contains("headroom")
+    assert std.json.encode(report.before) == std.json.encode(report.after)
+}

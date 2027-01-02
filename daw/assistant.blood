@@ -1,0 +1,210 @@
+/// Reviewed edits operate on an isolated document until the user auditions or
+/// accepts them. Only full access may recall named patches from the personal bank.
+namespace tympanic.daw
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProposedEdit {
+    tool: str
+    arguments: std.json.Value
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProposalArgs {
+    title: str
+    reason: str
+    expected_revision: u64
+    brief_id: Option<u64> = .None
+    edits: Vec<ProposedEdit>
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum ReviewAction { Preview, Original, Apply, Reject }
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ReviewArgs {
+    id: u64
+    action: ReviewAction
+}
+
+@derive(std.Json)
+pub struct ProposalInfo {
+    pub id: u64
+    pub base_revision: u64
+    pub source: ProposalSource = .BuiltIn
+    pub source_client: str = ""
+    pub summary: str = ""
+    pub brief_id: Option<u64> = .None
+    pub requested: Option<str> = .None
+    pub replaces_song: bool = false
+    pub title: str
+    pub reason: str
+    pub steps: Vec<str>
+    pub changes: Vec<ProjectChange> = []
+    pub previewing: bool = false
+}
+
+// Session-only receipt. A missing proposal alone cannot distinguish dismissal
+// from acceptance, especially after another edit or undo.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum ReviewOutcome { Apply, Reject, Superseded }
+
+@derive(std.Json)
+priv struct ReviewDecision { id: u64, action: ReviewOutcome, revision: u64, title: str }
+
+priv struct StudioProposal {
+    // B -> A for batches that can reorder, duplicate or delete tracks.
+    origins: Vec<Option<u64>> = []
+    controls: Vec<ControlDifference> = []
+    review: ReviewMap = ReviewMap {}
+    new_song: bool = false
+    from_roll: bool = false
+    info: ProposalInfo
+    original: StudioSessionDoc
+    proposed: StudioSessionDoc
+}
+
+pub fn DawSession.proposal_info(s: DawSession) -> Option<ProposalInfo> {
+    if s.proposal is .Some(p) { return .Some(p.info.clone()) }
+    .None
+}
+
+pub fn DawSession.auditioning(s: DawSession) -> bool {
+    s.proposal is .Some(p) && p.info.previewing
+}
+
+priv fn check_proposal(s: DawSession, revision: u64) fails { StudioError } {
+    if s.take.active { fail StudioError { detail: "Finish the recording first" } }
+    if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
+    if revision != s.revision() { fail StudioError { detail: "The project changed. Refresh session_info first" } }
+    if s.proposal.is_some() { fail StudioError { detail: "Apply or reject the pending proposal first" } }
+}
+
+priv fn stage_proposal(mut s: DawSession, move title: str, move reason: str, move steps: Vec<str>,
+    move original: StudioSessionDoc, move proposed: StudioSessionDoc, origin: ProposalOrigin = ProposalOrigin {}) -> ProposalInfo fails { StudioError }
+{
+    let draft = assemble_draft(s.revision(), move title, move reason, move steps, move original, move proposed)?
+    publish_draft(mut s, move draft, origin)?
+}
+
+priv fn propose_edits(mut s: DawSession, move args: ProposalArgs, review_only: bool = false, origin: ProposalOrigin = ProposalOrigin { source: .Mcp }) -> str
+    needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
+{
+    validate_batch(s, args, review_only)?
+    let draft = prepare_batch(StudioSessionDoc.from_session(s), move args, s.sounds_path,s.recent)?
+    std.json.encode(publish_draft(mut s, move draft, origin)?)
+}
+
+priv fn validate_batch(s: DawSession, args: ProposalArgs, review_only: bool) fails { StudioError } {
+    check_proposal(s, args.expected_revision)?
+    if args.brief_id is .Some(id) { require_mcp_brief(s, id, args.expected_revision)? }
+    check_name(args.title)?
+    if args.reason.trim().is_empty() || args.reason.len() > 512 || args.reason.contains("\0") {
+        fail StudioError { detail: "Provide a short reason up to 512 bytes" }
+    }
+    if args.edits.is_empty() || args.edits.len() > 32 {
+        fail StudioError { detail: "A proposal needs 1..32 edits" }
+    }
+    for edit in args.edits {
+        if !is_edit_command(edit.tool, review_only) || !edit.arguments.is_object() {
+            fail StudioError { detail: "Expected a permitted edit and arguments object, got ${edit.tool}" }
+        }
+    }
+}
+
+priv fn prepare_batch(move original: StudioSessionDoc, move args: ProposalArgs, bank: str, recent: RecentPerformance) -> EditDraft
+    needs { std.sys.Fs } fails { StudioError, std.json.Bad, std.sys.IoError, audio.Error }
+{
+    let trial = original.to_session()?
+    for i in 0..trial.tracks.len() { trial.tracks[i].review_origin = .Some(i) }
+    let before = patch_snapshot(trial)
+    trial.sounds_path = bank.clone()
+    trial.recent = recent.clone()
+    let steps: Vec<str> = []
+    for edit in args.edits {
+        let arg = edit.arguments.encode()
+        let row = if edit.arguments.get_view("track_idx") is .Some(ix) && ix.as_u64() is .Some(i) && i < trial.tracks.len() {
+            "${i + 1}  ${trial.tracks[i].name}  /  ${edit.tool}"
+        } else { edit.tool.clone() }
+        let _ = dispatch_studio_tool(mut trial, edit.tool, arg)?
+        steps.push(row)
+    }
+    let draft = assemble_draft(args.expected_revision, move args.title, move args.reason, move steps, move original,
+        StudioSessionDoc.from_session(trial), args.brief_id)?
+    for tr in trial.tracks { draft.proposal.origins.push(tr.review_origin) }
+    compare_controls(mut draft.proposal, before.view_of(), trial)
+    draft
+}
+
+/// Compatible listening edits advance both snapshots together. The project
+/// history always records the original side, even during B playback.
+pub fn DawSession.review(mut s: DawSession, id: u64, action: ReviewAction) fails { StudioError } {
+    if s.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
+    let .Some(meta) = s.proposal_info() else { fail StudioError { detail: "No pending proposal" } }
+    if id != meta.id || meta.base_revision != s.revision() {
+        fail StudioError { detail: "Stale proposal. Refresh session_info first" }
+    }
+    // Applying an already audible B side also leaves preview mode without a recall.
+    if action == .Apply && s.auditioning() { invalidate_hum(mut s) }
+    let pending = std.mem.replace(mut s.proposal, .None)
+    let .Some(p) = move pending else { fail StudioError { detail: "No pending proposal" } }
+    let want_preview = action == .Preview || action == .Apply
+    if want_preview != p.info.previewing {
+        let doc = if want_preview { p.proposed } else { p.original }
+        recall_edit(mut s, doc) catch {
+            StudioError { detail } => {
+                s.proposal = .Some(move p)
+                fail StudioError { detail }
+            }
+        }
+        s.next_note_id = doc.next_note_id
+        return_to_project_master(mut s)
+        p.info.previewing = want_preview
+    }
+    match action {
+        .Preview | .Original => {
+            s.status_msg = if want_preview { "B  •  ${p.info.title}" } else { "A  •  Original" }
+            s.proposal = .Some(move p)
+        }
+        .Reject => s.status_msg = "Dismissed ${p.info.title}"
+        .Apply => {
+            if p.new_song { s.origin = .None; s.recent = RecentPerformance {} }
+            s.status_msg = "Applied ${p.info.title}"
+            let frame = EditFrame { label: "Proposal · ${source_label(p.info)} · ${p.info.title}", version: s.history.version, doc: move p.original }
+            record_edit(mut s, move frame)
+        }
+    }
+    if action == .Apply || action == .Reject {
+        let outcome = if action == .Apply { ReviewOutcome.Apply } else { ReviewOutcome.Reject }
+        s.last_review = .Some(ReviewDecision { id, action: outcome, revision: s.revision(), title: move meta.title })
+    }
+}
+
+priv fn propose_tool(review_only: bool = false) -> mcp.Tool fails { mcp.Error } {
+    let commands: Vec<str> = []
+    for name in EDIT_COMMANDS { if is_edit_command(name, review_only) { commands.push(name.clone()) } }
+    let schema = mcp.Schema.parse(r#"{
+        "type":"object","additionalProperties":false,
+        "required":["title","reason","expected_revision","edits"],
+        "properties":{
+            "title":{"type":"string","maxLength":128},
+            "reason":{"type":"string","maxLength":512},
+            "expected_revision":{"type":"integer","minimum":0},
+            "brief_id":{"type":"integer","minimum":1,"description":"Include the request ID when responding to an artist brief."},
+            "edits":{"type":"array","minItems":1,"maxItems":32,"items":{
+                "type":"object","additionalProperties":false,"required":["tool","arguments"],
+                "properties":{
+                    "tool":{"type":"string","enum":EDIT_NAMES},
+                    "arguments":{"type":"object","description":"The named editing tool's complete arguments object."}
+                }
+            }}
+        }
+    }"#.replace("EDIT_NAMES", std.json.encode(commands)))?
+    let help = if review_only { "Use describe_edit for argument schemas. Stage one batch for the musician using session_info.revision. Only the musician can apply it." }
+        else { "Validate a batch on a private copy. Use session_info.revision. Leave it pending for the musician to audition, accept or reject." }
+    mcp.Tool.new("propose_edits", help, move schema)
+}

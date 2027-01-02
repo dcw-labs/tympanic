@@ -1,0 +1,134 @@
+/// WT's three curved DAHDSRs, FM operator envelopes (including DX levels)
+/// and VA's two native ADSRs share the same graph and control layout.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+priv enum EnvField { Delay, Attack, Hold, Decay, Sustain, Release, AttackShape, DecayShape, ReleaseShape, L1, L2, L4 }
+
+priv fn edit_env(mut env: tympanic.synth.EnvConfig, id: EnvField, x: f32) {
+    match id {
+        .Delay => env.delay_ms = x
+        .Attack => env.attack_ms = x
+        .Hold => env.hold_ms = x
+        .Decay => env.decay_ms = x
+        .Sustain => env.sustain = x
+        .Release => env.release_ms = x
+        .AttackShape => env.attack_curve = x
+        .DecayShape => env.decay_curve = x
+        .ReleaseShape => env.release_curve = x
+        .L1 | .L2 | .L4 => ()
+    }
+}
+
+priv fn edit_device_env(mut d: DawInstrument, index: u64, id: EnvField, x: f32) {
+    if !d.wt.is_empty() {
+        match index {
+            0 => edit_env(mut d.wt[0].synth.patch.env1, id, x)
+            1 => edit_env(mut d.wt[0].synth.patch.env2, id, x)
+            2 => edit_env(mut d.wt[0].synth.patch.env3, id, x)
+            _ => ()
+        }
+    } else if !d.fm.is_empty() && index < 6 {
+        if id == .L1 || id == .L2 || id == .L4 {
+            let .Some(dx) = d.fm[0].synth.patch.ops[index].dx_levels else { return }
+            if id == .L1 { dx.l1 = x } else if id == .L2 { dx.l2 = x } else { dx.l4 = x }
+            d.fm[0].synth.patch.ops[index].dx_levels = .Some(dx)
+        } else { edit_env(mut d.fm[0].synth.patch.ops[index].env, id, x) }
+    } else if !d.va.is_empty() && index < 2 {
+        let a = d.va[0].synth.patch.analog
+        let env = va_device_env(a, index)
+        edit_env(mut env, id, x)
+        if index == 0 {
+            a.amp_attack_ms = env.attack_ms
+            a.amp_decay_ms = env.decay_ms
+            a.amp_sustain = env.sustain
+            a.amp_release_ms = env.release_ms
+        } else {
+            a.mod_attack_ms = env.attack_ms
+            a.mod_decay_ms = env.decay_ms
+            a.mod_sustain = env.sustain
+            a.mod_release_ms = env.release_ms
+        }
+        d.va[0].synth.patch.analog = a
+    }
+}
+
+priv fn va_device_env(a: audio.AnalogPatch, index: u64) -> tympanic.synth.EnvConfig {
+    if index == 0 {
+        tympanic.synth.EnvConfig { attack_ms: a.amp_attack_ms, decay_ms: a.amp_decay_ms, sustain: a.amp_sustain, release_ms: a.amp_release_ms }
+    } else {
+        tympanic.synth.EnvConfig { attack_ms: a.mod_attack_ms, decay_ms: a.mod_decay_ms, sustain: a.mod_sustain, release_ms: a.mod_release_ms }
+    }
+}
+
+// Square-root time keeps short attacks visible. Sustain has no fixed duration.
+priv fn device_contour(mut v: ui.View<StudioMsg>, g: DeviceSize, e: tympanic.synth.EnvConfig, levels: Option<tympanic.synth.Dx7Levels>) {
+    let dx = levels ?? tympanic.synth.Dx7Levels { l1: 1.0, l2: 1.0, l4: 0.0 }
+    let times = [e.delay_ms, e.attack_ms, e.hold_ms, e.decay_ms, 240.0, e.release_ms]
+    let heights = [0.0f32, dx.l4, dx.l1, dx.l2, e.sustain, e.sustain, dx.l4]
+    let curves = [0.0f32, e.attack_curve, e.decay_curve, e.decay_curve, 0.0, e.release_curve]
+    let weights: [f32; 6] = [0.0f32; 6]
+    let total = 0.0f32
+    for i in 0..6u64 {
+        weights[i] = std.f32.sqrt(audio.clamp_f32(times[i], 0.0, 30000.0)) + if i == 0 || i == 2 { 0.0f32 } else { 5.0f32 }
+        total += weights[i]
+    }
+    let h = g.plot + 12.0
+    let color = ui.Color.from_rgb(g.color, 1.0)
+    v.canvas_static("contour", ui.Size.new(g.width, h)) { mut c =>
+        device_grid(mut c, g.width, h)
+        let left = 6.0f32
+        for i in 0..6u64 {
+            let len = (g.width - 12.0) * weights[i] / total
+            let last = h - 6.0 - (h - 12.0) * audio.clamp_f32(heights[i], 0.0, 1.0)
+            for j in 1..=19u64 {
+                let t = j.to_f32() / 19.0
+                let gain = heights[i] + (heights[i + 1] - heights[i]) * tympanic.synth.shape_curve(t, curves[i])
+                let y = h - 6.0 - (h - 12.0) * audio.clamp_f32(gain, 0.0, 1.0)
+                let x = left + t * len
+                if len > 0.0 { stroke_line(mut c, x, h - 3.0, x, y, len / 19.0, ui.Color.from_rgb(g.color, 0.12)) }
+                stroke_line(mut c, x - len / 19.0, last, x, y, 2.0, color)
+                last = y
+            }
+            left += len
+            canvas_rect(mut c, left - 2.5, last - 2.5, 5.0, 5.0, ui.Color.from_rgb(INK_TEXT, 1.0))
+        }
+    }
+}
+
+priv fn envelope_controls(mut v: ui.View<StudioMsg>, g: DeviceSize, index: u64, e: tympanic.synth.EnvConfig,
+    levels: Option<tympanic.synth.Dx7Levels> = .None, adsr: bool = false) {
+    device_contour(mut v, g, e, levels)
+    let dx = levels.is_some()
+    let times: Vec<DeviceKnob> = []
+    if !adsr { times.push(dial("Delay", .Env { index, id: .Delay }, e.delay_ms, 0.0, 3000.0, .Ms)) }
+    times.push(dial(if dx { "T1" } else { "Attack" }, .Env { index, id: .Attack }, e.attack_ms, 0.0, 6000.0, .Ms))
+    if !adsr { times.push(dial(if dx { "T2" } else { "Hold" }, .Env { index, id: .Hold }, e.hold_ms, 0.0, 6000.0, .Ms)) }
+    times.push(dial(if dx { "T3" } else { "Decay" }, .Env { index, id: .Decay }, e.decay_ms, 0.0, 10000.0, .Ms))
+    times.push(dial(if dx { "L3" } else { "Sustain" }, .Env { index, id: .Sustain }, e.sustain))
+    times.push(dial(if dx { "T4" } else { "Release" }, .Env { index, id: .Release }, e.release_ms, 0.0, 10000.0, .Ms))
+    device_row(mut v, g, "times", times.view_of())
+    if levels is .Some(l) {
+        device_row(mut v, g, "levels", [
+            dial("L1", .Env { index, id: .L1 }, l.l1), dial("L2", .Env { index, id: .L2 }, l.l2), dial("L4", .Env { index, id: .L4 }, l.l4)
+        ], true)
+    } else if !adsr {
+        device_row(mut v, g, "curves", [
+            dial("Attack curve", .Env { index, id: .AttackShape }, e.attack_curve, -1.0, 1.0, .Amount)
+            dial("Decay curve", .Env { index, id: .DecayShape }, e.decay_curve, -1.0, 1.0, .Amount)
+            dial("Release curve", .Env { index, id: .ReleaseShape }, e.release_curve, -1.0, 1.0, .Amount)
+        ], true)
+    }
+}
+
+priv fn envelope_tabs(mut v: ui.View<StudioMsg>, g: DeviceSize, index: u64, va: bool) {
+    v.row("header", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        device_title(mut v, "Envelope", g.color)
+        v.row("tabs", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+            for j in 0..(if va { 2u64 } else { 3u64 }) {
+                let title = if va { ["Amp", "Mod"][j] } else { ["1   Amp", "2   Mod", "3   Mod"][j] }
+                device_button(mut v, "env$j", title, j == index, g.color, .Focus { target: .Envelope { index: j } })
+            }
+        }
+    }
+}

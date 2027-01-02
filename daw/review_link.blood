@@ -1,0 +1,35 @@
+/// A review socket exposes musical context and proposals. Enforce this policy
+/// in Studio even if a client skips the stdio catalog and writes to the socket.
+namespace tympanic.daw
+
+priv const REVIEW_DENIED: str = "Review access only. Stage edits with propose_edits and leave approval to the musician."
+priv const LINK_ACCESS: str = "_studio_access"
+
+priv fn review_tool(name: str) -> bool {
+    match name {
+        "list_takes" | "get_midi_fx" | "get_drum_rack" | "get_capture_midi" | "get_hum_input" |
+        "session_info" | "get_conductor" | "get_brief" | "reply_to_artist" | "inspect_arrangement" | "inspect_groove" |
+        "suggest_game_music" | "suggest_part" | "propose_edits" | "list_library" | "get_automation" | "analyze_track_spectrum" | "get_rack" | "get_inserts" |
+        "list_notes" | "get_patch_json" | "get_master" | "analyze_master" | "analyze_mix" | "get_clips" => true
+        _ => false
+    }
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct DescribeEdit {
+    /// One of the edit names in the propose_edits schema.
+    tool: str
+}
+
+// Schema lookup runs entirely in the stdio process. Hidden commands are
+// described from the same types as the full catalog, never sent as calls.
+priv fn describe_edit(json: str) -> Result<str, str> {
+    let args = std.json.decode<DescribeEdit>(json) catch { _ => return .Err("Expected an edit tool name") }
+    if !is_edit_command(args.tool, true) { return .Err("Choose an edit from propose_edits") }
+    let tools = studio_tools(true) catch { _ => return .Err("Could not load edit definitions") }
+    for item in tools {
+        if item.name == args.tool { return .Ok(item.input_schema.as_str().to_owned()) }
+    }
+    .Err("Missing edit definition")
+}

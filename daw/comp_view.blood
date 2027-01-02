@@ -1,0 +1,100 @@
+namespace tympanic.daw
+
+priv fn audition_comp(mut s: StudioState, args: CompArgs) needs { LiveAudio } fails { StudioError } {
+    check_proposal(s.session,s.session.revision())?
+    let original = StudioSessionDoc.from_session(s.session)
+    let trial = original.to_session()?
+    comp_take(mut trial,args)?
+    let a = args.start_tick ?? trial.tracks[args.track_idx].takes[args.take_idx].start_tick
+    let b = args.end_tick ?? trial.tracks[args.track_idx].takes[args.take_idx].end_tick
+    let draft = stage_proposal(mut s.session,"Take ${args.take_idx+1}   •   $a – $b","Audition the selected phrase before keeping it.",
+        ["comp_takes"],move original,StudioSessionDoc.from_session(trial))?
+    s.keys.comp_id = draft.id
+    s.keys.comp_start = a
+    s.keys.comp_end = b
+    s.keys.comp_lane = args.take_idx
+    compare_comp(mut s,.Preview)?
+}
+
+priv fn compare_comp(mut s: StudioState, action: ReviewAction) needs { LiveAudio } fails { StudioError } {
+    s.session.review(s.keys.comp_id,action)?
+    hum_sync_held(mut s.keys.hum, mut s.session)
+    if action == .Preview || action == .Original {
+        s.session.seek(s.keys.comp_start)
+        s.session.playing = true
+    } else {
+        s.keys.comp_id = 0
+        s.session.playing = false
+        s.session.seek(s.keys.comp_start)
+    }
+    if s.audio_live { LiveAudio.clear() }
+}
+
+priv fn comp_drag(mut s: StudioState, k: u64, e: ui.DragEvent) needs { LiveAudio } fails { StudioError } {
+    let ti = s.session.selected_track
+    if k >= s.session.tracks[ti].takes.len() || e.rect.w <= 0.0 { return }
+    let lane = s.session.tracks[ti].takes[k]
+    let start = lane.start_tick
+    let end = lane.end_tick
+    let scale = (end-start).to_f32()/e.rect.w
+    let left = audio.clamp_f32(std.num.min(e.start_x,e.x),0.0,e.rect.w)
+    let right = audio.clamp_f32(std.num.max(e.start_x,e.x),0.0,e.rect.w)
+    let a = std.num.min(end-1,start+(left*scale).to_u32())
+    let b = std.num.clamp(start+(right*scale).to_u32(),a+1,end)
+    if e.kind == .Cancel { s.keys.comp_end = 0; return }
+    s.keys.comp_lane = k
+    s.keys.comp_start = a
+    s.keys.comp_end = b
+    if e.kind == .End {
+        if right-left < 3.0 { a = start; b = end }
+        audition_comp(mut s,CompArgs { track_idx: ti,take_idx: k,start_tick: .Some(a),end_tick: .Some(b) })?
+    }
+}
+
+priv fn draw_comp(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let ti = s.session.selected_track
+    let tr = s.session.tracks[ti]
+    let title = studio_text(mut v, .Heading,INK_TEXT)
+    let small = studio_text(mut v, .Caption,INK_MUTED)
+    let first = if s.keys.take_page && tr.takes.len() > 4 { 4u64 } else { 0u64 }
+    let count = tr.takes.len()
+    let width = w-146.0
+    v.row("heading",ui.Box { w: .Fill,align: .Center,justify: .SpaceBetween }) { mut v =>
+        v.text("label","Take lanes    $count / 8",title)
+        if count > 4 { perform_button(mut v,"more",if first == 0 { "5 – 8  ›" } else { "‹  1 – 4" },false,ACCENT_CYAN,.TakePage) }
+        perform_button(mut v,"input","MIDI input",false,BORDER_HI,.Takes)
+    }
+    if count == 0 { studio_lines(mut v,"empty","Select 2 or more passes and record a loop. Each played pass appears here.",small,w) }
+    for k in first..std.num.min(count,first+4) {
+        let lane = tr.takes[k]
+        let a = lane.start_tick
+        let b = lane.end_tick
+        let h = 38.0f32
+        v.row_ix(k,ui.Box { w: .Fill,align: .Center,justify: .SpaceBetween }) { mut v =>
+            perform_button(mut v,"hear","▶  ${k+1}",false,ACCENT_PLAY,.Hear { lane: k })
+            v.stack("wave",ui.Box.fixed(width,h)) { mut v =>
+                v.canvas_static("notes",ui.Size.new(width,h)) { mut c =>
+                    canvas_rect(mut c,0.0,0.0,width,h,ui.Color.from_rgb(BG_ROOT,1.0))
+                    let step = std.num.max(1u64,(lane.notes.len()+255)/256)
+                    for j in 0..lane.notes.len() {
+                        if j%step == 0 { take_plot_note(mut c,lane.notes[j],a,b,width,h,tr.color_rgb) }
+                    }
+                    if s.keys.comp_lane == k && s.keys.comp_start >= a && s.keys.comp_end <= b && s.keys.comp_end > s.keys.comp_start {
+                        let px = width/(b-a).to_f32()
+                        canvas_rect(mut c,(s.keys.comp_start-a).to_f32()*px,0.0,(s.keys.comp_end-s.keys.comp_start).to_f32()*px,h,ui.Color.from_rgb(ACCENT_CYAN,0.32))
+                    }
+                }
+            }
+            v.on_drag { ev => .Some(StudioMsg.Perform { action: .Swipe { lane: k,ev: local_drag(ev) } }) }
+            perform_button(mut v,"remove","Delete",false,ACCENT_MUTE,.DropTake { lane: k })
+        }
+    }
+    if s.session.proposal is .Some(p) && p.info.id == s.keys.comp_id {
+        v.row("review",ui.Box { w: .Fill,gap: 6.0,align: .Center }) { mut v =>
+            perform_button(mut v,"a","A   Song",!p.info.previewing,ACCENT_CYAN,.Compare { op: .Original })
+            perform_button(mut v,"b","B   Take",p.info.previewing,ACCENT_CYAN,.Compare { op: .Preview })
+            perform_button(mut v,"keep","Keep phrase",false,ACCENT_PLAY,.Compare { op: .Apply })
+            perform_button(mut v,"dismiss","Cancel",false,BORDER_HI,.Compare { op: .Reject })
+        }
+    } else { v.text("hint","Drag over a phrase to compare it.  ▶  auditions a whole take.",small) }
+}

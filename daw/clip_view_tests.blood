@@ -1,0 +1,74 @@
+namespace tympanic.daw
+
+priv fn click_studio_control(mut scene: ui.Scene<StudioMsg>, mut p: StudioProbe, id: ui.Id, size: ui.Size) needs { LiveAudio, std.sys.Fs } {
+    let shell = ui.FakeShell {}
+    let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+    let .Some(r) = scene.rect_of(id) else { assert false; return }
+    assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= size.w && r.w > 8.0 && r.y + r.h <= size.h
+    let x = r.x + r.w * 0.5f32
+    let y = r.y + r.h * 0.5f32
+    studio_input(mut scene, mut p, .Down { x, y })
+    studio_input(mut scene, mut p, .Up { x, y })
+}
+
+test "Clips presented cells and scenes route to the right strip, A/B, cancel, insert and undo at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            open_page(mut p.state, .Arrange)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let root = ui.Id.root().child("root")
+            let page = root.child("clips")
+            let listen = page.child("toolbar").child("listen")
+            let original = StudioSessionDoc.from_session(p.state.session)
+            click_studio_control(mut scene, mut p, root.child("arrange").child("markers").child("launch"), size)
+            assert p.state.page == .Clips
+            click_studio_control(mut scene, mut p, page.child("rows").index(2).child("cell3"), size)
+            assert p.state.session.clips.active.pattern.picks[2] == 3 && p.state.session.playing
+            click_studio_control(mut scene, mut p, listen.child("a"), size)
+            assert p.state.session.clips.original
+            click_studio_control(mut scene, mut p, listen.child("b"), size)
+            assert !p.state.session.clips.original
+            click_studio_control(mut scene, mut p, page.child("scenes").child("scene1").child("fire"), size)
+            assert p.state.session.clips.waiting && requested_clips(p.state.session).picks[0] == 1
+            click_studio_control(mut scene, mut p, page.child("capture").child("state").child("cancel"), size)
+            assert !p.state.session.clips.waiting && !p.state.session.modified()
+            assert requested_clips(p.state.session).picks[0] == CLIP_FOLLOW
+            assert p.state.session.selected_track == 2
+            original.selected_track = 2
+            assert std.json.encode(StudioSessionDoc.from_session(p.state.session)) == std.json.encode(original)
+            click_studio_control(mut scene, mut p, page.child("capture").child("print").child("insert"), size)
+            assert p.state.page == .Arrange && p.state.session.song_bars == 8 && p.state.session.loop_start_bar == 4
+            assert p.state.session.revision() == 1 && p.state.session.history_step(false)
+            assert p.state.session.song_bars == 4 && p.state.session.tracks[2].notes == original.tracks[2].notes
+        }
+    }
+}
+
+test "Clips compact paging reaches track sixteen and bar sixty-four and exiting restores the arrangement" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let size = ui.Size.new(1024.0, 720.0)
+        let p = StudioProbe { state: StudioState.new(false) }
+        p.state.session = DawSession.new_project()
+        p.state.session.set_song_bars(64)
+        for _ in 1..16 { let _ = p.state.session.add_track(.Modal { kind: .FeltPiano }, "Layer")? }
+        p.state.session.selected_track = 0
+        let _ = p.state.session.add_note(15, 63 * BAR_TICKS, 240, 52, 90)
+        let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: 'g' }, mods: ui.Mods { ctrl: true, shift: true } })
+        assert p.state.page == .Clips
+        let page = ui.Id.root().child("root").child("clips")
+        let pager = page.child("scenes").child("paging")
+        click_studio_control(mut scene, mut p, pager.child("up"), size)
+        click_studio_control(mut scene, mut p, pager.child("left"), size)
+        click_studio_control(mut scene, mut p, page.child("rows").index(15).child("cell63"), size)
+        assert p.state.session.clips.active.pattern.picks[15] == 63 && p.state.session.selected_track == 15
+        assert p.state.session.clips.active.media[15].notes.len() == 64
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Escape, mods: ui.Mods {} })
+        assert p.state.page == .Arrange && !p.state.session.modified() && p.state.session.clips.active.media.is_empty()
+        assert p.state.session.tracks[15].notes.len() == 1
+    }
+}

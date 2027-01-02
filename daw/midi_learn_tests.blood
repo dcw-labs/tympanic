@@ -1,0 +1,126 @@
+namespace tympanic.daw
+
+test "MIDI Learn accepts one CC on the right channel, stays undoable and cancels on focus changes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let id = LaneId { control: .Macro, slot: 7 }
+            choose_lane(mut p.state, .Some(id))
+            p.state.keys.channel = 3
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root").child("center").child("piano_panel").child("lane_tools").child("draw")
+            let .Some(r) = scene.rect_of(root.child("learn")) else { assert false; return }
+            studio_input(mut scene, mut p, .Down { x: r.x + 4.0, y: r.y + 5.0 })
+            studio_input(mut scene, mut p, .Up { x: r.x + 4.0, y: r.y + 5.0 })
+            assert p.state.keys.want_port && p.state.keys.learn.is_some() && !p.state.session.modified()
+            for event in [0x6201B1i32, 0x6700D2, 0x207BB2, 0x403C92, 0x003C82] {
+                accept_midi(mut p.state, event, 0)
+                assert p.state.keys.learn.is_some() && p.state.session.tracks[3].mappings.is_empty()
+            }
+            accept_midi(mut p.state, 0x7F4AB2, 0)
+            assert p.state.keys.learn.is_none() && p.state.session.revision() == 1
+            assert live_value(p.state.session.tracks[3], id) == .Some(1.0)
+            accept_midi(mut p.state, 0x284AB2, 0)
+            let mapped = p.state.session.tracks[3].mappings.clone()
+            assert mapped.len() == 1 && mapped[0].cc == 74 && mapped[0].target == id
+            assert live_value(p.state.session.tracks[3], id) == .Some(40.0f32 / 127.0)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(remove) = scene.rect_of(root.child("unmap")) else { assert false; return }
+            let .Some(clear) = scene.rect_of(root.child("clear")) else { assert false; return }
+            assert clear.x + clear.w < size.w
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'p' } })
+            assert p.state.session.tracks[3].automation[0].points[0].value == 40.0f32 / 127.0
+            studio_input(mut scene, mut p, .Down { x: remove.x + 3.0, y: remove.y + 5.0 })
+            studio_input(mut scene, mut p, .Up { x: remove.x + 3.0, y: remove.y + 5.0 })
+            assert p.state.session.tracks[3].mappings.is_empty() && live_value(p.state.session.tracks[3], id).is_none()
+            assert p.state.session.history_step(false) && p.state.session.tracks[3].mappings == mapped
+            assert p.state.session.history_step(false) && p.state.session.history_step(false) && !p.state.session.modified()
+            toggle_learn(mut p.state)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Escape })
+            assert p.state.keys.learn.is_none()
+            toggle_learn(mut p.state)
+            select_track(mut p.state, 2)
+            accept_midi(mut p.state, 0x334AB2, 0)
+            assert p.state.keys.learn.is_none() && p.state.session.tracks[2].mappings.is_empty()
+        }
+    }
+}
+
+test "MIDI Learn maps every performance, send, insert and device lane and survives reload with no stuck overrides" {
+    let s = device_test_state(.Wt { kind: .NeuroGrowlBass }).session
+    for i in 0..4 { s.tracks[0].inserts[i] = tympanic.synth.InsertKind.Stereo.defaults() }
+    let targets = s.tracks[0].lane_targets()
+    for i in 0..targets.len() {
+        edit_mapping(mut s, MapArgs { track_idx: 0, target: targets[i], cc: .Some(i.to_u8() + 1) })?
+    }
+    assert targets.len() == 42 && s.tracks[0].mappings.len() == 42
+    let restored = device_reload(s)?
+    let doc = std.json.encode(StudioSessionDoc.from_session(restored))
+    for i in 0..targets.len() {
+        midi_event(mut restored, 0x7F00B0 + 256 * (i.to_i32() + 1))
+        assert live_value(restored.tracks[0], targets[i]) == .Some(1.0)
+    }
+    live_key(mut restored, 0, 64, 88)
+    for _ in 0..16 { assert std.f32.is_finite(playback_budget(mut restored)) }
+    assert std.json.encode(StudioSessionDoc.from_session(restored)) == doc
+    restored.tracks[0].swap_inserts(0, 3)
+    assert restored.tracks[0].mappings[26].target.slot == 12 && restored.tracks[0].mappings[38].target.slot == 0
+    midi_event(mut restored, 0x001BB0)
+    assert restored.tracks[0].live.inserts[12] == .Some(0.0) && restored.tracks[0].live.inserts[0] == .Some(1.0)
+    midi_event(mut restored, 0x007BB0)
+    for id in targets { assert live_value(restored.tracks[0], id).is_none() }
+}
+
+test "MIDI Learn captures knobs through a punch without flattening adjacent ramps" {
+    let s = device_test_state(.Fm { kind: .CrystalEp }).session
+    let id = LaneId { control: .Synth, slot: 1 }
+    edit_mapping(mut s, MapArgs { track_idx: 0, target: id, cc: .Some(1), low: 0.9, high: 0.1 })?
+    let lane = AutomationLane { target: id, points: [ControlPoint { tick: 0, value: 0.2, curve: .Smooth },
+        ControlPoint { tick: 1920, value: 0.85, curve: .EaseOut }, ControlPoint { tick: 5000, value: 0.1 }] }
+    s.tracks[0].replace_lane(lane.clone())?
+    let patch = s.tracks[0].inst.to_compact_preset_json()
+    begin_recording(mut s, TakeSettings { count_in: false })?
+    tick_for_test(mut s, 770)
+    midi_event(mut s, 0x0001B0)
+    tick_for_test(mut s, 1460)
+    midi_event(mut s, 0x7F01B0)
+    tick_for_test(mut s, 2045)
+    finish_recording(mut s, false)?
+    let changed = s.tracks[0].automation[0]
+    assert s.tracks[0].automation.len() == 1 && changed.target == id && !s.tracks[0].live.dirty
+    assert changed.curve_at(790.0) == 0.9 && (changed.curve_at(2044.0) - 0.1).abs() < 0.000001
+    for k in 0..5001 {
+        if k >= 770 && k < 2045 { continue }
+        assert (changed.curve_at(k.to_f32()) - lane.curve_at(k.to_f32())).abs() < 0.001
+    }
+    assert s.tracks[0].inst.to_compact_preset_json() == patch
+    assert s.history_step(false) && s.tracks[0].automation[0] == lane
+}
+
+test "MIDI Learn MCP edits reject invalid mappings atomically and support explicit reassignment" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio.new()
+        let one = r#"{"track_idx":0,"target":{"control":"macro","slot":2},"cc":74}"#
+        let links: LaneInfo = std.json.decode(call_studio(mut studio, "set_midi_mapping", one)?)?
+        assert links.mappings.len() == 1 && links.mappings[0].cc == 74
+        for bad in [
+            r#"{"track_idx":0,"target":{"control":"macro","slot":8},"cc":61}"#,
+            r#"{"track_idx":0,"target":{"control":"macro"},"cc":120}"#,
+            r#"{"track_idx":0,"target":{"control":"pan"},"cc":74}"#,
+            r#"{"track_idx":0,"target":{"control":"pan"}}"#,
+            r#"{"track_idx":0,"target":{"control":"pan"},"cc":71,"remove":true}"#,
+            r#"{"track_idx":0,"target":{"control":"pan"},"cc":71,"high":0.0}"#
+        ] { assert handle_mcp_tool(mut studio, "set_midi_mapping", bad) is .Err(_) }
+        assert studio.session.revision() == 1 && studio.session.tracks[0].mappings == links.mappings
+        let doc = StudioSessionDoc.from_session(studio.session)
+        doc.tracks[0].mappings.push(MidiMapping { cc: 74, target: LaneId { control: .Send } })
+        assert (try doc.validate()).is_err()
+        let two = r#"{"track_idx":0,"target":{"control":"pan"},"cc":74,"reassign":true}"#
+        let changed: LaneInfo = std.json.decode(call_studio(mut studio, "set_midi_mapping", two)?)?
+        assert changed.mappings.len() == 1 && changed.mappings[0].target.control == .Pan
+        assert studio.session.history_step(false) && studio.session.tracks[0].mappings == links.mappings
+    }
+}

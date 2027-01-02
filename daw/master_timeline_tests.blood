@@ -1,0 +1,73 @@
+namespace tympanic.daw
+
+test "Master timeline tracks independent peak, energy and mono loss cues across real meter and tempo boundaries" {
+    let s = mixed_take()?
+    let end = mix_bar_frame(s, 4)
+    let raw = audio.Buffer.silent(audio.SR, end)
+    let dry = audio.Buffer.silent(audio.SR, 0)
+    let a = mix_bar_frame(s, 1)
+    let b = mix_bar_frame(s, 2)
+    let c = mix_bar_frame(s, 3)
+    assert a == 79200 && b == 146400 && c == 242400
+    raw.samples[(a - 1) * 2] = 1.5
+    for i in a..b { raw.samples[i * 2] = 0.5; raw.samples[i * 2 + 1] = 0.5 }
+    for i in b..c { raw.samples[i * 2] = 0.25; raw.samples[i * 2 + 1] = -0.25 }
+    let t = master_timeline(raw, dry, s.conductor, 0, 4)?
+    assert t.bars.len() == 4 && t.bars[0].frames == a && t.bars[1].frames == b - a
+    assert t.highest_peak == .Some(0) && t.loudest_rms == .Some(1) && t.most_mono_loss == .Some(2)
+    assert master_highlights(t).len() == 3
+    assert t.bars[0].mix.sample_peak_dbfs > 3.5 && (t.bars[0].mix.mono_loss_db - 3.0103).abs() < 0.001
+    assert t.bars[1].mix.correlation == 1.0 && t.bars[1].mix.mono_loss_db == 0.0
+    assert t.bars[2].mix.correlation == -1.0 && t.bars[2].mix.mono_loss_db == 120.0
+    assert t.bars[3].mix == BarLevels {} && t.bars[3].mix == t.bars[3].suggested
+    assert (try master_timeline(raw, dry, s.conductor, 1, 2)).is_err()
+    let quiet = audio.Buffer.silent(audio.SR, end - c)
+    let silence = master_timeline(quiet, dry, s.conductor, 3, 1)?
+    assert master_highlights(silence).is_empty() && silence.bars[0].start_frame == c
+}
+
+test "Master timeline uses the exact measured pass on a partial project and never leaks a prior print" {
+    let s = mixed_take()?
+    let _ = s.add_note(0, 1330, 2107, 60, 100)
+    let _ = s.add_note(0, 3893, 970, 66, 89)
+    let doc = StudioSessionDoc.from_session(s)
+    let a = analyze_doc(doc, s.revision(), AnalyzeArgs { start_bar: 1, bars: .Some(2) })?
+    assert a.report.config.enabled && a.timeline.bars[0].start_frame == 79200 && a.timeline.bars[1].bar == 2
+    let raw = raw_mix(doc, 1, 2, 0.0)?
+    let wet = tympanic.synth.process_master(raw, a.report.config)
+    let n = a.timeline.bars[0].frames
+    assert a.timeline.bars[0].suggested == bar_levels(wet, 0, n)
+    assert a.timeline.bars[1].suggested == bar_levels(wet, n, wet.frames())
+    assert a.timeline.bars[1].mix == bar_levels(raw, n, raw.frames())
+    let blank = audio.Buffer.silent(audio.SR, 48000)
+    let report = tympanic.synth.suggest_master_into(blank, .Auto, -14.0, -1.2, 0.8, mut wet)
+    assert !report.config.enabled && wet.frames() == 0
+}
+
+test "Master timeline clicks seek the chosen downbeat and reject stale cues without history" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let reference = light_test_session()
+        let a = analyze_doc(StudioSessionDoc.from_session(reference), 0, AnalyzeArgs { start_bar: 1, bars: .Some(3) })?
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: light_test_state() }
+            p.state.session.analysis = .Some(a.clone())
+            open_page(mut p.state, .Master)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let assistant = ui.Id.root().child("root").child("master").child("body").child("assistant")
+            let toggle = assistant.child("header").child("range").child("bars")
+            click_studio_control(mut scene, mut p, toggle, size)
+            assert p.state.desk.by_bar
+            click_studio_control(mut scene, mut p, assistant.child("timeline").child("plot"), size)
+            assert p.state.desk.cue == .Some(2) && p.state.session.playhead_frames == mix_bar_frame(reference, 2)
+            click_studio_control(mut scene, mut p, assistant.child("cues").child("jump").child("peak"), size)
+            assert p.state.desk.cue == a.timeline.highest_peak && !p.state.session.modified()
+            click_studio_control(mut scene, mut p, toggle, size)
+            assert !p.state.desk.by_bar
+            p.state.session.begin_edit("Mix")
+            p.state.session.tracks[0].volume = 0.0
+            assert p.state.session.finish_edit()
+            let pos = p.state.session.playhead_frames
+            assert (try seek_master_bar(mut p.state, 1)).is_err() && p.state.session.playhead_frames == pos
+        }
+    }
+}

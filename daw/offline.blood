@@ -1,0 +1,276 @@
+/// Analysis, exports and proposal batches run on a worker. A bounded, single
+/// pending request owns a project snapshot. The GUI never lends the worker
+/// live DSP buffers. Stale measurements can be returned but cannot be applied.
+namespace tympanic.daw
+
+priv enum OfflineAction {
+    Neural { args: NeuralArgs, endpoint: str }
+    Game { args: GameRequest }
+    Transcribe { args: TranscribeArgs }
+    Edits { args: ProposalArgs, review_only: bool, bank: str }
+    Model { batch: ModelBatch }
+    Spectrum { args: SpectrumArgs }
+    Analyze { args: AnalyzeArgs }
+    Focus { args: FocusArgs }
+    Render { args: RenderArgs }
+    Flac { args: RenderArgs }
+    Stems { args: StemArgs }
+}
+
+priv struct OfflineJob {
+    doc: StudioSessionDoc
+    revision: u64
+    action: OfflineAction
+    recent: RecentPerformance = RecentPerformance {}
+}
+
+priv enum OfflineResult {
+    Draft { value: EditDraft }
+    Spectrum { value: SpectrumReport }
+    Analysis { value: MasterAnalysis }
+    Focus { value: FocusScan }
+    Bounce { value: PreviewInfo, format: StemFormat }
+    Stems { value: StemReport }
+    Failed { message: str }
+}
+
+priv struct OfflineQueue {
+    pending: Option<OfflineJob> = .None
+    busy: bool = false
+    remote: bool = false
+    origin: ProposalOrigin = ProposalOrigin {}
+    from_preview: bool = false
+    roll_preview: bool = false
+    model_id: Option<u64> = .None
+    reply: Option<LinkReply> = .None
+    bounce: Option<PreviewInfo> = .None
+    stems: Option<StemReport> = .None
+}
+
+priv fn queue_offline(mut state: StudioState, move action: OfflineAction, remote: bool, client: str = "") fails { StudioError } {
+    if action is .Transcribe { args } { check_proposal(state.session, args.expected_revision)? }
+    if action is .Neural { args, endpoint } {
+        if remote && state.review_only { fail StudioError { detail: REVIEW_DENIED } }
+        check_neural(state.session, args, endpoint)?
+    }
+    if action is .Game { args } { check_proposal(state.session, args.expected_revision)? }
+    if action is .Focus { args } { check_focus(state.session, args)? }
+    if action is .Edits { args, review_only, .. } { validate_batch(state.session, args, review_only)? }
+    if action is .Model { batch } {
+        check_proposal(state.session, batch.brief.revision)?
+        require_brief(state.session, batch.brief.id, batch.brief.revision)?
+    }
+    if state.session.take.active { fail StudioError { detail: "Finish the recording before rendering" } }
+    if state.offline.busy || state.offline.reply.is_some() {
+        fail StudioError { detail: "Studio is already preparing a proposal, analysis or export" }
+    }
+    if state.session.in_gesture() { fail StudioError { detail: "Finish the current Studio gesture first" } }
+    state.offline.model_id = if action is .Model { batch } { .Some(batch.brief.id) } else { .None }
+    state.session.status_msg = match action {
+        .Neural { .. } => "Transcribing local audio…"
+        .Game { .. } | .Edits { .. } | .Model { .. } => "Preparing a proposal…"
+        .Transcribe { .. } => "Transcribing WAV…"
+        .Spectrum { .. } => "Measuring track spectra…"
+        .Analyze { .. } => "Analyzing mix…"
+        .Focus { .. } => "Measuring overlap between tracks…"
+        .Render { .. } => "Rendering WAV…"
+        .Flac { .. } => "Encoding FLAC…"
+        .Stems { .. } => "Printing pre-master stems…"
+    }
+    state.offline.busy = true
+    state.offline.remote = remote
+    state.offline.origin = if remote { mcp_origin(client) } else { ProposalOrigin {} }
+    state.offline.from_preview = state.session.auditioning()
+    state.offline.pending = .Some(OfflineJob {
+        recent: if action is .Edits { .. } || action is .Model { .. } { state.session.recent.clone() } else { RecentPerformance {} },
+        doc: StudioSessionDoc.from_session(state.session), revision: state.session.revision(), action
+    })
+}
+
+// Filesystem capability follows the job. Long writes and encoders stay off
+// the UI and audio pump. Drafts carry editable state, never an engine.
+priv fn run_offline(move job: OfflineJob) -> OfflineResult needs { std.sys.Fs, std.sys.Process } {
+    match move job.action {
+        .Transcribe { args } => {
+            let value = prepare_transcription(move job.doc, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Draft { value }
+        }
+        .Neural { args, endpoint } => {
+            let value = prepare_neural(move job.doc, args, endpoint) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Draft { value }
+        }
+        .Game { args } => {
+            let value = prepare_game(move job.doc, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Draft { value }
+        }
+        .Edits { args, bank, .. } => {
+            let value = prepare_batch(move job.doc, move args, bank,job.recent) catch {
+                StudioError { detail } => return .Failed { message: detail }
+                audio.Error { detail } => return .Failed { message: detail }
+                std.json.Bad { at, field, expected, found } => {
+                    let bad = std.json.Bad { at, field, expected, found }
+                    return .Failed { message: bad.format() }
+                }
+                err => return .Failed { message: "$err" }
+            }
+            .Draft { value }
+        }
+        .Model { batch } => {
+            let value = prepare_model_batch(move job.doc, batch.brief, batch.plan, batch.bounds,job.recent) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Draft { value }
+        }
+        .Focus { args } => {
+            let value = analyze_focus(job.doc, job.revision, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Focus { value }
+        }
+        .Spectrum { args } => {
+            let value = spectrum_report(job.doc, job.revision, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Spectrum { value }
+        }
+        .Analyze { args } => {
+            let value = analyze_doc(job.doc, job.revision, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Analysis { value }
+        }
+        .Render { args } => {
+            let value = render_doc(job.doc, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+                audio.Error { detail } => return .Failed { message: detail }
+                err => return .Failed { message: "Cannot write WAV: $err" }
+            }
+            .Bounce { value, format: .Wav }
+        }
+        .Flac { args } => {
+            let value = render_flac_doc(job.doc, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Bounce { value, format: .Flac }
+        }
+        .Stems { args } => {
+            let value = export_stems(job.doc, args) catch {
+                StudioError { detail } => return .Failed { message: detail }
+            }
+            .Stems { value }
+        }
+    }
+}
+
+priv fn offline_done(mut state: StudioState, move result: OfflineResult) {
+    let roll = std.mem.replace(mut state.offline.roll_preview, false)
+    state.offline.busy = false
+    let remote = state.offline.remote
+    let local = std.mem.replace(mut state.offline.model_id, .None)
+    if local is .Some(id) {
+        // A withdrawn or superseded model run cannot replace a newer answer.
+        if !state.model.busy { return }
+        if state.session.brief is .Some(b) && b.id != id { return }
+        state.model.busy = false
+        if !(state.session.brief is .Some(b) && b.reply.is_none()) { return }
+    }
+    let measuring = std.mem.replace(mut state.model.measuring, .None)
+    if measuring.is_some() { state.model.busy = false }
+    let reply = match move result {
+        .Draft { value } => {
+            value.proposal.from_roll = roll
+            let published = draft_ready(mut state, move value, remote)
+            if roll && published.ok && state.page == .Roll {
+                state.session.review(state.session.proposal_seq, .Preview) catch {
+                    StudioError { detail } => state.session.status_msg = detail
+                }
+                hum_sync_held(mut state.keys.hum, mut state.session)
+            }
+            published
+        }
+        .Failed { message } => {
+            state.session.status_msg = message.clone()
+            LinkReply { ok: false, text: message }
+        }
+        .Bounce { value, format } => {
+            let text = if remote { std.json.encode(value) } else { "" }
+            let name = if format == .Wav { "WAV" } else { "FLAC" }
+            state.session.status_msg = "$name  •  ${audio.fmt_fixed(value.lufs_i, 1)} LUFS   ${audio.fmt_fixed(value.true_peak_dbtp, 2)} dBTP"
+            state.offline.bounce = .Some(move value)
+            state.offline.stems = .None
+            LinkReply { ok: true, text }
+        }
+        .Stems { value } => {
+            let text = if remote { std.json.encode(value) } else { "" }
+            state.session.status_msg = "Exported ${value.files.len()} stems to ${value.out_dir}"
+            state.offline.bounce = .None
+            state.offline.stems = .Some(move value)
+            LinkReply { ok: true, text }
+        }
+        .Focus { value } => focus_done(mut state, move value, remote)
+        .Spectrum { value } => {
+            let text = std.json.encode(value)
+            if value.revision == state.session.revision() && !state.offline.from_preview &&
+                !state.session.auditioning() && !state.session.in_gesture() {
+                state.session.spectrum_seq += 1
+                state.session.spectrum = .Some(move value)
+                state.session.status_msg = "Track spectra ready"
+                if measuring is .Some(id) && state.session.brief is .Some(b) && b.id == id && b.reply.is_none() {
+                    continue_chat(mut state.model, text) catch { StudioError { detail } => state.session.status_msg = detail }
+                }
+            }
+            LinkReply { ok: true, text }
+        }
+        .Analysis { value } => {
+            let text = if remote { std.json.encode(value) } else { "" }
+            if remote && state.review_only {
+                state.session.status_msg = "Master measurements sent to MCP"
+            } else if state.session.revision() == value.revision && !state.offline.from_preview &&
+                !state.session.auditioning() && !state.session.in_gesture() {
+                state.session.status_msg = if value.report.usable { "Master suggestion ready" } else { "Review analysis warnings" }
+                return_to_project_master(mut state.session)
+                state.desk.cue = .None
+                state.desk.reason = 0
+                state.session.analysis_seq += 1
+                state.session.analysis = .Some(move value)
+            } else { state.session.status_msg = "Mix changed  •  Analyze again" }
+            LinkReply { ok: true, text }
+        }
+    }
+    if remote { state.offline.reply = .Some(move reply) }
+}
+
+priv fn pump_offline(mut state: StudioState, mut thread: Option<std.sys.Thread<OfflineResult>>)
+    needs { std.sys.Threads, std.sys.Fs, std.sys.Process, LiveAudio }
+{
+    if thread is .Some(t) {
+        if !t.is_finished() { return }
+        let finished = std.mem.replace(mut thread, .None)
+        if move finished is .Some(task) {
+            let roll = state.offline.roll_preview
+            offline_done(mut state, task.join())
+            if roll && state.audio_live && state.session.auditioning() { LiveAudio.clear() }
+        }
+    }
+    let pending = std.mem.replace(mut state.offline.pending, .None)
+    if move pending is .Some(job) {
+        let options = std.sys.Thread.Options { name: .Some("Tympanic render") }
+        match std.sys.Thread.spawn(move job, options, run_offline) {
+            .Ok(task) => {
+                let old = std.mem.replace(mut thread, .Some(move task))
+                if move old is .Some(stale) { let _ = stale.join() }
+            }
+            .Err(err) => offline_done(mut state, .Failed { message: "Cannot start render worker: ${err.error}" })
+        }
+    }
+}
+
+priv fn finish_offline(move thread: Option<std.sys.Thread<OfflineResult>>) {
+    if move thread is .Some(task) { let _ = task.join() }
+}

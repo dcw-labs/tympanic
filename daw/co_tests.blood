@@ -1,0 +1,181 @@
+namespace tympanic.daw
+
+test "Native co-producer buttons preview, reject and apply ideas and selection effects at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: light_test_state() }
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root")
+            let panel = root.child("assistant")
+            let tabs = panel.child("toolbar").child("tabs")
+            let local = panel.child("body").child("local")
+            let review = panel.child("body").child("review").child("actions")
+            studio_input(mut scene, mut p, .Activate { id: root.child("nav").child("pages").child("assistant") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.co.report is .Some(data) && data.timeline.len() == 4
+            studio_input(mut scene, mut p, .Activate { id: local.child("parts").index(0).child("stage") })
+            assert p.state.session.proposal.is_some() && p.state.session.tracks.len() == 4
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(button) = scene.rect_of(review.child("apply")) else { assert false; return }
+            assert button.x + button.w < size.w && button.y + button.h < size.h
+            studio_input(mut scene, mut p, .Activate { id: review.child("preview") })
+            assert p.state.session.auditioning() && p.state.session.tracks.len() == 5
+            studio_input(mut scene, mut p, .Activate { id: review.child("original") })
+            assert !p.state.session.auditioning() && p.state.session.tracks.len() == 4
+            studio_input(mut scene, mut p, .Activate { id: review.child("reject") })
+            assert p.state.session.proposal.is_none() && !p.state.session.modified()
+            studio_input(mut scene, mut p, .Activate { id: tabs.child("midi") })
+            p.state.session.tracks[3].notes[0].selected = true
+            let source = p.state.session.tracks[3].notes.clone()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: local.child("controls").child("scope") })
+            studio_input(mut scene, mut p, .Activate { id: local.child("options").index(3).child("fx11") })
+            assert p.state.co.scope == .Selected && p.state.co.fx.kind == .Repeat
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: local.child("print").child("stage") })
+            assert p.state.session.proposal_info() is .Some(info) && info.changes[0].after.contains("+2")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: review.child("apply") })
+            assert p.state.session.tracks[3].notes.len() == source.len() + 2 && p.state.session.revision() == 1
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } })
+            assert p.state.session.tracks[3].notes == source
+        }
+    }
+}
+
+test "Native MCP brief stays opt-in, carries selected range and accepts a reply from the link" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = light_test_state()
+        let cmds = ui.Cmds.new<StudioMsg>()
+        open_page(mut s, .Assistant)
+        update_studio(mut s, .Assist { action: .Tab { tab: .Ask } }, mut cmds)
+        update_studio(mut s, .Input { field: .Request, value: "Open up bar two" }, mut cmds)
+        update_studio(mut s, .Assist { action: .Post }, mut cmds)
+        assert s.session.brief.is_none()
+        s.mcp_live = true
+        s.session.set_loop(1, 2)
+        update_studio(mut s, .Assist { action: .Range }, mut cmds)
+        update_studio(mut s, .Assist { action: .Post }, mut cmds)
+        assert s.session.brief is .Some(b) && b.bars == 1 && b.start_bar == 1
+        let call = LinkCall { tool: "reply_to_artist", arguments: r#"{"id":1,"expected_revision":0,"message":"Use a half-bar rest."}"# }
+        let raw = std.bytes.Bytes.with_capacity(512)
+        raw.push_str(std.json.encode(call))
+        assert link_result(mut s, raw) is .Some(reply) && reply.ok
+        assert s.session.brief is .Some(b) && b.reply == .Some("Use a half-bar rest.")
+        update_studio(mut s, .Assist { action: .Withdraw }, mut cmds)
+        assert s.session.brief.is_none() && !s.session.modified()
+    }
+}
+
+test "Ask keeps MCP access and brief controls usable with listeners at both window sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: light_test_state() }
+            open_page(mut p.state, .Assistant)
+            p.state.co.tab = .Ask
+            p.state.co.request = "Lift the chorus"
+            p.state.model.name = "test:local"
+            p.state.socket_path = "/tmp/tympanic-1000-review.sock"
+            p.state.mcp_live = true
+            p.state.review_only = true
+            p.state.listeners = 4
+            p.state.peers = 8
+            p.state.linked_clients = ["Groove client", "Notes client"]
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let local = ui.Id.root().child("root").child("assistant").child("body").child("local")
+            let row = local.child("request").child("controls")
+            click_studio_control(mut scene,mut p,row.child("post"),size)
+            assert p.state.session.brief is .Some(b) && !b.local_model && !p.state.model.busy
+            click_studio_control(mut scene,mut p,row.child("withdraw"),size)
+            assert p.state.session.brief.is_none()
+            let chip = ui.Id.root().child("root").child("nav").child("identity").child("link")
+            let panel = ui.Id.root().child("overlay").child("connections").child("frame").child("middle").child("panel")
+            let link = panel.child("external").child("link")
+            assert scene.rect_of(local.child("connection")).is_none()
+            click_studio_control(mut scene,mut p,chip,size)
+            click_studio_control(mut scene,mut p,link.child("full"),size)
+            assert p.state.full_warning && p.state.link_request.is_none()
+            click_studio_control(mut scene,mut p,panel.child("header").child("close"),size)
+            assert !p.state.full_warning && p.state.popup.kind == .Closed
+            click_studio_control(mut scene,mut p,chip,size)
+            click_studio_control(mut scene,mut p,link.child("full"),size)
+            click_studio_control(mut scene,mut p,link.child("full"),size)
+            assert p.state.link_request == .Some(.Full)
+            click_studio_control(mut scene,mut p,link.child("off"),size)
+            assert p.state.link_request == .Some(.Off)
+            assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+            click_studio_control(mut scene,mut p,panel.child("header").child("close"),size)
+            assert p.state.co.request == "Lift the chorus" && !p.state.session.modified()
+        }
+    }
+}
+
+test "UX6 origin belongs to the submitting client and matching request throughout review" {
+    provide { std.sys.Process.Test, std.sys.MemFs, LiveAudio } {
+        let s = light_test_state()
+        s.review_only = true
+        post_brief(mut s.session, "Move the bass left", MusicRange {})?
+        let wire = std.bytes.Bytes.new()
+        let batch = r#"{"expected_revision":0,"brief_id":1,"title":"Pan bass","reason":"Open the center","edits":[{"tool":"set_track_mix","arguments":{"track_idx":0,"pan":-0.3}}]}"#
+        wire.push_str(std.json.encode(LinkCall { tool: "propose_edits", arguments: batch, client: "First client" }))
+        assert link_result(mut s, wire).is_none()
+        let .Some(job) = std.mem.replace(mut s.offline.pending, .None) else { assert false; return }
+        let reply = r#"{"id":1,"expected_revision":0,"message":"Listen to the low end"}"#
+        assert handle_session_tool(mut s.session, "reply_to_artist", reply, true, "Other client") is .Ok(_)
+        assert s.session.brief is .Some(b) && b.reply_client == "Other client"
+        s.linked_clients = ["Other client"]
+        offline_done(mut s, run_offline(move job))
+        let .Some(response) = s.offline.reply else { assert false; return }
+        let info = std.json.decode<ProposalInfo>(response.text)?
+        assert info.source == .Mcp && info.source_client == "First client" && info.brief_id == .Some(1)
+        assert info.requested == .Some("Move the bass left") && info.summary.contains("Felt Piano") && !info.replaces_song
+        let .Some(p) = s.session.proposal else { assert false; return }
+        let (target, detail) = review_values(p, 0)
+        assert target.contains("Felt Piano") && detail.item == "Pan" && detail.after == "L 30"
+        assert p.review.notes.is_none() && p.info.changes[0].item == "1  Level / Pan"
+        s.session.review(info.id, .Preview)?
+        assert s.session.proposal_info() is .Some(item) && item.source_client == "First client"
+        s.session.review(info.id, .Apply)?
+        assert s.session.history.undo.len() == 1 && s.session.history.undo[0].label.contains("First client")
+        assert !std.json.encode(StudioSessionDoc.from_session(s.session)).contains("First client")
+        assert s.session.history_step(false) && !s.session.modified()
+        let _ = s.session.suggest_part(PartRequest { kind: .Bass, expected_revision: s.session.revision() })?
+        assert s.session.proposal_info() is .Some(next) && next.source == .BuiltIn && next.requested.is_none()
+    }
+}
+
+test "UX6 offline prompts and connection setup never send a draft or grant access implicitly" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let size = ui.Size.new(1024.0, 720.0)
+        let p = StudioProbe { state: light_test_state() }
+        open_page(mut p.state, .Assistant)
+        p.state.co.tab = .Ask
+        let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let local = ui.Id.root().child("root").child("assistant").child("body").child("local")
+        let controls = local.child("request").child("controls")
+        click_studio_control(mut scene, mut p, controls.child("setup"), size)
+        assert p.state.popup.kind == .Connections && !p.state.mcp_live
+        let cmd = ui.Cmds.new<StudioMsg>()
+        update_studio(mut p.state, .Input { field: .ModelPort, value: "11954" }, mut cmd)
+        assert p.state.model.port_text == "11954"
+        update_studio(mut p.state, .Assist { action: .Post }, mut cmd)
+        update_studio(mut p.state, .Panel { action: .Cancel }, mut cmd)
+        assert p.state.link_request.is_none() && p.state.session.brief.is_none()
+        p.state.model.name = "test"
+        click_studio_control(mut scene, mut p, local.child("conversation").child("example1"), size)
+        assert p.state.co.request == ASK_STARTS[1] && !p.state.model.busy && p.state.session.brief.is_none()
+        assert !p.state.session.modified()
+    }
+}
+
+test "UX6 client labels reject control characters and paginated replies preserve long words" {
+    assert display_client("  Studio  ") == "Studio"
+    assert display_client("Bad\nClient").is_empty()
+    let word = ""
+    for _ in 0..120u64 { word.push("ré") }
+    let lines = message_lines(word, 180.0)
+    assert lines.len() > 6 && std.text.join(lines, "") == word
+    assert display_client(word).len() <= 64
+}

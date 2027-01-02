@@ -1,0 +1,328 @@
+/// Build an independent, stopped Studio project outside the audio pump.
+namespace tympanic.daw
+
+priv struct MidiPart {
+    source: u64
+    channel: u8
+    first_attack: u32 = std.u32.MAX
+    program: Option<tympanic.midi.MidiProgram> = .None
+    notes: Vec<DawNote> = []
+    // One source point per destination tick, in chronological order.
+    lanes: Vec<AutomationLane> = []
+}
+
+priv struct MidiImport {
+    conductor: Conductor
+    ppqn: u64
+    ports: Vec<u8> = []
+    bars: u32 = 1
+    parts: Vec<MidiPart> = []
+    next_id: u64 = 1
+    skipped_cc: u64 = 0
+    poly_pressure: u64 = 0
+    skipped_programs: u64 = 0
+    short_notes: u64 = 0
+    control_tracks: u64 = 0
+    sound_effects: u64 = 0
+}
+
+priv fn import_count(n: u64, unit: str) -> str {
+    if n == 1 { "1 $unit" } else { "$n ${unit}s" }
+}
+
+priv fn MidiImport.status(m: MidiImport, file: tympanic.midi.MidiFile) -> str {
+    let details: Vec<str> = []
+    if m.skipped_cc > 0 { details.push(import_count(m.skipped_cc, "CC")) }
+    if m.poly_pressure > 0 { details.push(import_count(m.poly_pressure, "poly pressure event")) }
+    if m.skipped_programs > 0 { details.push(import_count(m.skipped_programs, "program change")) }
+    if file.sysex_count > 0 { details.push(import_count(file.sysex_count, "SysEx event")) }
+    if file.key_changes > 0 { details.push(import_count(file.key_changes, "key change")) }
+    let msg = "Imported MIDI  •  ${import_count(m.parts.len(), "track")}  •  ${import_count(m.next_id - 1, "note")}"
+    if !details.is_empty() { msg.push("  •  Skipped ${std.text.join(details, ", ")}") }
+    if m.short_notes > 0 { msg.push("  •  Extended ${import_count(m.short_notes, "note")} to one tick") }
+    if m.control_tracks > 0 { msg.push("  •  ${import_count(m.control_tracks, "control-only track")}") }
+    if m.sound_effects > 0 { msg.push("  •  Replaced ${import_count(m.sound_effects, "sound effect")} with keys") }
+    msg
+}
+
+// Compare exact source times before rounding. A sub-tick rest after a bar line
+// still needs the next bar, and a release just beyond bar 64 cannot be clipped.
+priv fn MidiImport.include_tick(mut m: MidiImport, tick: u64) fails { StudioError } {
+    m.bars = std.num.max(m.bars, m.conductor.bars_for_source_tick(tick, m.ppqn)?)
+}
+
+priv fn studio_tick(tick: u64, ppqn: u64) -> u32 {
+    ((tick * DAW_PPQN.to_u64() + ppqn / 2) / ppqn).to_u32()
+}
+
+// Note-bearing parts remain independent even when two SMF tracks reuse a
+// channel. A separate performance/setup track may address a unique part.
+priv fn MidiImport.destination(m: MidiImport, source: u64, channel: u8, route: bool) -> Option<u64> {
+    let candidate: Option<u64> = .None
+    let ambiguous = false
+    for i in 0..m.parts.len() {
+        if m.parts[i].channel != channel { continue }
+        if m.parts[i].source == source { return .Some(i) }
+        let port = if source < m.ports.len() { m.ports[source] } else { 0u8 }
+        if route && m.ports[m.parts[i].source] == port && !m.parts[i].notes.is_empty() {
+            if candidate.is_some() { ambiguous = true }
+            candidate = .Some(i)
+        }
+    }
+    if ambiguous { .None } else { candidate }
+}
+
+priv fn MidiImport.part(mut m: MidiImport, source: u64, channel: u8, route: bool) -> u64 fails { StudioError } {
+    if m.destination(source, channel, route) is .Some(i) { return i }
+    if m.parts.len() >= STUDIO_MAX_TRACKS {
+        fail StudioError { detail: "MIDI needs more than $STUDIO_MAX_TRACKS Studio tracks after channel splitting. Merge tracks or import fewer channels." }
+    }
+    let i = m.parts.len()
+    m.parts.push(MidiPart { source, channel })
+    i
+}
+
+priv fn MidiImport.note(mut m: MidiImport, source: u64, n: tympanic.midi.MidiNote) fails { StudioError } {
+    if n.channel > 15 || n.velocity == 0 || n.velocity > 127 || n.dur_tick == 0 {
+        fail StudioError { detail: "Invalid MIDI note at tick ${n.start_tick} on track ${source + 1}. Use channel 1–16, velocity 1–127 and positive duration." }
+    }
+    if n.channel == 9 && (n.note < 35 || n.note > 81) {
+        fail StudioError { detail: "MIDI drum pitch ${n.note} at tick ${n.start_tick} is outside GM 35–81. Remap channel 10 or move pitched notes to another channel." }
+    }
+    if n.note < 24 || n.note > 108 {
+        fail StudioError { detail: "MIDI pitch ${n.note} on track ${source + 1}, channel ${n.channel + 1} is outside 24–108. Transpose the part before importing." }
+    }
+    let release = n.start_tick.to_u64() + n.dur_tick.to_u64()
+    m.include_tick(release)?
+    let start = studio_tick(n.start_tick.to_u64(), m.ppqn)
+    let end = studio_tick(release, m.ppqn)
+    if end == start {
+        if start >= m.conductor.bar_start(STUDIO_MAX_BARS) {
+            fail StudioError { detail: "A note at tick ${n.start_tick} rounds to the end of bar $STUDIO_MAX_BARS. Move it earlier to fit one Studio tick." }
+        }
+        end += 1
+        m.short_notes += 1
+        m.bars = std.num.max(m.bars, m.conductor.bar_index(end - 1) + 1)
+    }
+    let i = m.part(source, n.channel, false)?
+    if m.parts[i].notes.len() >= STUDIO_MAX_NOTES {
+        fail StudioError { detail: "Track ${source + 1}, channel ${n.channel + 1} exceeds $STUDIO_MAX_NOTES notes. Split the part before importing." }
+    }
+    m.parts[i].first_attack = std.num.min(m.parts[i].first_attack, n.start_tick)
+    m.parts[i].notes.push(DawNote {
+        id: m.next_id, start_tick: start, dur_tick: end - start, pitch: n.note, velocity: n.velocity
+    })
+    m.next_id += 1
+}
+
+priv fn midi_cc_target(cc: u8) -> Option<LaneId> {
+    match cc {
+        1 => .Some(LaneId { control: .ModWheel })
+        7 => .Some(LaneId { control: .Volume })
+        10 => .Some(LaneId { control: .Pan })
+        11 => .Some(LaneId { control: .Expression })
+        64 => .Some(LaneId { control: .Sustain })
+        91 => .Some(LaneId { control: .Fx, slot: 3 })
+        94 => .Some(LaneId { control: .Fx, slot: 2 })
+        _ => .None
+    }
+}
+
+priv fn MidiImport.control(mut m: MidiImport, source: u64, channel: u8, target: LaneId, tick: u32, value: f32) fails { StudioError } {
+    let i = m.part(source, channel, true)?
+    let point = ControlPoint { tick, value, curve: .Hold }
+    let ppqn = m.ppqn
+    let at = studio_tick(tick.to_u64(), ppqn)
+    for lane in mut m.parts[i].lanes {
+        if lane.target != target { continue }
+        // Input from one SMF track is ordered. Setup tracks and caller-supplied
+        // vectors can arrive out of order. Bound storage even for huge tie runs.
+        let pos = lane.points.view_of().partition_point { p => studio_tick(p.tick.to_u64(), ppqn) < at }
+        if pos < lane.points.len() && studio_tick(lane.points[pos].tick.to_u64(), ppqn) == at {
+            // Latest source tick wins, then last message for exact ties.
+            if tick >= lane.points[pos].tick { lane.points[pos] = point }
+        } else {
+            if lane.points.len() >= MAX_LANE_POINTS {
+                fail StudioError { detail: "Reduce MIDI automation on track ${source + 1}, channel ${channel + 1}. Studio allows $MAX_LANE_POINTS points per lane." }
+            }
+            lane.points.insert(pos, point) catch { NotFound { .. } => fail StudioError { detail: "Invalid MIDI automation position" } }
+        }
+        return
+    }
+    m.parts[i].lanes.push(AutomationLane { target, points: [point] })
+}
+
+priv fn MidiImport.controls(mut m: MidiImport, source: u64, track: tympanic.midi.MidiTrack) fails { StudioError } {
+    for c in track.ccs {
+        m.include_tick(c.tick.to_u64())?
+        if c.channel > 15 || c.cc > 127 || c.value > 127 {
+            fail StudioError { detail: "Invalid MIDI CC on track ${source + 1} at tick ${c.tick}" }
+        }
+        let .Some(target) = midi_cc_target(c.cc) else { m.skipped_cc += 1; continue }
+        m.control(source, c.channel, target, c.tick, c.value.to_f32() / 127.0f32)?
+    }
+    for b in track.pitch_bends {
+        m.include_tick(b.tick.to_u64())?
+        if b.channel > 15 || b.value < -8192 || b.value > 8191 {
+            fail StudioError { detail: "Invalid 14-bit MIDI bend on track ${source + 1} at tick ${b.tick}" }
+        }
+        let value = 0.5f32 + b.value.to_f32() / 16384.0f32
+        m.control(source, b.channel, LaneId { control: .PitchBend }, b.tick, value)?
+    }
+    for p in track.aftertouches {
+        m.include_tick(p.tick.to_u64())?
+        if p.channel > 15 || p.pressure > 127 || (p.note ?? 0) > 127 {
+            fail StudioError { detail: "Invalid MIDI pressure on track ${source + 1} at tick ${p.tick}" }
+        }
+        if p.note.is_some() { m.poly_pressure += 1; continue }
+        m.control(source, p.channel, LaneId { control: .Pressure }, p.tick, p.pressure.to_f32() / 127.0f32)?
+    }
+}
+
+// A Studio track has one instrument. Choose the last program at or before its
+// first attack, never a patch selected later in the performance.
+priv fn MidiImport.select_program(mut m: MidiImport, source: u64, pc: tympanic.midi.MidiProgram) fails { StudioError } {
+    m.include_tick(pc.tick.to_u64())?
+    if pc.channel > 15 || pc.program > 127 {
+        fail StudioError { detail: "Invalid MIDI program change at tick ${pc.tick}" }
+    }
+    if m.destination(source, pc.channel, true) is .Some(i) {
+        if pc.channel != 9 && pc.tick <= m.parts[i].first_attack {
+            if m.parts[i].program is .Some(prev) && prev.tick > pc.tick { return }
+            m.parts[i].program = .Some(pc)
+            return
+        }
+    }
+    m.skipped_programs += 1
+}
+
+priv fn import_lane(mut tr: DawTrack, mut lane: AutomationLane, ppqn: u64) fails { StudioError } {
+    for p in mut lane.points { p.tick = studio_tick(p.tick.to_u64(), ppqn) }
+    // A single setup CC belongs on the fader. A one-point automation
+    // override here would silently disable subsequent mixer adjustments.
+    if lane.points.len() == 1 && lane.points[0].tick == 0 {
+        let value = lane.points[0].value
+        if lane.target.control == .Volume { tr.volume = value * 1.25; return }
+        if lane.target.control == .Pan { tr.pan = if value == 64.0f32 / 127.0f32 { 0.0 } else { value * 2.0 - 1.0 }; return }
+    }
+    // Studio chases the nearest endpoint even before the first point.
+    if lane.points[0].tick > 0 && !lane.put(ControlPoint { tick: 0, value: tr.lane_base(lane.target), curve: .Hold }) {
+        fail StudioError { detail: "Reduce ${tr.lane_label(lane.target)} automation on ${tr.name}. Studio allows $MAX_LANE_POINTS points per lane including tick zero." }
+    }
+    if tr.point_count() + lane.points.len() > MAX_TRACK_POINTS {
+        fail StudioError { detail: "Reduce automation on ${tr.name}. Studio allows $MAX_TRACK_POINTS points per track including tick zero." }
+    }
+    tr.replace_lane(AutomationLane { target: lane.target, points: std.mem.take(mut lane.points) })?
+}
+
+priv fn midi_name(name: str, suffix: str) -> str {
+    let text = short_text(name, 128 - suffix.len()).replace("\n", " ").replace("\r", " ").replace("\0", " ").trim()
+    "$text$suffix"
+}
+
+priv fn MidiImport.build(move m: MidiImport, file: tympanic.midi.MidiFile) -> DawSession fails { StudioError } {
+    if m.parts.is_empty() {
+        fail StudioError { detail: "No MIDI notes or supported performance controls. Export at least one instrument track." }
+    }
+    m.parts.sort_by { a, b =>
+        if a.source == b.source { std.Ord.cmp(a.channel, b.channel) } else { std.Ord.cmp(a.source, b.source) }
+    }
+    let s = DawSession.from_tracks([])
+    s.title = midi_name(file.title, "")
+    if s.title.is_empty() { s.title = "Untitled" }
+    s.conductor = std.mem.replace(mut m.conductor, Conductor {})
+    s.bpm = s.conductor.tempo_at(0)
+    s.drums_on = false
+    s.root_pc = 0
+    s.mode = .Ionian
+    if file.has_key_signature {
+        s.root_pc = ((84 + file.key_sharps.to_i32() * 7 + (if file.is_minor { 9 } else { 0 })) % 12).to_u8()
+        if file.is_minor { s.mode = .Aeolian }
+    }
+    s.set_song_bars(m.bars)
+    for cue in file.markers {
+        let name = midi_name(cue.name, "")
+        if !name.is_empty() {
+            s.markers.push(tympanic.midi.MidiMarker { tick: studio_tick(cue.tick.to_u64(), m.ppqn), name })
+        }
+    }
+    s.markers.sort_by_key { cue => cue.tick }
+    s.next_note_id = m.next_id
+    for i in 0..m.parts.len() {
+        let source = m.parts[i].source
+        let ch = m.parts[i].channel
+        let split = (i > 0 && m.parts[i - 1].source == source) ||
+            (i + 1 < m.parts.len() && m.parts[i + 1].source == source)
+        let suffix = if split { " · Ch ${ch + 1}" } else { "" }
+        let preset: DawPresetId = if ch == 9 { .Drums { kind: .DustRoom } }
+            else if m.parts[i].program is .Some(pc) {
+                if pc.program >= 120 { m.sound_effects += 1 }
+                gm_preset(pc.program)
+            } else { gm_preset(0) }
+        let name = midi_name(file.tracks[source].name, "")
+        let ti = s.add_track(preset, name)?
+        if split { s.tracks[ti].name = midi_name(s.tracks[ti].name, suffix) }
+        if m.parts[i].notes.is_empty() { m.control_tracks += 1 }
+        m.parts[i].notes.sort_by_key { n => n.start_tick }
+        s.tracks[ti].notes = std.mem.take(mut m.parts[i].notes)
+        for lane in mut m.parts[i].lanes {
+            import_lane(mut s.tracks[ti], mut lane, m.ppqn)?
+        }
+    }
+    s.selected_track = for i in 0..s.tracks.len() { if !s.tracks[i].notes.is_empty() { break i } } else { 0u64 }
+    s.status_msg = m.status(file)
+    // A dense but individually valid set of tracks must still fit a saved project.
+    let doc = StudioSessionDoc.from_session(s)
+    let _ = doc.validate()?
+    if std.json.encode(doc).len() > STUDIO_JSON_BYTES {
+        fail StudioError { detail: "Imported project exceeds 16 MiB. Split the file or reduce automation." }
+    }
+    s
+}
+
+/// Import an SMF decoded by tympanic.midi.decode_smf. The caller can replace a
+/// live project only after this succeeds, retaining status_msg for import notes.
+pub fn import_studio_midi(file: tympanic.midi.MidiFile) -> DawSession fails { StudioError } {
+    let conductor = Conductor.from_midi(file)?
+    if file.has_key_signature && (file.key_sharps < -7 || file.key_sharps > 7) {
+        fail StudioError { detail: "Invalid MIDI key signature. Use at most seven sharps or flats." }
+    }
+    let m = MidiImport { conductor, ppqn: file.ppqn.to_u64() }
+    for track in file.tracks { m.ports.push(track.port) }
+    m.include_tick(file.end_tick.to_u64())?
+    for cue in file.markers { m.include_tick(cue.tick.to_u64())? }
+    for i in 0..file.tracks.len() {
+        if file.tracks[i].channel > 15 {
+            fail StudioError { detail: "Invalid MIDI channel on track ${i + 1}. Use channels 1–16." }
+        }
+        for note in file.tracks[i].notes { m.note(i, note)? }
+    }
+    for i in 0..file.tracks.len() { m.controls(i, file.tracks[i])? }
+    for pc in file.conductor_programs { m.select_program(file.tracks.len(), pc)? }
+    for i in 0..file.tracks.len() {
+        let tr = file.tracks[i]
+        if tr.program_changes.is_empty() && tr.program is .Some(program) {
+            m.select_program(i, tympanic.midi.MidiProgram { tick: 0, channel: tr.channel, program })?
+        }
+        for pc in tr.program_changes { m.select_program(i, pc)? }
+    }
+    MidiImport.build(move m, file)?
+}
+
+priv fn import_score_part(mut m: MidiImport, mut dest: DawTrack, move tr: tympanic.midi.MidiTrack, i: u64) fails { StudioError } {
+    // Keep one editable strip per role, including tacet parts. A pitch
+    // selects a kit piece only on the three dedicated percussion strips.
+    m.ports.push(0)
+    let _ = m.part(i, 0, false)?
+    for n in tr.notes {
+        let note = match i { 12 => 36u8, 13 => 38u8, 14 => 70u8, _ => n.note }
+        m.note(i, tympanic.midi.MidiNote { channel: 0, note, ..n })?
+    }
+    for c in mut tr.ccs { c.channel = 0 }
+    for b in mut tr.pitch_bends { b.channel = 0 }
+    for p in mut tr.aftertouches { p.channel = 0 }
+    m.controls(i, tr)?
+    m.parts[i].notes.sort_by_key { n => n.start_tick }
+    dest.notes = std.mem.take(mut m.parts[i].notes)
+    for lane in mut m.parts[i].lanes { import_lane(mut dest, mut lane, m.ppqn)? }
+}

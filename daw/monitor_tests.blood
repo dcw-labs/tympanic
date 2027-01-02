@@ -1,0 +1,167 @@
+namespace tympanic.daw
+
+@budget(max_heap_allocs: 0)
+priv fn listen_amplitude(mode: MasterListen, hz: f64, right: f32 = 1.0) -> f32 {
+    let bus = MonitorPath {}
+    let mon = MasterMonitor { listen: mode }
+    monitor_start(mut bus, mon, tympanic.synth.MasterConfig {}, 192, [], [])
+    let largest = 0.0f32
+    for i in 0..8192u64 {
+        let x = std.f64.sin(2.0 * std.f64.PI * hz * i.to_f64() / audio.SR_F64).to_f32()
+        let (a, b) = monitor_frame(mut bus, i % DAW_BLOCK, x, right * x)
+        assert a == b
+        if i >= 4096 { largest = std.num.max(largest, a.abs()) }
+    }
+    largest
+}
+
+test "Master monitor translation passes the chosen band and suppresses out-of-band and anti-phase signals" {
+    for mode in [MasterListen.Small, .Phone] {
+        assert listen_amplitude(mode, 1000.0) > 0.96
+        assert listen_amplitude(mode, 40.0) < 0.04
+        assert listen_amplitude(mode, 16000.0) < 0.1
+        assert listen_amplitude(mode, 1000.0, -1.0) == 0.0
+    }
+    assert listen_amplitude(.Small, 300.0) > 0.86
+    assert listen_amplitude(.Phone, 300.0) < 0.42
+    assert listen_amplitude(.Bass, 40.0) > 0.99 && listen_amplitude(.Bass, 1000.0) < 0.02
+    assert listen_amplitude(.Sides, 1000.0) == 0.0
+    assert listen_amplitude(.Sides, 1000.0, -1.0) > 0.999
+}
+
+test "Master monitor fades on the sample clock and clears the reference on hard bypass" {
+    let bus = MonitorPath {}
+    let cfg = tympanic.synth.MasterConfig { enabled: true }
+    let data: [f32; 256] = [0.25; 256]
+    monitor_start(mut bus, MasterMonitor {}, cfg, 192, data, data)
+    for i in 0..DAW_BLOCK {
+        let (a, b) = monitor_frame(mut bus, i, 0.25, 0.25)
+        assert a == 0.25 && b == 0.25
+    }
+    monitor_start(mut bus, MasterMonitor { listen: .Sides }, cfg, 192, data, data)
+    let prev = 0.25f32
+    for i in 0..DAW_BLOCK {
+        let (a, b) = monitor_frame(mut bus, i, 0.25, 0.25)
+        assert a == b && a <= prev && prev - a < 0.0011 && (a == 0.0) == (i >= 239)
+        prev = a
+    }
+    monitor_start(mut bus, MasterMonitor {}, tympanic.synth.MasterConfig {}, 192, data, data)
+    assert !bus.active
+    for i in 0..512 { assert bus.source[i].l == 0.0 && bus.source[i].r == 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_listen_delta(cfg: tympanic.synth.MasterConfig, expected: f32) {
+    let chain = tympanic.synth.MasterChain.new()
+    let bus = MonitorPath {}
+    let mon = MasterMonitor { listen: .Delta, gain_match: cfg.gain_match }
+    let l: [f32; 256] = [0.0; 256]
+    let r: [f32; 256] = [0.0; 256]
+    let delay = chain.latency_frames()
+    assert delay == 192 && delay <= DAW_BLOCK
+    for block in 0..12u64 {
+        for i in 0..DAW_BLOCK {
+            let t = block * DAW_BLOCK + i
+            l[i] = ((t * 73) % 127).to_f32() / 1024.0
+            r[i] = -l[i]
+        }
+        monitor_start(mut bus, mon, cfg, delay, l, r)
+        chain.process_block(mut l, mut r, DAW_BLOCK, cfg)
+        for i in 0..DAW_BLOCK {
+            let t = block * DAW_BLOCK + i
+            let ref = if t < delay { 0.0f32 } else { (((t - delay) * 73) % 127).to_f32() / 1024.0 }
+            let (a, b) = monitor_frame(mut bus, i, l[i], r[i])
+            assert (a - expected * ref).abs() < 0.000001 && (b + expected * ref).abs() < 0.000001
+        }
+    }
+}
+
+test "Master monitor delta nulls flat and matched trim, and isolates removed sides across block boundaries" {
+    check_listen_delta(tympanic.synth.MasterConfig { enabled: true }, 0.0)
+    check_listen_delta(tympanic.synth.MasterConfig { enabled: true, trim_db: 6.0, gain_match: true }, 0.0)
+    check_listen_delta(tympanic.synth.MasterConfig { enabled: true, trim_db: -6.0, gain_match: true }, 0.0)
+    check_listen_delta(tympanic.synth.MasterConfig { enabled: true, width: 0.0 }, -0.5)
+}
+
+test "Master monitor through MCP validates Delta, keeps scope aligned and never alters a print" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: light_test_session() }
+        assert handle_mcp_tool(mut studio, "monitor_master", r#"{"listen":"delta"}"#) is .Err(_)
+        let _ = call_studio(mut studio, "set_master", r#"{"config":{"enabled":true,"width":0.65}}"#)?
+        let doc = StudioSessionDoc.from_session(studio.session)
+        let args = RenderArgs { bars: .Some(1), mode: .Project, out_path: "mix.wav" }
+        let (_, a) = render_wav(doc, args)?
+        assert handle_mcp_tool(mut studio, "monitor_master", r#"{"listen":"delta","dry":true}"#) is .Err(_)
+        studio.session.toggle_play()
+        studio.session.meter_scope.active = true
+        for name in ["small", "phone", "bass", "sides", "delta"] {
+            let json = "{\"listen\":\"${name}\"}"
+            let status: MasterStatus = std.json.decode(call_studio(mut studio, "monitor_master", json)?)?
+            assert status.monitor.listen != .Full
+            for _ in 0..10 { assert std.f32.is_finite(playback_budget(mut studio.session)) }
+            let latest = scope_recent(studio.session.meter_scope, 0)
+            assert latest.l == studio.session.out_lr[510] && latest.r == studio.session.out_lr[511]
+        }
+        let current = StudioSessionDoc.from_session(studio.session)
+        assert std.json.encode(current) == std.json.encode(doc) && studio.session.revision() == 1
+        let (_, b) = render_wav(current, args)?
+        assert a == b
+        assert studio.session.history_step(false) && studio.session.monitor.listen == .Full
+    }
+}
+
+test "Master monitor controls accept real clicks and toggle off at both window sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: light_test_state() }
+            open_page(mut p.state, .Master)
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let switches = ui.Id.root().child("root").child("master").child("toolbar").child("switches")
+            click_studio_control(mut scene, mut p, switches.child("enable"), size)
+            for mode in [MasterListen.Small, .Phone, .Sides, .Bass, .Delta] {
+                let btn = switches.child(listen_name(mode))
+                click_studio_control(mut scene, mut p, btn, size)
+                assert p.state.session.monitor.listen == mode
+                click_studio_control(mut scene, mut p, btn, size)
+                assert p.state.session.monitor.listen == .Full
+            }
+            click_studio_control(mut scene, mut p, switches.child("Delta"), size)
+            click_studio_control(mut scene, mut p, switches.child("dry"), size)
+            assert p.state.session.monitor.dry && p.state.session.monitor.listen == .Full
+            assert p.state.session.revision() == 1
+        }
+    }
+}
+
+priv fn prime_master_delay(mut s: DawSession) {
+    let l: [f32; 256] = [0.1; 256]
+    let r: [f32; 256] = [-0.1; 256]
+    monitor_start(mut s.monitor_path, s.monitor, s.master, s.master_chain.latency_frames(), l, r)
+    s.master_chain.process_block(mut l, mut r, DAW_BLOCK, s.master)
+    for i in 0..DAW_BLOCK { let _ = monitor_frame(mut s.monitor_path, i, l[i], r[i]) }
+}
+
+test "Master monitor and limiter forget pre-seek frames but retain lookahead through an in-block loop" {
+    let s = DawSession.new_project()
+    s.master.enabled = true
+    s.set_loop(0, 1)
+    s.playing = true
+    for listen in [MasterListen.Full, .Delta, .Phone] {
+        s.monitor.listen = listen
+        prime_master_delay(mut s)
+        assert s.monitor_path.active && s.monitor_path.ready
+        s.seek(960)
+        assert !s.monitor_path.active && !s.monitor_path.ready
+        assert playback_budget(mut s) < 1.0e-12f32
+    }
+    s.monitor.listen = .Full
+    s.seek(1917)
+    prime_master_delay(mut s)
+    let start = s.playhead_frames
+    let stop = s.frame_at(1920.0)
+    assert stop > start && stop - start < DAW_BLOCK
+    let energy = playback_budget(mut s)
+    assert s.playhead_frames == start + DAW_BLOCK - stop && energy > 0.5
+    s.rewind()
+    assert playback_budget(mut s) < 1.0e-12f32
+}

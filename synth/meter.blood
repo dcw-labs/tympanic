@@ -1,0 +1,172 @@
+/// Pure-Blood live spectral, loudness (BS.1770 LUFS), true-peak, crest-factor, and stereo
+/// phase correlation analyzer for Tympanic's visual studio meters and AI feedback loop.
+namespace tympanic.synth
+
+pub const METER_BAND_NAMES: [str; 6] = ["sub", "bass", "low_mid", "mid", "pres", "air"]
+
+/// Complete stereo loudness + 6-band spectral + 64-bin visual FFT snapshot.
+pub struct AudioSnapshot {
+    pub lufs_i: f32 = -120.0f32
+    pub true_peak_dbtp: f32 = -120.0f32
+    pub rms_db: f32 = -120.0f32
+    pub crest_db: f32 = 0.0f32
+    pub correlation: f32 = 0.0f32
+    /// Six musical bands (`sub <80`, `bass 80-250`, `low_mid 250-800`, `mid 800-2500`,
+    /// `pres 2500-6000`, `air 6000-16000`) in dB relative to broadband stereo RMS.
+    pub bands_db: [f32; 6] = [-96.0f32; 6]
+    /// 64 log-spaced FFT bins from 20 Hz to 20 kHz in dB relative to full scale (for GPU Visual EQ).
+    pub spectrum_64: Vec<f32> = []
+}
+
+/// Analyze stereo float audio (`l`, `r`) purely in Blood (zero Python / FFmpeg needed).
+pub fn analyze_stereo(l: [f32], r: [f32], sr: u32) -> AudioSnapshot {
+    let n = std.num.min(l.len(), r.len())
+    if n == 0u64 { return AudioSnapshot {} }
+
+    let inter: Vec<f32> = Vec.with_capacity(n * 2u64)
+    for i in 0..n {
+        inter.push(l[i])
+        inter.push(r[i])
+    }
+    analyze_interleaved(inter.view_of(), sr)
+}
+
+/// Read stereo bounces directly. Keep analysis scratch independent of song length.
+pub fn analyze_interleaved(inter: [f32], sr: u32) -> AudioSnapshot {
+    let n = inter.len() / 2
+    if n == 0 || sr == 0 { return AudioSnapshot {} }
+    let ll: f64 = 0.0
+    let rr: f64 = 0.0
+    let lr: f64 = 0.0
+    let peak: f32 = 0.0f32
+    for i in 0..n {
+        let a = inter[2 * i]
+        let b = inter[2 * i + 1]
+        ll += (a * a).to_f64()
+        rr += (b * b).to_f64()
+        lr += (a * b).to_f64()
+        let pa = std.f32.abs(a)
+        let pb = std.f32.abs(b)
+        if pa > peak { peak = pa }
+        if pb > peak { peak = pb }
+    }
+    let lufs = audio.measure_lufs(inter[0..2 * n], sr)
+    let rms = std.f64.sqrt((ll + rr) / (2.0 * n.to_f64()))
+    let rms_db = if rms > 1.0e-12 { (20.0 * std.f64.log10(rms)).to_f32() } else { -120.0f32 }
+    let crest_db = if rms > 1.0e-12 && peak > 1.0e-12f32 {
+        (20.0 * std.f64.log10(peak.to_f64() / rms)).to_f32()
+    } else {
+        0.0f32
+    }
+    let denom = std.f64.sqrt(ll * rr)
+    let corr = if denom > 1.0e-18 { audio.clamp_f64(lr / denom, -1.0, 1.0).to_f32() } else { 0.0f32 }
+
+    // Overlapping 4096-point Hann-windowed stereo power spectrum.
+    let fft_n = 4096u64
+    let half = fft_n / 2u64
+    let win = audio.hann_window(fft_n)
+    let power: Vec<f64> = Vec.filled(half + 1u64, 0.0)
+    let re: Vec<f32> = Vec.filled(fft_n, 0.0f32)
+    let im: Vec<f32> = Vec.filled(fft_n, 0.0f32)
+    let frames_counted = 0u64
+
+    let start = 0u64
+    while start < n {
+        // Left channel FFT
+        for i in 0..fft_n {
+            let idx = start + i
+            re[i] = if idx < n { inter[idx * 2] * win[i] } else { 0.0f32 }
+            im[i] = 0.0f32
+        }
+        audio.fft_radix2_inplace(mut re, mut im, fft_n)
+        for k in 0..=half {
+            let p = (re[k] * re[k] + im[k] * im[k]).to_f64()
+            power[k] += if k > 0u64 && k < half { 2.0 * p } else { p }
+        }
+        // Right channel FFT
+        for i in 0..fft_n {
+            let idx = start + i
+            re[i] = if idx < n { inter[idx * 2 + 1] * win[i] } else { 0.0f32 }
+            im[i] = 0.0f32
+        }
+        audio.fft_radix2_inplace(mut re, mut im, fft_n)
+        for k in 0..=half {
+            let p = (re[k] * re[k] + im[k] * im[k]).to_f64()
+            power[k] += if k > 0u64 && k < half { 2.0 * p } else { p }
+        }
+        frames_counted += 1u64
+        start += half
+    }
+
+    let total_p = 0.0
+    for k in 0..=half { total_p += power[k] }
+    let edges_hz: [f64; 7] = [0.0, 80.0, 250.0, 800.0, 2500.0, 6000.0, 16000.0]
+    let bin_hz = sr.to_f64() / fft_n.to_f64()
+    let bands_db: [f32; 6] = [-96.0f32; 6]
+    for b in 0..6u64 {
+        let lo = std.num.min((edges_hz[b] / bin_hz).to_u64(), half)
+        let hi = std.num.min((edges_hz[b + 1u64] / bin_hz).to_u64(), half + 1u64)
+        let bp = 0.0
+        for k in lo..hi { bp += power[k] }
+        let ratio = if total_p > 1.0e-24 { bp / total_p } else { 0.0 }
+        bands_db[b] = (10.0 * std.f64.log10(std.num.max(ratio, 1.0e-12))).to_f32()
+    }
+
+    // 64 log-spaced display bins (20 Hz .. 20 kHz) normalized to average frame energy.
+    let spec64: Vec<f32> = Vec.with_capacity(64u64)
+    let norm = std.num.max(frames_counted.to_f64(), 1.0) * fft_n.to_f64() * fft_n.to_f64() * 0.25
+    for i in 0..64u64 {
+        let f0 = 20.0 * std.f64.pow(1000.0, i.to_f64() / 64.0)
+        let f1 = 20.0 * std.f64.pow(1000.0, (i + 1u64).to_f64() / 64.0)
+        let k0 = std.num.clamp((f0 / bin_hz).to_u64(), 1u64, half)
+        let k1 = std.num.clamp((f1 / bin_hz).to_u64(), k0 + 1u64, half + 1u64)
+        let peak_bin = 0.0
+        for k in k0..k1 {
+            if power[k] > peak_bin { peak_bin = power[k] }
+        }
+        let db = 10.0 * std.f64.log10(std.num.max(peak_bin / norm, 1.0e-12))
+        spec64.push(audio.clamp_f32(db.to_f32(), -96.0f32, 6.0f32))
+    }
+
+    AudioSnapshot {
+        lufs_i: lufs.integrated_lufs
+        true_peak_dbtp: lufs.true_peak_dbtp
+        rms_db
+        crest_db
+        correlation: corr
+        bands_db
+        spectrum_64: spec64
+    }
+}
+
+/// Format a compact 1-line summary matching Tympanic's spectral QA convention.
+pub fn AudioSnapshot.summary(s: AudioSnapshot) -> str {
+    let lu = audio.fmt_fixed(s.lufs_i, 2u32)
+    let tp = audio.fmt_fixed(s.true_peak_dbtp, 2u32)
+    let sub = audio.fmt_fixed(s.bands_db[0], 1u32)
+    let bas = audio.fmt_fixed(s.bands_db[1], 1u32)
+    let lm  = audio.fmt_fixed(s.bands_db[2], 1u32)
+    let mid = audio.fmt_fixed(s.bands_db[3], 1u32)
+    let pr  = audio.fmt_fixed(s.bands_db[4], 1u32)
+    let air = audio.fmt_fixed(s.bands_db[5], 1u32)
+    let cr  = audio.fmt_fixed(s.crest_db, 1u32)
+    let co  = audio.fmt_fixed(s.correlation, 3u32)
+    "$lu LUFS-I  $tp dBTP | sub $sub  bass $bas  low_mid $lm  mid $mid  pres $pr  air $air | crest $cr dB  corr $co"
+}
+
+test "analyze_stereo measures 1 kHz stereo sine energy, correlation, and LUFS purely in Blood" {
+    let n = 48000u64
+    let l: Vec<f32> = Vec.filled(n, 0.0f32)
+    let r: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let s = audio.fast_sin01(audio.wrap01(i.to_f32() * 1000.0f32 / audio.SR_F32)) * 0.25f32
+        l[i] = s
+        r[i] = s
+    }
+    let snap = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+    assert snap.correlation > 0.99f32
+    assert snap.bands_db[3] > -0.5f32
+    assert snap.bands_db[0] < -40.0f32
+    assert snap.spectrum_64.len() == 64u64
+    assert snap.summary().contains("LUFS-I")
+}

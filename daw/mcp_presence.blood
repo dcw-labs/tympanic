@@ -1,0 +1,62 @@
+/// A proxy holds this independent, one-way socket until its stdio session
+/// ends. Neither subscriptions nor short-lived tool sockets imply presence.
+namespace tympanic.daw
+
+priv const PRESENCE_OPEN: u8 = 2
+
+priv fn drop_presence(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move fd is .Some(socket) { close_socket(move socket) }
+}
+
+priv fn announce_client(path: str, name: str) -> Option<std.os.Fd>
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock }
+{
+    let packet = std.bytes.Bytes.new()
+    packet.push_byte(PRESENCE_OPEN)
+    packet.push_byte(name.len().to_u8())
+    packet.push_str(name)
+    let fd = send_link_packet(path, packet, std.sys.Clock.now() + 3_000_000_000) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(move fd)
+}
+
+priv fn add_presence(mut link: StudioLink, mut s: StudioState, move fd: std.os.Fd, packet: std.bytes.Bytes) needs { std.sys.Net } {
+    if link.presence.len_linear() >= 8 { close_socket(move fd); return }
+    let name = std.text.from_utf8_slice(packet.view_of()[2..]) catch {
+        std.Malformed { .. } => { close_socket(move fd); return }
+    }
+    let label = display_client(name)
+    s.linked_clients.push(if label.is_empty() { "Unnamed client" } else { label })
+    link.presence.push_linear(move fd)
+}
+
+// Probe only for EOF. Presence never carries commands or project data.
+priv fn pump_presence(mut link: StudioLink, mut s: StudioState) needs { std.sys.Net, std.sys.Clock } {
+    if link.presence.is_empty_linear() { return }
+    let now = std.sys.Clock.now()
+    if now < link.next_presence { return }
+    link.next_presence = now + 250_000_000
+    let dead = 0u64
+    for i in 0..link.presence.len_linear() {
+        link.changes.scratch.clear()
+        let fd = link.presence.view_linear()[i]
+        let closed = try { let _ = std.sys.Net.recv_upto(fd, mut link.changes.scratch, 1)?; true }
+            catch { std.sys.IoError { kind, .. } => kind != .WouldBlock }
+        if closed { dead |= 1u64 << i }
+    }
+    if dead == 0 { return }
+    let old = std.mem.replace(mut link.presence, Vec.new_linear<std.os.Fd>())
+    let names: Vec<str> = []
+    let i = 0u64
+    for fd in move old {
+        if (dead & (1u64 << i)) != 0 {
+            close_socket(move fd)
+        } else {
+            names.push(s.linked_clients[i].clone())
+            link.presence.push_linear(move fd)
+        }
+        i += 1
+    }
+    s.linked_clients = move names
+}

@@ -1,0 +1,1260 @@
+/// TympFM. Operator indices 0..5 correspond to Yamaha OP1..OP6.
+/// Matrix rows are destinations, columns are sources. Depth is in radians.
+namespace tympanic.synth
+
+// Shared by the FM and VA instruments. Runtime banks have fixed capacities, while
+// their JSON representation uses the same active-point MSEGs as TympWT.
+pub struct SynthControls {
+    pub lfos: [MsegConfig; 4] = [
+        MsegConfig.triangle(5.2f32, true), MsegConfig.swell(8.0f32),
+        MsegConfig.pluck(0.25f32), MsegConfig.triangle(0.4f32, true),
+    ]
+    pub macros: [f32; 8] = [0.0f32; 8]
+    pub matrix: ModMatrix = ModMatrix {}
+}
+
+priv fn trigger_lfos(mut lfos: [MsegLfo; 4], controls: SynthControls) {
+    for i in 0..4u64 { lfos[i].trigger(controls.lfos[i]) }
+}
+
+priv fn evaluate_controls(
+    controls: SynthControls, mut lfos: [MsegLfo; 4], move values: ModValues, bpm: f32, sr: f32,
+) -> ModAccum {
+    values.lfo1 = lfos[0].advance(controls.lfos[0], bpm, sr, SYNTH_QUANTUM)
+    values.lfo2 = lfos[1].advance(controls.lfos[1], bpm, sr, SYNTH_QUANTUM)
+    values.lfo3 = lfos[2].advance(controls.lfos[2], bpm, sr, SYNTH_QUANTUM)
+    values.lfo4 = lfos[3].advance(controls.lfos[3], bpm, sr, SYNTH_QUANTUM)
+    values.macros = controls.macros
+    controls.matrix.eval(values)
+}
+
+@derive(std.Json)
+pub struct SynthControlsDoc {
+    pub lfos: Vec<MsegDoc>
+    pub macros: Vec<f32>
+    pub mod_slots: Vec<ModSlot>
+}
+
+priv fn controls_doc(c: SynthControls) -> SynthControlsDoc {
+    let lfos: Vec<MsegDoc> = []
+    for i in 0..4u64 { lfos.push(mseg_to_doc(c.lfos[i])) }
+    let slots: Vec<ModSlot> = []
+    for i in 0..std.num.min(c.matrix.count.to_u64(), MOD_MAX_SLOTS) { slots.push(c.matrix.slots[i]) }
+    SynthControlsDoc { lfos, macros: c.macros[0..8].to_vec(), mod_slots: slots }
+}
+
+priv fn preset_error(field: str, expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some(field.clone()), expected: expected.clone(), found: .Other }
+}
+
+priv fn controls_from_doc(doc: SynthControlsDoc) -> SynthControls fails { std.json.Bad } {
+    if doc.lfos.len() != 4 || doc.macros.len() != 8 || doc.mod_slots.len() > MOD_MAX_SLOTS {
+        fail preset_error("controls", "4 LFOs, 8 macros and at most 32 routes")
+    }
+    let c = SynthControls {}
+    for i in 0..4u64 {
+        let n = doc.lfos[i].points.len()
+        if n < 2 || n > MSEG_MAX_POINTS { fail preset_error("points", "2 to 8 MSEG points") }
+        c.lfos[i] = doc_to_mseg(doc.lfos[i])
+    }
+    for i in 0..8u64 { c.macros[i] = doc.macros[i] }
+    for slot in doc.mod_slots { c.matrix.add(slot) }
+    c
+}
+
+@derive(std.Json)
+pub struct SynthRackDoc {
+    @std.Json(omit_empty)
+    pub order: Vec<FxSlot> = []
+    pub crunch: CrunchConfig
+    pub hyper: HyperConfig
+    pub ott: OttConfig
+    pub phaser: PhaserConfig
+    pub eq_bands: Vec<VisualEqBand>
+    pub echo: EchoConfig
+    pub reverb: ReverbConfig
+    pub glue_mix: f32
+}
+
+priv fn rack_doc(fx: FxRackConfig) -> SynthRackDoc {
+    // Keep empty interior bands in place for automation by band index.
+    let n = VISUAL_EQ_BANDS
+    while n > 0 && fx.eq.bands[n - 1].kind == .Off { n -= 1 }
+    SynthRackDoc {
+        order: fx.order[0..8].to_vec(),
+        crunch: fx.crunch, hyper: fx.hyper, ott: fx.ott, phaser: fx.phaser,
+        eq_bands: fx.eq.bands[0..n].to_vec(), echo: fx.echo, reverb: fx.reverb, glue_mix: fx.glue_mix,
+    }
+}
+
+priv fn rack_from_doc(doc: SynthRackDoc) -> FxRackConfig fails { std.json.Bad } {
+    if doc.eq_bands.len() > VISUAL_EQ_BANDS { fail preset_error("eq_bands", "up to 8 bands") }
+    let eq = VisualEqConfig {}
+    for i in 0..doc.eq_bands.len() { eq.bands[i] = doc.eq_bands[i] }
+    FxRackConfig {
+        order: fx_order(doc.order.view_of()), crunch: doc.crunch, hyper: doc.hyper, ott: doc.ott, phaser: doc.phaser,
+        eq, echo: doc.echo, reverb: doc.reverb, glue_mix: doc.glue_mix,
+    }
+}
+
+// FX modulation is global. Sample the most recent controls once per host block,
+// then restore the editable base values so offsets never accumulate.
+priv fn process_synth_rack(mut fx: StudioFxRack, acc: ModAccum, mut l: [f32], mut r: [f32], n: u64) {
+    let drive = fx.cfg.crunch.drive
+    let depth = fx.cfg.ott.depth
+    let echo = fx.cfg.echo.mix
+    let reverb = fx.cfg.reverb.mix
+    fx.cfg.crunch.drive += acc.fx_dist_drive * 6.0f32
+    fx.cfg.ott.depth += acc.fx_ott_depth
+    fx.cfg.echo.mix += acc.fx_echo_mix
+    fx.cfg.reverb.mix += acc.fx_reverb_mix
+    fx.process_block(mut l, mut r, n)
+    fx.cfg.crunch.drive = drive
+    fx.cfg.ott.depth = depth
+    fx.cfg.echo.mix = echo
+    fx.cfg.reverb.mix = reverb
+}
+
+// Reuse TympWT's off-before-on tie break. Widen ticks before addition and give
+// positive sub-sample notes a one-frame gate so a rounded end cannot stick.
+priv fn render_instrument_notes(
+    notes: [tympanic.midi.MidiNote], ppqn: u16, bpm: f64, total_frames: u64,
+    play: ([WtMidiEv], mut [f32], mut [f32], u64) -> (),
+) -> (Vec<f32>, Vec<f32>) {
+    let events: Vec<WtMidiEv> = Vec.with_capacity(notes.len() * 2)
+    let l: Vec<f32> = Vec.filled(total_frames, 0.0f32)
+    let r: Vec<f32> = Vec.filled(total_frames, 0.0f32)
+    if ppqn == 0 || !(bpm > 0.0) || !std.f64.is_finite(bpm) { return (l, r) }
+    for note in notes {
+        if note.dur_tick == 0 || note.velocity == 0 || note.note > 127 { continue }
+        let start = note.start_tick.to_u64()
+        let on = audio.ns_to_frame(tympanic.midi.ticks_to_ns(start, ppqn, bpm), audio.SR)
+        if on >= total_frames { continue }
+        let end_ns = tympanic.midi.ticks_to_ns(start + note.dur_tick.to_u64(), ppqn, bpm)
+        let off = std.num.max(on + 1, audio.ns_to_frame(end_ns, audio.SR))
+        events.push(WtMidiEv { frame: on, is_on: true, note: note.note, vel: note.velocity.to_f32() / 127.0f32 })
+        if off < total_frames {
+            events.push(WtMidiEv { frame: off, is_on: false, note: note.note, vel: 0.0f32 })
+        }
+    }
+    events.sort_by { a, b => cmp_ev(a, b) }
+    let pos = 0u64
+    let idx = 0u64
+    while pos < total_frames {
+        let first = idx
+        while idx < events.len() && events[idx].frame == pos {
+            idx += 1
+        }
+        let next = if idx < events.len() { events[idx].frame } else { total_frames }
+        let end = std.num.min(next, pos + 256)
+        play(events[first..idx], mut l.slice_mut(pos, end), mut r.slice_mut(pos, end), end - pos)
+        pos = end
+    }
+    (l, r)
+}
+
+// -----------------------------------------------------------------------------
+// Six-operator voice and patch
+// -----------------------------------------------------------------------------
+
+pub const FM_MAX_VOICES: u64 = 16u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FmOpWave { Sine, HalfSine, AbsSine, QuarterSine, Sawish, Wavetable }
+
+/// Optional extra breakpoints for Yamaha's R1..R4 / L1..L4 envelopes.
+/// The hold segment becomes a slope from L1 to L2, sustain supplies L3.
+@derive(Copy, std.Json)
+pub struct Dx7Levels {
+    pub l1: f32
+    pub l2: f32
+    pub l4: f32
+    pub rate_scale: u8 = 0
+    pub breakpoint: u8 = 0
+    pub left_depth: u8 = 0
+    pub right_depth: u8 = 0
+    pub curves: u8 = 0
+}
+
+@derive(std.Json)
+pub struct FmOpConfig {
+    pub ratio: f32 = 1.0f32
+    /// Positive values select a fixed frequency independent of the played key.
+    pub fixed_hz: f32 = 0.0f32
+    pub detune_cents: f32 = 0.0f32
+    pub level: f32 = 1.0f32
+    pub vel_sens: f32 = 0.5f32
+    pub wave: FmOpWave = .Sine
+    pub env: EnvConfig = EnvConfig {}
+    pub dx_levels: Option<Dx7Levels> = .None
+}
+
+pub struct FmCorePatch {
+    pub name: str = "Init FM"
+    pub ops: [FmOpConfig; 6] = [
+        FmOpConfig {}, FmOpConfig {}, FmOpConfig {}, FmOpConfig {}, FmOpConfig {}, FmOpConfig {},
+    ]
+    pub mod_matrix: [[f32; 6]; 6] = [[0.0f32; 6]; 6]
+    pub out_levels: [f32; 6] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    pub wavetable: WtPreset = .VocalChoir
+    pub controls: SynthControls = SynthControls {}
+    pub mono: bool = false
+    pub legato: bool = false
+    pub glide_ms: f32 = 0.0f32
+    pub transpose: f32 = 0.0f32
+    pub pitch_bend_range: f32 = 2.0f32
+    pub pan_spread: f32 = 0.22f32
+    pub master_gain: f32 = 0.32f32
+}
+
+pub struct FmPatch {
+    pub core: FmCorePatch = FmCorePatch {}
+    pub fx: FxRackConfig = FxRackConfig {}
+}
+
+@derive(std.Json)
+pub struct FmPresetDoc {
+    pub schema: str
+    pub name: str
+    pub ops: Vec<FmOpConfig>
+    pub mod_matrix: Vec<Vec<f32>>
+    pub out_levels: Vec<f32>
+    pub wavetable: WtPreset
+    pub controls: SynthControlsDoc
+    pub mono: bool
+    pub legato: bool
+    pub glide_ms: f32
+    pub transpose: f32
+    pub pitch_bend_range: f32
+    pub pan_spread: f32
+    pub master_gain: f32
+    pub fx: SynthRackDoc
+}
+
+pub fn FmPatch.to_doc(p: FmPatch) -> FmPresetDoc {
+    let rows: Vec<Vec<f32>> = []
+    for i in 0..6u64 { rows.push(p.core.mod_matrix[i][0..6].to_vec()) }
+    FmPresetDoc {
+        schema: "tympanic.fm.v1", name: p.core.name.clone(), ops: p.core.ops[0..6].to_vec(),
+        mod_matrix: rows, out_levels: p.core.out_levels[0..6].to_vec(), wavetable: p.core.wavetable,
+        controls: controls_doc(p.core.controls), mono: p.core.mono, legato: p.core.legato,
+        glide_ms: p.core.glide_ms, transpose: p.core.transpose, pitch_bend_range: p.core.pitch_bend_range,
+        pan_spread: p.core.pan_spread, master_gain: p.core.master_gain, fx: rack_doc(p.fx),
+    }
+}
+
+pub fn fm_patch_from_doc(doc: FmPresetDoc) -> FmPatch fails { std.json.Bad } {
+    if doc.schema != "tympanic.fm.v1" { fail preset_error("schema", "tympanic.fm.v1") }
+    if doc.ops.len() != 6 || doc.mod_matrix.len() != 6 || doc.out_levels.len() != 6 {
+        fail preset_error("ops", "six operators, matrix rows and output gains")
+    }
+    let core = FmCorePatch {
+        name: doc.name.clone(), controls: controls_from_doc(doc.controls)?, wavetable: doc.wavetable,
+        mono: doc.mono, legato: doc.legato, glide_ms: doc.glide_ms, transpose: doc.transpose,
+        pitch_bend_range: doc.pitch_bend_range, pan_spread: doc.pan_spread, master_gain: doc.master_gain,
+    }
+    for i in 0..6u64 {
+        if doc.mod_matrix[i].len() != 6 { fail preset_error("mod_matrix", "six depths per operator") }
+        core.ops[i] = doc.ops[i].clone()
+        core.out_levels[i] = doc.out_levels[i]
+        for j in 0..6u64 { core.mod_matrix[i][j] = doc.mod_matrix[i][j] }
+    }
+    FmPatch { core, fx: rack_from_doc(doc.fx)? }
+}
+
+pub fn encode_fm_preset_json(p: FmPatch) -> str {
+    let raw = std.json.encode(p.to_doc())
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+pub fn decode_fm_preset_json(text: str) -> FmPatch fails { std.json.Bad } {
+    let doc: FmPresetDoc = std.json.decode(text)?
+    fm_patch_from_doc(doc)?
+}
+
+priv struct FmVoice {
+    active: bool = false
+    gate: bool = false
+    sustained: bool = false
+    note: u8 = 0
+    velocity: f32 = 0.0
+    serial: u64 = 0
+    pitch: f32 = 0.0
+    random: f32 = 0.5
+    envs: [DahdsrEnv; 6] = [DahdsrEnv {}; 6]
+    lfos: [MsegLfo; 4] = [MsegLfo {}; 4]
+    phase: [f32; 6] = [0.0f32; 6]
+    dt: [f32; 6] = [0.0f32; 6]
+    mip: [u64; 6] = [0u64; 6]
+    previous: [f32; 6] = [0.0f32; 6]
+    key_gain: [f32; 6] = [1.0f32; 6]
+    rate_factor: [f32; 6] = [1.0f32; 6]
+    signal: [f32; 6] = [0.0f32; 6]
+    gain: [f32; 6] = [0.0f32; 6]
+    gain_step: [f32; 6] = [0.0f32; 6]
+    depth: f32 = 0.0
+    left: f32 = 0.0
+    right: f32 = 0.0
+    last_l: f32 = 0.0
+    last_r: f32 = 0.0
+    tail_l: f32 = 0.0
+    tail_r: f32 = 0.0
+    remaining: u64 = 0
+    finishing: bool = false
+    modulation: ModAccum = ModAccum {}
+}
+
+pub struct TympFmSynth {
+    pub patch: FmCorePatch
+    pub sr_hz: f32
+    pub bpm: f32 = 120.0
+    pub mod_wheel: f32 = 0.0
+    pub aftertouch: f32 = 0.0
+    /// Normalized bend in [-1,1].
+    pub pitch_bend: f32 = 0.0
+    pub sustain_pedal: bool = false
+    priv voices: Vec<FmVoice>
+    priv wt: Wavetable
+    priv rng: u64 = 0x5459_4D50_464D
+    priv serial: u64 = 0
+    priv held: [u64; 128] = [0u64; 128]
+    priv velocity: [f32; 128] = [0.0f32; 128]
+}
+
+pub fn TympFmSynth.from_patch(move patch: FmCorePatch, max_voices: u64, sr_hz: f32) -> TympFmSynth {
+    let n = std.num.clamp(max_voices, 1u64, FM_MAX_VOICES)
+    let voices: Vec<FmVoice> = Vec.with_capacity(n)
+    for _ in 0..n { voices.push(FmVoice {}) }
+    let wt = build_wavetable(patch.wavetable, 1)
+    TympFmSynth { patch, voices, wt, sr_hz: audio.clamp_f32(sr_hz, 8000.0f32, 384000.0f32) }
+}
+
+pub fn TympFmSynth.active_voices(s: TympFmSynth) -> u64 {
+    let n = 0u64
+    for v in s.voices { if v.active { n += 1 } }
+    n
+}
+
+pub fn TympFmSynth.set_macro(mut s: TympFmSynth, idx: u64, val: f32) {
+    if idx < 8 { s.patch.controls.macros[idx] = audio.clamp_f32(val, 0.0f32, 1.0f32) }
+}
+
+pub fn TympFmSynth.set_mod_wheel(mut s: TympFmSynth, amount: f32) {
+    s.mod_wheel = audio.clamp_f32(amount, 0.0f32, 1.0f32)
+}
+
+pub fn TympFmSynth.set_pitch_bend(mut s: TympFmSynth, normalized: f32) {
+    s.pitch_bend = audio.clamp_f32(normalized, -1.0f32, 1.0f32)
+}
+
+priv fn FmVoice.release(mut v: FmVoice) {
+    v.gate = false
+    v.sustained = false
+    for i in 0..6u64 { v.envs[i].release() }
+    v.remaining = 0
+}
+
+pub fn TympFmSynth.set_sustain(mut s: TympFmSynth, down: bool) {
+    s.sustain_pedal = down
+    if !down {
+        for v in mut s.voices { if v.sustained { v.release() } }
+    }
+}
+
+pub fn TympFmSynth.all_notes_off(mut s: TympFmSynth) {
+    s.sustain_pedal = false
+    s.held = [0u64; 128]
+    for v in mut s.voices { if v.gate { v.release() } }
+}
+
+priv fn pick_fm_slot(voices: [FmVoice]) -> u64 {
+    // First free, then oldest release, then pedal-held, then oldest key-down.
+    let best = 0u64
+    let priority = 3u8
+    for i in 0..voices.len() {
+        let v = voices[i]
+        if !v.active { return i }
+        let rank = if !v.gate { 0u8 } else if v.sustained { 1u8 } else { 2u8 }
+        if rank < priority || (rank == priority && v.serial < voices[best].serial) {
+            best = i
+            priority = rank
+        }
+    }
+    best
+}
+
+priv fn FmVoice.start(
+    mut v: FmVoice, patch: FmCorePatch, note: u8, vel: f32, serial: u64, mut rng: u64,
+) {
+    let connected = v.gate && patch.mono
+    if !connected || patch.glide_ms <= 0.0f32 { v.pitch = note.to_f32() }
+    if !(connected && patch.legato) {
+        // Carry the stolen sample through a short fade instead of hard-cutting it.
+        v.tail_l = v.last_l
+        v.tail_r = v.last_r
+        v.random = audio.rng_u01(mut rng)
+        v.phase = [0.0f32; 6]
+        v.previous = [0.0f32; 6]
+        v.signal = [0.0f32; 6]
+        v.gain = [0.0f32; 6]
+        for i in 0..6u64 {
+            v.envs[i].reset()
+            v.envs[i].trigger(patch.ops[i].env)
+        }
+        trigger_lfos(mut v.lfos, patch.controls)
+        v.remaining = 0
+    }
+    for i in 0..6u64 {
+        if patch.ops[i].dx_levels is .Some(dx) {
+            v.key_gain[i] = dx_key_gain(dx, note)
+            let group = std.num.clamp(note.to_i32() / 3 - 7, 0i32, 31i32)
+            let q = group * (dx.rate_scale & 7).to_i32() / 8
+            v.rate_factor[i] = audio.fast_exp2(-0.25f32 * q.to_f32())
+        } else {
+            v.key_gain[i] = 1.0f32
+            v.rate_factor[i] = 1.0f32
+        }
+    }
+    v.finishing = false
+    v.note = note
+    v.velocity = vel
+    v.serial = serial
+    v.active = true
+    v.gate = true
+    v.sustained = false
+}
+
+pub fn TympFmSynth.note_on(mut s: TympFmSynth, midi_note: u8, velocity: f32) {
+    if midi_note > 127 { return }
+    if !(velocity > 0.0f32) { s.note_off(midi_note); return }
+    s.serial += 1
+    let key = midi_note.to_u64()
+    let vel = audio.clamp_f32(velocity, 0.0f32, 1.0f32)
+    s.held[key] = s.serial
+    s.velocity[key] = vel
+    let idx = if s.patch.mono { 0u64 } else { pick_fm_slot(s.voices.view_of()) }
+    s.voices[idx].start(s.patch, midi_note, vel, s.serial, mut s.rng)
+}
+
+pub fn TympFmSynth.note_off(mut s: TympFmSynth, midi_note: u8) {
+    if midi_note > 127 { return }
+    s.held[midi_note.to_u64()] = 0
+    if s.patch.mono && s.voices[0].note == midi_note && s.voices[0].gate {
+        let last = 0u64
+        for k in 1..128u64 { if s.held[k] > s.held[last] { last = k } }
+        if s.held[last] > 0 {
+            s.voices[0].start(s.patch, last.to_u8(), s.velocity[last], s.held[last], mut s.rng)
+            return
+        }
+    }
+    // Pair repeated keys with the oldest outstanding press.
+    let idx = s.voices.len()
+    for i in 0..s.voices.len() {
+        let v = s.voices[i]
+        if v.gate && !v.sustained && v.note == midi_note && (idx == s.voices.len() || v.serial < s.voices[idx].serial) {
+            idx = i
+        }
+    }
+    if idx < s.voices.len() {
+        if s.sustain_pedal { s.voices[idx].sustained = true } else { s.voices[idx].release() }
+    }
+}
+
+// The DX rate ceiling must never lengthen a shorter hand-edited segment.
+priv fn scaled_dx_time(ms: f32, rate: f32, fastest: f32) -> f32 {
+    std.num.max(std.num.min(ms, fastest), ms * rate)
+}
+
+// Reuse the shared DAHDSR clock and curves. A DX7's second segment can rise
+// or fall. Mapping by stage also preserves an early key-up during any segment.
+priv fn advance_fm_env(mut env: DahdsrEnv, op: FmOpConfig, sr: f32, rate_factor: f32) -> f32 {
+    let cfg = op.env
+    if rate_factor < 1.0f32 {
+        let fastest = dx_time(99)
+        cfg.attack_ms = scaled_dx_time(cfg.attack_ms, rate_factor, fastest * 0.25f32)
+        cfg.hold_ms = scaled_dx_time(cfg.hold_ms, rate_factor, fastest)
+        cfg.decay_ms = scaled_dx_time(cfg.decay_ms, rate_factor, fastest)
+        cfg.release_ms = scaled_dx_time(cfg.release_ms, rate_factor, fastest)
+    }
+    let value = env.advance(cfg, sr, SYNTH_QUANTUM)
+    let .Some(dx) = op.dx_levels else { return value }
+    let u = env.phase
+    env.value = match env.stage {
+        .Delay | .Idle => 0.0f32
+        .Attack => dx.l4 + (dx.l1 - dx.l4) * shape_curve(u, op.env.attack_curve)
+        .Hold => dx.l1 + (dx.l2 - dx.l1) * shape_curve(u, op.env.decay_curve)
+        .Decay => dx.l2 + (op.env.sustain - dx.l2) * shape_curve(u, op.env.decay_curve)
+        .Sustain => op.env.sustain
+        .Release => value + dx.l4 * shape_curve(u, op.env.release_curve)
+    }
+    env.value
+}
+
+/// Env1..3 read OP1..3. OscAPitch moves the whole ratio stack, OscBPitch
+/// offsets modulators, OscAWarp scales PM depth, OscALevel and OscBLevel
+/// trim carriers and modulators. OscAPan moves the stereo voice.
+priv fn FmVoice.update(
+    mut v: FmVoice, p: FmCorePatch, sr: f32, bpm: f32, wheel: f32, bend: f32, pressure: f32,
+) {
+    let alive = false
+    for i in 0..6u64 {
+        let _ = advance_fm_env(mut v.envs[i], p.ops[i], sr, v.rate_factor[i])
+        if p.out_levels[i] != 0.0f32 && v.envs[i].is_active() { alive = true }
+    }
+    // Retire after the last gain ramp. Even a release shorter than one
+    // control quantum must reach zero before the slot becomes available.
+    v.finishing = !alive && !v.gate
+    let frames = SYNTH_QUANTUM.to_f32()
+    let glide = audio.clamp_f32(p.glide_ms * 0.001f32 * sr, 0.0f32, 10.0f32 * sr)
+    v.pitch += (v.note.to_f32() - v.pitch) * frames / (glide + frames)
+    let vals = ModValues {
+        env1: v.envs[0].value, env2: v.envs[1].value, env3: v.envs[2].value,
+        velocity: v.velocity, key_track: (v.pitch - 60.0f32) / 48.0f32,
+        mod_wheel: wheel, pitch_bend: bend, aftertouch: pressure, note_rand: v.random,
+    }
+    let acc = evaluate_controls(p.controls, mut v.lfos, move vals, bpm, sr)
+    let hz = audio.midi_to_hz(v.pitch + p.transpose + bend * p.pitch_bend_range + acc.osc_a_pitch)
+    v.depth = 0.15915494f32 * audio.clamp_f32(1.0f32 + acc.osc_a_warp, 0.0f32, 8.0f32)
+    for i in 0..6u64 {
+        let op = p.ops[i]
+        let carrier = p.out_levels[i] != 0.0f32
+        let base = if op.fixed_hz > 0.0f32 { op.fixed_hz } else { hz * op.ratio }
+        let st = op.detune_cents * 0.01f32 + if carrier { 0.0f32 } else { acc.osc_b_pitch }
+        let dt = base * audio.fast_exp2(st / 12.0f32) / sr
+        v.dt[i] = audio.clamp_f32(dt, 0.0f32, 0.49f32)
+        v.mip[i] = wavetable_mip_for_dt(v.dt[i])
+        let trim = if carrier { acc.osc_a_level } else { acc.osc_b_level }
+        let vel = 1.0f32 - audio.clamp_f32(op.vel_sens, 0.0f32, 1.0f32) * (1.0f32 - v.velocity)
+        // Roll off operators nearing Nyquist instead of folding a high ratio down.
+        let band = audio.clamp_f32((0.49f32 - dt) * 20.0f32, 0.0f32, 1.0f32)
+        // Cap positive keyboard scaling while retaining the panel's 100–200% range.
+        let level = std.num.min(std.num.max(1.0f32, op.level), op.level * v.key_gain[i])
+        let target = audio.clamp_f32(level + trim, 0.0f32, 4.0f32) * vel * v.envs[i].value * band
+        v.gain_step[i] = (target - v.gain[i]) / frames
+    }
+    let (l, r) = audio.equal_power_pan((v.random * 2.0f32 - 1.0f32) * p.pan_spread + acc.osc_a_pan)
+    let gain = audio.clamp_f32(p.master_gain + acc.master_gain, 0.0f32, 2.0f32)
+    v.left = l * gain
+    v.right = r * gain
+    v.modulation = acc
+    v.remaining = SYNTH_QUANTUM
+}
+
+@inline(always)
+priv fn fm_wave(wave: FmOpWave, phase: f32, wt: Wavetable, mip: u64) -> f32 {
+    // Remove the DC component of the rectified waveforms before routing.
+    match wave {
+        .Sine => audio.fast_sin01(phase)
+        .HalfSine => std.num.max(audio.fast_sin01(phase), 0.0f32) - 0.31830989f32
+        .AbsSine => std.f32.abs(audio.fast_sin01(phase)) - 0.63661977f32
+        .QuarterSine => std.num.max(audio.fast_sin01(phase * 2.0f32), 0.0f32) - 0.31830989f32
+        .Sawish => audio.fast_sin01(phase + 0.12f32 * audio.fast_sin01(phase))
+        .Wavetable => wt.sample(phase, 0.0f32, mip)
+    }
+}
+
+@inline(always)
+priv fn FmVoice.step(mut v: FmVoice, p: FmCorePatch, wt: Wavetable) -> (f32, f32) {
+    let mix = 0.0f32
+    // OP6 first: feed-forward DX stacks use the current sample. Self-feedback
+    // and DX stack returns see the mean of the last two completed samples.
+    // User-authored reverse matrix edges retain their single-sample delay.
+    for k in 0..6u64 {
+        let i = 5u64 - k
+        let pm = 0.0f32
+        for j in 0..6u64 {
+            let depth = p.mod_matrix[i][j]
+            if depth == 0.0f32 { continue }
+            let feedback = i == j || (j < i && p.ops[i].dx_levels.is_some())
+            let source = if feedback { 0.5f32 * (v.signal[j] + v.previous[j]) } else { v.signal[j] }
+            pm += depth * source
+        }
+        let y = fm_wave(p.ops[i].wave, v.phase[i] + pm * v.depth, wt, v.mip[i])
+        let next = v.phase[i] + v.dt[i]
+        v.phase[i] = if next >= 1.0f32 { next - 1.0f32 } else { next }
+        v.gain[i] += v.gain_step[i]
+        v.previous[i] = v.signal[i]
+        v.signal[i] = y * v.gain[i]
+        mix += v.signal[i] * p.out_levels[i]
+    }
+    v.last_l = mix * v.left + v.tail_l
+    v.last_r = mix * v.right + v.tail_r
+    v.tail_l = audio.denorm_guard(v.tail_l * 0.92f32)
+    v.tail_r = audio.denorm_guard(v.tail_r * 0.92f32)
+    (v.last_l, v.last_r)
+}
+
+pub fn TympFmSynth.render_block_add(mut s: TympFmSynth, mut out_l: [f32], mut out_r: [f32], frames: u64) {
+    let n = std.num.min(frames, std.num.min(out_l.len(), out_r.len()))
+    for v in mut s.voices {
+        let pos = 0u64
+        while v.active && pos < n {
+            if v.remaining == 0 {
+                v.update(s.patch, s.sr_hz, s.bpm, s.mod_wheel, s.pitch_bend, s.aftertouch)
+            }
+            let count = std.num.min(v.remaining, n - pos)
+            for i in pos..(pos + count) {
+                let (l, r) = v.step(s.patch, s.wt)
+                out_l[i] += l
+                out_r[i] += r
+            }
+            v.remaining -= count
+            if v.finishing && v.remaining == 0 {
+                v.active = false
+                v.last_l = 0.0f32
+                v.last_r = 0.0f32
+            }
+            pos += count
+        }
+    }
+}
+
+pub struct TympFmInstrument {
+    pub synth: TympFmSynth
+    pub fx: StudioFxRack
+}
+
+pub fn TympFmInstrument.new(move patch: FmPatch, max_voices: u64, sr_hz: f32, bpm: f32) -> TympFmInstrument {
+    let synth = TympFmSynth.from_patch(move patch.core, max_voices, sr_hz)
+    synth.bpm = bpm
+    let fx = StudioFxRack.new(move patch.fx, synth.sr_hz, bpm)
+    TympFmInstrument { synth, fx }
+}
+
+pub fn TympFmInstrument.render_block(mut inst: TympFmInstrument, mut l: [f32], mut r: [f32], frames: u64) {
+    let n = std.num.min(frames, std.num.min(l.len(), r.len()))
+    for i in 0..n { l[i] = 0.0f32; r[i] = 0.0f32 }
+    inst.synth.render_block_add(mut l, mut r, n)
+    let latest = 0u64
+    for i in 0..inst.synth.voices.len() {
+        if inst.synth.voices[i].serial > inst.synth.voices[latest].serial { latest = i }
+    }
+    process_synth_rack(mut inst.fx, inst.synth.voices[latest].modulation, mut l, mut r, n)
+}
+
+pub fn render_fm_track(
+    move patch: FmPatch, notes: [tympanic.midi.MidiNote], ppqn: u16, bpm: f64,
+    total_frames: u64, max_voices: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let inst = TympFmInstrument.new(move patch, max_voices, audio.SR_F32, bpm.to_f32())
+    render_instrument_notes(notes, ppqn, bpm, total_frames) { events, mut l, mut r, count =>
+        for ev in events {
+            if ev.is_on { inst.synth.note_on(ev.note, ev.vel) } else { inst.synth.note_off(ev.note) }
+        }
+        inst.render_block(mut l, mut r, count)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Yamaha format 9 VMEM cartridge import
+// -----------------------------------------------------------------------------
+
+// Yamaha DX7/9 service manual, "OPS ALGORITHMS of DX7", printed page 20.
+// Each pair is source then destination in panel numbering (65 = OP6 -> OP5).
+// The last pair is the adjustable feedback return, including the two stack
+// returns in algorithms 4 and 6. Operators with no ordinary output are carriers.
+priv const DX7_ROUTES: [[u8; 6]; 32] = [
+    [21, 43, 54, 65,  0, 66] // 1
+    [21, 43, 54, 65,  0, 22]
+    [21, 32, 54, 65,  0, 66]
+    [21, 32, 54, 65,  0, 46]
+    [21, 43, 65,  0,  0, 66] // 5
+    [21, 43, 65,  0,  0, 56]
+    [21, 43, 53, 65,  0, 66]
+    [21, 43, 53, 65,  0, 44]
+    [21, 43, 53, 65,  0, 22]
+    [21, 32, 54, 64,  0, 33] // 10
+    [21, 32, 54, 64,  0, 66]
+    [21, 43, 53, 63,  0, 22]
+    [21, 43, 53, 63,  0, 66]
+    [21, 43, 54, 64,  0, 66]
+    [21, 43, 54, 64,  0, 22] // 15
+    [21, 31, 43, 51, 65, 66]
+    [21, 31, 43, 51, 65, 22]
+    [21, 31, 41, 54, 65, 33]
+    [21, 32, 64, 65,  0, 66]
+    [31, 32, 54, 64,  0, 33] // 20
+    [31, 32, 64, 65,  0, 33]
+    [21, 63, 64, 65,  0, 66]
+    [32, 64, 65,  0,  0, 66]
+    [63, 64, 65,  0,  0, 66]
+    [64, 65,  0,  0,  0, 66] // 25
+    [32, 54, 64,  0,  0, 66]
+    [32, 54, 64,  0,  0, 33]
+    [21, 43, 54,  0,  0, 55]
+    [43, 65,  0,  0,  0, 66]
+    [43, 54,  0,  0,  0, 55] // 30
+    [65,  0,  0,  0,  0, 66]
+    [ 0,  0,  0,  0,  0, 66]
+]
+
+priv fn route_dx7(mut core: FmCorePatch, algorithm: u8, feedback: u8) {
+    core.out_levels = [1.0f32; 6]
+    core.mod_matrix = [[0.0f32; 6]; 6]
+    for i in 0..6u64 {
+        let edge = DX7_ROUTES[algorithm.to_u64()][i].to_u64()
+        if edge == 0 { continue }
+        let src = edge / 10 - 1
+        let dst = edge % 10 - 1
+        if i == 5 {
+            if feedback > 0 {
+                core.mod_matrix[dst][src] = 6.2831853f32 * audio.fast_exp2(feedback.to_f32() - 8.0f32)
+            }
+        } else {
+            core.mod_matrix[dst][src] = 12.0f32
+            core.out_levels[src] = 0.0f32
+        }
+    }
+}
+
+// MSFA's 64 rate steps have four mantissas per octave. Express an
+// eight-octave falling segment at the 44.1 kHz reference clock in ms,
+// leaving the four imported times editable in the common panel.
+priv fn dx_time(rate: u8) -> f32 {
+    let q = std.num.min(rate, 99u8).to_u32() * 41 / 64
+    let step = (4u32 + q % 4) << (q / 4)
+    std.num.min(30000.0f32, 760871.5f32 / step.to_f32())
+}
+
+priv fn dx_level(level: u8) -> f32 {
+    if level == 0 { return 0.0f32 }
+    let l = std.num.min(level, 99u8).to_f32()
+    // Approximate the compressed knee at low output levels. Above the
+    // knee the DX scale is exactly eight steps per amplitude doubling.
+    let units = if l < 20.0f32 { 48.0f32 * (l * 0.05f32).sqrt() } else { l + 28.0f32 }
+    audio.fast_exp2((units - 127.0f32) * 0.125f32)
+}
+
+priv fn dx_key_gain(dx: Dx7Levels, note: u8) -> f32 {
+    let offset = note.to_i32() - dx.breakpoint.to_i32() - 21
+    let depth = if offset < 0 { dx.left_depth } else { dx.right_depth }
+    if depth == 0 { return 1.0f32 }
+    let curve = if offset < 0 { dx.curves & 3 } else { (dx.curves >> 2) & 3 }
+    let groups = (if offset < 0 { -offset } else { offset }) / 3
+    let x = groups.to_f32()
+    let weight = if curve == 1 || curve == 2 {
+        std.num.min(31.25f32, (audio.fast_exp2(x * 0.22f32) - 1.0f32) * 0.48f32)
+    } else { x }
+    let units = std.f32.floor(weight * std.num.min(99u8, depth).to_f32() * 329.0f32 / 4096.0f32)
+    audio.fast_exp2(audio.clamp_f32(units * if curve < 2 { -0.125f32 } else { 0.125f32 }, -16.0f32, 16.0f32))
+}
+
+priv fn dx_operator(data: [u8]) -> FmOpConfig {
+    let coarse = (data[15] >> 1u8) & 31u8
+    let fine = std.num.min(data[16], 99u8).to_f32() * 0.01f32
+    let fixed = (data[15] & 1u8) != 0
+    let ratio = if coarse == 0 { 0.5f32 } else { coarse.to_f32() }
+    let detune = std.num.min((data[12] >> 3u8) & 15u8, 14u8).to_f32() - 7.0f32
+    FmOpConfig {
+        ratio: if fixed { 1.0f32 } else { ratio * (1.0f32 + fine) }
+        fixed_hz: if fixed { std.f32.pow(10.0f32, (coarse & 3u8).to_f32() + fine) } else { 0.0f32 }
+        detune_cents: detune * 1.25f32
+        vel_sens: ((data[13] >> 2u8) & 7u8).to_f32() / 7.0f32
+        level: dx_level(data[14])
+        env: EnvConfig {
+            attack_ms: 0.25f32 * dx_time(data[0]), hold_ms: dx_time(data[1]),
+            decay_ms: dx_time(data[2]), sustain: dx_level(data[6]), release_ms: dx_time(data[3]),
+        }
+        dx_levels: .Some(Dx7Levels {
+            l1: dx_level(data[4]), l2: dx_level(data[5]), l4: dx_level(data[7])
+            rate_scale: data[12] & 7, breakpoint: data[8], left_depth: data[9], right_depth: data[10], curves: data[11]
+        })
+    }
+}
+
+priv fn dx_pitch_mod(mut c: SynthControls, voice: [u8]) {
+    // Reconstruct the key-on pitch contour on LFO3 for e.g. the forged timpani.
+    let t1 = dx_time(voice[102])
+    let t2 = dx_time(voice[103])
+    let total = t1 + t2 + dx_time(voice[104])
+    let peg = MsegConfig { mode: .OneShot, rate_hz: 1000.0f32 / total, count: 4, bipolar: true, smooth_ms: 0.1f32 }
+    let times: [f32; 4] = [0.0f32, t1 / total, (t1 + t2) / total, 1.0f32]
+    for i in 0..4u64 {
+        let level = voice[106 + (i + 3) % 4]
+        peg.points[i] = MsegPoint { x: times[i], y: level.to_f32() * 0.01f32 }
+    }
+    c.lfos[2] = peg
+    c.matrix.route(.Lfo3, .OscAPitch, 24.0f32)
+    let rate = std.num.max(1u32, 165u32 * std.num.min(voice[112], 99u8).to_u32() / 64)
+    let scale = 11 + (std.num.max(rate, 160u32) - 160) / 16
+    c.lfos[0] = MsegConfig.triangle((rate * scale).to_f32() * 0.0058651026f32, true)
+    let sensitivity = ((voice[116] >> 4u8) & 7u8).to_f32()
+    c.matrix.route(.Lfo1, .OscAPitch, sensitivity * voice[114].to_f32() * 0.004f32)
+    c.matrix.add(ModSlot { src: .Lfo1, dst: .OscAPitch, amount: 0.28f32, aux: .ModWheel })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dx7ImportError { InvalidIndex, InvalidHeader, InvalidData, InvalidChecksum }
+
+/// Strict variant with diagnostics. A bank is exactly one format-9 message
+/// (MIDI channels 1..16), with a Yamaha 7-bit checksum over all 4096 data bytes.
+pub fn try_import_dx7_syx_voice(syx_bytes: [u8], voice_idx: u8) -> FmPatch fails { Dx7ImportError } {
+    if voice_idx >= 32 { fail .InvalidIndex }
+    if syx_bytes.len() != 4104 || syx_bytes[0] != 0xF0 || syx_bytes[1] != 0x43 || syx_bytes[2] > 15
+        || syx_bytes[3] != 9 || syx_bytes[4] != 32 || syx_bytes[5] != 0 || syx_bytes[4103] != 0xF7 {
+        fail .InvalidHeader
+    }
+    let sum = 0u32
+    for i in 6..4103u64 {
+        if syx_bytes[i] >= 128 { fail .InvalidData }
+        sum += syx_bytes[i].to_u32()
+    }
+    if (sum & 127u32) != 0 { fail .InvalidChecksum }
+    let start = 6u64 + 128u64 * voice_idx.to_u64()
+    let voice = syx_bytes[start..(start + 128)]
+    let name = std.bytes.Bytes.with_capacity(10)
+    for i in 118..128u64 {
+        let ch = voice[i]
+        name.push_byte(if ch < 32 || ch == 127 { 32u8 } else { ch })
+    }
+    let label = name.to_str() catch { std.Malformed { .. } => "DX7" }
+    let core = FmCorePatch {
+        name: label.trim(), transpose: std.num.min(voice[117], 48u8).to_f32() - 24.0f32,
+        master_gain: 0.23f32, pan_spread: 0.15f32,
+    }
+    for i in 0..6u64 {
+        let offset = (5u64 - i) * 17
+        core.ops[i] = dx_operator(voice[offset..(offset + 17)])
+    }
+    route_dx7(mut core, voice[110] & 31u8, voice[111] & 7u8)
+    dx_pitch_mod(mut core.controls, voice)
+    FmPatch { core }
+}
+
+/// Zero-based voice index. Invalid input returns a named, silent patch.
+/// Use try_import_dx7_syx_voice when the caller needs the exact failure.
+pub fn import_dx7_syx_voice(syx_bytes: [u8], voice_idx: u8) -> FmPatch {
+    try_import_dx7_syx_voice(syx_bytes, voice_idx) ?? FmPatch {
+        core: FmCorePatch { name: "Invalid DX7 cartridge", master_gain: 0.0f32, out_levels: [0.0f32; 6] }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FmFactoryPatch {
+    CrystalEp, SlapFmBass, CathedralOrgan, CyberBellPluck, ProgLeadFm, DarkChoirFm
+    CopperReed, VesperPad, DynamoGrand, TinLantern, FretlessBass, PaperShamisen, OrbitRelay, OverpassLead
+}
+
+priv fn fm_op(ratio: f32, level: f32, env: EnvConfig) -> FmOpConfig {
+    FmOpConfig { ratio, level, env }
+}
+
+pub fn factory_fm_patch(kind: FmFactoryPatch) -> FmPatch {
+    let c = FmCorePatch {}
+    let fx = FxRackConfig {}
+    c.controls.matrix.add(ModSlot { src: .Lfo1, dst: .OscAPitch, amount: 0.28f32, aux: .ModWheel })
+    c.controls.matrix.route(.Macro1, .OscAWarp, 0.8f32)
+    c.controls.matrix.route(.Macro2, .FxReverbMix, 0.25f32)
+    match kind {
+        .CopperReed => copper_reed(mut c, mut fx)
+        .VesperPad => vesper_pad(mut c, mut fx)
+        .DynamoGrand => dynamo_grand(mut c, mut fx)
+        .TinLantern => tin_lantern(mut c, mut fx)
+        .FretlessBass => fretless_bass(mut c, mut fx)
+        .PaperShamisen => paper_shamisen(mut c, mut fx)
+        .OrbitRelay => orbit_relay(mut c, mut fx)
+        .OverpassLead => overpass_lead(mut c, mut fx)
+        .CrystalEp => {
+            c.name = "Crystal EP"
+            // Two stretched tines and a short, velocity-sensitive hammer partial.
+            let body = EnvConfig { attack_ms: 3.0f32, decay_ms: 3600.0f32, sustain: 0.08f32, release_ms: 380.0f32 }
+            c.ops = [
+                fm_op(1.0f32, 1.0f32, body), fm_op(1.0f32, 0.76f32, EnvConfig.pluck(1450.0f32)),
+                fm_op(1.0f32, 0.64f32, body), fm_op(14.0f32, 0.43f32, EnvConfig.pluck(440.0f32)),
+                fm_op(2.0f32, 0.38f32, EnvConfig.pluck(780.0f32)), fm_op(3.0f32, 0.5f32, EnvConfig.pluck(90.0f32)),
+            ]
+            c.ops[2].detune_cents = 3.2f32
+            c.ops[3].vel_sens = 0.94f32
+            c.out_levels = [1.0f32, 0.0f32, 0.75f32, 0.0f32, 0.42f32, 0.0f32]
+            c.mod_matrix[0][1] = 1.7f32
+            c.mod_matrix[2][3] = 1.15f32
+            c.mod_matrix[4][5] = 2.1f32
+            c.master_gain = 0.26f32
+            fx.hyper = HyperConfig { chorus_mix: 0.32f32, chorus_rate_hz: 0.62f32, dim_mix: 0.18f32 }
+            fx.eq.bands[0] = VisualEqBand { kind: .Bell, freq_hz: 330.0f32, gain_db: -1.8f32 }
+            fx.reverb = ReverbConfig { mix: 0.19f32, decay_s: 1.8f32 }
+        }
+        .SlapFmBass => {
+            c.name = "Slap FM Bass"
+            c.mono = true
+            c.glide_ms = 12.0f32
+            c.pan_spread = 0.0f32
+            c.ops = [
+                fm_op(1.0f32, 1.0f32, EnvConfig.bass()), fm_op(1.0f32, 0.73f32, EnvConfig.pluck(450.0f32)),
+                fm_op(0.5f32, 0.64f32, EnvConfig.bass()), fm_op(2.0f32, 0.64f32, EnvConfig.pluck(160.0f32)),
+                fm_op(3.0f32, 0.5f32, EnvConfig.pluck(150.0f32)), fm_op(7.0f32, 0.8f32, EnvConfig.pluck(72.0f32)),
+            ]
+            c.ops[5].wave = .HalfSine
+            c.out_levels = [1.0f32, 0.0f32, 0.65f32, 0.0f32, 0.58f32, 0.0f32]
+            c.mod_matrix[0][1] = 3.6f32
+            c.mod_matrix[1][3] = 1.45f32
+            c.mod_matrix[4][5] = 4.0f32
+            c.mod_matrix[5][5] = 0.54f32
+            c.controls.matrix.route(.Lfo3, .OscAPitch, 1.1f32)
+            fx.crunch = CrunchConfig { mode: .Tube, drive: 2.5f32, mix: 0.26f32 }
+            fx.ott = OttConfig { enabled: true, depth: 0.27f32, low_db: 0.8f32 }
+        }
+        .CathedralOrgan => {
+            c.name = "Cathedral Organ"
+            let pipes: [f32; 6] = [0.5f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 6.0f32]
+            c.out_levels = [0.54f32, 1.0f32, 0.62f32, 0.41f32, 0.26f32, 0.15f32]
+            for i in 0..6u64 {
+                c.ops[i] = FmOpConfig {
+                    ratio: pipes[i], vel_sens: 0.14f32, detune_cents: i.to_f32() * 0.6f32 - 1.5f32,
+                    env: EnvConfig { attack_ms: 25.0f32, sustain: 0.94f32, release_ms: 280.0f32 },
+                }
+            }
+            c.master_gain = 0.16f32
+            c.mod_matrix[5][5] = 0.38f32
+            fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 37.0f32 }
+            fx.reverb = ReverbConfig { mix: 0.45f32, decay_s: 4.4f32, predelay_ms: 44.0f32, size: 1.2f32 }
+        }
+        .CyberBellPluck => {
+            c.name = "Cyber Bell Pluck"
+            c.ops = [
+                fm_op(1.0f32, 1.0f32, EnvConfig.pluck(1800.0f32)), fm_op(2.76f32, 0.8f32, EnvConfig.pluck(690.0f32)),
+                fm_op(2.01f32, 0.58f32, EnvConfig.pluck(950.0f32)), fm_op(5.4f32, 0.68f32, EnvConfig.pluck(360.0f32)),
+                fm_op(4.1f32, 0.3f32, EnvConfig.pluck(300.0f32)), fm_op(1.0f32, 0.45f32, EnvConfig.pluck(70.0f32)),
+            ]
+            c.ops[5].fixed_hz = 1810.0f32
+            c.ops[5].wave = .QuarterSine
+            c.out_levels = [1.0f32, 0.0f32, 0.55f32, 0.0f32, 0.3f32, 0.0f32]
+            c.mod_matrix[0][1] = 3.1f32
+            c.mod_matrix[2][3] = 2.2f32
+            c.mod_matrix[4][5] = 2.6f32
+            fx.echo = EchoConfig { mix: 0.35f32, left_beats: 0.375f32, right_beats: 0.75f32 }
+            fx.reverb = ReverbConfig { mix: 0.27f32, decay_s: 2.8f32 }
+        }
+        .ProgLeadFm => {
+            c.name = "Prog Lead FM"
+            c.mono = true
+            c.legato = true
+            c.glide_ms = 42.0f32
+            c.pitch_bend_range = 7.0f32
+            c.ops[0].wave = .Sawish
+            c.ops[1].ratio = 2.0f32
+            c.ops[2].ratio = 0.5f32
+            c.ops[3].wave = .AbsSine
+            c.ops[4].detune_cents = -5.0f32
+            c.ops[5] = fm_op(3.0f32, 0.86f32, EnvConfig.pluck(190.0f32))
+            c.out_levels = [1.0f32, 0.0f32, 0.38f32, 0.0f32, 0.42f32, 0.0f32]
+            c.mod_matrix[0][1] = 1.6f32
+            c.mod_matrix[1][1] = 0.62f32
+            c.mod_matrix[2][3] = 0.7f32
+            c.mod_matrix[4][5] = 2.5f32
+            c.controls.matrix.route(.Aftertouch, .OscAWarp, 0.7f32)
+            fx.crunch = CrunchConfig { mode: .SoftClip, drive: 2.35f32, mix: 0.38f32 }
+            fx.echo = EchoConfig { mix: 0.29f32, feedback: 0.31f32 }
+            fx.reverb.mix = 0.16f32
+        }
+        .DarkChoirFm => {
+            c.name = "Dark Choir FM"
+            for i in 0..6u64 { c.ops[i].env = EnvConfig.pad() }
+            c.ops[0].wave = .Wavetable
+            c.ops[1].ratio = 3.0f32
+            c.ops[2].detune_cents = -6.0f32
+            c.ops[3].ratio = 5.0f32
+            c.ops[4].detune_cents = 5.0f32
+            c.ops[5].ratio = 2.0f32
+            c.out_levels = [0.84f32, 0.0f32, 0.54f32, 0.0f32, 0.48f32, 0.0f32]
+            c.mod_matrix[0][1] = 0.09f32
+            c.mod_matrix[2][3] = 0.45f32
+            c.mod_matrix[4][5] = 0.68f32
+            c.controls.matrix.route(.Lfo2, .OscAWarp, 0.65f32)
+            c.controls.matrix.route(.Lfo4, .OscAPan, 0.18f32)
+            c.master_gain = 0.22f32
+            fx.hyper = HyperConfig { chorus_mix: 0.4f32, dim_mix: 0.42f32, dim_size: 0.62f32 }
+            fx.phaser = PhaserConfig { mix: 0.17f32, rate_hz: 0.19f32 }
+            fx.reverb = ReverbConfig { mix: 0.41f32, decay_s: 3.6f32, predelay_ms: 34.0f32 }
+        }
+    }
+    FmPatch { core: c, fx }
+}
+
+// -----------------------------------------------------------------------------
+// Regression and throughput checks
+// -----------------------------------------------------------------------------
+
+priv fn check_synth_stereo(l: [f32], r: [f32]) {
+    let energy_l = 0.0f32
+    let energy_r = 0.0f32
+    for i in 0..l.len() {
+        assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i])
+        energy_l += l[i] * l[i]
+        energy_r += r[i] * r[i]
+    }
+    assert energy_l > 0.0001f32 && energy_r > 0.0001f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm_core_budget(mut s: TympFmSynth, mut l: [f32], mut r: [f32]) {
+    s.note_on(60, 0.86f32)
+    s.note_on(67, 0.76f32)
+    s.set_sustain(true)
+    s.note_off(60)
+    s.render_block_add(mut l, mut r, l.len())
+    s.set_sustain(false)
+    s.all_notes_off()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm_instrument_budget(mut inst: TympFmInstrument, mut l: Vec<f32>, mut r: Vec<f32>) {
+    for key in 0..8u64 { inst.synth.note_on((48 + key * 3).to_u8(), 0.8f32) }
+    let pos = 0u64
+    while pos < l.len() {
+        let end = std.num.min(pos + 256, l.len())
+        inst.render_block(mut l.slice_mut(pos, end), mut r.slice_mut(pos, end), end - pos)
+        pos = end
+    }
+}
+
+test "TympFM core and 8-voice instrument plus FX render in real time without allocations" {
+    let l: Vec<f32> = Vec.filled(48000, 0.0f32)
+    let r: Vec<f32> = Vec.filled(48000, 0.0f32)
+    let s = TympFmSynth.from_patch(FmCorePatch {}, 2, audio.SR_F32)
+    fm_core_budget(mut s, mut l.slice_mut(0, 1024), mut r.slice_mut(0, 1024))
+    check_synth_stereo(l.view_of(), r.view_of())
+    let inst = TympFmInstrument.new(factory_fm_patch(.CrystalEp), 8, audio.SR_F32, 128.0f32)
+    let start = std.perf.now_ns()
+    fm_instrument_budget(mut inst, mut l, mut r)
+    let elapsed = std.perf.now_ns() - start
+    provide { std.sys.Host } { std.sys.Stdio.write_out("TympFM 48000 frames in $elapsed ns\n")? }
+    assert elapsed < 1_000_000_000u64
+    assert inst.synth.active_voices() == 8
+    check_synth_stereo(l.view_of(), r.view_of())
+    let snap = analyze_stereo(l.view_of(), r.view_of(), audio.SR)
+    assert snap.rms_db > -50.0f32 && snap.correlation < 0.9999f32
+}
+
+test "TympFM factory presets round-trip complete JSON and play scheduled MIDI" {
+    let kinds: [FmFactoryPatch; 6] = [.CrystalEp, .SlapFmBass, .CathedralOrgan, .CyberBellPluck, .ProgLeadFm, .DarkChoirFm]
+    let notes = [tympanic.midi.MidiNote { start_tick: 10, dur_tick: 140, note: 54, velocity: 104 }]
+    for kind in kinds {
+        let json = encode_fm_preset_json(factory_fm_patch(kind))
+        let patch = decode_fm_preset_json(json)?
+        assert encode_fm_preset_json(patch) == json
+        let (l, r) = render_fm_track(move patch, notes, 480, 120.0, 8192, 4)
+        assert l.len() == 8192 && r.len() == 8192
+        for i in 0..500u64 { assert std.f32.abs(l[i]) < 1.0e-12f32 && std.f32.abs(r[i]) < 1.0e-12f32 }
+        check_synth_stereo(l.view_of(), r.view_of())
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn play_dx_voice(mut inst: TympFmInstrument, mut l: Vec<f32>, mut r: Vec<f32>) {
+    inst.synth.note_on(54, 0.9f32)
+    inst.render_block(mut l.slice_mut(0, 4096), mut r.slice_mut(0, 4096), 4096)
+}
+
+priv fn check_dx_bank(voices: [tympanic.presets.Dx7Voice]) fails { Dx7ImportError, std.json.Bad } {
+    assert voices.len() == 32
+    let bank = tympanic.presets.encode_dx7_cartridge(voices)
+    assert bank.len() == 4104
+    let l: Vec<f32> = Vec.filled(4096, 0.0f32)
+    let r: Vec<f32> = Vec.filled(4096, 0.0f32)
+    for i in 0..32u64 {
+        let p = try_import_dx7_syx_voice(bank.view_of(), i.to_u8())?
+        assert p.core.name == voices[i].name.trim()
+        assert p.core.transpose == voices[i].transpose.to_f32() - 24.0f32
+        for j in 0..6u64 {
+            let src = voices[i].ops[5 - j]
+            let op = p.core.ops[j]
+            let ratio = if src.coarse == 0 { 0.5f32 } else { src.coarse.to_f32() }
+            assert std.f32.abs(op.ratio - ratio * (1.0f32 + src.fine.to_f32() / 100.0f32)) < 0.00001f32
+            assert op.vel_sens == src.vel_sens.to_f32() / 7.0f32
+            assert op.detune_cents == (src.detune.to_f32() - 7.0f32) * 1.25f32
+            assert op.env.sustain == dx_level(src.l3)
+        }
+        if i == 0 {
+            let json = encode_fm_preset_json(p)
+            let back = decode_fm_preset_json(json)?
+            assert back.core.ops[0].dx_levels.is_some()
+            assert encode_fm_preset_json(back) == json
+        }
+        let inst = TympFmInstrument.new(move p, 2, audio.SR_F32, 120.0f32)
+        play_dx_voice(mut inst, mut l, mut r)
+        check_synth_stereo(l.view_of(), r.view_of())
+    }
+}
+
+test "TympFM imports and plays all 64 voices forged for the JRPG and PS1 DX7 cartridges" {
+    check_dx_bank(tympanic.presets.build_jrpg_dx7_voices())?
+    check_dx_bank(tympanic.ps1_presets.build_ps1_dx7_voices())?
+}
+
+test "TympFM DX7 parses all 32 algorithms, fixed Hz, feedback returns and invalid banks" {
+    let voices = tympanic.presets.build_jrpg_dx7_voices()
+    for i in 0..32u64 {
+        voices[i].algo = (i + 1).to_u8()
+        voices[i].feedback = 7
+    }
+    voices[0].ops[0] = tympanic.presets.Dx7Op {
+        fixed: true, coarse: 6, fine: 50, out_lvl: 99, detune: 2, vel_sens: 6,
+        r1: 99, r2: 80, r3: 60, r4: 40, l1: 95, l2: 80, l3: 70, l4: 0,
+    }
+    let bank = tympanic.presets.encode_dx7_cartridge(voices.view_of())
+    bank[2] = 15
+    let carriers: [u8; 32] = [
+        5, 5, 9, 9, 21, 21, 5, 5, 5, 9, 9, 5, 5, 5, 5, 1,
+        1, 1, 25, 11, 27, 29, 27, 31, 31, 11, 11, 37, 23, 39, 31, 63,
+    ]
+    for i in 0..32u64 {
+        let p = try_import_dx7_syx_voice(bank.view_of(), i.to_u8())?
+        let mask = 0u8
+        let returns = 0u64
+        for j in 0..6u64 {
+            if p.core.out_levels[j] > 0.0f32 { mask |= 1u8 << j.to_u8() }
+            for k in 0..=j {
+                if p.core.mod_matrix[j][k] > 0.0f32 { returns += 1 }
+            }
+        }
+        assert mask == carriers[i]
+        assert returns == 1
+        if i == 0 {
+            let op = p.core.ops[5]
+            assert std.f32.abs(op.fixed_hz - 316.22777f32) < 0.001f32
+            assert op.level == 1.0f32 && op.detune_cents < 0.0f32
+            assert op.env.attack_ms < op.env.hold_ms && op.env.hold_ms < op.env.decay_ms
+            assert op.env.release_ms > op.env.decay_ms
+            assert p.core.mod_matrix[4][5] > 0.0f32 && p.core.mod_matrix[5][5] > 0.0f32
+        }
+        if i == 3 { assert p.core.mod_matrix[5][3] > 0.0f32 }
+        if i == 5 { assert p.core.mod_matrix[5][4] > 0.0f32 }
+        if i == 21 { assert p.core.mod_matrix[2][5] == p.core.mod_matrix[4][5] }
+    }
+    assert (try try_import_dx7_syx_voice(bank.view_of(), 32)).is_err()
+    assert (try try_import_dx7_syx_voice(bank[0..4000], 0)).is_err()
+    bank[4102] ^= 1u8
+    assert (try try_import_dx7_syx_voice(bank.view_of(), 0)).is_err()
+    assert import_dx7_syx_voice(bank.view_of(), 0).core.master_gain == 0.0f32
+}
+
+test "TympFM handles stealing, release tails, mono return, glide, sustain and performance controls" {
+    let l: Vec<f32> = Vec.filled(16000, 0.0f32)
+    let r: Vec<f32> = Vec.filled(16000, 0.0f32)
+    let s = TympFmSynth.from_patch(FmCorePatch {}, 64, audio.SR_F32)
+    for i in 0..16u64 { s.note_on((48 + i).to_u8(), 0.9f32) }
+    assert s.active_voices() == 16
+    s.note_off(56)
+    s.note_on(90, 0.7f32)
+    assert s.voices[8].note == 90 && s.active_voices() == 16
+    let p = factory_fm_patch(.ProgLeadFm)
+    let mono = TympFmSynth.from_patch(move p.core, 0, audio.SR_F32)
+    mono.note_on(48, 0.9f32)
+    mono.render_block_add(mut l.slice_mut(0, 512), mut r.slice_mut(0, 512), 512)
+    let phase = mono.voices[0].phase[0]
+    mono.note_on(60, 0.7f32)
+    assert mono.voices[0].phase[0] == phase && mono.active_voices() == 1
+    mono.set_mod_wheel(0.8f32)
+    mono.set_pitch_bend(0.5f32)
+    mono.set_macro(0, 0.75f32)
+    mono.render_block_add(mut l.slice_mut(512, 1024), mut r.slice_mut(512, 1024), 512)
+    assert mono.voices[0].pitch > 48.0f32 && mono.voices[0].pitch < 60.0f32
+    assert mono.voices[0].modulation.osc_a_warp > 0.55f32
+    assert mono.voices[0].modulation.osc_a_pitch != 0.0f32
+    assert mono.voices[0].dt[0] > audio.midi_to_hz(mono.voices[0].pitch + 3.0f32) / audio.SR_F32
+    mono.note_off(60)
+    assert mono.voices[0].note == 48
+    mono.set_sustain(true)
+    mono.note_off(48)
+    assert mono.voices[0].gate && mono.voices[0].sustained
+    mono.set_sustain(false)
+    mono.render_block_add(mut l.slice_mut(1024, 16000), mut r.slice_mut(1024, 16000), 14976)
+    assert mono.active_voices() == 0
+}
+
+test "TympFM reverse PM, arbitrary self-feedback and fixed Hz are stable across split blocks" {
+    let p = FmCorePatch { pan_spread: 0.0f32 }
+    p.out_levels = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    p.ops[3].fixed_hz = 800.0f32
+    p.ops[3].env.release_ms = 0.5f32
+    p.mod_matrix[3][0] = 1.75f32
+    p.mod_matrix[0][3] = -0.62f32
+    p.mod_matrix[3][3] = 0.74f32
+    let whole = TympFmSynth.from_patch(p.clone(), 1, audio.SR_F32)
+    let split = TympFmSynth.from_patch(p.clone(), 1, audio.SR_F32)
+    p.mod_matrix[3][3] = 0.0f32
+    let open_loop = TympFmSynth.from_patch(move p, 1, audio.SR_F32)
+    whole.note_on(48, 1.0f32)
+    split.note_on(48, 1.0f32)
+    open_loop.note_on(48, 1.0f32)
+    let l: Vec<f32> = Vec.filled(2048, 0.0f32)
+    let r: Vec<f32> = Vec.filled(2048, 0.0f32)
+    let sl: Vec<f32> = Vec.filled(2048, 0.0f32)
+    let sr: Vec<f32> = Vec.filled(2048, 0.0f32)
+    whole.render_block_add(mut l.slice_mut(0, 2048), mut r.slice_mut(0, 2048), 2048)
+    split.render_block_add(mut sl.slice_mut(0, 113), mut sr.slice_mut(0, 113), 113)
+    split.render_block_add(mut sl.slice_mut(113, 2048), mut sr.slice_mut(113, 2048), 1935)
+    assert l == sl && r == sr
+    assert std.f32.abs(whole.voices[0].dt[3] * audio.SR_F32 - 800.0f32) < 0.01f32
+    assert whole.voices[0].signal[0] != 0.0f32
+    check_synth_stereo(l.view_of(), r.view_of())
+    sl = Vec.filled(2048, 0.0f32)
+    sr = Vec.filled(2048, 0.0f32)
+    open_loop.render_block_add(mut sl.slice_mut(0, 2048), mut sr.slice_mut(0, 2048), 2048)
+    assert l != sl
+    whole.note_off(48)
+    let tail_l: [f32; 32] = [0.0f32; 32]
+    let tail_r: [f32; 32] = [0.0f32; 32]
+    whole.render_block_add(mut tail_l, mut tail_r, 32)
+    assert whole.active_voices() == 0
+    assert std.f32.abs(tail_l[0]) > 0.0001f32 && std.f32.abs(tail_l[31]) < 0.00001f32
+}
+
+test "TympFM and TympVA reject incompatible schemas and malformed routing data" {
+    let fm = factory_fm_patch(.CrystalEp).to_doc()
+    fm.mod_matrix[4].clear()
+    assert (try decode_fm_preset_json(std.json.encode(fm))).is_err()
+    let va = factory_va_patch(.DreamyTapeKeys).to_doc()
+    va.schema = "tympanic.fm.v1"
+    assert (try decode_va_preset_json(std.json.encode(va))).is_err()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dx_feedback_probe(p: FmCorePatch, wt: Wavetable) {
+    let v = FmVoice {}
+    v.depth = 0.25
+    v.gain[5] = 1.0
+    v.signal[5] = 0.75
+    v.previous[5] = -0.25
+    let _ = v.step(p, wt)
+    assert (v.signal[5] - audio.fast_sin01(0.0625f32)).abs() < 0.000001
+    assert v.previous[5] == 0.75
+}
+
+test "EDM DX7 uses two completed feedback samples and keyboard-dependent rates and gains" {
+    let p = FmCorePatch {}
+    p.mod_matrix[5][5] = 1.0
+    dx_feedback_probe(p, build_wavetable(.BasicShapes, 1))
+    let bytes = [0u8; 17]
+    bytes[0] = 64
+    bytes[4] = 99
+    bytes[8] = 39
+    bytes[10] = 50
+    bytes[12] = 7
+    bytes[14] = 99
+    p.ops[0] = dx_operator(bytes)
+    let s = TympFmSynth.from_patch(move p, 2, 48000.0)
+    s.note_on(21, 1.0)
+    s.note_on(81, 1.0)
+    assert s.voices[0].rate_factor[0] == 1.0 && s.voices[0].key_gain[0] == 1.0
+    assert s.voices[1].rate_factor[0] < 0.1 && s.voices[1].key_gain[0] < 0.2
+    let v = FmVoice {}
+    let seed = 123u64
+    let previous = 0.0f32
+    for level in [1.0f32, 1.5f32, 2.0f32] {
+        s.patch.ops[0].level = level
+        v.start(s.patch, 60, 1.0, 1, mut seed)
+        v.update(s.patch, 48000.0, 120.0, 0.0, 0.0, 0.0)
+        assert v.key_gain[0] == 1.0 && v.gain_step[0] > previous
+        previous = v.gain_step[0]
+    }
+    v.start(s.patch, 63, 1.0, 2, mut seed)
+    assert v.key_gain[0] < 1.0 && v.rate_factor[0] < 1.0
+    s.patch.ops[0].dx_levels = .None
+    v.start(s.patch, 63, 1.0, 3, mut seed)
+    assert v.key_gain[0] == 1.0 && v.rate_factor[0] == 1.0
+    assert scaled_dx_time(0.3, 0.1, dx_time(99)) == 0.3f32
+    assert (dx_time(99) - 3.32f32).abs() < 0.01
+    assert dx_level(99) == 1.0 && dx_level(91) == 0.5 && dx_level(0) == 0.0
+}

@@ -1,0 +1,20 @@
+/// Optional Linux ALSA Sequencer destination. Use on the Studio UI thread only.
+namespace tympanic.daw
+
+pub extern service MidiPort {
+    /// Open once on demand. Returns the ALSA client ID (port 0) or a negative errno.
+    pub fn open() -> i32 = "tymp_audio_midi_open"
+    pub fn close() = "tymp_audio_midi_close"
+    /// One nonblocking read. The low byte is status, then data1 and data2.
+    /// Zero means idle. On a negative result, release held notes and stop this poll.
+    pub fn read_event() -> i32 = "tymp_audio_midi_read_event"
+}
+
+test "MidiPort starts closed and tolerates repeated shutdown without accessing ALSA" {
+    provide { MidiPort } {
+        assert MidiPort.read_event() < 0i32
+        MidiPort.close()
+        MidiPort.close()
+        assert MidiPort.read_event() < 0i32
+    }
+}

@@ -1,0 +1,52 @@
+namespace tympanic.daw
+
+test "Studio projects retain nonzero loop, hidden automation and native patch through atomic save" {
+    provide { std.sys.MemFs } {
+        let s = light_test_session()
+        s.set_song_bars(64)
+        s.set_loop(7, 26)
+        s.tracks[1].replace_lane(AutomationLane {
+            target: LaneId { control: .Pan }
+            enabled: false
+            points: [
+                ControlPoint { tick: 7200, value: 0.73, curve: .EaseIn }
+                ControlPoint { tick: 63 * BAR_TICKS, value: 0.28 }
+            ]
+        })?
+        s.tracks[1].inst.set_synth_knob(2, 0.39)
+        save_project(s, "project.json")?
+        let r = load_project("project.json")?
+        assert r.song_bars == 64 && r.loop_start_bar == 7 && r.loop_end_bar == 26
+        assert r.playhead_tick == (7u32 * BAR_TICKS).to_f32()
+        assert r.tracks[1].automation == s.tracks[1].automation
+        assert r.tracks[1].inst.to_compact_preset_json() == s.tracks[1].inst.to_compact_preset_json()
+        let doc = StudioSessionDoc.from_session(r)
+        doc.loop_start_bar = 26
+        assert (try doc.to_session()).is_err()
+        doc.loop_start_bar = 0
+        doc.loop_end_bar = .None
+        let legacy = std.json.encode(doc).replace("\"loop_start_bar\":0,", "")
+        let old = StudioSessionDoc.decode_json(legacy)?.to_session()?
+        assert old.loop_start_bar == 0 && old.loop_end_bar == 64
+        doc.tracks[1].automation[0].points[1].tick = 7200
+        assert (try doc.to_session()).is_err()
+        doc.tracks[1].automation[0].points[1].tick = 8800
+        let duplicate = doc.tracks[1].automation[0].clone()
+        doc.tracks[1].automation.push(move duplicate)
+        assert (try doc.to_session()).is_err()
+    }
+}
+
+test "Studio library round-trips all 135 factory identities and exact parameters" {
+    let s = DawSession.new_project()
+    let library = factory_library()
+    assert library.len() == 135
+    for entry in library {
+        s.tracks[0].swap_daw_preset(entry.preset, s.bpm)
+        let patch = s.tracks[0].inst.to_compact_preset_json()
+        let doc = StudioSessionDoc.from_session(s)
+        let restored = StudioSessionDoc.decode_json(std.json.encode(doc))?.to_session()?
+        assert restored.tracks[0].preset == entry.preset && restored.tracks[0].inst.preset == entry.preset
+        assert restored.tracks[0].inst.to_compact_preset_json() == patch
+    }
+}

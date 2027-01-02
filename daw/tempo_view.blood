@@ -1,0 +1,249 @@
+/// The conductor is drawn in MIDI ticks, shared by tempo anchors, meter
+/// boundaries, transport and hit testing. Each fill layer owns at most 60 steps.
+namespace tympanic.daw
+
+priv const TEMPO_AXIS: f32 = 52.0
+priv const TEMPO_RULER: f32 = 46.0
+
+priv fn tempo_btn(mut v: ui.View<StudioMsg>, key: str, label: str, action: TempoAction, active: bool = false, accent: u32 = ACCENT_GOLD) {
+    pill_btn(mut v, key, label, active, accent, .Tempo { action })
+}
+
+priv fn tempo_controls(mut v: ui.View<StudioMsg>, s: StudioState, width: f32) {
+    let tick = focus_tick(s)
+    let bpm = audio.fmt_fixed(s.session.conductor.tempo_at(tick), 1)
+    let duration = audio.fmt_fixed(s.session.frame_at(s.session.song_ticks().to_f64()).to_f32() / audio.SR_F32, 2)
+    let grid = match s.tempo.step { 0 => "Bar", 1 => "Beat", _ => step_label(s.tempo.step) }
+    let view = match s.tempo.view { 0 => "Song", 1 => "1 bar", _ => "4 bars" }
+    let small = studio_text(mut v, .Caption, INK_MUTED)
+    let gold = studio_text(mut v, .Heading, ACCENT_GOLD, true)
+    let info = studio_text(mut v, .Body, INK_TEXT, true)
+    let row = ui.Box { w: .Fill, h: ui.Sizing.fixed(34.0), align: .Center, justify: .SpaceBetween }
+    let group = ui.Box { w: .Hug, gap: 7.0, align: .Center }
+    v.row("tools", row) { mut v =>
+        v.row("modes", group) { mut v =>
+            tempo_btn(mut v, "draw", "1   Draw", .Tool { mode: .Draw }, s.tempo.tool == .Draw)
+            tempo_btn(mut v, "ramp", "2   Ramp", .Tool { mode: .Ramp }, s.tempo.tool == .Ramp)
+            tempo_btn(mut v, "erase", "3   Erase", .Tool { mode: .Erase }, s.tempo.tool == .Erase, ACCENT_MUTE)
+            tempo_btn(mut v, "grid", "Grid    $grid", .Grid)
+            tempo_btn(mut v, "view", "View    $view", .View)
+        }
+        v.row("summary", group) { mut v =>
+            let n = s.session.conductor.tempo_points().len()
+            let count = if n == 1 { "1 change" } else { "$n changes" }
+            v.text("count", "$count   /   ${duration}s", info)
+            tempo_btn(mut v, "constant", "Clear tempo changes", .ClearTempos)
+        }
+    }
+    v.row("edit", row) { mut v =>
+        v.row("cursor", group) { mut v =>
+            v.text("title", "Tempo", small)
+            tempo_btn(mut v, "prev", "<", .Point { back: true })
+            v.text("at", if tick == 0 { "Start" } else { "Tick  $tick" }, info)
+            tempo_btn(mut v, "next", ">", .Point { back: false })
+            tempo_btn(mut v, "slower", "−", .Nudge { delta: -1 })
+            v.text("value", "$bpm BPM", gold)
+            tempo_btn(mut v, "faster", "+", .Nudge { delta: 1 })
+            tempo_btn(mut v, "remove", "Remove", .Remove)
+            tempo_btn(mut v, "seek", "Seek", .Seek, false, ACCENT_CYAN)
+        }
+        let hint = match s.tempo.tool {
+            .Draw => "Drag to draw   •   Right-click to clear a cell"
+            .Ramp => "Drag between two tempos to write a ramp"
+            .Erase => "Drag to remove tempo changes"
+        }
+        v.text("hint", if width >= 1270.0 { "$hint    /    G   Change grid" } else { hint }, small)
+    }
+}
+
+priv fn tempo_ruler(mut v: ui.View<StudioMsg>, s: StudioState, view: TempoWindow, w: f32) {
+    let cap = studio_text(mut v, .Caption, INK_MUTED)
+    let label = studio_text(mut v, .Body, INK_TEXT, true)
+    let cyan = studio_text(mut v, .Caption, ACCENT_CYAN, true)
+    let active = s.session.bar_index(focus_tick(s))
+    v.row("ruler", ui.Box { w: .Fill, h: ui.Sizing.fixed(TEMPO_RULER), gap: 8.0, align: .Center }) { mut v =>
+        v.col("axis", ui.Box { w: ui.Sizing.fixed(TEMPO_AXIS), gap: 6.0 }) { mut v =>
+            v.text("bar", "Bar", cap)
+            v.text("sig", "Meter", cap)
+        }
+        v.stack("strip", ui.Box.fixed(w, TEMPO_RULER)) { mut v =>
+            v.canvas_static("background", ui.Size.new(w, TEMPO_RULER)) { mut c =>
+                canvas_rect(mut c, 0.0, 0.0, w, TEMPO_RULER, ui.Color.from_rgb(palette(s.theme).panel, 1.0))
+                let bx0 = view.pos(s.session.loop_begin_tick(), w)
+                let bx1 = view.pos(s.session.loop_finish_tick(), w)
+                paint_loop_brace(mut c, bx0, bx1, 0.0, w, TEMPO_RULER, s.session.loop_enabled)
+                let from = view.pos(s.session.bar_start(active), w)
+                let to = view.pos(s.session.bar_start(active + 1), w)
+                canvas_rect(mut c, from, BRACE_H, to - from, TEMPO_RULER - BRACE_H, ui.Color.from_rgb(ACCENT_CYAN, 0.14))
+                canvas_rect(mut c, from, TEMPO_RULER - 2.0, to - from, 2.0, ui.Color.from_rgb(ACCENT_CYAN, 1.0))
+                for bar in view.first.to_u64()..view.last.to_u64() {
+                    let x = view.pos(s.session.bar_start(bar.to_u32()), w)
+                    stroke_line(mut c, x, BRACE_H, x, TEMPO_RULER, 1.0, ui.Color.from_rgb(BORDER_HI, 1.0))
+                }
+            }
+            let next = 0.0f32
+            for bar in view.first.to_u64()..view.last.to_u64() {
+                let b = bar.to_u32()
+                let m = s.session.conductor.meter_at(b)
+                let x = view.pos(s.session.bar_start(b), w)
+                if x < next || x >= w - 24.0 { continue }
+                let show = m.bar == b || b == view.first || b == active
+                next = x + (if show { 41.0f32 } else { 25.0f32 })
+                v.col_ix(bar, ui.Box { pad: ui.Insets { left: x + 6.0, top: 14.0 }, gap: 2.0 }) { mut v =>
+                    v.text("number", "${b + 1}", label)
+                    if show && x < w - 31.0 { v.text("meter", "${m.num}/${m.den}", cyan) }
+                }
+            }
+        }
+        v.on_drag { ev =>
+            let d = local_drag(ev)
+            if d.start_y < BRACE_H {
+                .Some(StudioMsg.TempoLoop { ev: d, start: view.start, span: view.end - view.start })
+            } else {
+                let tick = view.at(d.x, d.rect.w)
+                .Some(StudioMsg.Tempo { action: .Select { tick } })
+            }
+        }
+    }
+}
+
+priv fn tempo_grid(mut c: ui.canvas.Ctx, s: StudioState, view: TempoWindow, w: f32, h: f32) {
+    canvas_rect(mut c, 0.0, 0.0, w, h, ui.Color.from_rgb(BG_GRID_OUT, 1.0))
+    for bpm in [50.0f32, 60.0, 80.0, 100.0, 120.0, 140.0, 160.0, 180.0, 200.0, 220.0] {
+        let y = tempo_y(bpm, h)
+        let ink = ui.Color.from_rgb(if bpm == 120.0 { BORDER_HI } else { BORDER_DIM }, 0.85)
+        stroke_line(mut c, 0.0, y, w, y, 1.0, ink)
+    }
+    let minor = 0u64
+    for bar in view.first.to_u64()..view.last.to_u64() {
+        let start = s.session.bar_start(bar.to_u32())
+        let end = s.session.bar_start(bar.to_u32() + 1)
+        let x = view.pos(start, w)
+        stroke_line(mut c, x, 0.0, x, h, 1.2, ui.Color.from_rgb(BORDER_HI, 1.0))
+        let at = next_tempo_cell(s, start)
+        let dx = view.pos(at, w) - x
+        if dx < 8.0 { continue }
+        while at < end && minor < 170 {
+            let px = view.pos(at, w)
+            stroke_line(mut c, px, 0.0, px, h, 1.0, ui.Color.from_rgb(BORDER_DIM, 0.6))
+            at = next_tempo_cell(s, at)
+            minor += 1
+        }
+    }
+}
+
+priv fn tempo_plot(mut c: ui.canvas.Ctx, s: StudioState, view: TempoWindow, first: u64, stop: u64, w: f32, h: f32) {
+    let points = s.session.conductor.tempo_points()
+    let amber = ui.Color.from_rgb(ACCENT_GOLD, 1.0)
+    let chosen = focus_tick(s)
+    for i in first..stop {
+        let p = if i == 0 { TempoPoint { tick: 0, bpm: s.session.bpm } } else { points[i - 1] }
+        let end = if i < points.len() { points[i].tick } else { view.end }
+        let x = view.pos(p.tick, w)
+        let right = view.pos(end, w)
+        let y = tempo_y(p.bpm, h)
+        if right > x {
+            canvas_rect(mut c, x, y, right - x, h - y, amber.with_alpha(0.105))
+            stroke_line(mut c, x, y, right, y, 2.4, amber)
+        }
+        if i > 0 && p.tick >= view.start {
+            let prev = if i == 1 { s.session.bpm } else { points[i - 2].bpm }
+            stroke_line(mut c, x, tempo_y(prev, h), x, y, 1.65, amber.with_alpha(0.88))
+        }
+        if p.tick >= view.start {
+            let selected = p.tick == chosen
+            stroke_line(mut c, x, y - 1.5, x, y + 1.5, if selected { 8.0 } else { 5.0 },
+                if selected { ui.Color.from_rgb(INK_TEXT, 1.0) } else { amber })
+        }
+    }
+}
+
+priv fn tempo_graph(mut v: ui.View<StudioMsg>, s: StudioState, view: TempoWindow, w: f32, h: f32) {
+    let ink = studio_text(mut v, .Caption, INK_MUTED, true)
+    let active = studio_text(mut v, .Caption, ACCENT_GOLD, true)
+    let size = ui.Size.new(w, h)
+    v.row("graph", ui.Box { w: .Fill, h: ui.Sizing.fixed(h), gap: 8.0 }) { mut v =>
+        v.stack("axis", ui.Box.fixed(TEMPO_AXIS, h)) { mut v =>
+            for i in 0..10 {
+                let bpm = if i == 0 { 50u32 } else { 40 + i.to_u32() * 20 }
+                if bpm == 60 && h < 320.0 { continue }
+                let y = tempo_y(bpm.to_f32(), h)
+                v.row_ix(i, ui.Box { pad: ui.Insets { left: 10.0, top: y - 6.0 } }) { mut v =>
+                    v.text("value", "$bpm", if bpm == 120 { active } else { ink })
+                }
+            }
+        }
+        v.stack("canvas", ui.Box.fixed(w, h)) { mut v =>
+            v.canvas_static("grid", size) { mut c => tempo_grid(mut c, s, view, w, h) }
+            let points = s.session.conductor.tempo_points()
+            let first = points.partition_point { p => p.tick <= view.start }
+            let last = points.partition_point { p => p.tick < view.end } + 1
+            while first < last {
+                let stop = std.num.min(first + 60, last)
+                v.canvas_static("tempo$first", size) { mut c => tempo_plot(mut c, s, view, first, stop, w, h) }
+                first = stop
+            }
+            v.canvas_static("cursor", size) { mut c =>
+                let x = view.pos(focus_tick(s), w)
+                let t = s.session.visual_playhead_tick().to_u32()
+                stroke_line(mut c, x, 0.0, x, h, 1.5, ui.Color.from_rgb(ACCENT_CYAN, 0.9))
+                if t >= view.start && t < view.end {
+                    let now = view.pos(t, w)
+                    stroke_line(mut c, now, 0.0, now, h, 1.5, ui.Color.from_rgb(INK_TEXT, 0.9))
+                }
+            }
+        }
+        v.on_input { move ev =>
+            if ev.kind is .Down { button: .Right, .. } {
+                ui.Reply<StudioMsg>.Send(.Tempo { action: .Clear { tick: view.at(ev.x, ev.rect.w) } })
+            } else { .Pass }
+        }
+        v.on_drag { ev => .Some(StudioMsg.Tempo { action: .Stroke { ev: local_drag(ev) } }) }
+    }
+}
+
+priv fn signature_controls(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let small = studio_text(mut v, .Caption, INK_MUTED)
+    let cyan = studio_text(mut v, .Body, ACCENT_CYAN, true)
+    let bar = s.session.bar_index(focus_tick(s))
+    let m = s.session.conductor.meter_at(bar)
+    let group = ui.Box { w: .Hug, gap: 6.0, align: .Center }
+    v.row("meter", ui.Box { w: .Fill, h: ui.Sizing.fixed(34.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("bar", group) { mut v =>
+            v.text("title", "Meter", small)
+            tempo_btn(mut v, "prev", "<", .Bar { delta: -1 })
+            v.text("number", "Bar  ${bar + 1}", cyan)
+            tempo_btn(mut v, "next", ">", .Bar { delta: 1 })
+            tempo_btn(mut v, "minus", "−", .Count { delta: -1 })
+            v.text("num", "${m.num}", cyan)
+            tempo_btn(mut v, "plus", "+", .Count { delta: 1 })
+            tempo_btn(mut v, "den", "/ ${m.den}", .Denominator, true, ACCENT_CYAN)
+        }
+        v.row("quick", group) { mut v =>
+            for (num, den) in [(3u8, 4u8), (4, 4), (5, 4), (6, 8), (7, 8), (9, 8), (12, 8)] {
+                tempo_btn(mut v, "sig$num-$den", "$num/$den", .Meter { num, den }, num == m.num && den == m.den, ACCENT_CYAN)
+            }
+            tempo_btn(mut v, "remove", "Inherit", .Inherit)
+            tempo_btn(mut v, "reset", "Reset to 4/4", .ClearMeters)
+        }
+    }
+}
+
+priv fn draw_tempo(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height: f32) {
+    let w = std.num.max(200.0f32, width - 28.0 - TEMPO_AXIS - 8.0)
+    let h = std.num.max(125.0f32, height - NAV_H - 48.0 - 20.0 - 34.0 * 3.0 - TEMPO_RULER - 44.0 - 36.0)
+    let view = tempo_window(s)
+    let info = studio_text(mut v, .Body, INK_TEXT)
+    let sub = studio_text(mut v, .Caption, INK_MUTED)
+    v.col("tempo", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+        tempo_controls(mut v, s, width)
+        tempo_ruler(mut v, s, view, w)
+        tempo_graph(mut v, s, view, w, h)
+        signature_controls(mut v, s)
+        v.row("notes", ui.Box { w: .Fill, h: ui.Sizing.fixed(22.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("note", "Select a bar on the ruler. A meter change keeps MIDI at its original ticks.", sub)
+            v.text("hint", "← →   Bar    •    ↑ ↓   BPM    •    Enter   Seek", sub)
+        }
+        v.text("status", short_text(s.session.status_msg, (width / 8.0).to_u64()), info)
+    }
+}

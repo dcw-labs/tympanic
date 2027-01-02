@@ -1,0 +1,179 @@
+/// Studio hardware bindings live with the instrument track. Only the selected
+/// input track receives CC, after the desktop's MIDI channel filter.
+namespace tympanic.daw
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MidiMapping {
+    /// 0..119. Channel-mode commands are never assignable.
+    pub cc: u8
+    pub target: LaneId
+    /// Endpoints may be reversed for inverted controls.
+    pub low: f32 = 0.0
+    pub high: f32 = 1.0
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct MapArgs {
+    track_idx: u64
+    target: LaneId
+    /// Supply a CC number to assign it or remove=true to unbind the target.
+    cc: Option<u8> = .None
+    low: f32 = 0.0
+    high: f32 = 1.0
+    remove: bool = false
+    /// Move a CC already assigned to another target.
+    reassign: bool = false
+}
+
+priv fn validate_mappings(bindings: [MidiMapping]) fails { StudioError } {
+    if bindings.len() > 120 { fail StudioError { detail: "Too many MIDI assignments" } }
+    for i in 0..bindings.len() {
+        let item = bindings[i]
+        if !item.target.valid() || item.cc >= 120 || item.low == item.high ||
+            !(item.low >= 0.0 && item.low <= 1.0 && item.high >= 0.0 && item.high <= 1.0) {
+            fail StudioError { detail: "Use a valid target, CC 0–119 and two distinct endpoints within 0–1" }
+        }
+        for j in 0..i {
+            if item.target == bindings[j].target || item.cc == bindings[j].cc {
+                fail StudioError { detail: "Each MIDI assignment needs a unique controller and target on this track" }
+            }
+        }
+    }
+}
+
+priv fn binding_for(tr: DawTrack, target: LaneId) -> Option<MidiMapping> {
+    for item in tr.mappings { if item.target == target { return .Some(item) } }
+    .None
+}
+
+priv fn edit_mapping(mut s: DawSession, args: MapArgs) fails { StudioError } {
+    let ti = checked_track(s, args.track_idx)?
+    if !args.target.valid() || args.remove == args.cc.is_some() {
+        fail StudioError { detail: "Specify either cc or remove=true for a target" }
+    }
+    let changes: Vec<MidiMapping> = []
+    for item in s.tracks[ti].mappings {
+        if args.target == item.target { continue }
+        if args.cc == .Some(item.cc) {
+            if args.reassign { continue }
+            fail StudioError { detail: "CC ${item.cc} already controls ${s.tracks[ti].lane_label(item.target)}" }
+        }
+        changes.push(item)
+    }
+    if args.cc is .Some(cc) {
+        if args.target.control == .Macro && !s.tracks[ti].inst.has_macros() {
+            fail StudioError { detail: "Choose WT, FM, VA or DX7 to map a macro" }
+        }
+        changes.push(MidiMapping { cc, target: args.target, low: args.low, high: args.high })
+    }
+    validate_mappings(changes.view_of())?
+    changes.sort_by_key { item => item.cc }
+    if changes != s.tracks[ti].mappings {
+        release_input(mut s.tracks[ti])
+        s.tracks[ti].mappings = move changes
+    }
+}
+
+priv fn set_mapping(mut s: DawSession, args: MapArgs) -> str fails { StudioError } {
+    edit_mapping(mut s, args)?
+    lane_info(s, args.track_idx)
+}
+
+priv fn mapped_cc(mut s: DawSession, cc: u8, raw: u8, latency: u64) -> bool {
+    let ti = if s.take.active { s.take.track } else { s.selected_track }
+    if ti >= s.tracks.len() { return false }
+    let match_cc: Option<MidiMapping> = for item in s.tracks[ti].mappings {
+        if item.cc == cc { break .Some(item) }
+    } else { .None }
+    let .Some(item) = match_cc else { return false }
+    let mid = item.target.control == .Pan || item.target.control == .PitchBend
+    let u = if mid && raw == 64 { 0.5f32 } else { raw.to_f32() / 127.0f32 }
+    let value = std.f32.lerp(item.low, item.high, u)
+    live_target(mut s, item.target, value, latency)
+    true
+}
+
+@derive(Copy, Eq)
+priv struct LearnRequest {
+    track: u64
+    revision: u64
+    target: LaneId
+}
+
+priv fn live_value(tr: DawTrack, target: LaneId) -> Option<f32> {
+    if !tr.live.dirty || !target.valid() { return .None }
+    let i = target.slot.to_u64()
+    match target.control {
+        .Volume => if tr.live.volume is .Some(x) { .Some(x / 1.25f32) } else { .None }
+        .Pan => if tr.live.pan is .Some(x) { .Some((x + 1.0) * 0.5) } else { .None }
+        .Expression => tr.live.expression
+        .ModWheel => tr.live.wheel
+        .Pressure => tr.live.pressure
+        .PitchBend => if tr.live.bend is .Some(x) { .Some((x + 1.0) * 0.5) } else { .None }
+        .Sustain => if tr.live.pedal is .Some(down) { .Some(if down { 1.0 } else { 0.0 }) } else { .None }
+        .Synth => tr.live.synth[i]
+        .RackMacro => tr.live.rack_macros[i]
+        .ChainSelector => tr.live.selector
+        .Variation => tr.live.variation
+        .Macro => tr.live.macros[i]
+        .Fx => tr.live.fx[i]
+        .Insert => tr.live.inserts[i]
+        .Send => tr.live.sends[i]
+    }
+}
+
+priv fn toggle_learn(mut s: StudioState) {
+    if s.keys.learn.is_some() {
+        s.keys.learn = .None
+        s.session.status_msg = "MIDI Learn cancelled"
+        return
+    }
+    let .Some(target) = s.lane.target else { return }
+    if s.session.take.active || s.session.in_gesture() || s.session.auditioning() {
+        s.session.status_msg = "Finish the take, gesture or preview before MIDI Learn"
+        return
+    }
+    let track = s.session.selected_track
+    s.keys.learn = .Some(LearnRequest { track, revision: s.session.revision(), target })
+    s.keys.want_port = true
+    s.session.status_msg = "Move a MIDI control for ${s.session.tracks[track].lane_label(target)}   •   Esc to cancel"
+}
+
+priv fn forget_mapping(mut s: StudioState) {
+    let .Some(target) = s.lane.target else { return }
+    s.keys.learn = .None
+    edit_mapping(mut s.session, MapArgs { track_idx: s.session.selected_track, target, remove: true }) catch {
+        StudioError { detail } => { s.session.status_msg = detail; return }
+    }
+    s.session.status_msg = "MIDI assignment removed"
+}
+
+// Bind exactly one CC from an accepted input channel. An old arm must
+// never retarget a new track after a remote change, undo or project load.
+priv fn accept_midi(mut s: StudioState, event: i32, latency: u64) {
+    if event <= 0 { return }
+    s.keys.received += 1
+    s.keys.last = event
+    let channel = (event & 15).to_u8() + 1
+    if s.keys.channel > 0 && channel != s.keys.channel { return }
+    let cc = ((event >> 8) & 127).to_u8()
+    if s.keys.learn is .Some(req) && (event & 0xF0) == 0xB0 && cc < 120 {
+        s.keys.learn = .None
+        if s.page == .Roll && !s.session.take.active && !s.session.in_gesture() && !s.session.auditioning() &&
+            s.session.selected_track == req.track && s.session.revision() == req.revision && s.lane.target == .Some(req.target) {
+            s.session.begin_edit("MIDI Learn")
+            edit_mapping(mut s.session, MapArgs { track_idx: req.track, target: req.target, cc: .Some(cc), reassign: true }) catch {
+                StudioError { detail } => {
+                    let _ = s.session.finish_edit()
+                    s.session.status_msg = detail
+                    return
+                }
+            }
+            s.session.status_msg = "CC $cc    →    ${s.session.tracks[req.track].lane_label(req.target)}"
+            let _ = s.session.finish_edit()
+        }
+    }
+    midi_event(mut s.session, event, s.keys.channel, latency)
+}

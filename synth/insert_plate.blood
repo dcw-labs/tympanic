@@ -1,0 +1,96 @@
+/// Short, dense stereo plate. Interleave four stereo all-pass diffusers and
+/// four pairs of feedback lines in the slot's existing beat-delay history.
+/// All reads use ages, so invalidating history also silences a recycled tank.
+namespace tympanic.synth
+
+priv const PLATE_STRIDE: u64 = 8
+
+priv struct InsertPlate {
+    bass_l: f32 = 0.0
+    bass_r: f32 = 0.0
+    lp: [f32; 8] = [0.0; 8]
+    gain: [f32; 8] = [0.0; 8]
+}
+
+priv fn insert_plate_taps(sr: f32) -> [u64; 16] {
+    // Distinct prime lengths at 48 kHz. Even the longest line takes just
+    // 8 * 1613 entries at that rate, well inside the 1.5 second reserve.
+    let samples: [f32; 16] = [
+        73.0, 89.0, 113.0, 127.0, 173.0, 197.0, 269.0, 251.0,
+        421.0, 617.0, 733.0, 947.0, 1109.0, 1237.0, 1423.0, 1613.0,
+    ]
+    let taps = [0u64; 16]
+    for i in 0..16u64 { taps[i] = std.f32.round(samples[i] * sr / 48000.0).to_u64() }
+    taps
+}
+
+priv fn insert_plate_decay(mut plate: InsertPlate, clock: InsertClock, seconds: f32) {
+    // For each path, g^(T60 / delay) = 0.001, before treble damping.
+    let exponent = -6.907755 / (clock.sr * seconds)
+    for i in 0..8u64 {
+        plate.gain[i] = audio.fast_exp(exponent * clock.plate_taps[8 + i].to_f32())
+    }
+}
+
+priv fn insert_plate(mut plate: InsertPlate, mut h: InsertHistory, mut phase: f64,
+    clock: InsertClock, p: [f32; 4], l: f32, r: f32) -> (f32, f32) {
+    plate.bass_l = audio.denorm_guard(plate.bass_l + clock.plate_hp * (l - plate.bass_l))
+    plate.bass_r = audio.denorm_guard(plate.bass_r + clock.plate_hp * (r - plate.bass_r))
+    let x = l - plate.bass_l
+    let y = r - plate.bass_r
+    let scatter: [f32; 4] = [0.68, -0.64, 0.62, -0.58]
+    for i in 0..4u64 {
+        let dl = insert_read(h, PLATE_STRIDE * clock.plate_taps[2 * i])[0]
+        let dr = insert_read(h, PLATE_STRIDE * clock.plate_taps[2 * i + 1])[1]
+        let a = x + scatter[i] * dl
+        let b = y + scatter[i] * dr
+        insert_write(mut h, a, b)
+        x = dl - scatter[i] * a
+        y = dr - scatter[i] * b
+    }
+
+    // Read every feedback line before writing the four pairs. The head now
+    // points at pair zero. Move just two interior taps in opposite directions
+    // to soften static modes without shifting the pitch of the initial return.
+    let wave = audio.fast_sin01(phase.to_f32())
+    phase += 0.37 / clock.sr.to_f64()
+    if phase >= 1.0 { phase -= 1.0 }
+    let d = [0.0f32; 8]
+    let v = [0.0f32; 8]
+    for i in 0..8u64 {
+        let age = PLATE_STRIDE * clock.plate_taps[8 + i] - i / 2
+        if i == 4 || i == 5 {
+            let delta = clock.sr * 0.00012 * (if i == 4 { 1.0 + wave } else { 1.0 - wave })
+            let whole = delta.to_u64()
+            let tap = age + whole * PLATE_STRIDE
+            let a = insert_read(h, tap)[i & 1]
+            let b = insert_read(h, tap + PLATE_STRIDE)[i & 1]
+            d[i] = a + (b - a) * (delta - whole.to_f32())
+        } else {
+            d[i] = insert_read(h, age)[i & 1]
+        }
+        plate.lp[i] = audio.denorm_guard(plate.lp[i] + p[1] * (d[i] - plate.lp[i]))
+        v[i] = plate.lp[i] * plate.gain[i] * 0.35355339
+    }
+
+    // Orthogonal 8-point Hadamard feedback. The 1/sqrt(8) normalization
+    // above keeps the mixing energy-neutral. Only the damped loop recirculates.
+    let a = v[0] + v[1]
+    let b = v[0] - v[1]
+    let c = v[2] + v[3]
+    let e = v[2] - v[3]
+    let f = v[4] + v[5]
+    let g = v[4] - v[5]
+    let j = v[6] + v[7]
+    let k = v[6] - v[7]
+    insert_write(mut h, x + (a + c) + (f + j), y + (b + e) + (g + k))
+    insert_write(mut h, x + (a - c) + (f - j), y + (b - e) + (g - k))
+    insert_write(mut h, x + (a + c) - (f + j), y + (b + e) - (g + k))
+    insert_write(mut h, x + (a - c) - (f - j), y + (b - e) - (g - k))
+
+    let left = 0.25 * (d[0] - d[2] + d[5] + d[7])
+    let right = 0.25 * (d[1] - d[3] + d[4] + d[6])
+    let mid = 0.5 * (left + right)
+    let side = 0.5 * (left - right) * p[2]
+    (mid + side, mid - side)
+}

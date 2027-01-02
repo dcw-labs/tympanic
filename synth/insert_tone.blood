@@ -1,0 +1,158 @@
+/// Stereo tone shaping and pitched decay for the assignable track inserts.
+namespace tympanic.synth
+
+// A trapezoidal-integrator band with independent stereo memories. The bell
+// needs Q below 0.5 on deep cuts and the modes can have Q well above 200.
+// Keep pole placement and state in f64 for long decays at 192 kHz.
+@derive(Copy)
+priv struct InsertBand {
+    a1: f64 = 0.0
+    a2: f64 = 0.0
+    a3: f64 = 0.0
+    damping: f64 = 0.0
+    band: [f64; 2] = [0.0; 2]
+    error: [f64; 2] = [0.0; 2]
+}
+
+priv struct InsertModes {
+    previous: [f32; 2] = [0.0; 2]
+    fundamental: InsertBand = InsertBand {}
+    octave: InsertBand = InsertBand {}
+    third: InsertBand = InsertBand {}
+    octave_level: f32 = 0.0
+    third_level: f32 = 0.0
+    wet_peak: f32 = 0.0
+}
+
+@inline
+priv fn InsertModes.change(mut m: InsertModes, ch: u64, x: f32) -> f64 {
+    let dx = x.to_f64() - m.previous[ch].to_f64()
+    m.previous[ch] = audio.denorm_guard(x)
+    dx
+}
+
+@inline
+priv fn insert_band(mut f: InsertBand, ch: u64, dx: f64) -> f32 {
+    // Store the second integrator relative to the previous input. Driving
+    // it with damping * dx leaves DC silent even as damping changes, and a
+    // retune on silence cannot suddenly multiply the ringing state.
+    let residual = f.damping * dx - f.error[ch]
+    let bp = f.a1 * f.band[ch] + f.a2 * residual
+    let b = 2.0 * bp - f.band[ch]
+    let e = 2.0 * (f.a2 * f.band[ch] + f.a3 * residual) - residual
+    f.band[ch] = if b.abs() < 1.0e-18 { 0.0 } else { b }
+    f.error[ch] = if e.abs() < 1.0e-18 { 0.0 } else { e }
+    bp.to_f32()
+}
+
+priv fn insert_bell_tune(mut f: InsertBand, p: [f32; 4], sr: f32) {
+    let hz = std.f32.min(insert_cutoff(p[0]), sr * 0.42)
+    let g = std.f64.tan(std.f64.PI * hz.to_f64() / sr.to_f64())
+    // Multiplying Q by sqrt(gain) makes opposite gain settings reciprocal.
+    // Adding (gain - 1) times the unity-peak band gives the exact center gain.
+    let damping = 1.0 / (p[2].to_f64() * std.f64.sqrt(p[1].to_f64()))
+    // A broad cut can hold much more low-pass error than a narrow boost.
+    // Contract the old state with falling damping. Never expand it on a cut.
+    if damping < f.damping {
+        let scale = damping / f.damping
+        for ch in 0..2u64 {
+            f.band[ch] *= scale
+            f.error[ch] *= scale
+        }
+    }
+    f.damping = damping
+    f.a1 = 1.0 / (1.0 + g * (g + f.damping))
+    f.a2 = g * f.a1
+    f.a3 = g * f.a2
+}
+
+@inline
+priv fn insert_bell(mut m: InsertModes, ch: u64, x: f32, gain: f32) -> f32 {
+    let dx = m.change(ch, x)
+    x + (gain - 1.0) * insert_band(mut m.fundamental, ch, dx)
+}
+
+@derive(Copy)
+priv struct InsertTilt {
+    pole: f32 = 0.0
+    delta: f32 = 0.0
+    state: [f32; 2] = [0.0; 2]
+}
+
+priv fn insert_tilt_tune(mut f: InsertTilt, p: [f32; 4], sr: f32) {
+    // H(s) = (G*s + 1)/(s + G), with s normalized to the prewarped pivot.
+    // The two shelves are reciprocal and the pivot stays at unity.
+    let hz = std.f32.min(insert_pivot(p[0]), sr * 0.42)
+    let g = p[1] * std.f32.tan(std.f32.PI * hz / sr)
+    f.pole = g / (1.0 + g)
+    f.delta = 1.0 / p[1] - p[1]
+}
+
+@inline
+priv fn insert_tilt(mut f: InsertTilt, ch: u64, x: f32, p: [f32; 4]) -> f32 {
+    let change = (x - f.state[ch]) * f.pole
+    let low = f.state[ch] + change
+    f.state[ch] = audio.denorm_guard(low + change)
+    (p[1] * x + f.delta * low) * p[2]
+}
+
+@inline
+priv fn InsertBand.mode(mut f: InsertBand, cosine: f64, radius: f64) {
+    // Match the poles to r * exp(±i*theta). The integrator pair has trace
+    // 2*(a1 - a3) and determinant 2*(a1 + a3) - 1. This fixes both pitch
+    // and decay across sample rates without an integer-period delay line.
+    let sum = 0.5 * (1.0 + radius * radius)
+    let diff = radius * cosine
+    f.a1 = 0.5 * (sum + diff)
+    f.a3 = 0.5 * (sum - diff)
+    f.a2 = std.f64.sqrt(f.a1 * f.a3)
+    f.damping = (1.0 - sum) / f.a2
+}
+
+priv fn insert_modes_tune(mut m: InsertModes, p: [f32; 4], sr: f32) {
+    let cycles = insert_tuning(p[0]).to_f64() / sr.to_f64()
+    let radius = std.f64.exp(-6.907755278982137 / (p[1].to_f64() * sr.to_f64()))
+    // The three harmonics share one cosine, including during a pitch ramp.
+    // Park inaudible modes at the fade limit so they can't wrap through DC.
+    let c = std.f64.cos(std.f64.TAU * cycles)
+    let limit = std.f64.cos(std.f64.TAU * 0.44)
+    let c2 = if cycles * 2.0 < 0.44 { 2.0 * c * c - 1.0 } else { limit }
+    let c3 = if cycles * 3.0 < 0.44 { 2.0 * c * c2 - c } else { limit }
+    m.fundamental.mode(c, radius)
+    m.octave.mode(c2, radius * radius)
+    m.third.mode(c3, radius * radius * radius)
+    // Fade upper partials away before Nyquist, never fold them back down.
+    m.octave_level = 0.45 * std.f32.smoothstep(0.44, 0.37, (cycles * 2.0).to_f32())
+    m.third_level = 0.30 * std.f32.smoothstep(0.44, 0.37, (cycles * 3.0).to_f32())
+}
+
+@inline
+priv fn insert_resonate(mut m: InsertModes, ch: u64, x: f32, color: f32) -> f32 {
+    let dx = m.change(ch, x)
+    let root = insert_band(mut m.fundamental, ch, dx)
+    let octave = insert_band(mut m.octave, ch, dx)
+    let third = insert_band(mut m.third, ch, dx)
+    let a = color * m.octave_level
+    let b = color * m.third_level
+    // Extra wet gain makes a short burst audible without feeding it back.
+    4.0 * ((1.0 - 0.5 * (a + b)) * root + a * octave + b * third)
+}
+
+priv fn insert_resonator(mut s: InsertState, clock: InsertClock, color: f32, l: f32, r: f32) -> (f32, f32) {
+    // Couple strikes more strongly than sustained tones. Compare the stereo
+    // peak envelope with its 50 ms average. Small ripples on a held note
+    // leave gain at unity. Only excitation changes, never the free decay.
+    insert_follow(mut s.dyn, std.f32.max(l.abs(), r.abs()), clock.fast_attack, clock.fast_release)
+    s.dyn.body = audio.denorm_guard(s.dyn.body + clock.ess_release * (s.dyn.envelope - s.dyn.body))
+    let ratio = s.dyn.body / (s.dyn.envelope + 0.00001)
+    // Back off the boost when excitation at the tuned pitch has already
+    // built up. A new transient otherwise drives very short decays too hot.
+    let boost = std.f32.smoothstep(0.14, 0.04, s.modes.wet_peak)
+    let drive = 1.0 + 3.0 * boost * std.f32.smoothstep(0.75, 0.1, ratio)
+    let left = insert_resonate(mut s.modes, 0, l * drive, color)
+    let right = insert_resonate(mut s.modes, 1, r * drive, color)
+    let peak = std.f32.max(left.abs(), right.abs())
+    let coeff = if peak > s.modes.wet_peak { clock.fast_attack } else { clock.ess_release }
+    s.modes.wet_peak = audio.denorm_guard(s.modes.wet_peak + coeff * (peak - s.modes.wet_peak))
+    (left, right)
+}

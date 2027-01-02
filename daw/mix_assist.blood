@@ -1,0 +1,210 @@
+/// Make space for a chosen part. Suggestions only attenuate other strips,
+/// on unused expression lanes, in the measured part of the arrangement.
+namespace tympanic.daw
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct FocusArgs {
+    track_idx: u64
+    start_bar: u32 = 0
+    bars: Option<u32> = .None
+    /// Peak attenuation in dB, from 0.5 to 6.
+    max_cut_db: f32 = 3.0
+    /// Number of eligible strips to include by default, from 1 to 4.
+    max_tracks: u64 = 3
+    /// Request one pending proposal. Requires the current project revision.
+    propose: bool = false
+    expected_revision: Option<u64> = .None
+    brief_id: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct FocusRow {
+    track_idx: u64
+    name: str
+    rms_dbfs: f32
+    peak_dbfs: f32
+    /// Fraction of the lead's energy also occupied in the same ear, band and time window.
+    overlap: f32 = 0.0
+    max_cut_db: f32 = 0.0
+    @std.Json(omit_empty)
+    cuts_by_bar: Vec<f32> = []
+    included: bool = false
+    skip: str = ""
+}
+
+@derive(std.Json)
+priv struct FocusReport {
+    revision: u64
+    track_idx: u64
+    start_bar: u32
+    bars: u32
+    max_cut_db: f32
+    rows: Vec<FocusRow> = []
+    message: str = ""
+    proposal: Option<ProposalInfo> = .None
+}
+
+priv struct FocusScan {
+    args: FocusArgs
+    report: FocusReport
+    curves: Vec<AutomationLane> = []
+}
+
+priv fn check_focus(s: DawSession, args: FocusArgs) fails { StudioError } {
+    let _ = checked_track(s, args.track_idx)?
+    if s.in_gesture() || s.take.active || s.auditioning() {
+        fail StudioError { detail: "Finish the edit, take or preview before analyzing the mix" }
+    }
+    if args.expected_revision is .Some(rev) && rev != s.revision() {
+        fail StudioError { detail: "The project changed. Refresh session_info" }
+    }
+    if args.propose {
+        let .Some(rev) = args.expected_revision else { fail StudioError { detail: "Supply expected_revision to propose a mix" } }
+        check_proposal(s, rev)?
+    }
+    if args.brief_id is .Some(id) { require_mcp_brief(s, id, s.revision())? }
+}
+
+priv fn focus_protection(tr: DawTrack, reference: bool, silent: bool) -> str {
+    if reference { return "Focus" }
+    if silent { return "Silent" }
+    let id = LaneId { control: .Expression }
+    if tr.lane_index(id).is_some() { return "Expression lane" }
+    if binding_for(tr, id).is_some() { return "MIDI mapped" }
+    ""
+}
+
+// Draw a smooth attenuation curve from 16th-note energy cells. Quiet lead
+// tails and isolated low-level bins do not pull the rest of the mix down.
+priv fn focus_curve(mut row: FocusRow, win: MaskWindow, map: Conductor, args: FocusArgs, bars: u32) -> AutomationLane fails { StudioError } {
+    let lane = AutomationLane { target: LaneId { control: .Expression } }
+    let start = map.bar_start(args.start_bar)
+    let end = map.bar_start(args.start_bar + bars)
+    let lead = win.taps[args.track_idx]
+    let other = win.taps[row.track_idx]
+    let maximum = 0.0
+    for i in 0..win.counts.len() {
+        maximum = std.num.max(maximum, lead.matched[i] / std.num.max(1u64, win.counts[i]).to_f64())
+    }
+    let floor = std.num.max(1.0e-7, maximum * 0.00316228)
+    let total = 0.0
+    let shared = 0.0
+    let levels: Vec<f32> = Vec.filled(win.counts.len(), 0.0f32)
+    for i in 0..win.counts.len() {
+        let mean = lead.matched[i] / std.num.max(1u64, win.counts[i]).to_f64()
+        if mean <= floor { continue }
+        total += lead.matched[i]
+        shared += other.matched[i]
+        let ratio = other.matched[i] / lead.matched[i]
+        let overlap = audio.clamp_f64((ratio - 0.08) / 0.8, 0.0, 1.0)
+        let activity = std.num.min(1.0, std.f64.sqrt((mean - floor) / (maximum * 0.08)))
+        let db = args.max_cut_db * (activity * overlap * overlap * (3.0 - 2.0 * overlap)).to_f32()
+        if db < 0.18 { continue }
+        levels[i] = db
+        let bar = map.bar_index(start + i.to_u32() * MASK_STEP) - args.start_bar
+        row.cuts_by_bar[bar.to_u64()] = std.num.max(row.cuts_by_bar[bar.to_u64()], db)
+        row.max_cut_db = std.num.max(row.max_cut_db, db)
+    }
+    row.overlap = if total > 0.0 { (shared / total).to_f32() } else { 0.0 }
+    if !row.skip.is_empty() { return lane }
+    if row.max_cut_db == 0.0 || row.overlap < 0.015 { row.skip = "Low overlap"; return lane }
+    lane_anchor(mut lane, start, 1.0, .Smooth)?
+    for i in 0..levels.len() {
+        let prev = if i == 0 { 0.0f32 } else { levels[i - 1] }
+        let next = if i + 1 == levels.len() { 0.0f32 } else { levels[i + 1] }
+        if levels[i] == prev && levels[i] == next { continue }
+        let tick = start + i.to_u32() * MASK_STEP + MASK_STEP / 2
+        lane_anchor(mut lane, tick, audio.db_to_lin(-levels[i]), .Smooth)?
+    }
+    lane_anchor(mut lane, end, 1.0, .Hold)?
+    lane
+}
+
+priv fn focus_default(mut report: FocusReport, count: u64) {
+    if report.rows[report.track_idx].rms_dbfs < -72.0 {
+        report.message = "Focus is very quiet. Check mute, solo and the selected bars."
+        for row in mut report.rows {
+            if row.skip.is_empty() { row.skip = "Quiet focus"; row.max_cut_db = 0.0; row.cuts_by_bar.clear() }
+        }
+        return
+    }
+    let selected = 0u64
+    for _ in 0..count {
+        let best = 0.0f32
+        let ix = 0u64
+        for row in report.rows {
+            if !row.skip.is_empty() || row.included || row.overlap <= best { continue }
+            best = row.overlap
+            ix = row.track_idx
+        }
+        if best == 0.0 { break }
+        report.rows[ix].included = true
+        selected += 1
+    }
+    report.message = if selected == 0 { "No unprotected tracks need a level change in this range." }
+        else { "Review the new expression curves. The focus stays unchanged." }
+}
+
+priv fn analyze_focus(doc: StudioSessionDoc, revision: u64, args: FocusArgs) -> FocusScan fails { StudioError } {
+    let bars = range_bars(doc, args.start_bar, args.bars)?
+    if args.track_idx >= doc.tracks.len() || !(args.max_cut_db >= 0.5 && args.max_cut_db <= 6.0) ||
+        args.max_tracks == 0 || args.max_tracks > 4 {
+        fail StudioError { detail: "Choose a focus track, 0.5–6 dB maximum cut and 1–4 tracks" }
+    }
+    let (s, pass) = begin_mix_pass(doc, args.start_bar, bars, 0.0)?
+    let first = s.bar_start(args.start_bar)
+    let cells = ((s.bar_start(args.start_bar + bars) - first) / MASK_STEP).to_u64()
+    let frames = pass.end - pass.offset
+    let win = measure_overlap(mut s, mut pass, args.track_idx, first, cells)?
+    let scan = FocusScan { args: args.clone(), report: FocusReport {
+        revision, track_idx: args.track_idx, start_bar: args.start_bar, bars, max_cut_db: args.max_cut_db
+    } }
+    for ti in 0..s.tracks.len() {
+        let tr = s.tracks[ti]
+        let tap = win.taps[ti]
+        let rms = std.f64.sqrt(tap.squares / (2.0 * frames.to_f64()))
+        let row = FocusRow { track_idx: ti, name: tr.name.clone(),
+            rms_dbfs: audio.lin_to_db(rms), peak_dbfs: audio.lin_to_db(tap.peak.to_f64()),
+            skip: focus_protection(tr, ti == args.track_idx, tap.peak < 0.00001),
+            cuts_by_bar: Vec.filled(bars.to_u64(), 0.0f32) }
+        let lane = AutomationLane { target: LaneId { control: .Expression } }
+        if (tr.bus && ti != args.track_idx) || tr.group == .Some(args.track_idx) { row.skip = "Group path" }
+        if ti != args.track_idx {
+            lane = focus_curve(mut row, win, s.conductor, args, bars)?
+            if lane.points.len() + tr.point_count() > MAX_TRACK_POINTS { row.skip = "Lane capacity" }
+        }
+        if !row.skip.is_empty() { row.max_cut_db = 0.0; row.cuts_by_bar.clear() }
+        scan.curves.push(move lane)
+        scan.report.rows.push(move row)
+    }
+    focus_default(mut scan.report, args.max_tracks)
+    scan
+}
+
+priv fn propose_focus(mut s: DawSession, scan: FocusScan, origin: ProposalOrigin = ProposalOrigin {}) -> ProposalInfo fails { StudioError } {
+    let report = scan.report
+    check_proposal(s, report.revision)?
+    if scan.args.brief_id is .Some(id) { require_brief(s, id, report.revision)? }
+    let original = StudioSessionDoc.from_session(s)
+    let proposed = original.clone()
+    let steps: Vec<str> = []
+    for row in report.rows {
+        if !row.included || !row.skip.is_empty() { continue }
+        let tr = row.track_idx
+        proposed.tracks[tr].automation.push(scan.curves[tr].clone())
+        steps.push("${tr + 1}  ${short_text(row.name, 24)}  /  up to −${audio.fmt_fixed(row.max_cut_db, 1)} dB")
+    }
+    if steps.is_empty() { fail StudioError { detail: "Select at least one eligible track" } }
+    let title = "Make space for ${short_text(report.rows[report.track_idx].name, 58)}"
+    let reason = "Ease competing parts under the focus in bars ${report.start_bar + 1}–${report.start_bar + report.bars}. New expression lanes return to unity at the edges."
+    stage_proposal(mut s, title, reason, move steps, move original, move proposed, origin)?
+}
+
+priv fn focus_reply(mut s: DawSession, move scan: FocusScan, origin: ProposalOrigin = ProposalOrigin { source: .Mcp }) -> str fails { StudioError } {
+    if scan.args.propose && for row in scan.report.rows { if row.included { break true } } else { false } {
+        let info = propose_focus(mut s, scan, ProposalOrigin { source: origin.source, client: origin.client.clone(), brief_id: scan.args.brief_id })?
+        scan.report.proposal = .Some(move info)
+    }
+    std.json.encode(scan.report)
+}

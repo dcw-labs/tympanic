@@ -1,0 +1,128 @@
+namespace tympanic.daw
+
+test "Device precision uses displayed units and rejects unrepresentable steps and numbers" {
+    let r = DeviceRange { field: .Panel { slot: 2 }, lo: 20.0, hi: 20000.0, unit: .Hz, value: 300.0 }
+    assert read_device_value(r," 1.25 kHz ") == .Some(1250.0)
+    assert read_device_value(r,"4k") == .Some(4000.0)
+    assert read_device_value(r,"20 Hz") == .Some(20.0)
+    for text in ["", "0", "-123", "20001", "20khzz", "160ms", "nan", "inf", "1e100", "3.5%"] {
+        assert read_device_value(r,text).is_none()
+    }
+    r.lo = 0.0
+    r.unit = .Ms
+    assert read_device_value(r,"1.5s") == .Some(1500.0)
+    r.unit = .Seconds
+    assert read_device_value(r,"500 ms") == .Some(0.5)
+    r.unit = .Integer
+    assert read_device_value(r,"4.6").is_none()
+    r.unit = .Beats
+    assert read_device_value(r,"0.15").is_none()
+    assert read_device_value(r,"0.0625 b") == .Some(0.0625)
+    r.value = 0.0625
+    assert read_device_value(r,entry_display(r)) == .Some(r.value)
+    r.unit = .Percent
+    r.hi = 1.5
+    assert read_device_value(r,"150%") == .Some(1.5)
+    assert read_device_value(r,"150.01").is_none()
+}
+
+test "Device precision click picks a slider without jumping, Set is one undo and Escape cancels" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0), ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: device_test_state(.Wt { kind: .NeuroGrowlBass }) }
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            let type_button = root.child("subnav").child("pages").child("type")
+            let device = root.child("device")
+            let slider = device.child("focus").child("modules").child("knob0")
+            let field = device.child("entry").child("number")
+            let before = p.state.session.tracks[0].inst.get_synth_knob(0)
+            click_studio_control(mut scene,mut p,root.child("subnav").child("pages").child("focus"),size)
+            for value in ["103", "68.5%"] {
+                click_studio_control(mut scene,mut p,type_button,size)
+                assert p.state.device.pick
+                click_studio_control(mut scene,mut p,slider,size)
+                assert p.state.device.entry.is_some() && !p.state.session.modified()
+                assert p.state.session.tracks[0].inst.get_synth_knob(0) == before
+                click_studio_control(mut scene,mut p,field,size)
+                studio_input(mut scene,mut p,.Commit { text: value.clone() })
+                let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+                assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+                studio_input(mut scene,mut p,.Key { key: .Enter })
+                if value == "103" {
+                    assert p.state.device.entry is .Some(d) && d.error && !p.state.session.modified()
+                    let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+                    studio_input(mut scene,mut p,.Key { key: .Escape })
+                    assert p.state.device.entry.is_none() && p.state.page == .Device
+                }
+            }
+            assert p.state.device.entry.is_none() && p.state.session.tracks[0].inst.get_synth_knob(0) == 0.685
+            let loaded = device_reload(p.state.session)?
+            assert loaded.tracks[0].inst.get_synth_knob(0) == 0.685
+            assert p.state.session.history_step(false) && !p.state.session.can_undo()
+            assert p.state.session.tracks[0].inst.get_synth_knob(0) == before
+        }
+    }
+}
+
+test "Device precision refuses a stale field after an external edit" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = device_test_state(.Wt { kind: .NeuroGrowlBass })
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let r = dial("Position",.Panel { slot: 0 },s.session.tracks[0].inst.get_synth_knob(0))
+        update_studio(mut s,.Value { action: .Open { track: 0, name: r.name.clone(), range: r.range } },mut cmds)
+        update_studio(mut s,.Value { action: .Text { text: "80%" } },mut cmds)
+        s.session.begin_edit("agent")
+        apply_control(mut s.session, SetKnobArgs { track_idx: 0, target: LaneId { control: .Synth, slot: 0 }, value: 0.42 })?
+        assert s.session.finish_edit()
+        update_studio(mut s,.Value { action: .Set },mut cmds)
+        assert s.session.revision() == 1 && s.device.entry.is_none()
+        assert s.session.tracks[0].inst.get_synth_knob(0) == 0.42
+    }
+}
+
+test "Device precision focus holds separate module selections and a scaled EQ hit surface" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let shell = ui.FakeShell {}
+            let p = StudioProbe { state: StudioState.new(false) }
+            device_fixture(mut p.state,"device-focus")
+            let root = ui.Id.root().child("root").child("device")
+            let tabs = root.child("header").child("tabs")
+            let focus = root.child("focus")
+            let detail = focus.child("detail")
+            for tab in ["motion","effects"] {
+                click_studio_control(mut scene,mut p,tabs.child(tab),size)
+                let count = if tab == "motion" { 3u64 } else { 4u64 }
+                for i in 0..count {
+                    click_studio_control(mut scene,mut p,focus.child("modules").child("module$i"),size)
+                    let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+                    assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+                    if tab == "motion" && i == 1 {
+                        click_studio_control(mut scene,mut p,detail.child("routes").child("route1"),size)
+                        assert p.state.device.route == 1
+                    }
+                }
+            }
+            click_studio_control(mut scene,mut p,tabs.child("motion"),size)
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            assert scene.rect_of(detail.child("group0")).is_some()
+            click_studio_control(mut scene,mut p,tabs.child("effects"),size)
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            assert scene.rect_of(detail.child("echo")).is_some()
+            click_studio_control(mut scene,mut p,focus.child("modules").child("module2"),size)
+            let _ = scene.step(p.state,mut shell,ui.OutlineText {})
+            let .Some(plot) = scene.rect_of(detail.child("plot").child("graph").child("curve")) else { assert false; return }
+            assert plot.h > EQ_H * 2.0 && !p.state.session.modified()
+            let x = plot.x + eq_x(440.0,plot.w)
+            let y = plot.y + eq_y(-9.0,plot.h)
+            studio_input(mut scene,mut p,.Down { x,y })
+            studio_input(mut scene,mut p,.Up { x,y })
+            let band = p.state.session.tracks[0].inst.eq_bands()[p.state.device.band]
+            assert (band.freq_hz - 440.0).abs() < 0.1 && (band.gain_db + 9.0).abs() < 0.01
+            assert p.state.session.history_step(false) && !p.state.session.modified()
+        }
+    }
+}

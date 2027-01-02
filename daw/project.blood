@@ -1,0 +1,548 @@
+/// Portable Studio projects. Only editable state crosses the disk boundary.
+namespace tympanic.daw
+
+// Bound work before allocating the offline mix or rebuilding instrument banks.
+priv const STUDIO_MAX_BARS: u32 = 64
+priv const STUDIO_MAX_NOTES: u64 = 4096
+priv const STUDIO_MAX_TRACKS: u64 = 16
+priv const STUDIO_JSON_BYTES: u64 = 16_777_216
+
+/// Editable state only. Playhead, undo stacks, voices, delay lines and meters
+/// start fresh on load. The factory key identifies the base of a custom patch.
+@derive(Eq, std.Json)
+pub struct StudioTrackDoc {
+    pub name: str
+    pub color_rgb: u32
+    pub preset: tympanic.synth.WtFactoryPatch
+    pub max_voices: u64
+    pub volume: f32
+    pub pan: f32
+    pub muted: bool
+    pub soloed: bool
+    pub notes: Vec<DawNote>
+    priv bus: bool = false
+    priv folded: bool = false
+    @std.Json(omit_empty)
+    priv group: Option<u64> = .None
+    @std.Json(omit_empty)
+    priv follows: Vec<FollowRule> = []
+    @std.Json(omit_empty)
+    priv takes: Vec<TakeLane> = []
+    @std.Json(omit_empty)
+    priv pads: Vec<DrumPad> = []
+    @std.Json(omit_empty)
+    priv midi_chain: Vec<MidiStage> = []
+    pub arp: ArpConfig = ArpConfig {}
+    @std.Json(omit_empty)
+    pub automation: Vec<AutomationLane> = []
+    @std.Json(omit_empty)
+    pub mappings: Vec<MidiMapping> = []
+    @std.Json(omit_empty)
+    pub inserts: Vec<tympanic.synth.InsertConfig> = []
+    @std.Json(omit_empty)
+    priv parallel: Option<ParallelRack> = .None
+    @std.Json(omit_empty)
+    pub sidechain: Option<u64> = .None
+    pub send_room: f32 = 0.0
+    pub send_echo: f32 = 0.0
+    pub patch: tympanic.synth.WtPresetDoc
+    @std.Json(omit_empty)
+    pub daw_preset: Option<DawPresetId> = .None
+    @std.Json(omit_empty)
+    pub custom_patch_json: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct StudioSessionDoc {
+    pub schema: str
+    pub title: str
+    pub bpm: f32
+    @std.Json(omit_empty)
+    pub tempos: Vec<TempoPoint> = []
+    @std.Json(omit_empty)
+    pub meters: Vec<MeterPoint> = []
+    pub loop_bars: u32
+    /// Legacy projects use loop_bars as song length with the whole song looping.
+    pub loop_start_bar: u32 = 0
+    @std.Json(omit_empty)
+    pub loop_end_bar: Option<u32> = .None
+    pub loop_enabled: bool = true
+    @std.Json(omit_empty)
+    pub loop_start_tick: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub loop_end_tick: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub markers: Vec<tympanic.midi.MidiMarker> = []
+    @std.Json(omit_empty)
+    pub chords: Vec<ChordPin> = []
+    pub drums_on: bool
+    pub drum_vol: f32
+    pub returns: ReturnSettings = ReturnSettings {}
+    pub master: tympanic.synth.MasterConfig = tympanic.synth.MasterConfig {}
+    pub selected_track: u64
+    pub root_pc: u8
+    pub mode: str
+    pub scale_fold: bool
+    pub grid_ticks: u32
+    pub default_dur_ticks: u32
+    pub next_note_id: u64
+    pub tracks: Vec<StudioTrackDoc>
+}
+
+priv fn track_patch(tr: DawTrack) -> tympanic.synth.WtPresetDoc {
+    if !tr.inst.wt.is_empty() {
+        let patch = tympanic.synth.WtPatch {
+            core: tr.inst.wt[0].synth.patch.clone(), fx: tr.inst.wt[0].fx.cfg.clone(),
+        }
+        return patch.to_doc()
+    }
+    tympanic.synth.factory_patch(tr.preset_kind).to_doc()
+}
+
+priv fn track_doc(tr: DawTrack) -> StudioTrackDoc {
+    let is_wt = tr.inst.engine_kind() == .Wavetable
+    StudioTrackDoc {
+        name: tr.name.clone(), color_rgb: tr.color_rgb, preset: tr.preset_kind,
+        max_voices: tr.inst.max_voices(), volume: tr.volume, pan: tr.pan,
+        muted: tr.muted, soloed: tr.soloed, notes: tr.notes.clone(), patch: track_patch(tr),
+        follows: tr.follows.clone(), takes: tr.takes.clone(), bus: tr.bus, group: tr.group, folded: tr.folded,
+        arp: tr.arp, pads: tr.pads.clone(), midi_chain: tr.midi_chain.clone(), automation: tr.automation.clone(), mappings: tr.mappings.clone(),
+        parallel: if tr.parallel == (ParallelRack {}) { .None } else { .Some(tr.parallel.clone()) },
+        inserts: tr.inserts[0..4].to_vec(), sidechain: tr.sidechain,
+        send_room: tr.send_room, send_echo: tr.send_echo,
+        daw_preset: if is_wt { .None } else { .Some(tr.preset) },
+        custom_patch_json: if is_wt { .None } else { .Some(tr.inst.to_compact_preset_json()) },
+    }
+}
+
+pub fn StudioSessionDoc.from_session(s: DawSession) -> StudioSessionDoc {
+    let tracks: Vec<StudioTrackDoc> = []
+    for tr in s.tracks { tracks.push(track_doc(tr)) }
+    StudioSessionDoc {
+        schema: "tympanic.studio.v1", title: s.title.clone(), bpm: s.bpm, loop_bars: s.song_bars,
+        tempos: s.conductor.tempo_points().to_vec(), meters: s.conductor.meter_points().to_vec(),
+        loop_start_bar: s.loop_start_bar, loop_end_bar: .Some(s.loop_end_bar),
+        loop_enabled: s.loop_enabled, loop_start_tick: s.loop_start_tick, loop_end_tick: s.loop_end_tick,
+        markers: s.markers.clone(), chords: s.chords.clone(),
+        drums_on: s.drums_on, drum_vol: s.drum_vol, selected_track: s.selected_track,
+        returns: s.returns, master: s.master.clone(),
+        root_pc: s.root_pc, mode: studio_mode(s.mode), scale_fold: s.scale_fold,
+        grid_ticks: s.grid_ticks, default_dur_ticks: s.default_dur_ticks,
+        next_note_id: s.next_note_id, tracks,
+    }
+}
+
+@derive(Show)
+pub struct StudioError { pub detail: str }
+
+priv fn check_finite(x: f32) fails { StudioError } {
+    if !std.f32.is_finite(x) { fail StudioError { detail: "Studio values must be finite numbers" } }
+}
+
+priv fn check_mix(volume: f32, pan: f32) fails { StudioError } {
+    if !std.f32.is_finite(volume) || volume < 0.0 || volume > 1.25 { fail StudioError { detail: "volume must be between 0 and 1.25" } }
+    if !std.f32.is_finite(pan) || pan < -1.0 || pan > 1.0 { fail StudioError { detail: "pan must be between -1 and 1" } }
+}
+
+priv fn studio_mode(mode: tympanic.theory.Mode) -> str {
+    // The UI labels for these two modes also contain parenthetical aliases.
+    match mode {
+        .Ionian => "Ionian"
+        .Aeolian => "Aeolian"
+        _ => mode.label()
+    }
+}
+
+priv fn check_transport(bpm: f32, bars: u32) fails { StudioError } {
+    if !std.f32.is_finite(bpm) || bpm < 50.0 || bpm > 220.0 { fail StudioError { detail: "bpm must be 50 to 220" } }
+    if bars == 0 || bars > STUDIO_MAX_BARS {
+        fail StudioError { detail: "bars must be 1 to $STUDIO_MAX_BARS" }
+    }
+}
+
+priv fn check_env_finite(e: tympanic.synth.EnvConfig) fails { StudioError } {
+    for x in [e.delay_ms, e.attack_ms, e.hold_ms, e.decay_ms, e.sustain, e.release_ms,
+        e.attack_curve, e.decay_curve, e.release_curve] {
+        check_finite(x)?
+    }
+}
+
+priv fn check_mseg_finite(m: tympanic.synth.MsegDoc) fails { StudioError } {
+    check_finite(m.rate_hz)?
+    check_finite(m.sync_beats)?
+    check_finite(m.smooth_ms)?
+    for point in m.points {
+        check_finite(point.x)?
+        check_finite(point.y)?
+        check_finite(point.curve)?
+    }
+}
+
+priv fn check_osc_finite(o: tympanic.synth.WtOscConfig) fails { StudioError } {
+    for x in [o.level, o.pan, o.fine_cents, o.wt_pos, o.warp_amt, o.spectral_amount, o.unison_detune_cents,
+        o.unison_blend, o.unison_width, o.rand_phase] {
+        check_finite(x)?
+    }
+}
+
+priv fn check_patch_finite(p: tympanic.synth.WtPresetDoc) fails { StudioError } {
+    check_patch_scalars_finite(p)?
+    // Table sources are strings in the document. Check the embedded floats too.
+    if !tympanic.synth.valid_table_source(p.table_a) || !tympanic.synth.valid_table_source(p.table_b) {
+        fail StudioError { detail: "Invalid embedded TympWT wavetable" }
+    }
+}
+
+priv fn check_patch_scalars_finite(p: tympanic.synth.WtPresetDoc) fails { StudioError } {
+    for x in [p.glide_ms, p.vel_amp, p.pitch_bend_range, p.master_gain, p.glue_mix,
+        p.sub.level, p.sub.pan, p.noise.level, p.noise.pitch_hz, p.filter.cutoff_hz,
+        p.filter.resonance, p.filter.drive, p.filter.key_track, p.filter.mix,
+        p.crunch.drive, p.crunch.mix, p.crunch.tone_hz,
+        p.hyper.chorus_mix, p.hyper.chorus_rate_hz, p.hyper.chorus_depth, p.hyper.dim_mix, p.hyper.dim_size,
+        p.ott.depth, p.ott.time, p.ott.low_db, p.ott.mid_db, p.ott.high_db, p.ott.up_max_db,
+        p.phaser.mix, p.phaser.rate_hz, p.phaser.center_hz, p.phaser.depth, p.phaser.feedback,
+        p.echo.mix, p.echo.left_beats, p.echo.right_beats, p.echo.feedback, p.echo.ping_pong,
+        p.echo.low_cut_hz, p.echo.high_cut_hz,
+        p.reverb.mix, p.reverb.decay_s, p.reverb.predelay_ms, p.reverb.damp, p.reverb.size, p.reverb.low_cut_hz] {
+        check_finite(x)?
+    }
+    check_osc_finite(p.osc_a)?
+    check_osc_finite(p.osc_b)?
+    check_env_finite(p.env1)?
+    check_env_finite(p.env2)?
+    check_env_finite(p.env3)?
+    check_mseg_finite(p.lfo1)?
+    check_mseg_finite(p.lfo2)?
+    check_mseg_finite(p.lfo3)?
+    check_mseg_finite(p.lfo4)?
+    for slot in p.mod_slots { check_finite(slot.amount)? }
+    for value in p.macros { check_finite(value)? }
+    for band in p.eq_bands {
+        check_finite(band.freq_hz)?
+        check_finite(band.gain_db)?
+        check_finite(band.q)?
+    }
+}
+
+priv fn check_patch(p: tympanic.synth.WtPresetDoc) fails { StudioError } {
+    if p.schema != "tympanic.wt.v1" { fail StudioError { detail: "Expected tympanic.wt.v1" } }
+    if p.mod_slots.len() > tympanic.synth.MOD_MAX_SLOTS || p.macros.len() > 8 ||
+       p.eq_bands.len() > tympanic.synth.VISUAL_EQ_BANDS {
+        fail StudioError { detail: "TympWT supports up to 32 mod slots, 8 macros and 8 EQ bands" }
+    }
+    check_patch_finite(p)?
+    for count in [p.lfo1.points.len(), p.lfo2.points.len(), p.lfo3.points.len(), p.lfo4.points.len()] {
+        if count == 1 || count > tympanic.synth.MSEG_MAX_POINTS {
+            fail StudioError { detail: "Use 2 to 8 points per MSEG or [] for the default shape" }
+        }
+    }
+    if p.ott.depth < 0.0 || p.ott.depth > 1.0 {
+        fail StudioError { detail: "OTT depth must be between 0 and 1" }
+    }
+    for band in p.eq_bands {
+        if band.freq_hz <= 0.0 || band.q <= 0.0 || std.f32.abs(band.gain_db) > 48.0 {
+            fail StudioError { detail: "EQ requires positive frequency and Q, gain within +/-48 dB" }
+        }
+    }
+}
+
+priv fn studio_instrument(p: tympanic.synth.WtPresetDoc, preset: DawPresetId, voices: u64, bpm: f32) -> DawInstrument {
+    DawInstrument.from_wt_doc(p, preset, voices, bpm)
+}
+
+priv fn restore_track(tr: StudioTrackDoc, bpm: f32) -> DawTrack fails { StudioError } {
+    let preset = tr.daw_preset ?? DawPresetId.Wt { kind: tr.preset }
+    let inst = if tr.custom_patch_json is .Some(raw) {
+        let built = DawInstrument.from_preset(preset, bpm, tr.max_voices)
+        let expected = built.kind
+        built.apply_preset_json(raw, bpm, tr.max_voices) catch {
+            std.json.Bad { .. } => fail StudioError { detail: "Invalid custom synth patch JSON on track ${tr.name}" }
+        }
+        // FM and VA documents carry a free-form name rather than a factory
+        // key. Two DX7 banks can share a voice name. Trust the saved key
+        // within that engine. Modal and kit docs carry their own explicit key.
+        if built.kind != expected || (built.preset != preset && expected != .Fm && expected != .Analog) {
+            fail StudioError { detail: "Instrument and patch identity disagree on track ${tr.name}" }
+        }
+        built.preset = preset
+        built
+    } else if tr.daw_preset is .Some(dp) {
+        DawInstrument.from_preset(dp, bpm, tr.max_voices)
+    } else {
+        studio_instrument(tr.patch, preset, tr.max_voices, bpm)
+    }
+    let built = DawTrack {
+        name: tr.name.clone(), color_rgb: tr.color_rgb, preset_kind: tr.preset, preset,
+        volume: tr.volume, pan: tr.pan, muted: tr.muted, soloed: tr.soloed,
+        notes: tr.notes.clone(), automation: tr.automation.clone(), inst,
+    }
+    apply_routing(mut built, tr)
+    built
+}
+
+priv fn apply_routing(mut tr: DawTrack, d: StudioTrackDoc) {
+    tr.follows = d.follows.clone()
+    tr.takes = d.takes.clone()
+    tr.bus = d.bus
+    tr.folded = d.folded
+    tr.group = d.group
+    install_rack(mut tr, d.parallel.clone() ?? ParallelRack {})
+    if tr.pads != d.pads {
+        tr.pads = d.pads.clone()
+        build_pads(mut tr)
+        reset_track_voices(mut tr)
+    }
+    if tr.midi_chain != d.midi_chain {
+        tr.midi_chain = d.midi_chain.clone()
+        reset_track_voices(mut tr)
+    }
+    update_arp(mut tr, d.arp)
+    if tr.mappings != d.mappings {
+        release_input(mut tr)
+        tr.mappings = d.mappings.clone()
+    }
+    tr.inserts = [tympanic.synth.InsertConfig {}; 4]
+    for j in 0..d.inserts.len() { tr.inserts[j] = d.inserts[j] }
+    tr.send_room = d.send_room
+    tr.send_echo = d.send_echo
+    tr.sidechain = d.sidechain
+}
+
+/// Validate the complete handoff before replacing any part of a live session.
+pub fn StudioSessionDoc.validate(doc: StudioSessionDoc) -> tympanic.theory.Mode fails { StudioError } {
+    let (mode, _) = checked_settings(doc)?
+    mode
+}
+
+priv fn checked_settings(doc: StudioSessionDoc) -> (tympanic.theory.Mode, Conductor) fails { StudioError } {
+    if doc.schema != "tympanic.studio.v1" { fail StudioError { detail: "Expected tympanic.studio.v1" } }
+    check_transport(doc.bpm, doc.loop_bars)?
+    let conductor = Conductor.new(doc.bpm, doc.tempos.view_of(), doc.meters.view_of())?
+    let limit = conductor.bar_start(STUDIO_MAX_BARS)
+    check_markers(doc.markers.view_of(), limit)?
+    check_chord_pins(doc.chords.view_of())?
+    let loop_end = doc.loop_end_bar ?? doc.loop_bars
+    if loop_end > doc.loop_bars || doc.loop_start_bar >= loop_end {
+        fail StudioError { detail: "Loop must be a nonempty bar range inside the song" }
+    }
+    if doc.loop_start_tick.is_some() != doc.loop_end_tick.is_some() {
+        fail StudioError { detail: "Loop tick range requires both start and end" }
+    }
+    if doc.loop_start_tick is .Some(a) && doc.loop_end_tick is .Some(b) {
+        if a >= b || b > conductor.bar_start(doc.loop_bars) {
+            fail StudioError { detail: "Loop tick range must sit inside the song" }
+        }
+    }
+    let .Some(mode) = tympanic.theory.parse_mode(doc.mode) else {
+        fail StudioError { detail: "Unknown scale mode" }
+    }
+    if doc.tracks.len() > STUDIO_MAX_TRACKS || doc.selected_track >= doc.tracks.len() ||
+       doc.root_pc > 11 || !std.f32.is_finite(doc.drum_vol) || doc.drum_vol < 0.0 || doc.drum_vol > 1.25 ||
+       doc.grid_ticks < 30 || doc.grid_ticks > 4 * DAW_PPQN ||
+       doc.default_dur_ticks == 0 || doc.default_dur_ticks > CONDUCTOR_END ||
+       doc.next_note_id == 0 || doc.next_note_id == std.u64.MAX {
+        fail StudioError { detail: "Invalid track selection, scale, drum level, grid, duration or next note ID" }
+    }
+    if !doc.returns.valid() { fail StudioError { detail: "Invalid effects return settings" } }
+    check_master(doc.master)?
+    if !(for tr in doc.tracks { if !tr.bus { break true } } else { false }) {
+        fail StudioError { detail: "Keep an instrument in the project" }
+    }
+    let seen: Set<u64> = Set.new()
+    for i in 0..doc.tracks.len() {
+        let tr = doc.tracks[i]
+        if tr.group is .Some(g) && (tr.bus || g >= doc.tracks.len() || !doc.tracks[g].bus) {
+            fail StudioError { detail: "Invalid group routing" }
+        }
+        validate_rules(tr.follows.view_of())?
+        validate_takes(tr.takes.view_of(),limit)?
+        if tr.bus && (!tr.follows.is_empty() || !tr.takes.is_empty() || !tr.notes.is_empty() || !tr.pads.is_empty() || !tr.midi_chain.is_empty() || tr.arp.enabled) {
+            fail StudioError { detail: "Choose an instrument track for MIDI" }
+        }
+        if tr.daw_preset is .Some(preset) { check_preset(preset)? }
+        if tr.sidechain is .Some(key) && (key >= doc.tracks.len() || key == i || doc.tracks[key].bus) {
+            fail StudioError { detail: "Compressor key must be another track" }
+        }
+        if (!tr.inserts.is_empty() && tr.inserts.len() != 4) ||
+           !(tr.send_room >= 0.0 && tr.send_room <= 1.0 && tr.send_echo >= 0.0 && tr.send_echo <= 1.0) {
+            fail StudioError { detail: "Expected four inserts and send levels in [0, 1]" }
+        }
+        if tr.parallel is .Some(r) {
+            if tr.bus && !audio_only(r) { fail StudioError { detail: "Use audio effect chains on groups" } }
+            validate_rack(r)?
+        }
+        for slot in tr.inserts {
+            if !slot.valid() { fail StudioError { detail: "Invalid insert knob" } }
+        }
+        check_mix(tr.volume, tr.pan)?
+        validate_lanes(tr.automation.view_of())?
+        validate_mappings(tr.mappings.view_of())?
+        validate_pads(tr.pads.view_of())?
+        check_chain(tr.midi_chain.view_of())?
+        if tr.arp.enabled && tr.midi_chain.len() == 8 &&
+            !(for d in tr.midi_chain { if d.kind == .Arp { break true } } else { false }) {
+            fail StudioError { detail: "No MIDI slot for the arpeggiator" }
+        }
+        check_arp(tr.arp)?
+        for lane in tr.automation { check_lane_end(lane, limit)? }
+        check_patch(tr.patch)?
+        if tr.max_voices == 0 || tr.max_voices > tympanic.synth.WT_MAX_VOICES || tr.notes.len() > STUDIO_MAX_NOTES {
+            fail StudioError { detail: "Invalid voice count or too many notes on track" }
+        }
+        for n in tr.notes {
+            if n.id == 0 || n.id >= doc.next_note_id || !seen.insert(n.id) {
+                fail StudioError { detail: "Note IDs must be unique, positive and below next_note_id" }
+            }
+            // Reducing the loop in the GUI leaves later notes in the clip.
+            if n.pitch < 24 || n.pitch > 108 || n.velocity == 0 || n.velocity > 127 ||
+               n.dur_tick == 0 || n.start_tick.to_u64() + n.dur_tick.to_u64() > limit.to_u64() {
+                fail StudioError { detail: "Invalid pitch, velocity or timing for note ${n.id}" }
+            }
+        }
+    }
+    (mode, conductor)
+}
+
+pub fn StudioSessionDoc.to_session(doc: StudioSessionDoc) -> DawSession fails { StudioError } {
+    let (mode, conductor) = checked_settings(doc)?
+    let restored: Vec<DawTrack> = []
+    for tr in doc.tracks { restored.push(restore_track(tr, doc.bpm)?) }
+    let s = DawSession.from_tracks(move restored)
+    apply_settings(mut s, doc, mode, move conductor)
+    s
+}
+
+priv fn apply_settings(mut s: DawSession, doc: StudioSessionDoc, mode: tympanic.theory.Mode, move conductor: Conductor) {
+    s.title = doc.title.clone()
+    let timing = s.bpm != doc.bpm || s.conductor.tempo_points() != doc.tempos.view_of()
+    let meter = s.conductor.meter_points() != doc.meters.view_of()
+    s.conductor = move conductor
+    s.bpm = doc.bpm
+    if timing { s.playhead_frames = s.frame_at(s.playhead_tick.to_f64()) }
+    s.sync_tempo(s.tempo_now())
+    s.set_song_bars(doc.loop_bars)
+    s.markers = doc.markers.clone()
+    s.chords = doc.chords.clone()
+    s.loop_enabled = doc.loop_enabled
+    let end_bar = doc.loop_end_bar ?? doc.loop_bars
+    if doc.loop_start_tick is .Some(a) && doc.loop_end_tick is .Some(b) {
+        if meter || s.loop_start_tick != .Some(a) || s.loop_end_tick != .Some(b) {
+            s.set_loop_ticks(a, b)
+        }
+    } else if meter || s.loop_start_tick.is_some() || s.loop_start_bar != doc.loop_start_bar || s.loop_end_bar != end_bar {
+        s.set_loop(doc.loop_start_bar, end_bar)
+    }
+    s.drums_on = doc.drums_on
+    s.drum_vol = doc.drum_vol
+    s.returns = doc.returns
+    s.master = doc.master.clone()
+    s.selected_track = doc.selected_track
+    s.root_pc = doc.root_pc
+    s.mode = mode
+    s.scale_fold = doc.scale_fold
+    s.grid_ticks = doc.grid_ticks
+    s.default_dur_ticks = doc.default_dur_ticks
+    s.next_note_id = doc.next_note_id
+}
+
+// WtPresetDoc supplies defaults for every field. A partial replacement would
+// silently reset omitted sections. Take the field list from the synth codec.
+priv fn require_patch_fields(input: std.json.Cursor) fails { std.json.Bad } {
+    let example = std.json.encode(tympanic.synth.WtPresetDoc {})
+    let fields = std.json.Cursor.new(example)
+    while fields.next_field()? is .Some(field) {
+        let _ = input.field(field.key_str()?)?
+    }
+}
+
+/// Decode a GUI handoff with the same complete-preset checks as the MCP tools.
+pub fn StudioSessionDoc.decode_json(bytes: [u8]) -> StudioSessionDoc fails { std.json.Bad } {
+    let doc: StudioSessionDoc = std.json.decode_bytes(bytes)?
+    let tracks = std.json.Cursor.new(bytes).field("tracks")?
+    while tracks.next_elem()? is .Some(track) { require_patch_fields(track.field("patch")?)? }
+    doc
+}
+
+priv fn check_path(path: str) fails { StudioError } {
+    if path.trim().is_empty() || path.contains("\0") {
+        fail StudioError { detail: "Expected a nonempty file path without NUL bytes" }
+    }
+}
+
+priv struct ProjectOrigin {
+    path: str
+    stamp: std.sys.Stat
+}
+
+priv fn project_stamp(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    check_path(path)?
+    let stamp = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        _ => ?
+    }
+    if stamp.kind != .File { fail StudioError { detail: "Choose a regular project file" } }
+    .Some(stamp)
+}
+
+priv fn save_conflict(s: DawSession, path: str, stamp: Option<std.sys.Stat>) -> bool {
+    if s.origin is .Some(origin) && origin.path == path { return stamp != .Some(origin.stamp) }
+    stamp.is_some()
+}
+
+priv fn write_project(s: DawSession, path: str, expected: Option<std.sys.Stat>) -> std.sys.Stat
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    if is_midi_path(path) { fail StudioError { detail: "Choose a Studio project path. Use Export MIDI for .mid files" } }
+    let doc = StudioSessionDoc.from_session(s)
+    let _ = doc.validate()?
+    let text = std.json.encode(doc)
+    if text.len() > STUDIO_JSON_BYTES { fail StudioError { detail: "Session exceeds 16 MiB" } }
+    let parent = std.path.parent(path) ?? ""
+    let dir = std.sys.Fs.open(if parent.is_empty() { "." } else { parent }, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move dir)
+    let mode = if expected is .Some(old) && old.mode != 0 { old.mode.to_u32() & 0o666 } else { 0o600u32 }
+    let file = std.sys.AtomicFile.create(path, mode)?
+    file.write_all(text) catch { e => { file.abort(); fail e } }
+    // Serialize the check/rename pair across cooperating Studio windows. A
+    // lock on the destination inode itself would disappear on replacement.
+    try {
+        if std.os.linux() && std.sys.Fs.native_fd(dir).is_some() { std.sys.Fs.lock(dir, .ExclusiveNonBlocking)? }
+        if project_stamp(path)? != expected {
+            fail StudioError { detail: "Project changed on disk. Check the file and save again." }
+        }
+    } catch { e => { file.abort(); fail e } }
+    file.commit_durable(.Ordered)?
+    std.sys.Fs.stat(path)?
+}
+
+pub fn save_project(s: DawSession, path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    let _ = write_project(s, path, project_stamp(path)?)?
+}
+
+priv fn save_open_project(mut s: DawSession, path: str, expected: Option<std.sys.Stat>)
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    let stamp = write_project(s, path, expected)?
+    s.origin = .Some(ProjectOrigin { path: path.clone(), stamp })
+    s.mark_saved()
+}
+
+priv fn replace_studio_session(mut s: DawSession, move loaded: DawSession) {
+    invalidate_hum(mut s)
+    loaded.hum.reset_pending = true
+    loaded.sounds_path = s.sounds_path.clone()
+    loaded.history.revision = s.revision() + 1
+    loaded.proposal_seq = s.proposal_seq
+    loaded.brief_seq = s.brief_seq
+    s = move loaded
+}
+
+pub fn load_project(path: str) -> DawSession needs { std.sys.Fs } fails { StudioError, std.sys.IoError, std.json.Bad } {
+    let .Some(stamp) = project_stamp(path)? else { fail std.sys.IoError { kind: .NotFound, path: path.clone() } }
+    let bytes = std.sys.Fs.read_regular_bounded(path, STUDIO_JSON_BYTES)?
+    if project_stamp(path)? != .Some(stamp) { fail StudioError { detail: "Project changed while opening. Open it again." } }
+    let doc = StudioSessionDoc.decode_json(bytes.view_of())?
+    let loaded = doc.to_session()?
+    loaded.origin = .Some(ProjectOrigin { path: path.clone(), stamp })
+    loaded
+}

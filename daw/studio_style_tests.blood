@@ -1,0 +1,56 @@
+namespace tympanic.daw
+
+priv fn check_studio_ink(a: ui.Color, b: ui.Color) {
+    let x = studio_luma(a) + 0.05f32
+    let y = studio_luma(b) + 0.05f32
+    assert std.num.max(x,y) >= 4.5f32 * std.num.min(x,y)
+}
+
+priv fn check_control_ink(style: ui.Style) {
+    let .Some(ink) = style.color else { assert false; return }
+    let .Some(bg) = style.bg else { assert false; return }
+    let .Some(hover) = style.hover_bg else { assert false; return }
+    let .Some(pressed) = style.pressed_bg else { assert false; return }
+    assert style.pressed_border.is_some() && style.border_w > 0.0
+    check_studio_ink(ink, bg)
+    check_studio_ink(style.hover_color ?? ink, hover)
+    check_studio_ink(style.pressed_color ?? ink, pressed)
+}
+
+test "Studio shared controls keep legible ink through selection, hover and keyboard focus" {
+    for bg in [BG_ROOT, BG_PANEL, BG_CARD, BG_CARD_HI] {
+        for ink in [INK_TEXT, INK_SECONDARY, INK_MUTED] {
+            check_studio_ink(ui.Color.from_rgb(ink,1.0), ui.Color.from_rgb(bg,1.0))
+        }
+    }
+    for active in [true, false] {
+        for sub in [true, false] { check_control_ink(tab_style(active, sub)) }
+        for color in [ACCENT_PLAY,ACCENT_CYAN,ACCENT_GOLD,ACCENT_SOLO,ACCENT_MUTE,ACCENT_VIOLET,0x000000,0xFFFFFF,0x08263C,0xFF0000,0x008C00,0x0000FF] {
+            check_control_ink(control_style(active, color))
+            check_control_ink(control_style(active, color, true))
+        }
+    }
+}
+
+test "Studio shared navigation and transport fit every workspace at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = light_test_state()
+        let root = ui.Id.root().child("root")
+        let top = root.child("topbar")
+        for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let shell = ui.FakeShell {}
+            let pages = [StudioPage.Roll,.Beats,.Arrange,.Clips,.Tempo,.Library,.Device,.Perform,.Mixer,.Focus,.Master,.Scope,.Assistant,.Project]
+            for i in 0..pages.len() {
+                open_page(mut s,pages[i])
+                let _ = scene.step(s,mut shell,ui.OutlineText {})
+                for id in [top.child("timeline").child("tempo").child("bpm_p"),top.child("scale_grp").child("exp"),
+                    root.child("nav").child("pages").child("compose"),root.child("nav").child("identity").child("save")] {
+                    let .Some(r) = scene.rect_of(id) else { assert false; return }
+                    assert r.h == CONTROL_H && r.w >= CONTROL_H && r.x >= 0.0 && r.x + r.w <= size.w
+                }
+                assert ui.lint_layout(scene,ui.LayoutLintConfig {}).is_empty()
+            }
+        }
+    }
+}

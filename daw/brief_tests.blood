@@ -1,0 +1,23 @@
+namespace tympanic.daw
+
+test "An artist brief is local to a revision and never persists in project JSON" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: light_test_session() }
+        let before = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        studio.session.tracks[3].notes[0].selected = true
+        let span = MusicRange { bars: .Some(1) }
+        post_brief(mut studio.session, "Keep the lead clear", span)?
+        let status: BriefStatus = std.json.decode(call_studio(mut studio, "get_brief", "{}")?)?
+        assert status.brief is .Some(active) && active.request == "Keep the lead clear" && active.selected_ids.len() == 1
+        post_brief(mut studio.session, "Try wider keys", span)?
+        let stale = r#"{"id":1,"expected_revision":0,"message":"Hello"}"#
+        assert handle_mcp_tool(mut studio, "reply_to_artist", stale) is .Err(_)
+        let _ = call_studio(mut studio, "reply_to_artist", r#"{"id":2,"expected_revision":0,"message":"Try 18% left."}"#)?
+        assert studio.session.brief is .Some(active) && active.reply == .Some("Try 18% left.")
+        studio.session.tracks[3].notes[0].selected = false
+        assert !studio.session.modified() && std.json.encode(StudioSessionDoc.from_session(studio.session)) == before
+        let _ = call_studio(mut studio, "set_session", r#"{"bpm":140}"#)?
+        assert studio.session.brief.is_none()
+        assert handle_mcp_tool(mut studio, "reply_to_artist", stale) is .Err(_)
+    }
+}

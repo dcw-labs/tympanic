@@ -1,0 +1,180 @@
+namespace tympanic.synth
+
+priv const INSERT_TONE_AND_MOTION: [InsertKind; 6] = [
+    .BellEQ, .TiltEQ, .Doubler, .Rotary, .Resonator, .RingMod,
+]
+
+test "each new insert works in every slot on all five Studio engines and native DX7" {
+    let presets: [tympanic.daw.DawPresetId; 7] = [
+        .Wt { kind: .QuantumArpBell }, .Fm { kind: .CrystalEp },
+        .Va { kind: .RotorKeys }, .Modal { kind: .Tonewheel }, .Drums { kind: .DeepCircuit },
+        .Dx7 { cart: .SnesJrpg, voice_idx: 0 }, .Dx7 { cart: .Ps1Jrpg, voice_idx: 0 },
+    ]
+    let rack = InsertRack.new(48000.0)
+    for preset in presets {
+        let inst = tympanic.daw.DawInstrument.from_preset(preset, 120.0, 4)
+        inst.note_on(if inst.engine_kind() == .Drums { 38 } else { 69 }, 0.85)
+        let dry_l = [0.0f32; 4096]
+        let dry_r = [0.0f32; 4096]
+        inst.render_block(mut dry_l, mut dry_r, 4096)
+        assert audio.level_db(dry_l) > -75.0
+        for kind in INSERT_TONE_AND_MOTION {
+            let cfg = kind.defaults()
+            let reference_l = dry_l
+            let reference_r = dry_r
+            rack.reset()
+            rack.process_block(mut reference_l, mut reference_r, [], [], 4096, 120.0, insert_single(cfg))
+            assert reference_l != dry_l && reference_r != dry_r
+            for slot in 0..4u64 {
+                rack.reset()
+                let l = dry_l
+                let r = dry_r
+                let slots = [InsertConfig {}; 4]
+                slots[slot] = cfg
+                // Supply an external key on purpose. None of these devices
+                // should consume or mix it, regardless of slot position.
+                rack.process_block(mut l, mut r, dry_r, dry_l, 4096, 120.0, slots)
+                assert l == reference_l && r == reference_r
+                assert rack.reduction_db(slot) == 0.0
+                assert audio.level_db(l) > -85.0 && audio.level_db(r) > -85.0
+            }
+        }
+    }
+}
+
+test "default inserts leave headroom on bright plucks and a sustained FM lead" {
+    // These three patches exposed true-peak overs during initial tuning.
+    // Use one A4 at a repeatable velocity to catch changes in headroom.
+    let presets: [tympanic.daw.DawPresetId; 3] = [
+        .Wt { kind: .QuantumArpBell }, .Wt { kind: .CyberCombPluck }, .Fm { kind: .ProgLeadFm },
+    ]
+    let rack = InsertRack.new(48000.0)
+    let n = 24000u64
+    for preset in presets {
+        let inst = tympanic.daw.DawInstrument.from_preset(preset, 120.0, 4)
+        inst.note_on(69, 0.85)
+        let dry_l = Vec.filled(n, 0.0f32)
+        let dry_r = Vec.filled(n, 0.0f32)
+        inst.render_block(mut dry_l.slice_mut(0, n), mut dry_r.slice_mut(0, n), n)
+        for kind in INSERT_TONE_AND_MOTION {
+            let l = dry_l.clone()
+            let r = dry_r.clone()
+            rack.reset()
+            rack.process_block(mut l.slice_mut(0, n), mut r.slice_mut(0, n), [], [], n, 120.0, insert_single(kind.defaults()))
+            let peak = analyze_stereo(l.view_of(), r.view_of(), 48000).true_peak_dbtp
+            assert peak > -20.0 && peak < 0.0
+        }
+    }
+}
+
+test "new inserts warm up at zero mix, bypass in six ms and forget all tails" {
+    let rack = InsertRack.new(8000.0)
+    let reference = InsertRack.new(8000.0)
+    for kind in INSERT_TONE_AND_MOTION {
+        rack.reset()
+        reference.reset()
+        let cfg = kind.defaults()
+        cfg.params[3] = 1.0
+        let slots = insert_single(cfg)
+        let signal = [0.0f32; 512]
+        for i in 0..512u64 { signal[i] = 0.2 * audio.fast_sin01(i.to_f32() * 0.055) }
+        for block in 0..3u64 {
+            let wet_l = signal
+            let wet_r = signal
+            let l = signal
+            let r = signal
+            reference.process_block(mut wet_l, mut wet_r, [], [], 512, 120.0, slots)
+            cfg.params[3] = if block == 0 { 0.0 } else { 1.0 }
+            cfg.bypass = block == 2
+            rack.process_block(mut l, mut r, [], [], 512, 120.0, insert_single(cfg))
+            for i in 0..512u64 {
+                let up = std.f32.min(1.0, (i + 1).to_f32() / 48.0)
+                let mix = if block == 0 { 0.0 } else if block == 1 { up } else { 1.0 - up }
+                assert (l[i] - (signal[i] * (1.0 - mix) + wet_l[i] * mix)).abs() < 0.000001
+                assert (r[i] - (signal[i] * (1.0 - mix) + wet_r[i] * mix)).abs() < 0.000001
+                if mix == 0.0 { assert l[i].to_bits() == signal[i].to_bits() && r[i].to_bits() == signal[i].to_bits() }
+            }
+        }
+        let empty = [0.0f32; 512]
+        let l = empty
+        let r = empty
+        rack.process_block(mut l, mut r, [], [], 512, 120.0, slots)
+        assert l == empty && r == empty
+    }
+}
+
+test "doubler and rotary never recall the incoming slot's old beat or plate taps" {
+    let rack = InsertRack.new(8000.0)
+    for first in [InsertKind.Doubler, .Rotary, .Plate, .BeatDelay] {
+        for next in [InsertKind.Doubler, .Rotary, .Plate, .BeatDelay] {
+            if first == next { continue }
+            rack.reset()
+            let l = [0.5f32; 4096]
+            let r = [-0.25f32; 4096]
+            let cfg = first.defaults()
+            if first == .BeatDelay { cfg.params[0] = 0.0 }
+            rack.process_block(mut l, mut r, [], [], 4096, 120.0, insert_single(cfg))
+            cfg = next.defaults()
+            if next == .BeatDelay { cfg.params[0] = 0.0 }
+            l = [0.0; 4096]
+            r = [0.0; 4096]
+            rack.process_block(mut l, mut r, [], [], 4096, 120.0, insert_single(cfg))
+            for i in 48..4096u64 { assert l[i] == 0.0 && r[i] == 0.0 }
+        }
+    }
+}
+
+test "new inserts fill and wrap four 192 kHz histories with zero callback allocations or copies" {
+    let rack = insert_budgeted_rack(192000.0)
+    let l = [0.0f32; 256]
+    let r = [0.0f32; 256]
+    let key = [0.0f32; 256]
+    for i in 0..256u64 { key[i] = audio.fast_sin01(i.to_f32() / 47.0) }
+    insert_budget(mut rack, INSERT_TONE_AND_MOTION, mut l, mut r, key)
+    assert std.mem.size_of<InsertRack>() < 4096
+    for slot in rack.slots { assert slot.history.samples.len() >= 9988 }
+}
+
+test "insert finite fuzz with arbitrary stereo samples and rapidly changing controls" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let rate = match seed % 4 {
+        0 => 8000.0f32
+        1 => 192000.0f32
+        2 => 48000.0f32
+        _ => rng.range_f32(8000.0, 192000.0)
+    }
+    let rack = InsertRack.new(rate)
+    for kind in INSERT_TONE_AND_MOTION {
+        rack.reset()
+        let slots = [kind.defaults(); 4]
+        for block in 0..48u64 {
+            let n = 1 + rng.below(256)
+            let l = [0.0f32; 257]
+            let r = [0.0f32; 257]
+            for i in 0..n {
+                l[i] = rng.range_f32(-1.0, 1.0)
+                r[i] = rng.range_f32(-1.0, 1.0)
+            }
+            l[0] = std.f32.from_bits((rng.next() >> 32).to_u32())
+            r[n - 1] = std.f32.from_bits((rng.next() >> 32).to_u32())
+            l[n] = 3.0
+            r[n] = -3.0
+            for slot in mut slots {
+                for control in mut slot.params {
+                    control = match rng.below(5) {
+                        0 => 0.0f32
+                        1 => 1.0f32
+                        _ => rng.unit_f32()
+                    }
+                }
+            }
+            if block == 15 { slots[0].params[1] = std.f32.NAN }
+            if block == 30 { slots[2].params[0] = std.f32.INFINITY }
+            if block == 40 { slots[1].bypass = true }
+            if block == 44 { slots[1].bypass = false }
+            rack.process_block(mut l, mut r, [], [], n, 120.0, slots)
+            assert l[n] == 3.0 && r[n] == -3.0
+            for i in 0..n { assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i]) }
+        }
+    }
+}

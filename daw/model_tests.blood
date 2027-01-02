@@ -1,0 +1,343 @@
+namespace tympanic.daw
+
+priv fn mock_model(text: str) -> std.bytes.Bytes {
+    let input = std.bytes.Bytes.new()
+    input.push_str(std.json.encode(ModelCompletion { choices: [
+        ModelChoice { message: ModelAnswer { content: text.clone() } }
+    ] }))
+    input
+}
+
+test "Local model request is explicit, scoped, ephemeral and limited to six notes" {
+    let s = light_test_state()
+    s.co.request = "What should I develop?"
+    s.files.path = "/HOME/PRIVATE/STUDIO"
+    s.session.title = "Secret project"
+    assert (try ask_model(mut s)).is_err() && !s.model.busy && s.session.brief.is_none()
+    s.model.name = "test:7b"
+    s.session.set_loop(1, 3)
+    s.co.loop_only = true
+    let ti = s.session.selected_track
+    for i in 0..100 {
+        s.session.tracks[ti].notes.push(DawNote { id: 1000 + i, pitch: 65, dur_tick: 4, start_tick: 1920 + i.to_u32() * 8 })
+    }
+    ask_model(mut s)?
+    assert s.model.busy && (try ask_model(mut s)).is_err()
+    let .Some(json) = s.model.pending else { assert false; return }
+    assert !json.contains("PRIVATE") && !json.contains("Secret project") && !json.contains("synth_json")
+    let body: ModelRequest = std.json.decode(json)?
+    assert body.messages.len() == 3 && body.model == "test:7b" && body.stream
+    let ctx: ModelInput = std.json.decode(body.messages[1].content)?
+    assert ctx.source == ti && ctx.source_notes.len() == 6 && ctx.timeline.len() == 2
+    assert ctx.start_tick == 1920 && ctx.end_tick == 5760 && ctx.request == s.co.request
+    for n in ctx.source_notes { assert n.start_tick >= ctx.start_tick && n.start_tick < ctx.end_tick }
+    assert !std.json.encode(StudioSessionDoc.from_session(s.session)).contains(s.co.request)
+    provide { LiveAudio } { do_assist(mut s, .Withdraw)? }
+    assert !s.model.busy && s.model.pending.is_none() && s.session.brief.is_none()
+}
+
+test "Local model uses a bounded, atomic proposal with exact undo and no external commands" {
+    let s = light_test_session()
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    post_brief(mut s, "Wide but gentle", MusicRange { bars: .Some(1) })?
+    let invalid: Vec<str> = [
+        r#"{"reply":"Bad mix","mix":[{"track_idx":1,"volume":0.2},{"track_idx":99,"pan":1}]}"#,
+        r#"{"reply":"Outside","mix":[{"track_idx":1,"volume":0.2}],"notes":[{"start_tick":1900,"dur_tick":200,"pitch":60,"velocity":90}]}"#,
+        r#"{"reply":"Outside","automation":[{"track_idx":2,"target":{"control":"pan"},"points":[{"tick":1920,"value":0.5}]}]}"#,
+        r#"{"reply":"Bad","part":"ensemble","fx":{"kind":"swing"}}"#,
+        r#"{"reply":"Bad","mix":[{"track_idx":0,"preset":"oops"}]}"#,
+        "not json"
+    ]
+    for example in invalid {
+        let bytes = mock_model(example)
+        assert (try accept_model_reply(mut s, 1, 0, bytes.view_of())).is_err()
+        assert s.proposal.is_none() && s.brief is .Some(b) && b.reply.is_none()
+        assert std.json.encode(StudioSessionDoc.from_session(s)) == before && !s.modified()
+    }
+    let ok = mock_model(r#"{"reply":"Ease the melody to one side.","title":"Make room","mix":[{"track_idx":3,"pan":0.3}],"automation":[{"track_idx":3,"target":{"control":"expression"},"points":[{"tick":0,"value":0.5,"curve":"smooth"},{"tick":960,"value":0.98}]}],"notes":[{"start_tick":10,"dur_tick":90,"pitch":68,"velocity":72}]}"#)
+    accept_model_reply(mut s, 1, 0, ok.view_of())?
+    assert s.proposal_info() is .Some(p) && p.steps.len() == 3
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == before && !s.modified()
+    s.review(1, .Preview)?
+    assert s.tracks[3].pan == 0.3 && s.tracks[3].automation.len() == 1
+    s.review(1, .Original)?
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == before
+    s.review(1, .Apply)?
+    assert s.history_step(false) && !s.modified()
+    // The allocator reserves the applied ID across undo to prevent stale
+    // references from addressing a future note. The score restores exactly.
+    let restored = StudioSessionDoc.from_session(s)
+    let source: StudioSessionDoc = std.json.decode(before)?
+    assert restored.next_note_id == source.next_note_id + 1
+    restored.next_note_id = source.next_note_id
+    assert std.json.encode(restored) == before
+    assert (try accept_model_reply(mut s, 1, 0, ok.view_of())).is_err()
+}
+
+test "Local model advice is read-only, late responses cannot supersede a new brief or selected track" {
+    let s = light_test_session()
+    let advice = mock_model(r#"{"reply":"Leave some space."}"#)
+    let part = mock_model(r#"{"reply":"Answer the call.","part":"answer"}"#)
+    post_brief(mut s, "Feedback?", MusicRange {})?
+    accept_model_reply(mut s, 1, 0, advice.view_of())?
+    assert s.brief is .Some(b) && b.reply == .Some("Leave some space.") && s.proposal.is_none()
+    assert (try accept_model_reply(mut s, 1, 0, part.view_of())).is_err()
+    post_brief(mut s, "Reply in the gaps", MusicRange {})?
+    assert (try accept_model_reply(mut s, 1, 0, part.view_of())).is_err()
+    s.selected_track = 2
+    accept_model_reply(mut s, 2, 0, part.view_of())?
+    assert s.proposal.is_some() && !s.modified()
+    s.review(1, .Reject)?
+    let fx = mock_model(r#"{"reply":"Light variation.","fx":{"kind":"humanize","amount":0.1}}"#)
+    s.selected_track = 3
+    post_brief(mut s, "Vary these notes", MusicRange {})?
+    accept_model_reply(mut s, 3, 0, fx.view_of())?
+    assert s.proposal.is_some() && !s.modified()
+}
+
+test "Local model receives only revision-matched mastering measurements" {
+    let s = light_test_session()
+    let a = analyze_doc(StudioSessionDoc.from_session(s), s.revision(), AnalyzeArgs { bars: .Some(1) })?
+    let result = a.report.after.lufs_i
+    s.analysis = .Some(move a)
+    for i in 0..2 {
+        post_brief(mut s, "Assess my master", MusicRange {})?
+        let body: ModelRequest = std.json.decode(model_request(s, "stub", MusicRange {})?)?
+        let ctx: ModelInput = std.json.decode(body.messages[1].content)?
+        if i == 0 { assert ctx.master_analysis is .Some(m) && m.suggested.lufs_i == result && m.bars == 1 && m.focus_bars.len() == 1 && m.focus_bars[0].bar == 0 }
+        else { assert ctx.master_analysis.is_none() }
+        s.begin_edit("Tempo")
+        s.set_bpm(140.0 + i.to_f32())
+        assert s.finish_edit()
+    }
+}
+
+test "Local model places kit rows, inserts, automation and tempo in a mixed-meter loop as one reversible proposal" {
+    let s = light_test_session()
+    s.tracks[2].notes.clear()
+    s.edit_conductor(ConductorEdit {
+        tempos: .Some([TempoPoint { tick: 960, bpm: 118.0 }, TempoPoint { tick: 4700, bpm: 137.0 }]),
+        meters: .Some([MeterPoint { bar: 1, num: 7, den: 8 }]) })?
+    let range = MusicRange { start_bar: 1, bars: .Some(1) }
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    post_brief(mut s, "A stuttering snare and spinning keys with a little push", range)?
+    let body: ModelRequest = std.json.decode(model_request(s, "stub", range)?)?
+    let ctx: ModelInput = std.json.decode(body.messages[1].content)?
+    assert insert_catalog().len() == 23 && !body.messages[1].content.contains("insert_catalog") && ctx.channels[2].percussion && ctx.tempo_points.is_empty()
+    assert ctx.timeline[0].bar == 1 && ctx.start_tick == 1920 && ctx.end_tick == 3600
+    let reply = mock_model(r#"{"reply":"Accent three and seven.","beats":[{"track_idx":2,"pitch":38,"bar":1,"hits":[{"step":4,"velocity":90},{"step":12,"velocity":88,"repeat":3}]}],"tempos":[{"tick":1920,"bpm":121}],"inserts":[{"track_idx":3,"slot":3,"kind":"Rotary"}],"automation":[{"track_idx":3,"target":{"control":"insert","slot":15},"points":[{"tick":1920,"value":0.1},{"tick":2400,"value":0.4}]}]}"#)
+    accept_model_reply(mut s, 1, 0, reply.view_of())?
+    assert s.proposal_info() is .Some(p) && p.steps.len() == 4
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == before && !s.modified()
+    s.review(1, .Preview)?
+    assert s.tracks[2].notes.len() == 4 && s.tracks[2].notes[0].start_tick == 2400
+    assert s.tracks[3].inserts[3].kind == .Rotary
+    let base = s.tracks[3].inserts[3].params[3]
+    let lane = s.tracks[3].automation[0]
+    assert lane.curve_at(1919.0) == base && lane.curve_at(1920.0) == 0.1
+    assert lane.curve_at(3599.0) == 0.4 && lane.curve_at(3600.0) == base
+    assert s.conductor.tempo_at(1919) == 118.0 && s.conductor.tempo_at(1920) == 121.0
+    assert s.conductor.tempo_at(3599) == 121.0 && s.conductor.tempo_at(3600) == 118.0 && s.conductor.tempo_at(4700) == 137.0
+    s.review(1, .Original)?
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == before
+    s.review(1, .Apply)?
+    assert s.history_step(false) && !s.modified() && s.tracks[2].notes.is_empty()
+    assert s.history_step(true) && s.tracks[2].notes.len() == 4 && s.tracks[3].inserts[3].kind == .Rotary
+}
+
+test "Local model rejects unscoped rows, invalid slot reuse and out-of-range curves without partial edits" {
+    let s = light_test_session()
+    let _ = s.add_track(.Drums { kind: .DeepCircuit }, "Kit")?
+    s.tracks[3].inserts[1] = tympanic.synth.InsertKind.RingMod.defaults()
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    post_brief(mut s, "Vary the hook", MusicRange { bars: .Some(1) })?
+    let outside = mock_model(r#"{"reply":"Outside","tempos":[{"tick":0,"bpm":128}],"beats":[{"track_idx":2,"bar":1,"pitch":42,"hits":[]}]}"#)
+    let outside_failed = false
+    let _ = accept_model_reply(mut s, 1, 0, outside.view_of()) catch {
+        StudioError { detail } => {
+            assert detail.contains("Model beat outside the chosen bars")
+            outside_failed = true
+        }
+    }
+    assert outside_failed && s.proposal.is_none() && !s.modified() && std.json.encode(StudioSessionDoc.from_session(s)) == before
+    let invalid: Vec<str> = [
+        r#"{"reply":"Piano","beats":[{"track_idx":3,"bar":0,"pitch":42,"hits":[]}]}"#,
+        r#"{"reply":"Steal slot","inserts":[{"track_idx":3,"slot":1,"kind":"Tape"}]}"#,
+        r#"{"reply":"Swap","inserts":[{"track_idx":3,"slot":1,"swap_with":2}]}"#,
+        r#"{"reply":"Bad params","inserts":[{"track_idx":3,"slot":1,"params":[0,1,2,0]}]}"#,
+        r#"{"reply":"No effect","automation":[{"track_idx":3,"target":{"control":"insert","slot":2},"points":[{"tick":0,"value":0.2}]}]}"#,
+        r#"{"reply":"Bad order","tempos":[{"tick":1,"bpm":130},{"tick":0,"bpm":133}]}"#,
+        r#"{"reply":"Outside","tempos":[{"tick":1920,"bpm":133}]}"#,
+        r#"{"reply":"Fast","tempos":[{"tick":0,"bpm":333}]}"#,
+        r#"{"reply":"Fast","tempos":[{"tick":0,"bpm":0}]}"#,
+        r#"{"reply":"Unauthorized","use_measured_master":true}"#
+    ]
+    for example in invalid {
+        let bytes = mock_model(example)
+        assert (try accept_model_reply(mut s, 1, 0, bytes.view_of())).is_err()
+        assert s.proposal.is_none() && !s.modified() && std.json.encode(StudioSessionDoc.from_session(s)) == before
+    }
+    let ok = mock_model(r#"{"reply":"Faster","tempos":[{"tick":0,"bpm":133}],"inserts":[{"track_idx":3,"slot":1,"bypass":true}]}"#)
+    accept_model_reply(mut s, 1, 0, ok.view_of())?
+    let initial = s.bpm
+    s.review(1, .Preview)?
+    assert s.bpm == 133.0 && s.conductor.tempo_at(1920) == initial && s.tracks[3].inserts[1].bypass
+    s.review(1, .Reject)?
+    post_brief(mut s, "Tempo", MusicRange {})?
+    let full = mock_model(r#"{"reply":"Less hurry","tempos":[{"tick":0,"bpm":95}]}"#)
+    accept_model_reply(mut s, 2, 0, full.view_of())?
+    s.review(2, .Apply)?
+    assert s.bpm == 95.0 && s.conductor.tempo_points().is_empty()
+}
+
+test "Local model can stage only the current measured whole-song chain and cannot author master parameters" {
+    let ui = light_test_state()
+    ui.model.name = "local"
+    ui.co.request = "Let me compare the measured master"
+    let a = analyze_doc(StudioSessionDoc.from_session(ui.session), 0, AnalyzeArgs {})?
+    assert a.report.usable
+    let chain = a.report.config.clone()
+    ui.session.analysis = .Some(move a)
+    assert measured_master(ui.session, MusicRange { bars: .Some(1) }).is_none()
+    ask_model(mut ui)?
+    let .Some(json) = ui.model.pending else { assert false; return }
+    let body: ModelRequest = std.json.decode(json)?
+    let ctx: ModelInput = std.json.decode(body.messages[1].content)?
+    assert ctx.master_analysis is .Some(m) && m.can_propose
+    assert ui.model.measured == .Some(chain.clone())
+    let ok = mock_model(r#"{"reply":"Compare the measured pass.","use_measured_master":true}"#)
+    let untrusted = mock_model(r#"{"reply":"Push","mix":[{"track_idx":0,"master":{"enabled":true,"trim_db":20}}]}"#)
+    let mixed = mock_model(r#"{"reply":"Also mix","mix":[{"track_idx":0,"volume":0.4}],"use_measured_master":true}"#)
+    assert (try accept_model_reply(mut ui.session, 1, 0, ok.view_of())).is_err()
+    assert (try accept_model_reply(mut ui.session, 1, 0, untrusted.view_of(), ui.model.measured)).is_err()
+    assert (try accept_model_reply(mut ui.session, 1, 0, mixed.view_of(), ui.model.measured)).is_err()
+    let other = chain.clone()
+    other.width = 0.47
+    assert (try accept_model_reply(mut ui.session, 1, 0, ok.view_of(), .Some(move other))).is_err()
+    assert !ui.session.master.enabled && !ui.session.modified() && ui.session.proposal.is_none()
+    accept_model_reply(mut ui.session, 1, 0, ok.view_of(), ui.model.measured)?
+    assert !ui.session.master.enabled && ui.session.proposal.is_some()
+    ui.session.review(1, .Preview)?
+    assert ui.session.master == chain
+    ui.session.review(1, .Original)?
+    assert !ui.session.master.enabled
+    ui.session.review(1, .Apply)?
+    assert ui.session.master == chain && ui.session.history_step(false) && !ui.session.master.enabled
+}
+test "Local model extracts JSON through think blocks, fences and chatter while ignoring harmless top-level keys" {
+    let s = light_test_session()
+    let fenced = "```json\n{\"reply\":\"Fenced and safe.\",\"title\":\"Fence\"}\n```"
+    let chatter = "Sure, here is the plan: {\"reply\":\"Balanced \\\"quotes\\\" and } braces.\",\"extra\":true} Hope that helps!"
+    let samples: [str; 4] = [
+        "<think>First reason about {broken JSON}.\nSecond line.</think>{\"reply\":\"After thinking.\"}",
+        "<THINK>uppercase reasoning</THINK>{\"reply\":\"Upper tag.\"}",
+        fenced,
+        chatter
+    ]
+    for i in 0..samples.len() {
+        post_brief(mut s, "Advice", MusicRange {})?
+        let bytes = mock_model(samples[i])
+        accept_model_reply(mut s, i + 1u64, 0, bytes.view_of())?
+        assert s.brief is .Some(b) && b.reply.is_some()
+    }
+    // Nested edit values still reject unknown keys and out-of-range fields.
+    post_brief(mut s, "Still strict", MusicRange {})?
+    let bad_inner = mock_model(r#"{"reply":"Bad","mix":[{"track_idx":0,"volume":0.4,"unexpected":1}]}"#)
+    assert (try accept_model_reply(mut s, 5, 0, bad_inner.view_of())).is_err()
+    post_brief(mut s, "No JSON", MusicRange {})?
+    let no_json = mock_model("No JSON object here, just prose.")
+    assert (try accept_model_reply(mut s, 6, 0, no_json.view_of())).is_err()
+    post_brief(mut s, "Malformed", MusicRange {})?
+    let malformed = mock_model(r#"{"reply":"Unclosed,"#)
+    assert (try accept_model_reply(mut s, 7, 0, malformed.view_of())).is_err()
+}
+
+test "Streaming JSON accepts fragmented UTF8 and rejects incomplete or truncated completions" {
+    let stream = ModelStream {}
+    let raw = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"café\"}}]}\r\n\r\ndata: [DONE]\n")
+    for n in 1..raw.len() {
+        read_events(mut stream, raw[0..n])?
+        assert !stream.done
+    }
+    read_events(mut stream, raw.view_of())?
+    assert stream.done && !stream.invalid && stream.events == 1 && stream.content == "café"
+    let bad = ModelStream {}
+    read_events(mut bad, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\ndata: [DONE]\n")?
+    assert bad.invalid
+}
+
+test "Local read requests are bounded, revision matched and can continue from worker spectra" {
+    let s = light_test_state()
+    s.model.name = "test"
+    s.co.request = "Which bands dominate?"
+    ask_model(mut s)?
+    let bad = mock_model(r#"{"read":"set_session"}"#)
+    let invalid = light_test_state()
+    invalid.model.name = "test"
+    invalid.co.request = "Which bands dominate?"
+    ask_model(mut invalid)?
+    assert (try model_read(mut invalid,1,0,bad.view_of())).is_err()
+    let notes = mock_model(r#"{"read":"list_notes"}"#)
+    assert model_read(mut s,1,0,notes.view_of())? && s.model.pending is .Some(p) && p.contains("dur_tick")
+    s.model.pending = .None
+    let query = mock_model(r#"{"read":"analyze_track_spectrum","track_idx":3}"#)
+    assert model_read(mut s,1,0,query.view_of())? && s.model.measuring == .Some(1)
+    let .Some(job) = std.mem.replace(mut s.offline.pending,.None) else { assert false; return }
+    provide { std.sys.Process.Test, std.sys.MemFs } { offline_done(mut s,run_offline(move job)) }
+    assert s.model.busy && s.model.pending is .Some(payload) && payload.contains("centroid_hz")
+    s.model.pending = .None
+    assert model_read(mut s,1,0,query.view_of())? && s.model.measuring.is_none() && s.offline.pending.is_none()
+    assert s.model.pending is .Some(cached) && cached.contains("centroid_hz")
+    assert (try model_read(mut s,1,0,notes.view_of())).is_err()
+    assert s.session.proposal.is_none() && !s.session.modified()
+    s.model.advice = true
+    let advice = mock_model(r#"{"reply":"Listen to the bass","loop_enabled":false}"#)
+    accept_studio_reply(mut s,1,0,advice.view_of())?
+    assert s.session.loop_enabled && s.model.batch.is_none() && s.session.proposal.is_none()
+    assert s.session.brief is .Some(b) && b.reply == .Some("Listen to the bass")
+}
+
+test "In-app model picker filters remote names, respects the port and clears chat on change" {
+    let s = light_test_state()
+    edit_field(mut s,.ModelPort,"12479")
+    scan_models(mut s)?
+    assert s.model.port == 12479 && !s.model.busy && s.model.discovering
+    discover_models(mut s,r#"{"data":[{"id":"bad:cloud"},{"id":"test:3b"},{"id":"more"}]}"#)
+    s.model.discovering = false
+    assert s.model.name == "test:3b" && s.model.models.len() == 2
+    s.model.history.push(ModelMessage { role: "user", content: "private" })
+    provide { LiveAudio } { do_assist(mut s,.NextModel)? }
+    assert s.model.history.is_empty() && s.model.name == "more"
+    discover_models(mut s,r#"{"data":null}"#)
+    assert s.model.name.is_empty() && s.model.models.is_empty()
+    edit_field(mut s,.ModelPort,"80/path")
+    assert (try scan_models(mut s)).is_err() && s.model.name.is_empty()
+}
+
+test "Local model group-and-mix batch mixes the newly created bus" {
+    let s = light_test_session()
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    post_brief(mut s, "Group the keys and bring the bus down", MusicRange { bars: .Some(1) })?
+    let reply = mock_model(r#"{"reply":"Group and mix the keys bus","arrangement":[{"tool":"create_group_track","arguments":{"name":"Keys","members":[1]}}],"mix":[{"track_idx":4,"volume":0.52}]}"#)
+    accept_model_reply(mut s, 1, 0, reply.view_of())?
+    let .Some(p) = s.proposal_info() else { assert false; return }
+    s.review(p.id, .Preview)?
+    assert s.tracks.len() == 5 && s.tracks[4].bus && s.tracks[4].volume == 0.52
+    s.review(p.id, .Reject)?
+    assert s.tracks.len() == 4 && std.json.encode(StudioSessionDoc.from_session(s)) == before
+}
+
+test "Local model macro proposals accept both DX7 cartridges" {
+    for cart in [Dx7CartKind.SnesJrpg, .Ps1Jrpg] {
+        let s = light_test_session()
+        s.tracks[0].swap_daw_preset(.Dx7 { cart, voice_idx: 2 }, s.bpm)
+        post_brief(mut s, "Open the DX7 macro", MusicRange { bars: .Some(1) })?
+        let reply = mock_model(r#"{"reply":"Shape the macro","knobs":[{"track_idx":0,"target":{"control":"macro","slot":0},"value":0.45}]}"#)
+        accept_model_reply(mut s, 1, 0, reply.view_of())?
+        let .Some(p) = s.proposal_info() else { assert false; return }
+        s.review(p.id, .Preview)?
+        assert s.tracks[0].preset == .Dx7 { cart, voice_idx: 2 }
+        assert s.tracks[0].inst.macros()[0] == 0.45
+        s.review(p.id, .Reject)?
+    }
+}

@@ -1,0 +1,221 @@
+/// The left inspector shares the roll's track and selection. No overlay on
+/// the keyboard, ruler or notes. Only the artist's own preview opens on B.
+namespace tympanic.daw
+
+priv fn default_note_tool(kind: NoteTool) -> NoteToolConfig {
+    let c = NoteToolConfig { kind }
+    match kind {
+        .Span => c.amount = 100
+        .Ornament => c.amount = 25
+        .Stacks => c.step_ticks = 480
+        _ => ()
+    }
+    c
+}
+
+priv fn preview_notes(mut s: StudioState) fails { StudioError } {
+    let .Some(config) = s.roll.inspector else { return }
+    let ti = s.session.selected_track
+    let a = NoteToolArgs { track_idx: ti, config, start_tick: s.session.loop_begin_tick(), end_tick: s.session.loop_finish_tick() }
+    let scope = "Loop ticks ${a.start_tick}–${a.end_tick}"
+    if !generates(config.kind) && assist_notes(s.session,.Selected) is .Some(ids) && !ids.is_empty() {
+        a.start_tick = 0
+        a.end_tick = s.session.song_ticks()
+        scope = "${ids.len()} selected notes"
+        a.ids = .Some(move ids)
+    }
+    let arguments = std.json.Value.parse(std.json.encode(a)) catch {
+        std.json.Bad { .. } => fail StudioError { detail: "Cannot prepare note tool" }
+    }
+    let args = ProposalArgs { title: note_tool_name(config.kind), reason: "$scope on track ${ti+1}",
+        expected_revision: s.session.revision(), edits: [ProposedEdit { tool: "apply_note_tool", arguments }] }
+    queue_offline(mut s,.Edits { args, review_only: true, bank: "" },false)?
+    s.offline.roll_preview = true
+}
+
+priv fn inspector_msg(c: NoteToolConfig) -> StudioMsg {
+    .Roll { action: .Inspector { config: .Some(c) } }
+}
+
+priv fn roll_defaults(s: StudioState, kind: NoteTool) -> NoteToolConfig {
+    let tr = s.session.tracks[s.session.selected_track]
+    let config = default_note_tool(kind)
+    if !tr.notes.is_empty() { config.pitch = tr.notes[0].pitch }
+    else {
+        let pitches = pitch_window(s)
+        if !pitches.is_empty() { config.pitch = pitches[pitches.len()/2] }
+    }
+    config
+}
+
+@derive(Copy, Eq)
+priv enum InspectorTab { Tracks, Transform, Generate }
+
+priv fn inspector_available(s: StudioState) -> bool {
+    !s.offline.roll_preview && !(s.session.proposal is .Some(p) && p.from_roll)
+}
+
+priv fn inspector_config(s: StudioState, tab: InspectorTab) -> Option<NoteToolConfig> {
+    if tab == .Tracks { return .None }
+    if s.roll.inspector is .Some(c) && generates(c.kind) == (tab == .Generate) { return .Some(c) }
+    .Some(if tab == .Generate { roll_defaults(s, .Euclidean) } else { default_note_tool(.Span) })
+}
+
+priv fn note_tool_tabs(mut v: ui.View<StudioMsg>, s: StudioState) {
+    if !inspector_available(s) { return }
+    let current = s.roll.inspector
+    let generate = current is .Some(c) && generates(c.kind)
+    let transform = current.is_some() && !generate
+    v.row("note_tabs", ui.Box { w: .Fill, gap: CONTROL_GAP }) { mut v =>
+        let tracks = v.style(tab_style(current.is_none(),true))
+        let change = v.style(tab_style(transform,true))
+        let add = v.style(tab_style(generate,true))
+        let h = ui.Sizing.fixed(CONTROL_H)
+        v.button_box("tracks","Tracks",.Fill,h,tracks,.Roll { action: .Inspector { config: .None } })
+        v.button_box("transform","Transform",.Fill,h,change,.Roll { action: .Inspector { config: inspector_config(s, .Transform) } })
+        v.button_box("generate","Generate",.Fill,h,add,.Roll { action: .Inspector { config: inspector_config(s, .Generate) } })
+    }
+}
+
+priv fn tool_choice(mut v: ui.View<StudioMsg>, c: NoteToolConfig, kind: NoteTool) {
+    let label = note_tool_name(kind)
+    let next = default_note_tool(kind)
+    next.pitch = c.pitch
+    next.velocity = c.velocity
+    next.gate = c.gate
+    let st = pill_style(mut v,c.kind == kind,ACCENT_CYAN)
+    v.button_box(label,label,.Fill,ui.Sizing.fixed(CONTROL_H),st,inspector_msg(if c.kind == kind { c } else { next }))
+}
+
+@derive(Copy)
+priv enum NoteControl { Step, Pitch, Velocity, Gate, Steps, Pulses, Rotation, Amount, Voices, Seed }
+
+priv fn note_adjust(c: NoteToolConfig, field: NoteControl, up: bool) -> NoteToolConfig {
+    let next = c
+    let d = if up { 1i32 } else { -1i32 }
+    match field {
+        .Step => {
+            let tick = next_division(c.step_ticks)
+            if !up {
+                for _ in 0..11 {
+                    if next_division(tick) == c.step_ticks { break }
+                    tick = next_division(tick)
+                }
+            }
+            next.step_ticks = tick
+        }
+        .Pitch => next.pitch = std.num.clamp(c.pitch.to_i32()+d,24,108).to_u8()
+        .Velocity => next.velocity = std.num.clamp(c.velocity.to_i32()+4*d,1,127).to_u8()
+        .Gate => next.gate = std.num.clamp(c.gate.to_i32()+5*d,5,100).to_u32()
+        .Steps => {
+            next.steps = std.num.clamp(c.steps.to_i32()+d,1,32).to_u32()
+            next.pulses = std.num.min(c.pulses,next.steps)
+            next.rotation = c.rotation % next.steps
+        }
+        .Pulses => next.pulses = std.num.clamp(c.pulses.to_i32()+d,1,c.steps.to_i32()).to_u32()
+        .Rotation => next.rotation = (c.rotation.to_i32()+c.steps.to_i32()+d).to_u32() % c.steps
+        .Amount => next.amount = std.num.clamp(c.amount.to_i32()+5*d,5,100).to_u32()
+        .Voices => next.voices = std.num.clamp(c.voices.to_i32()+d,2,5).to_u32()
+        .Seed => next.seed = ((c.seed.to_i32()+10000+d) % 10000).to_u32()
+    }
+    next
+}
+
+priv fn note_control(mut v: ui.View<StudioMsg>, c: NoteToolConfig, field: NoteControl, label: str, value: str) {
+    let name = studio_text(mut v,.Body,INK_SECONDARY)
+    let number = studio_text(mut v,.Body,INK_TEXT,true)
+    v.row(label,ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("label",label,name)
+        v.row("adjust",ui.Box { w: ui.Sizing.fixed(112.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            pill_btn(mut v,"minus","−",false,BORDER_HI,inspector_msg(note_adjust(c,field,false)))
+            v.text("value",value,number)
+            pill_btn(mut v,"plus","+",false,BORDER_HI,inspector_msg(note_adjust(c,field,true)))
+        }
+    }
+}
+
+priv fn note_inspector(mut v: ui.View<StudioMsg>, s: StudioState, c: NoteToolConfig) {
+    let body = studio_text(mut v,.Body,INK_TEXT)
+    let caption = studio_text(mut v,.Caption,INK_MUTED)
+    let tr = s.session.tracks[s.session.selected_track]
+    let heading = studio_text(mut v,.Heading,tr.color_rgb)
+    v.text("track_name",short_text(tr.name,24),heading)
+    if s.offline.roll_preview { v.text("pending","Preparing preview…",caption); return }
+    if s.session.proposal is .Some(p) {
+        if !p.from_roll {
+            v.text("pending","Review the pending proposal first.",caption)
+            pill_btn(mut v,"review","Co-producer",true,ACCENT_CYAN,.Page { page: .Assistant })
+            return
+        }
+        let id = p.info.id
+        v.text("title",p.info.title,body)
+        v.text("range",p.info.reason,caption)
+        let i = p.original.selected_track
+        let before = p.original.tracks[i].notes.len()
+        let after = p.proposed.tracks[i].notes.len()
+        v.text("totals","$before notes  →  $after notes",body)
+        v.row("compare",ui.Box { w: .Fill,gap: CONTROL_GAP }) { mut v =>
+            co_button(mut v,"a","A   Original",!p.info.previewing,ACCENT_CYAN,.Review { id,action: .Original })
+            co_button(mut v,"b","B   Preview",p.info.previewing,ACCENT_GOLD,.Review { id,action: .Preview })
+        }
+        v.row("decision",ui.Box { w: .Fill,gap: CONTROL_GAP }) { mut v =>
+            co_button(mut v,"cancel","Cancel",false,BORDER_HI,.Review { id,action: .Reject })
+            co_button(mut v,"apply","Apply changes",true,ACCENT_PLAY,.Review { id,action: .Apply })
+        }
+        v.text("listen","Space   •   Play / stop",caption)
+        return
+    }
+    let gen = generates(c.kind)
+    let count = 0u64
+    for n in tr.notes { if n.selected && n.start_tick < s.session.song_ticks() { count += 1 } }
+    let scope = if !gen && count > 0 { "Selection  ·  $count" } else { "Loop  ·  ${loop_range_label(s.session)}  ·  ${s.session.loop_ticks()} ticks" }
+    v.text("range",scope,caption)
+    if gen {
+        v.row("generators",ui.Box { w: .Fill,gap: CONTROL_GAP }) { mut v =>
+            tool_choice(mut v,c,.Euclidean)
+            tool_choice(mut v,c,.Seed)
+            tool_choice(mut v,c,.Stacks)
+        }
+        if c.kind == .Euclidean {
+            v.canvas_static("pattern",ui.Size.new(236.0,14.0)) { mut canvas =>
+                let w = 236.0f32/c.steps.to_f32()
+                for i in 0u32..c.steps {
+                    let on = pulse_at(c,i)
+                    canvas_rect(mut canvas,i.to_f32()*w,if on { 1.0 } else { 7.0 },w-2.0,if on { 12.0 } else { 6.0 },
+                        ui.Color.from_rgb(if on { ACCENT_GOLD } else { BORDER_HI },1.0))
+                }
+            }
+            note_control(mut v,c,.Steps,"Steps","${c.steps}")
+            note_control(mut v,c,.Pulses,"Pulses","${c.pulses}")
+            note_control(mut v,c,.Rotation,"Rotation","${c.rotation}")
+        } else {
+            if c.kind == .Seed { note_control(mut v,c,.Amount,"Density","${c.amount}%") }
+            else { note_control(mut v,c,.Voices,"Voices","${c.voices}") }
+            note_control(mut v,c,.Seed,"Seed","${c.seed}")
+        }
+        note_control(mut v,c,.Pitch,if c.kind == .Euclidean { "Pitch" } else { "Anchor" },pitch_label(c.pitch))
+        note_control(mut v,c,.Velocity,"Velocity","${c.velocity}")
+        note_control(mut v,c,.Gate,"Gate","${c.gate}%")
+    } else {
+        v.row("strum",ui.Box { w: .Fill,gap: CONTROL_GAP }) { mut v =>
+            tool_choice(mut v,c,.StrumUp)
+            tool_choice(mut v,c,.StrumDown)
+        }
+        v.row("transforms",ui.Box { w: .Fill,gap: CONTROL_GAP }) { mut v =>
+            tool_choice(mut v,c,.Ornament)
+            tool_choice(mut v,c,.Span)
+            tool_choice(mut v,c,.TimeWarp)
+        }
+        let (name,hint) = match c.kind {
+            .Span => ("Length","100% joins each attack to the next. Step sets the final length.")
+            .TimeWarp => ("Timing","Below 50% moves notes earlier. Above 50% moves them later.")
+            .Ornament => ("Grace","Add a softer scale neighbor at the start of each note.")
+            _ => ("Spread","Spread simultaneous notes over part of a step. Keep releases fixed.")
+        }
+        studio_lines(mut v,"hint",hint,caption,232.0)
+        note_control(mut v,c,.Amount,name,"${c.amount}%")
+    }
+    if c.kind != .TimeWarp { note_control(mut v,c,.Step,"Step",division_text(c.step_ticks)) }
+    pill_btn(mut v,"try_notes","Preview",true,ACCENT_PLAY,.Roll { action: .TryNotes },true)
+    studio_lines(mut v,"status",s.session.status_msg,caption,232.0,2)
+}

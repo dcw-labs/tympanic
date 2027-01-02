@@ -1,0 +1,94 @@
+/// Private to the desktop user, independent of project history and recovery.
+namespace tympanic.daw
+
+priv const RECENT_LIMIT: u64 = 6
+
+priv struct RecentProjects {
+    file: str = ""
+    paths: Vec<str> = []
+    session_only: bool = false
+}
+
+priv fn local_path(path: str) -> bool {
+    path.starts_with("/") && !path.contains("\0") && !path.contains("\n") && !path.contains("\r") && path.len() <= 4096
+}
+
+priv fn read_recent(file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file.is_empty() { return [] }
+    let data = std.sys.Fs.read_regular_bounded(file, 65536) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return []
+        _ => ?
+    }
+    let paths = std.json.decode_bytes<Vec<str>>(data.view_of()) catch {
+        std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: file.clone() }
+    }
+    let result: Vec<str> = []
+    for path in paths {
+        if local_path(path) && !result.contains(path) { result.push(path.clone()) }
+        if result.len() == RECENT_LIMIT { break }
+    }
+    result
+}
+
+// Don't replace unreadable data or lose this session's list after a failed write.
+priv fn refresh_recent(mut recent: RecentProjects) needs { std.sys.Fs } {
+    if recent.file.is_empty() || recent.session_only { return }
+    recent.paths = read_recent(recent.file) catch {
+        std.sys.IoError { .. } => { recent.session_only = true; return }
+    }
+}
+
+priv fn store_recent(recent: RecentProjects) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if recent.file.is_empty() { return }
+    std.sys.Fs.make_dir_all(std.path.parent(recent.file) ?? ".")?
+    let file = std.sys.AtomicFile.create(recent.file, 0o600)?
+    file.write_all(std.json.encode(recent.paths)) catch { e => { file.abort(); fail e } }
+    file.commit()?
+}
+
+priv fn remember_project(mut s: StudioState, path: str) needs { std.sys.Fs } {
+    let absolute = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return }
+    if !local_path(absolute) || absolute == s.recent_projects.file { return }
+    refresh_recent(mut s.recent_projects)
+    if s.recent_projects.paths.get_cloned(0) == .Some(absolute.clone()) { return }
+    let paths = std.mem.replace(mut s.recent_projects.paths, [absolute.clone()])
+    for old in paths {
+        if old != absolute { s.recent_projects.paths.push(old.clone()) }
+        if s.recent_projects.paths.len() == RECENT_LIMIT { break }
+    }
+    if !s.recent_projects.session_only {
+        store_recent(s.recent_projects) catch { std.sys.IoError { .. } => s.recent_projects.session_only = true }
+    }
+    if s.recent_projects.session_only { s.session.status_msg.push("  ·  Recent projects kept for this session only") }
+}
+
+priv fn path_tail(path: str, limit: u64) -> str {
+    if path.len() <= limit { return path.clone() }
+    let start = path.floor_char_boundary(path.len() - limit + 3)
+    "…${path[start..]}"
+}
+
+priv fn draw_recent(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let note = studio_text(mut v, .Caption, INK_MUTED)
+    let title = studio_text(mut v, .Heading, INK_TEXT)
+    let paths = s.recent_projects.paths
+    v.row("recent_heading", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("title", if s.recent_projects.session_only { "Recent projects · this session" } else { "Recent projects" }, title)
+        if !paths.is_empty() { pill_btn(mut v, "clear", "Clear list", false, BORDER_HI, .File { action: .ClearRecent }) }
+    }
+    if paths.is_empty() { v.text("empty", "Projects appear here after you open or save them.", note) }
+    for i in 0..paths.len() {
+        let path = paths[i]
+        let name = std.path.file_name(path) ?? path.clone()
+        let dir = std.path.parent(path) ?? ""
+        let limit = if w < 1200.0 { 46u64 } else { 62u64 }
+        let style = control_style(false, BORDER_HI)
+        style.font = studio_font(.Body)
+        style.pad = ui.Insets.xy(8.0, 4.0)
+        let st = v.style(style)
+        v.col_ix(i, ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.button_box("open", short_text(name, limit), .Fill, ui.Sizing.fixed(27.0), st, .File { action: .UseRecent { index: i } })
+            v.text("dir", path_tail(dir, limit), note)
+        }
+    }
+}

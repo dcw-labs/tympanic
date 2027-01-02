@@ -1,0 +1,152 @@
+/// The chord composer holds an audition shape outside the document. Pin,
+/// Rest and Auto are the only pad actions that edit the project.
+namespace tympanic.daw
+
+priv const QUALITY_NAMES: [str; 16] = [
+    "maj", "m", "7", "maj7", "m7", "6", "m6", "sus2",
+    "sus4", "7sus4", "dim", "dim7", "m7b5", "aug", "mMaj7", "augMaj7"
+]
+
+priv struct ChordEditor {
+    spelling: Option<str> = .None
+    bar: u32 = 0
+    half: Option<u8> = .None
+    chord: tympanic.theory.Chord = tympanic.theory.maj(36, 48)
+    sevenths: bool = true
+    auto_hear: bool = true
+    advance: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum ChordAction {
+    Pick { bar: u32, half: u8 }
+    Target { half: Option<u8> }
+    Step { back: bool }
+    Degree { index: u64 }
+    Root { pc: u8 }
+    Bass { pc: u8 }
+    Quality { index: u64 }
+    Sevenths, Audition, AutoHear, Advance, Seek, Pin, Rest, Infer
+}
+
+priv fn degree_chord(root: u8, mode: tympanic.theory.Mode, degree: u64, seventh: bool) -> tympanic.theory.Chord {
+    let notes = tympanic.theory.scale(root, mode)
+    let pc = notes[degree] % 12
+    tympanic.theory.Chord {
+        root: 48 + pc, bass: tympanic.theory.nearest_octave(pc, 40),
+        third: (notes[(degree + 2) % 7] + 12 - pc) % 12,
+        fifth: (notes[(degree + 4) % 7] + 12 - pc) % 12,
+        sev: if seventh { (notes[(degree + 6) % 7] + 12 - pc) % 12 } else { 12 }
+    }
+}
+
+priv fn play_chord(mut s: DawSession, chord: tympanic.theory.Chord) {
+    let inst = DawInstrument.from_preset(.Modal { kind: .TineKeys }, s.tempo_now(), 6)
+    let notes = choose_voicing(chord, [57u8, 62u8, 67u8, 71u8])
+    let pitch = tympanic.theory.nearest_octave(chord.bass, 41)
+    inst.note_on(pitch, 0.64)
+    for n in notes { inst.note_on(n, 0.56) }
+    s.preview = .Some(PreviewVoice { inst, pitch, chord: .Some(notes) })
+}
+
+priv fn chord_range(s: StudioState) -> (u32, u32) {
+    if s.co.loop_only { (s.session.loop_start_bar, s.session.loop_end_bar) } else { (0, s.session.song_bars) }
+}
+
+priv fn show_chord_bar(mut s: StudioState) {
+    let (first, stop) = chord_range(s)
+    let bar = std.num.clamp(s.co.pad.bar, first, stop - 1)
+    s.co.pad.bar = bar
+    s.co.bar_page = (bar - first).to_u64() / 8
+}
+
+priv fn focus_chord(mut s: StudioState) {
+    s.co.pad.bar = s.session.bar_index(s.session.playhead_tick.to_u32())
+    show_chord_bar(mut s)
+    let bar = s.co.pad.bar
+    let pin = pin_at(s.session.chords.view_of(), bar, s.co.pad.half ?? 0)
+    let parsed = tympanic.theory.parse_chord(pin ?? "")
+    s.co.pad.spelling = if parsed.is_some() { pin.clone() } else { .None }
+    s.co.pad.chord = parsed ?? degree_chord(s.session.root_pc, s.session.mode, 0, s.co.pad.sevenths)
+}
+
+priv fn chord_step(mut s: StudioState, back: bool) {
+    let (first, stop) = chord_range(s)
+    let half = s.co.pad.half
+    let scale = if half.is_some() { 2u32 } else { 1u32 }
+    let from = scale * first
+    let last = scale * stop - 1
+    let at = scale * s.co.pad.bar + (half ?? 0).to_u32()
+    let next = if back { if at <= from { from } else { at - 1 } } else { std.num.min(last, at + 1) }
+    s.co.pad.bar = next / scale
+    if half.is_some() { s.co.pad.half = .Some((next % 2).to_u8()) }
+    show_chord_bar(mut s)
+}
+
+priv fn chord_action(mut s: StudioState, act: ChordAction) needs { LiveAudio } fails { StudioError } {
+    show_chord_bar(mut s)
+    let ch = s.co.pad.chord
+    let spelling: Option<str> = .None
+    match act {
+        .Pick { bar, half } => {
+            let .Some(report) = s.co.report else { return }
+            if report.revision != s.session.revision() || bar < report.start_bar || bar >= report.start_bar + report.bars { return }
+            let row = report.timeline[(bar - report.start_bar).to_u64()]
+            let symbol = if half == 0 { row.first_chord } else { row.second_chord }
+            s.co.pad.bar = bar
+            s.co.pad.half = .Some(half)
+            let .Some(parsed) = tympanic.theory.parse_chord(symbol) else { s.session.preview = .None; return }
+            spelling = .Some(symbol.clone())
+            ch = parsed
+        }
+        .Step { back } => { chord_step(mut s, back); return }
+        .Target { half } => { s.co.pad.half = half; return }
+        .Degree { index } => {
+            if index >= 7 { return }
+            ch = degree_chord(s.session.root_pc, s.session.mode, index, s.co.pad.sevenths)
+        }
+        .Root { pc } => {
+            if pc >= 12 { return }
+            if ch.root % 12 == ch.bass % 12 { ch.bass = tympanic.theory.nearest_octave(pc, 40) }
+            ch.root = 48 + pc
+        }
+        .Bass { pc } => {
+            if pc >= 12 { return }
+            ch.bass = tympanic.theory.nearest_octave(pc, 40)
+        }
+        .Quality { index } => {
+            if index >= QUALITY_NAMES.len() { return }
+            let .Some(parsed) = tympanic.theory.parse_chord("C${QUALITY_NAMES[index]}") else { return }
+            ch.third = parsed.third
+            ch.fifth = parsed.fifth
+            ch.sev = parsed.sev
+        }
+        .Sevenths => { s.co.pad.sevenths = !s.co.pad.sevenths; return }
+        .Audition => { play_chord(mut s.session, ch); return }
+        .AutoHear => {
+            s.co.pad.auto_hear = !s.co.pad.auto_hear
+            if !s.co.pad.auto_hear { s.session.preview = .None }
+            return
+        }
+        .Advance => { s.co.pad.advance = !s.co.pad.advance; return }
+        .Seek => {
+            let bar = s.co.pad.bar
+            let offset = if s.co.pad.half == .Some(1) { harmony_split(s.session.conductor.meter_at(bar)) } else { 0u32 }
+            s.session.seek(s.session.bar_start(bar) + offset)
+            if s.audio_live { LiveAudio.clear() }
+            return
+        }
+        .Pin | .Rest | .Infer => {
+            let bar = s.co.pad.bar
+            let symbol = if act == .Pin { s.co.pad.spelling ?? ch.spelled(tympanic.theory.key_names(s.session.root_pc, s.session.mode)) } else if act == .Rest { "rest" } else { "auto" }
+            s.session.edit_chords([ChordEdit { bar, half: s.co.pad.half, symbol: symbol.clone() }])?
+            s.session.status_msg = "Bar ${bar + 1}   /   $symbol    •    Generate a part to hear the chart"
+            if act == .Rest { s.session.preview = .None }
+            if s.co.pad.advance && act != .Infer { chord_step(mut s, false) }
+            return
+        }
+    }
+    s.co.pad.spelling = move spelling
+    s.co.pad.chord = ch
+    if s.co.pad.auto_hear { play_chord(mut s.session, ch) }
+}

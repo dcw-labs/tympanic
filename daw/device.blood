@@ -1,0 +1,345 @@
+/// Patch editing uses the instrument already owned by the track. The editor
+/// holds only focus and gesture state. The session owns undo and persistence.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+priv enum DeviceTab { Voice, Motion, Effects, Chains }
+
+@derive(Copy, Eq)
+priv enum DeviceFocus {
+    Section { tab: DeviceTab, index: Option<u64> }
+    Fine
+    Tab { tab: DeviceTab }
+    Operator { index: u64 }
+    Envelope { index: u64 }
+    Lfo { index: u64 }
+    Route { index: u64 }
+    Band { index: u64 }
+    Aux { index: u64 }
+    TableMenu { b: bool }
+    FilterMenu
+}
+
+@derive(Copy, Eq)
+priv enum DeviceField {
+    Osc { b: bool, id: OscField }
+    Wt { id: WtField }
+    Fm { op: u64, id: FmField }
+    Depth { dest: u64, src: u64 }
+    Va { id: VaField }
+    Env { index: u64, id: EnvField }
+    Panel { slot: u64 }
+    Motion { index: u64, id: MotionField }
+    Fx { id: RackField }
+    Eq { index: u64, id: BandField }
+}
+
+@derive(Copy, Eq)
+priv enum DeviceUnit { Percent, Hz, Ms, Seconds, Integer, Semis, Cents, Octaves, Gain, Db, Ratio, Radians, Amount, Beats }
+
+/// A control's scale travels with its gesture, including its unmodulated
+/// starting value. Rebuilding the view on a Move must not integrate deltas.
+@derive(Copy, Eq)
+priv struct DeviceRange {
+    field: DeviceField
+    value: f32
+    lo: f32
+    hi: f32
+    unit: DeviceUnit
+}
+
+@derive(Copy, Eq)
+pub enum DeviceAction {
+    Rack { op: RackOp }
+    Adjust { field: RackAdjust, ev: ui.DragEvent }
+    Focus { target: DeviceFocus }
+    Play { pitch: u8, velocity: u8 }
+    Drag { range: DeviceRange, horizontal: bool, ev: ui.DragEvent }
+    Press { field: DeviceField, back: bool = false }
+    Table { b: bool, back: bool }
+    SetTable { b: bool, table: tympanic.synth.WtPreset }
+    SetFilter { mode: tympanic.synth.WtFilterMode }
+    SetBandKind { index: u64, kind: tympanic.synth.VisualEqKind }
+    FmAlgo { index: u64 }
+    Route { add: bool }
+    Point { add: bool }
+    Graph { ev: ui.DragEvent }
+    Curve { ev: ui.DragEvent }
+}
+
+priv struct DeviceEditor {
+    focused: bool = false
+    pick: bool = false
+    entry: Option<ValueDraft> = .None
+    drawer: bool = false
+    saving: bool = false
+    show_keys: bool = false
+    patch_page: u64 = 0
+    patch_draft: str = ""
+    table_picker: Option<bool> = .None
+    filter_picker: bool = false
+    modules: [u64; 3] = [0, 0, 2]
+    fine: bool = false
+    chain: u64 = 0
+    macro_idx: u8 = 0
+    destination: u64 = 0
+    insert: u64 = 0
+    variation: u64 = 0
+    random_amount: u32 = 50
+    random_seed: u32 = 0
+    inverted: bool = false
+    curve: Curve = .Linear
+    tab: DeviceTab = .Voice
+    aux: [bool; 2] = [false; 2]
+    point: u8 = 0
+    velocity: u8 = 0
+    op: u64 = 0
+    env: u64 = 0
+    lfo: u64 = 0
+    route: u64 = 0
+    band: u64 = 0
+    origin: f32 = 0.0
+    raw: f32 = 0.0
+    track: u64 = 0
+}
+
+priv fn device_identity(action: DeviceAction) -> (str, Option<ui.DragKind>) {
+    match action {
+        .Rack { op: .RandomAmount } => ("", .None)
+        .Rack { op: .RandomSave } => ("random macro variation", .None)
+        .Rack { op: .Randomize } => ("randomize macros", .None)
+        .Rack { .. } => ("parallel rack", .None)
+        .Adjust { ev, .. } => ("chain control", .Some(ev.kind))
+        .Focus { .. } | .Play { .. } => ("", .None)
+        .Drag { range, ev, .. } => (if range.field is .Fx { .. } || range.field is .Eq { .. } { "rack" } else { "patch" }, .Some(ev.kind))
+        .Graph { ev } => ("rack EQ", .Some(ev.kind))
+        .Curve { ev } => ("modulation curve", .Some(ev.kind))
+        .Table { .. } | .SetTable { .. } => ("wavetable", .None)
+        .SetFilter { .. } => ("filter", .None)
+        .SetBandKind { .. } => ("EQ band", .None)
+        .FmAlgo { .. } => ("FM algorithm", .None)
+        .Press { field: .Fx { id: .Room { .. } }, .. } => ("reverb room", .None)
+        .Route { .. } => ("modulation routing", .None)
+        .Point { .. } => ("modulation point", .None)
+        .Press { .. } => ("device", .None)
+    }
+}
+
+priv fn module_bank(tab: DeviceTab) -> u64 {
+    match tab { .Voice | .Chains => 0, .Motion => 1, .Effects => 2 }
+}
+
+priv fn visible_device_tab(s: StudioState) -> DeviceTab {
+    if s.device.tab == .Motion && !s.session.tracks[s.session.selected_track].inst.has_macros() { .Voice }
+    else { s.device.tab }
+}
+
+priv fn device_focus(mut e: DeviceEditor, target: DeviceFocus) {
+    match target {
+        .Section { tab, index } => {
+            e.tab = tab
+            e.drawer = false
+            e.table_picker = .None
+            e.filter_picker = false
+            if index is .Some(i) { e.modules[module_bank(tab)] = i }
+            e.focused = index.is_some()
+        }
+        .Fine => e.fine = !e.fine
+        .Tab { tab } => { e.tab = tab; e.drawer = false; e.table_picker = .None; e.filter_picker = false }
+        .Operator { index } => e.op = std.num.min(index, 5u64)
+        .Envelope { index } => e.env = std.num.min(index, 2u64)
+        .Lfo { index } => { e.lfo = std.num.min(index, 3u64); e.point = 0 }
+        .Route { index } => e.route = std.num.min(index, 31u64)
+        .Band { index } => e.band = std.num.min(index, 7u64)
+        .Aux { index } => { if index < 2 { e.aux[index] = !e.aux[index] } }
+        .TableMenu { b } => {
+            e.filter_picker = false
+            e.table_picker = if e.table_picker == .Some(b) { .None } else { .Some(b) }
+        }
+        .FilterMenu => {
+            e.table_picker = .None
+            e.filter_picker = !e.filter_picker
+        }
+    }
+}
+
+priv fn device_cycle<T: std.Eq + std.Clone>(value: T, choices: Vec<T>, back: bool) -> T {
+    let i = choices.index_of(value) catch { NotFound { .. } => return choices[0].clone() }
+    choices[wrap_index(i.to_i64() + if back { -1i64 } else { 1i64 }, choices.len())].clone()
+}
+
+priv fn device_norm(r: DeviceRange) -> f32 {
+    let x = audio.clamp_f32(r.value, r.lo, r.hi)
+    if (r.unit == .Hz || r.unit == .Ratio) && r.lo > 0.0 { return std.f32.log2(x / r.lo) / std.f32.log2(r.hi / r.lo) }
+    let f = (x - r.lo) / (r.hi - r.lo)
+    if r.unit == .Ms { std.f32.sqrt(f) } else { f }
+}
+
+priv fn DeviceRange.read(r: DeviceRange, fraction: f32) -> f32 {
+    let t = audio.clamp_f32(fraction, 0.0, 1.0)
+    if (r.unit == .Hz || r.unit == .Ratio) && r.lo > 0.0 {
+        let value = r.lo * std.f32.pow(r.hi / r.lo, t)
+        return if r.unit == .Ratio { std.f32.round(value * 100.0) / 100.0 } else { value }
+    }
+    let x = r.lo + (r.hi - r.lo) * if r.unit == .Ms { t * t } else { t }
+    match r.unit {
+        .Integer | .Semis => std.f32.round(x)
+        .Beats => std.f32.round(x * 16.0) / 16.0
+        _ => if r.lo == -r.hi && (t - 0.5).abs() < 0.009 { 0.0f32 } else { x }
+    }
+}
+
+priv fn device_action(mut s: StudioState, action: DeviceAction) fails { StudioError } {
+    let i = s.session.selected_track
+    if i >= s.session.tracks.len() { fail StudioError { detail: "Select an instrument track" } }
+    match action {
+        .Rack { op } => rack_action(mut s, op)?
+        .Adjust { field, ev } => adjust_chain(mut s, field, ev)?
+        .Focus { target } => device_focus(mut s.device, target)
+        .Play { pitch, velocity } => {
+            if s.session.playing || s.session.auditioning() {
+                fail StudioError { detail: "Stop playback to audition the patch" }
+            }
+            s.device.velocity = velocity
+            s.session.preview_note(i, pitch, velocity)
+        }
+        .Drag { range, horizontal, ev } => {
+            if ev.kind == .Start {
+                s.device.track = i
+                s.device.origin = device_norm(range)
+                s.device.raw = range.value
+            }
+            if i != s.device.track || ev.kind == .Cancel { return }
+            let relative = !horizontal || s.device.fine
+            let scale = if s.device.fine { 8.0f32 } else { 1.0f32 }
+            let w = std.num.max(1.0f32, ev.rect.w)
+            let diff = if horizontal { (ev.x - ev.start_x) / w } else { (ev.start_y - ev.y) / 160.0 }
+            let t = if relative { s.device.origin + diff / scale } else { (ev.x - ev.rect.x) / w }
+            if !std.f32.is_finite(t) || (relative && ev.kind == .Start) { return }
+            let value = if relative && diff == 0.0 { s.device.raw } else { range.read(t) }
+            set_device_field(mut s.session.tracks[i].inst, range.field, value, false)
+        }
+        .Press { field, back } => {
+            if field is .Motion { id: .Shape { .. }, .. } { s.device.point = 0 }
+            set_device_field(mut s.session.tracks[i].inst, field, 0.0, back)
+        }
+        .Table { b, back } => {
+            if s.session.tracks[i].inst.kind == .Wavetable { switch_table(mut s.session.tracks[i].inst.wt[0].synth, b, back) }
+            if s.session.tracks[i].inst.kind == .Fm {
+                let current = s.session.tracks[i].inst.fm[0].synth.patch.wavetable
+                s.session.tracks[i].inst.fm[0].synth.set_operator_table(next_table(current, back))
+            }
+        }
+        .SetTable { b, table } => {
+            if s.session.tracks[i].inst.kind == .Wavetable { set_wt_table(mut s.session.tracks[i].inst.wt[0].synth, b, table) }
+            if s.session.tracks[i].inst.kind == .Fm { s.session.tracks[i].inst.fm[0].synth.set_operator_table(table) }
+            s.device.table_picker = .None
+        }
+        .SetFilter { mode } => {
+            if s.session.tracks[i].inst.kind == .Wavetable { s.session.tracks[i].inst.wt[0].synth.patch.filter.mode = mode }
+            s.device.filter_picker = false
+        }
+        .SetBandKind { index, kind } => {
+            if index < 8 {
+                let bands = s.session.tracks[i].inst.eq_bands()
+                let b = bands[index]
+                b.kind = kind
+                s.session.tracks[i].inst.set_eq_band_full(index, b)
+            }
+        }
+        .FmAlgo { index } => {
+            if !s.session.tracks[i].inst.fm.is_empty() {
+                apply_fm_algorithm(mut s.session.tracks[i].inst.fm[0].synth.patch, index)
+            }
+        }
+        .Route { add } => change_route(mut s.session.tracks[i].inst, mut s.device, add)
+        .Point { add } => change_device_point(mut s.session.tracks[i].inst, mut s.device, add)
+        .Graph { ev } => {
+            if ev.kind == .Start { s.device.track = i }
+            if s.device.track != i { return }
+            edit_eq(mut s, local_drag(ev))
+            if s.eq_band is .Some(index) { s.device.band = index }
+        }
+        .Curve { ev } => edit_device_curve(mut s.session.tracks[i].inst, mut s.device, i, local_drag(ev))
+    }
+}
+
+priv fn set_device_field(mut d: DawInstrument, field: DeviceField, x: f32, back: bool) {
+    match field {
+        .Osc { b, id } => {
+            if d.wt.is_empty() { return }
+            if b { edit_osc(mut d.wt[0].synth.patch.osc_b, id, x, back, true) }
+            else { edit_osc(mut d.wt[0].synth.patch.osc_a, id, x, back, false) }
+            if id == .Spectral { rebuild_wt_table(mut d.wt[0].synth, b) }
+        }
+        .Wt { id } => { if !d.wt.is_empty() { edit_wt(mut d.wt[0].synth.patch, id, x, back) } }
+        .Fm { op, id } => { if !d.fm.is_empty() && op < 6 { edit_fm(mut d.fm[0].synth.patch, op, id, x, back) } }
+        .Depth { dest, src } => {
+            if !d.fm.is_empty() && dest < 6 && src < 6 { d.fm[0].synth.patch.mod_matrix[dest][src] = x }
+        }
+        .Va { id } => { if !d.va.is_empty() { edit_va(mut d.va[0].synth.patch, id, x, back) } }
+        .Env { index, id } => edit_device_env(mut d, index, id, x)
+        .Panel { slot } => { if slot < 5 { d.set_synth_knob(slot, x) } }
+        .Motion { index, id } => edit_motion(mut d, index, id, x, back)
+        .Fx { id } => edit_device_fx(mut d, id, x, back)
+        .Eq { index, id } => edit_device_band(mut d, index, id, x, back)
+    }
+}
+
+/// Offscreen fixtures exercise the same page as the navigation button.
+priv fn device_fixture(mut s: StudioState, page: str) {
+    open_page(mut s, .Device)
+    select_track(mut s, 0)
+    let preset: Option<DawPresetId> = match page {
+        "device-fm" | "device-fm-focus" | "device-fm-op" => .Some(.Fm { kind: .CrystalEp })
+        "device-dx" | "device-dx-cart" => .Some(.Dx7 { cart: .Ps1Jrpg, voice_idx: 0 })
+        "device-va" | "device-va-focus" => .Some(.Va { kind: .JunoWarmPad })
+        "device-model" => .Some(.Modal { kind: .FeltPiano })
+        "device-kit" => .Some(.Drums { kind: .DeepCircuit })
+        _ => .None
+    }
+    if preset is .Some(p) { s.session.tracks[0].swap_daw_preset(p, s.session.bpm); select_track(mut s, 0) }
+    if page == "device-patches" || page == "device-dx-cart" {
+        s.device.drawer = true
+        sync_picker_to_track(mut s)
+    }
+    if page == "device-save" || page == "device-replace" {
+        s.device.saving = true
+        s.device.patch_draft = s.session.tracks[0].inst.patch_name()
+        if page == "device-replace" {
+            let item = capture_sound(s.session.tracks[0], s.device.patch_draft) catch { StudioError { .. } => return }
+            s.browser.user.sounds.push(item.clone())
+            s.popup = edit_popup(s, .Replace)
+            s.popup.expected = .Some(move item)
+        }
+    }
+    if page == "device-fm-op" {
+        device_focus(mut s.device, .Section { tab: .Voice, index: .Some(0) })
+    }
+    if page.ends_with("-focus") {
+        let tab = if page == "device-eq-focus" { DeviceTab.Effects }
+            else if page == "device-lfo-focus" || page == "device-routing-focus" { DeviceTab.Motion } else { DeviceTab.Voice }
+        let index = if page == "device-routing-focus" { 1u64 }
+            else if page == "device-fm-focus" || tab == .Effects { 2u64 } else { 0u64 }
+        device_focus(mut s.device, .Section { tab, index: .Some(index) })
+        s.theme = .Ember
+    }
+    if page == "device-compare-focus" {
+        post_brief(mut s.session, "Raise wavetable position", MusicRange {}) catch { StudioError { .. } => return }
+        let .Some(brief) = s.session.brief.clone() else { return }
+        let plan = ModelPlan { reply: "Adjust wavetable position", knobs: [
+            SetKnobArgs { track_idx: 0, target: LaneId { control: .Synth, slot: 0 }, value: 0.68 }
+        ] }
+        stage_model_plan(mut s.session, brief, plan, .None, .None) catch { StudioError { .. } => return }
+    }
+    if page == "device-rack" {
+        s.device.tab = .Chains
+        for op in [RackOp.AddAudio, .AddSynth, .NextFx, .Map, .NextMacro, .Destination, .Map, .Save] {
+            rack_action(mut s, op) catch { StudioError { .. } => return }
+        }
+        s.session.tracks[0].parallel.macros[0] = 0.78
+        rack_action(mut s, .Save) catch { StudioError { .. } => return }
+    }
+    if page == "device-motion" { s.device.tab = .Motion }
+    if page == "device-fx" { s.device.tab = .Effects }
+}

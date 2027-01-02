@@ -1,0 +1,145 @@
+/// Tests for human synth labels, in-synth Patch/Cartridge Browser, inline rename/store, Init,
+/// wavetable/filter chip pickers, FM algorithms and Pro-Q Visual EQ shape controls.
+namespace tympanic.daw
+
+test "Patch bar uses human engine names, opens DX7 32-slot cartridge grid and passes layout lint at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            p.state.session.sounds_path = "patch-ui-${size.w}/sounds.json"
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root")
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+
+            // Click the patch pill in the Piano Roll bottom rack -> opens Device with Patch Browser open.
+            let roll_pick = root.child("rack").child("rack_wt").child("wt_hdr").child("presets").child("pick_patch")
+            click_studio_control(mut scene, mut p, roll_pick, size)
+            assert p.state.page == .Device && p.state.device.drawer
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+
+            // Switch to DX7 PS1 Cartridge (bank 7) -> all 32 cartridge slots are visible on one screen!
+            let drawer = root.child("device").child("drawer")
+            click_studio_control(mut scene, mut p, drawer.child("banks").child("bank7"), size)
+            assert p.state.browser.bank == 7 && p.state.browser.matches.len() == 32
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+
+            // Click cartridge slot 31 (index 31, row 7 col 3) and verify it loads immediately and is undoable.
+            let slot31 = drawer.child("cart_row7").child("slot31")
+            click_studio_control(mut scene, mut p, slot31, size)
+            let ti = p.state.session.selected_track
+            assert p.state.session.tracks[ti].preset == .Dx7 { cart: .Ps1Jrpg, voice_idx: 31u8 }
+            assert p.state.session.tracks[ti].inst.engine_display() == "DX7 · PS1"
+            assert !p.state.session.tracks[ti].inst.engine_display().contains("TYMP")
+
+            // Close drawer with Done -> returns to Device knobs with Cart button visible.
+            click_studio_control(mut scene, mut p, drawer.child("top").child("done"), size)
+            assert !p.state.device.drawer
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert scene.rect_of(root.child("device").child("header").child("patch").child("cart")).is_some()
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+        }
+    }
+}
+
+test "Device inline Rename, Store to User Bank and Init work cleanly with undo and JSON persistence" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        s.session.sounds_path = "user-store/sounds.json"
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut s, .Page { page: .Device }, mut cmds)
+        let ti = s.session.selected_track
+        let orig_name = s.session.tracks[ti].inst.patch_name()
+
+        // Inline Rename updates patch + track name and survives save/reload, reversible with one Undo.
+        update_studio(mut s, .Patch { op: .OpenSave }, mut cmds)
+        assert s.device.saving && s.device.patch_draft == orig_name
+        update_studio(mut s, .Input { field: .PatchName, value: "Velvet Horizon" }, mut cmds)
+        update_studio(mut s, .Patch { op: .Rename }, mut cmds)
+        assert !s.device.saving && s.session.tracks[ti].inst.patch_name() == "Velvet Horizon" && s.session.tracks[ti].name == "Velvet Horizon"
+        let reloaded = device_reload(s.session)?
+        assert reloaded.tracks[ti].inst.patch_name() == "Velvet Horizon"
+        update_studio(mut s, .Undo, mut cmds)
+        assert s.session.tracks[ti].inst.patch_name() == orig_name
+
+        // A new sound saves immediately. Same-name replacement is a separate decision.
+        s.session.tracks[ti].inst.set_synth_knob(2, 0.44)
+        update_studio(mut s, .Patch { op: .OpenSave }, mut cmds)
+        update_studio(mut s, .Input { field: .PatchName, value: "Midnight Lead" }, mut cmds)
+        update_studio(mut s, .Patch { op: .Store }, mut cmds)
+        assert !s.device.saving && s.browser.user.sounds.len() == 1 && s.browser.user.sounds[0].name == "Midnight Lead"
+
+        let old_patch = s.browser.user.sounds[0].patch_json.clone()
+        s.session.tracks[ti].inst.set_synth_knob(2, 0.77)
+        update_studio(mut s, .Patch { op: .OpenSave }, mut cmds)
+        update_studio(mut s, .Input { field: .PatchName, value: "Midnight Lead" }, mut cmds)
+        update_studio(mut s, .Patch { op: .Store }, mut cmds)
+        assert s.popup.kind == .Replace && s.device.saving
+        assert read_sounds(s.session.sounds_path)?.sounds[0].patch_json == old_patch
+        update_studio(mut s, .Panel { action: .Cancel }, mut cmds)
+        assert s.device.saving && s.popup.kind == .Closed
+        update_studio(mut s, .Patch { op: .Store }, mut cmds)
+        let _ = change_bank(s.session.sounds_path, .Favorite { preset: s.session.tracks[ti].preset, user: .Some("Midnight Lead") })?
+        update_studio(mut s, .Panel { action: .Confirm }, mut cmds)
+        assert s.browser.user.sounds[0].favorite
+        assert !s.device.saving && s.browser.user.sounds.len() == 1
+        assert read_sounds(s.session.sounds_path)?.sounds[0].patch_json != old_patch
+
+        // Init resets cleanly to an Init patch for every engine and is undoable.
+        update_studio(mut s, .Patch { op: .Init }, mut cmds)
+        assert s.session.tracks[ti].inst.patch_name() == "Init Wavetable"
+        update_studio(mut s, .Undo, mut cmds)
+        assert s.session.tracks[ti].inst.patch_name() == "Midnight Lead"
+    }
+}
+
+test "FM quick algorithms, wavetable/filter chip pickers and Pro-Q EQ shape pills pass layout lint" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let root = ui.Id.root().child("root").child("device")
+
+            // Wavetable table picker + filter picker in Focus mode.
+            device_fixture(mut p.state, "device-focus")
+            scene.invalidate()
+            let detail = root.child("focus").child("detail")
+            click_studio_control(mut scene, mut p, detail.child("head").child("table").child("menu"), size)
+            assert p.state.device.table_picker == .Some(false)
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            click_studio_control(mut scene, mut p, detail.child("wt_grid").child("r1").child("t5"), size)
+            assert p.state.session.tracks[0].inst.wt[0].synth.patch.osc_a.wt == .MetallicBell
+            assert p.state.device.table_picker.is_none()
+
+            // FM 6-op overview + Quick Algorithms.
+            device_fixture(mut p.state, "device-fm-focus")
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            click_studio_control(mut scene, mut p, detail.child("head").child("algos").child("algo2"), size)
+            assert p.state.session.tracks[0].inst.fm[0].synth.patch.out_levels[5] > 0.0
+            device_fixture(mut p.state, "device-fm-op")
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+
+            // Pro-Q Visual EQ focus: shape pills + rotary dials + per-band curve math.
+            device_fixture(mut p.state, "device-eq-focus")
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            click_studio_control(mut scene, mut p, detail.child("shape").child("kinds").child("k5"), size)
+            assert p.state.session.tracks[0].inst.eq_bands()[p.state.device.band].kind == .Notch
+            let bcurve = tympanic.synth.visual_eq_band_curve(
+                tympanic.synth.VisualEqBand { kind: .Bell, freq_hz: 1000.0, gain_db: 6.0, q: 1.0 },
+                20.0, 20000.0, 64
+            )
+            assert bcurve.len() == 64 && bcurve[36] > 4.0
+        }
+    }
+}

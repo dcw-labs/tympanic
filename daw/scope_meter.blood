@@ -1,0 +1,216 @@
+/// Read-only post-monitor analysis. All storage belongs to one live session.
+/// The sample ring feeds both the vectorscope and a single packed stereo FFT.
+namespace tympanic.daw
+
+priv const SCOPE_N: u64 = 8192
+priv const SCOPE_HOP: u64 = 2048
+priv const SCOPE_STEPS: u64 = 256
+priv const SCOPE_HISTORY: u64 = 600
+
+@derive(Copy)
+priv struct ScopePair {
+    l: f32 = 0.0
+    r: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct ScopeBand {
+    hz: f32
+    bin: f32
+    first: u64
+    end: u64
+    db: f32 = -120.0
+    maximum: f32 = -120.0
+}
+
+@derive(Copy)
+priv struct ScopeReading {
+    momentary: f32 = -120.0
+    short_term: f32 = -120.0
+}
+
+priv struct StudioScope {
+    active: bool = false
+    frozen: bool = false
+    peaks: bool = true
+    focus: bool = false
+    range_db: u64 = 72
+    seconds: u64 = 10
+    magnify: u64 = 0
+    probe: Option<u64> = .None
+
+    samples: Vec<ScopePair> = Vec.filled(SCOPE_N, ScopePair {})
+    write: u64 = 0
+    valid: u64 = 0
+    until_fft: u64 = SCOPE_N
+    window: Vec<f32> = audio.hann_window(SCOPE_N)
+    re: Vec<f32> = Vec.filled(SCOPE_N, 0.0f32)
+    im: Vec<f32> = Vec.filled(SCOPE_N, 0.0f32)
+    bands: Vec<ScopeBand>
+    peak_hz: f32 = 0.0
+    peak_db: f32 = -120.0
+
+    bus: BusMeter = BusMeter {}
+    hops: u64 = 0
+    history: Vec<ScopeReading> = Vec.filled(SCOPE_HISTORY, ScopeReading {})
+    next: u64 = 0
+    count: u64 = 0
+    hop: ScopePair = ScopePair {}
+    recent: ScopePair = ScopePair {}
+    held: ScopePair = ScopePair {}
+    phase_valid: bool = false
+}
+
+priv fn new_scope() -> StudioScope {
+    // Half-step edges partition the linear FFT bins between 257 log-spaced
+    // display points. Below ~220 Hz some cells are narrower than one bin.
+    let bands: Vec<ScopeBand> = Vec.with_capacity(SCOPE_STEPS + 1)
+    let scale = SCOPE_N.to_f64() / audio.SR_F64
+    let first = (20.0 * scale).to_u64()
+    for i in 0..=SCOPE_STEPS {
+        let hz = 20.0 * std.f64.pow(1000.0, i.to_f64() / SCOPE_STEPS.to_f64())
+        let edge = 20.0 * std.f64.pow(1000.0, (i.to_f64() + 0.5) / SCOPE_STEPS.to_f64())
+        let end = if i == SCOPE_STEPS { (20000.0 * scale).to_u64() + 1 } else { std.f64.ceil(edge * scale).to_u64() }
+        bands.push(ScopeBand { hz: hz.to_f32(), bin: (hz * scale).to_f32(), first, end })
+        first = end
+    }
+    StudioScope { bands }
+}
+
+priv fn scope_spectrum(mut meter: StudioScope) {
+    for i in 0..SCOPE_N {
+        let sample = meter.samples[(meter.write + i) & (SCOPE_N - 1)]
+        meter.re[i] = sample.l * meter.window[i]
+        meter.im[i] = sample.r * meter.window[i]
+    }
+    audio.fft_radix2_inplace(mut meter.re, mut meter.im, SCOPE_N)
+
+    // Z = FFT(L + iR). Mirrored powers sum to 2 (|L[k]|² + |R[k]|²),
+    // so opposite-polarity channels cannot cancel. Scale for mean channel
+    // power, a one-sided sine and a periodic Hann (coherent gain 1/2).
+    // The negative-frequency half stays untouched during the fold.
+    let end = meter.bands[SCOPE_STEPS].end
+    let scale = 4.0f32 / (SCOPE_N * SCOPE_N).to_f32()
+    for k in 1..=end + 1 {
+        let a = meter.re[k]
+        let b = meter.im[k]
+        let c = meter.re[SCOPE_N - k]
+        let d = meter.im[SCOPE_N - k]
+        meter.re[k] = (a * a + b * b + c * c + d * d) * scale
+    }
+
+    // Sum the Hann main lobe and divide by its 1.5-bin noise bandwidth.
+    // This limits scalloping loss for a sine halfway between FFT centers.
+    let first = meter.bands[0].first
+    let peak = first
+    for k in first..=end {
+        meter.im[k] = (meter.re[k - 1] + meter.re[k] + meter.re[k + 1]) * (2.0 / 3.0)
+        if k < end && meter.im[k] > meter.im[peak] { peak = k }
+    }
+    for band in mut meter.bands {
+        let power = 0.0f32
+        if band.first == band.end || band.first == first {
+            let k = band.bin.to_u64()
+            let frac = band.bin - k.to_f32()
+            power = meter.im[k] * (1.0 - frac) + meter.im[k + 1] * frac
+        } else {
+            for k in band.first..band.end { power = std.num.max(power, meter.im[k]) }
+        }
+        band.db = audio.lin_to_db(std.f64.sqrt(power.to_f64()))
+        band.maximum = std.num.max(band.maximum, band.db)
+    }
+    meter.peak_db = audio.lin_to_db(std.f64.sqrt(meter.im[peak].to_f64()))
+    meter.peak_hz = 0.0
+    if meter.peak_db > -120.0 {
+        // Three-bin Hann peak interpolation for an isolated partial.
+        let left = std.f32.sqrt(meter.re[peak - 1])
+        let center = std.f32.sqrt(meter.re[peak])
+        let right = std.f32.sqrt(meter.re[peak + 1])
+        let offset = 2.0f32 * (right - left) / (left + 2.0 * center + right)
+        let hz = (peak.to_f32() + audio.clamp_f32(offset, -0.5, 0.5)) * audio.SR_F32 / SCOPE_N.to_f32()
+        meter.peak_hz = audio.clamp_f32(hz, 20.0, 20000.0)
+    }
+}
+
+priv fn scope_history_push(mut meter: StudioScope) {
+    meter.hops = std.num.min(meter.hops + 1, 30u64)
+    // Suppress zero-padded startup values. A discontinuity creates a visible
+    // break in both traces while the new windows fill.
+    meter.history[meter.next] = ScopeReading {
+        momentary: if meter.hops >= 4 { meter.bus.momentary } else { -120.0 }
+        short_term: if meter.hops >= 30 { meter.bus.short_term } else { -120.0 }
+    }
+    meter.next = (meter.next + 1) % SCOPE_HISTORY
+    meter.count = std.num.min(meter.count + 1, SCOPE_HISTORY)
+    meter.phase_valid = meter.hop.l > 1.0e-6 && meter.hop.r > 1.0e-6
+    meter.recent = meter.hop
+    meter.hop = ScopePair {}
+}
+
+priv fn scope_reading(meter: StudioScope, age: u64) -> ScopeReading {
+    if age >= meter.count { return ScopeReading {} }
+    meter.history[(meter.next + SCOPE_HISTORY - 1 - age) % SCOPE_HISTORY]
+}
+
+@inline
+priv fn scope_sample(x: f32) -> f32 {
+    // Keep corrupt input out of the weighting filters and squared FFT bins.
+    if !std.f32.is_finite(x) { return 0.0 }
+    audio.clamp_f32(x, -64.0, 64.0)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn scope_push(mut meter: StudioScope, l: f32, r: f32) {
+    if meter.frozen { return }
+    let a = scope_sample(l)
+    let b = scope_sample(r)
+    meter.samples[meter.write] = ScopePair { l: a, r: b }
+    meter.write = (meter.write + 1) & (SCOPE_N - 1)
+    meter.valid = std.num.min(meter.valid + 1, SCOPE_N)
+    meter.hop.l = std.num.max(meter.hop.l, a.abs())
+    meter.hop.r = std.num.max(meter.hop.r, b.abs())
+    meter.held.l = std.num.max(meter.held.l, a.abs())
+    meter.held.r = std.num.max(meter.held.r, b.abs())
+    meter.bus.push(a, b)
+    if meter.bus.count == 0 { scope_history_push(mut meter) }
+    meter.until_fft -= 1
+    if meter.until_fft == 0 {
+        scope_spectrum(mut meter)
+        meter.until_fft = SCOPE_HOP
+    }
+}
+
+priv fn scope_clear_peaks(mut meter: StudioScope) {
+    meter.held = ScopePair {}
+    for band in mut meter.bands { band.maximum = -120.0 }
+}
+
+// Reuse the allocated buffers. Old samples cannot enter the trace (valid)
+// or a transform (until_fft) before the corresponding slots are overwritten.
+priv fn scope_restart(mut meter: StudioScope) {
+    meter.write = 0
+    meter.valid = 0
+    meter.until_fft = SCOPE_N
+    meter.bus = BusMeter {}
+    meter.hops = 0
+    meter.phase_valid = false
+    meter.hop = ScopePair {}
+    meter.recent = ScopePair {}
+    meter.peak_hz = 0.0
+    meter.peak_db = -120.0
+    for band in mut meter.bands { band.db = -120.0 }
+}
+
+priv fn scope_listen(mut meter: StudioScope, active: bool) {
+    if active && !meter.active && !meter.frozen { scope_restart(mut meter) }
+    meter.active = active
+}
+
+priv fn scope_reset(mut meter: StudioScope) {
+    scope_restart(mut meter)
+    scope_clear_peaks(mut meter)
+    meter.next = 0
+    meter.count = 0
+    meter.probe = .None
+    meter.frozen = false
+}

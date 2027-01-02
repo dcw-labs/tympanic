@@ -1,0 +1,411 @@
+/// A stdio MCP client can control the *open* project over an opt-in local
+/// socket. Each connection carries one bounded request or a change stream.
+/// The UI owns the session. Socket work stays outside the audio block.
+namespace tympanic.daw
+
+priv const LINK_REQUEST_LIMIT: u64 = 2_097_152
+priv const LINK_REPLY_LIMIT: u64 = 16_777_216
+priv const LINK_CHUNK: u64 = 65536
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LinkCall { tool: str, arguments: str, client: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LinkReply { ok: bool, text: str }
+
+priv linear struct LinkPeer {
+    socket: std.os.Fd
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    sent: u64 = 0
+    waiting: bool = false
+    watch: bool = false
+    presence: bool = false
+    started: u64
+}
+
+priv linear struct StudioLink {
+    listener: Option<std.os.Fd>
+    clients: Vec<LinkPeer>
+    presence: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    next_presence: u64 = 0
+    watches: Vec<std.os.Fd>
+    changes: StudioChanges = StudioChanges {}
+    path: str
+    identity: Option<std.sys.FileId>
+}
+
+priv fn close_socket(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn check_peer(fd: std.os.Fd) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let identity = std.sys.Unix.peer(fd)?
+    if std.os.current_euid() != .Some(identity.uid()) {
+        fail std.sys.IoError { kind: .Denied, path: "Tympanic local socket owner" }
+    }
+}
+
+priv fn remove_socket(path: str, id: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    if id.is_none() { return }
+    let now = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return }
+    if now.file_id() != id { return }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn studio_link(path: str) -> StudioLink
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError }
+{
+    if path.is_empty() {
+        return StudioLink { path: "", identity: .None, clients: Vec.new_linear<LinkPeer>(), watches: Vec.new_linear<std.os.Fd>(), listener: .None }
+    }
+    let socket = std.sys.Unix.listen_with_mode(path, 8, 0o600)?
+    errdefer close_socket(move socket)
+    let id = std.sys.Fs.stat(path)?.file_id()
+    errdefer remove_socket(path, id)
+    std.sys.Net.set_nonblocking(socket, true)?
+    StudioLink { path: path.clone(), identity: id, clients: Vec.new_linear<LinkPeer>(), watches: Vec.new_linear<std.os.Fd>(), listener: .Some(move socket) }
+}
+
+priv fn close_peer(move peer: LinkPeer) needs { std.sys.Net } {
+    let LinkPeer { socket, .. } = move peer
+    close_socket(move socket)
+}
+
+priv fn close_link(move link: StudioLink) needs { std.sys.Fs, std.sys.Net } {
+    let StudioLink { listener, clients, watches, presence, path, identity, .. } = move link
+    for fd in move presence { close_socket(move fd) }
+    for fd in move watches { close_socket(move fd) }
+    if move listener is .Some(fd) { close_socket(move fd) }
+    for peer in move clients { close_peer(move peer) }
+    remove_socket(path, identity)
+}
+
+priv fn new_peer(fd: std.os.Fd) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    check_peer(fd)?
+    std.sys.Net.set_nonblocking(fd, true)?
+}
+
+priv fn link_result(mut state: StudioState, bytes: std.bytes.Bytes) -> Option<LinkReply>
+    needs { std.sys.Fs, LiveAudio }
+{
+    let call: LinkCall = std.json.decode_bytes(bytes.view_of()) catch {
+        std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid Studio request" })
+    }
+    if call.tool == LINK_ACCESS {
+        return .Some(LinkReply { ok: true, text: if state.review_only { "review" } else { "full" } })
+    }
+    if state.review_only && !review_tool(call.tool) {
+        return .Some(LinkReply { ok: false, text: REVIEW_DENIED })
+    }
+    if call.tool == "get_hum_input" || call.tool == "set_hum_input" {
+        let text = remote_hum(mut state, call.tool, call.arguments) catch {
+            StudioError { detail } => return .Some(LinkReply { ok: false, text: detail })
+            std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid Hum-to-MIDI arguments" })
+        }
+        return .Some(LinkReply { ok: true, text })
+    }
+    if call.tool == "launch_clips" {
+        let text = remote_launch(mut state, call.arguments) catch {
+            StudioError { detail } => return .Some(LinkReply { ok: false, text: detail })
+            std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid clip mix" })
+        }
+        return .Some(LinkReply { ok: true, text })
+    }
+    // While recording, transport stop is a desktop Keep. Apply the same
+    // latency compensation and release the pointer and typing gates too.
+    if call.tool == "transport" && state.session.take.active {
+        let args: TransportArgs = std.json.decode(call.arguments) catch {
+            std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid transport arguments" })
+        }
+        if args.playing == .Some(false) && args.seek_tick.is_none() && !args.rewind {
+            end_take(mut state, false) catch {
+                StudioError { detail } => return .Some(LinkReply { ok: false, text: detail })
+            }
+            return .Some(LinkReply { ok: true, text: session_info(state.session) })
+        }
+    }
+    if call.tool == "record_midi" {
+        let text = remote_record(mut state, call.arguments) catch {
+            StudioError { detail } => return .Some(LinkReply { ok: false, text: detail })
+            std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid recording arguments" })
+        }
+        return .Some(LinkReply { ok: true, text })
+    }
+    if call.tool == "transcribe_stem" || call.tool == "transcribe_audio_neural" ||
+        call.tool == "suggest_game_music" || call.tool == "analyze_track_spectrum" ||
+        call.tool == "propose_edits" || call.tool == "analyze_master" || call.tool == "analyze_mix" ||
+        call.tool == "render_preview_wav" || call.tool == "export_flac" || call.tool == "export_stems" {
+        let action: OfflineAction = try {
+            if call.tool == "transcribe_stem" {
+                .Transcribe { args: std.json.decode<TranscribeArgs>(call.arguments)? }
+            } else if call.tool == "transcribe_audio_neural" {
+                .Neural { args: std.json.decode<NeuralArgs>(call.arguments)?, endpoint: state.neural.endpoint.clone() }
+            } else if call.tool == "suggest_game_music" {
+                .Game { args: std.json.decode<GameRequest>(call.arguments)? }
+            } else if call.tool == "propose_edits" {
+                .Edits { args: std.json.decode<ProposalArgs>(call.arguments)?, review_only: state.review_only,
+                    bank: if state.review_only { "" } else { state.session.sounds_path.clone() } }
+            } else if call.tool == "analyze_track_spectrum" { .Spectrum { args: std.json.decode<SpectrumArgs>(call.arguments)? } }
+            else if call.tool == "analyze_master" { .Analyze { args: std.json.decode<AnalyzeArgs>(call.arguments)? } }
+            else if call.tool == "analyze_mix" { .Focus { args: std.json.decode<FocusArgs>(call.arguments)? } }
+            else if call.tool == "export_flac" { .Flac { args: std.json.decode<RenderArgs>(call.arguments)? } }
+            else if call.tool == "export_stems" { .Stems { args: std.json.decode<StemArgs>(call.arguments)? } }
+            else { .Render { args: std.json.decode<RenderArgs>(call.arguments)? } }
+        } catch { err => return .Some(LinkReply { ok: false, text: err.format() }) }
+        queue_offline(mut state, move action, true, call.client) catch {
+            StudioError { detail } => return .Some(LinkReply { ok: false, text: detail })
+        }
+        return .None
+    }
+    let revision = state.session.revision()
+    let selected = state.session.selected_track
+    let pending = state.session.proposal.is_some()
+    let new_song = call.tool == "review_edits" && state.session.proposal is .Some(p) && p.new_song
+    let replace_project = call.tool == "load_session_json" || call.tool == "import_midi"
+    if replace_project && (state.session.modified() || state.session.proposal.is_some() || state.offline.busy) {
+        return .Some(LinkReply { ok: false, text: "Save the open Studio project before replacing it" })
+    }
+    let result = match handle_session_tool(mut state.session, call.tool, call.arguments, state.review_only, call.client) {
+        .Err(text) => LinkReply { ok: false, text }
+        .Ok(text) => {
+            if new_song && revision != state.session.revision() { reset_song_path(mut state) }
+            if call.tool == "suggest_part" { state.co.change_page = 0 }
+            if call.tool == "save_user_sound" && state.page == .Library { refresh_bank(mut state) }
+            if call.tool == "reply_to_artist" { state.co.reply_page = 0 }
+            if call.tool == "import_midi" { project_opened(mut state, "", true) }
+            if call.tool == "load_session_json" {
+                let input: LoadArgs = std.json.decode(call.arguments) catch {
+                    std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid project path" })
+                }
+                project_opened(mut state, input.in_path)
+                remember_project(mut state, input.in_path)
+            }
+            if call.tool == "save_session_json" {
+                let output: SaveArgs = std.json.decode(call.arguments) catch {
+                    std.json.Bad { .. } => return .Some(LinkReply { ok: false, text: "Invalid project path" })
+                }
+                state.files.saved_path = output.out_path.clone()
+                state.files.path = output.out_path.clone()
+                remember_project(mut state, output.out_path)
+                state.files.confirm = .None
+            }
+            let review_ended = pending && state.session.proposal.is_none()
+            if selected != state.session.selected_track { clear_input(mut state.session) }
+            hum_sync_held(mut state.keys.hum, mut state.session)
+            if call.tool == "review_edits" || review_ended {
+                review_view_changed(mut state)
+            } else if revision != state.session.revision() || selected != state.session.selected_track || call.tool == "transport" {
+                if state.page == .Project && call.tool != "transport" {
+                    state.files.track = state.session.tracks[state.session.selected_track].name.clone()
+                    state.files.title = state.session.title.clone()
+                }
+                state.grip = .None
+                state.keys.learn = .None
+                state.lane.selected = .None
+                state.eq_band = .None
+                let start = state.view_start_tick
+                let span = state.view_span_ticks
+                set_view(mut state, start, span)
+                if state.audio_live { LiveAudio.clear() }
+            }
+            if revision != state.session.revision() && call.tool != "import_midi" && !review_ended {
+                state.session.status_msg = "MCP  •  ${call.tool}"
+            }
+            LinkReply { ok: true, text }
+        }
+    }
+    .Some(move result)
+}
+
+priv fn pump_peer(mut state: StudioState, mut p: LinkPeer) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, LiveAudio } fails { std.sys.IoError }
+{
+    if p.output.is_empty() {
+        let recording = state.session.take.active
+        let response = if p.waiting { std.mem.replace(mut state.offline.reply, .None) }
+        else {
+            let n = std.sys.Net.recv_upto(p.socket, mut p.input, LINK_CHUNK)?
+            if p.input.len() > LINK_REQUEST_LIMIT { return false }
+            // A reserved non-JSON byte opens the read-only change stream.
+            if n == 1 && p.input.len() == 1 && p.input.byte(0) == WATCH_OPEN { p.watch = true; return true }
+            if !p.input.is_empty() && p.input.byte(0) == PRESENCE_OPEN {
+                if n == 0 || p.input.len() > 66 { return false }
+                if p.input.len() < 2 { return true }
+                let needed = 2 + p.input.byte(1).to_u64()
+                if needed > 66 || p.input.len() > needed { return false }
+                p.presence = p.input.len() == needed
+                return true
+            }
+            if n > 0 { return true }
+            if p.input.is_empty() { return false }
+            link_result(mut state, p.input)
+        }
+        let .Some(result) = move response else { p.waiting = true; return true }
+        p.waiting = false
+        p.output.push_str(std.json.encode(result))
+        if p.output.len() > LINK_REPLY_LIMIT { return false }
+        p.started = std.sys.Clock.now()
+        // This pump runs after the UI turn. Let the next turn present the
+        // changed shortcut map and take buttons before replying to the client.
+        if recording != state.session.take.active { return true }
+    }
+    let n = std.sys.Net.send_from(p.socket, p.output, p.sent)?
+    p.sent += n
+    n > 0 && p.sent < p.output.len()
+}
+
+priv fn pump_link(mut link: StudioLink, mut state: StudioState) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, LiveAudio }
+{
+    let .Some(listener) = link.listener else { return false }
+    let present = state.linked_clients.len()
+    pump_changes(mut link, state.session)
+    pump_presence(mut link, mut state)
+    let changed = present != state.linked_clients.len() || state.listeners != link.watches.len_linear()
+    if link.clients.len_linear() < 8 {
+        let incoming: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(listener)?) }
+            catch { std.sys.IoError { .. } => .None }
+        if move incoming is .Some(fd) {
+            let valid = try { new_peer(fd)?; true } catch { std.sys.IoError { .. } => false }
+            if valid {
+                changed = true
+                link.clients.push_linear(LinkPeer { socket: move fd, started: std.sys.Clock.now(),
+                    input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new() })
+            } else { close_socket(move fd) }
+        }
+    }
+    if link.clients.is_empty_linear() { return changed }
+    let clients = std.mem.replace(mut link.clients, Vec.new_linear<LinkPeer>())
+    for peer in move clients {
+        let waiting = peer.waiting
+        let empty = peer.output.is_empty()
+        let keep = if !peer.waiting && std.sys.Clock.now() - peer.started > 10_000_000_000u64 { false }
+            else { pump_peer(mut state, mut peer) catch { std.sys.IoError { kind, .. } => kind == .WouldBlock } }
+        // A request can publish a brief or queue work before its socket
+        // closes. A connected client waiting for bytes is otherwise idle.
+        if !keep || peer.presence || peer.watch || waiting != peer.waiting ||
+            empty != peer.output.is_empty() { changed = true }
+        if peer.presence {
+            let LinkPeer { socket, input, .. } = move peer
+            add_presence(mut link, mut state, move socket, input)
+        } else if peer.watch {
+            let LinkPeer { socket, .. } = move peer
+            add_watch(mut link, move socket, state.session)
+        } else if keep { link.clients.push_linear(move peer) } else { close_peer(move peer) }
+    }
+    changed
+}
+
+priv fn wait_socket(fd: std.os.Fd, events: i16, until: u64) needs { std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= until || std.os.term_poll(fd.borrow().raw_fd(), events, ((until - now) / 1_000_000 + 1).to_i32()) <= 0 {
+        fail std.sys.IoError { kind: .TimedOut, path: "Studio did not respond" }
+    }
+}
+
+priv fn send_link_packet(path: str, tx: std.bytes.Bytes, deadline: u64) -> std.os.Fd
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
+{
+    let fd = std.os.unix_connect_nonblocking(path) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path)
+    }
+    errdefer close_socket(move fd)
+    check_peer(fd)?
+    let sent = 0u64
+    while sent < tx.len() {
+        wait_socket(fd, std.os.POLLOUT, deadline)?
+        let n = std.sys.Net.send_from(fd, tx, sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            err => fail err
+        }
+        if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: path.clone() } }
+        sent += n
+    }
+    move fd
+}
+
+priv fn proxy_request(path: str, call: LinkCall) -> LinkReply
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, std.json.Bad }
+{
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(std.json.encode(call))
+    if tx.len() > LINK_REQUEST_LIMIT {
+        return LinkReply { ok: false, text: "Request exceeds the 2 MiB Studio bridge limit" }
+    }
+    // A folder can require up to 16 serial model calls plus grid detection.
+    let deadline = std.sys.Clock.now() + (if call.tool == "transcribe_audio_neural" { 1_700_000_000_000u64 } else { 120_000_000_000u64 })
+    let fd = send_link_packet(path, tx, deadline)?
+    defer close_socket(move fd)
+    std.sys.Net.shutdown_write(fd)?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        wait_socket(fd, std.os.POLLIN, deadline)?
+        let n = std.sys.Net.recv_upto(fd, mut rx, LINK_CHUNK) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            err => fail err
+        }
+        if n == 0 { break }
+        if rx.len() > LINK_REPLY_LIMIT { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    }
+    std.json.decode_bytes<LinkReply>(rx.view_of())?
+}
+
+priv fn proxy_tool(path: str, call: LinkCall) -> Result<str, str>
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock }
+{
+    let reply = proxy_request(path, call) catch {
+        std.json.Bad { .. } => return .Err("Invalid response from Tympanic Studio")
+        err => return .Err("Studio link failed ($path): $err")
+    }
+    if reply.ok { .Ok(move reply.text) } else { .Err(move reply.text) }
+}
+
+pub fn run_mcp_proxy(path: str)
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError }
+{
+    let access = proxy_tool(path, LinkCall { tool: LINK_ACCESS, arguments: "{}" })
+    let review = match move access {
+        .Ok("review") => true
+        .Ok("full") => false
+        .Ok(_) => fail std.sys.IoError { kind: .Invalid, path: "Unknown Studio access mode" }
+        .Err(detail) => fail std.sys.IoError { kind: .Invalid, path: detail.clone() }
+    }
+    serve_linked(path, review)?
+}
+
+@derive(Copy, Eq)
+priv enum LinkMode { Off, Review, Full }
+
+priv fn client_config(binary: str, socket: str) -> str {
+    let exe = std.json.encode(binary)
+    let path = std.json.encode(socket)
+    "{\"mcpServers\":{\"tympanic\":{\"command\":$exe,\"args\":[\"mcp\",\"--connect\",$path]}}}"
+}
+
+// Different paths prevent a client attached to Review from silently gaining
+// full privileges. Close accepted peers before changing the permission bit.
+priv fn update_link(mut link: StudioLink, mut s: StudioState) needs { std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    let .Some(mode) = std.mem.replace(mut s.link_request, .None) else { return }
+    if s.offline.remote && (s.offline.busy || s.offline.reply.is_some()) {
+        s.session.status_msg = "Wait for the active MCP render before switching access"
+        return
+    }
+    if s.mcp_live && mode != .Off && (mode == .Review) == s.review_only { return }
+    let uid = std.os.current_euid() ?? 0
+    let access = if mode == .Review { "review" } else { "full" }
+    let path = if mode == .Off { "" } else { "/tmp/tympanic-$uid-$access.sock" }
+    let next = studio_link(path) catch {
+        std.sys.IoError { .. } => { s.session.status_msg = "Cannot listen on $path. Is another Studio using it?"; return }
+    }
+    close_link(std.mem.replace(mut link, move next))
+    s.socket_path = path.clone()
+    s.mcp_live = mode != .Off
+    s.review_only = mode == .Review
+    s.peers = 0
+    s.listeners = 0
+    s.linked_clients.clear()
+    s.session.status_msg = if s.mcp_live { "MCP $access  •  $path" } else { "MCP off" }
+}

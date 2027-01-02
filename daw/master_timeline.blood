@@ -1,0 +1,98 @@
+/// Localize trouble in a long master without slicing DSP state at bar lines.
+/// Sample peaks here are distinct from the reconstructed whole-file true peak.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json)
+pub struct BarLevels {
+    pub rms_dbfs: f32 = -120.0
+    pub sample_peak_dbfs: f32 = -120.0
+    pub correlation: f32 = 0.0
+    /// Positive loss from folding to mono, relative to mean channel power.
+    pub mono_loss_db: f32 = 0.0
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct MasterBar {
+    pub bar: u32
+    pub start_frame: u64
+    pub frames: u64
+    pub mix: BarLevels
+    pub suggested: BarLevels
+}
+
+@derive(std.Json)
+pub struct MasterTimeline {
+    pub bars: Vec<MasterBar> = []
+    /// All cues are absolute zero-based bars of the unmastered input.
+    pub highest_peak: Option<u32> = .None
+    pub loudest_rms: Option<u32> = .None
+    pub most_mono_loss: Option<u32> = .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bar_levels(a: audio.Buffer, begin: u64, end: u64) -> BarLevels {
+    let ll = 0.0
+    let rr = 0.0
+    let lr = 0.0
+    let peak = 0.0
+    for i in begin..end {
+        let l = a.samples[2 * i].to_f64()
+        let r = a.samples[2 * i + 1].to_f64()
+        ll += l * l
+        rr += r * r
+        lr += l * r
+        peak = std.num.max(peak, std.num.max(l.abs(), r.abs()))
+    }
+    if ll + rr < 1.0e-24 || begin == end { return BarLevels {} }
+    let rms = std.f64.sqrt((ll + rr) / (2.0 * (end - begin).to_f64()))
+    let denom = std.f64.sqrt(ll * rr)
+    let mono = std.f64.sqrt(audio.clamp_f64(0.5 + lr / (ll + rr), 0.0, 1.0))
+    BarLevels {
+        rms_dbfs: std.num.max(-120.0f32, audio.lin_to_db(rms)),
+        sample_peak_dbfs: std.num.max(-120.0f32, audio.lin_to_db(peak)),
+        correlation: if denom > 1.0e-18 { audio.clamp_f64(lr / denom, -1.0, 1.0).to_f32() } else { 0.0 },
+        mono_loss_db: std.num.min(120.0f32, -audio.lin_to_db(mono)),
+    }
+}
+
+priv fn master_timeline(raw: audio.Buffer, print: audio.Buffer, clock: Conductor, start: u32, count: u32)
+    -> MasterTimeline fails { StudioError } {
+    let first = clock.frame_at(clock.bar_start(start).to_f64())
+    let end = clock.frame_at(clock.bar_start(start + count).to_f64())
+    if raw.frames() != end - first || (print.frames() != 0 && print.frames() != raw.frames()) {
+        fail StudioError { detail: "The master render and the bar map have different lengths" }
+    }
+    let timeline = MasterTimeline {}
+    let peak = -120.0f32
+    let level = -120.0f32
+    let loss = -1.0f32
+    let cursor = first
+    for i in 0..count.to_u64() {
+        let bar = start + i.to_u32()
+        let next = clock.frame_at(clock.bar_start(bar + 1).to_f64())
+        let mix = bar_levels(raw, cursor - first, next - first)
+        let suggested = if print.frames() == 0 { mix } else { bar_levels(print, cursor - first, next - first) }
+        timeline.bars.push(MasterBar { bar, start_frame: cursor, frames: next - cursor, mix, suggested })
+        cursor = next
+        if mix.sample_peak_dbfs > peak { peak = mix.sample_peak_dbfs; timeline.highest_peak = .Some(bar) }
+        if mix.rms_dbfs > level { level = mix.rms_dbfs; timeline.loudest_rms = .Some(bar) }
+        // A residual tail or near-empty gap makes a misleading phase cue.
+        if mix.rms_dbfs >= -60.0 && mix.mono_loss_db > loss {
+            loss = mix.mono_loss_db
+            timeline.most_mono_loss = .Some(bar)
+        }
+    }
+    timeline
+}
+
+/// Give a chat model at most three distinctive bars, keeping the full series
+/// in the native view and MCP analysis response.
+priv fn master_highlights(t: MasterTimeline) -> Vec<MasterBar> {
+    let out: Vec<MasterBar> = []
+    for b in t.bars {
+        if t.highest_peak == .Some(b.bar) || t.loudest_rms == .Some(b.bar) || t.most_mono_loss == .Some(b.bar) {
+            out.push(b)
+        }
+    }
+    out
+}

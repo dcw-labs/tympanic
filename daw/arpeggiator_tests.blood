@@ -1,0 +1,156 @@
+namespace tympanic.daw
+
+priv fn arp_fixture() -> DawSession fails { StudioError } {
+    let s = DawSession.new_project()
+    s.set_song_bars(3)
+    s.edit_conductor(ConductorEdit {
+        bpm: .Some(219.0),
+        meters: .Some([MeterPoint { bar: 0, num: 7, den: 8 }, MeterPoint { bar: 1, num: 6, den: 8 }, MeterPoint { bar: 2, num: 3, den: 4 }]),
+        tempos: .Some([TempoPoint { tick: 237, bpm: 152.3 }, TempoPoint { tick: 1741, bpm: 213.5 }])
+    })?
+    for p in [48u8, 52, 55, 62] { let _ = s.add_note(0, 0, s.song_ticks(), p, 90) }
+    s.set_arpeggiator(0, ArpConfig { enabled: true, order: .UpDown, octaves: 2, swing: 63, step_ticks: 160,
+        gate: 77, accents: 17, pattern: 65531 })?
+    s
+}
+
+test "Arpeggiator performs the printed MIDI score at the same samples across tempo, meter, swing and loops without pump allocation" {
+    let live = arp_fixture()?
+    let wire = live.to_midi_file()
+    let print = StudioSessionDoc.from_session(live).to_session()?
+    print.print_arpeggiator(0)?
+    assert !print.tracks[0].arp.enabled && print.tracks[0].notes.len() > 20 && live.tracks[0].notes.len() == 4
+    assert wire.tracks[0].notes.len() == print.tracks[0].notes.len()
+    for i in 0..print.tracks[0].notes.len() {
+        let a = print.tracks[0].notes[i]
+        let b = wire.tracks[0].notes[i]
+        assert a.start_tick == b.start_tick && a.dur_tick == b.dur_tick && a.pitch == b.note && a.velocity == b.velocity
+    }
+    let printed = StudioSessionDoc.from_session(print).to_session()?
+    live.playing = true
+    printed.playing = true
+    let energy = 0.0f32
+    let error = 0.0f32
+    for i in 0..(live.frame_at(live.song_ticks().to_f64()) / DAW_BLOCK + 28) {
+        energy += playback_budget(mut live)
+        let _ = playback_budget(mut printed)
+        assert live.playhead_frames == printed.playhead_frames
+        for frame in 0..DAW_BLOCK {
+            error = std.num.max(error, (live.mix_l[frame] - printed.mix_l[frame]).abs())
+            error = std.num.max(error, (live.mix_r[frame] - printed.mix_r[frame]).abs())
+        }
+        if i == 0 { assert live.tracks[0].sequence[48] == 110 }
+    }
+    assert energy > 0.1 && error < 0.00001
+}
+
+test "Arpeggiator chord orders, transposition, accent mask, triplets, seek and 100 percent gates" {
+    let s = arp_fixture()?
+    let cfg = ArpConfig { enabled: true, gate: 100, step_ticks: 80, transpose: 12, accents: 1 }
+    for (order, notes) in [
+        (ArpOrder.Up, [60u8,64,67,74,60,64]), (.Down, [74,67,64,60,74,67]),
+        (.UpDown, [60,64,67,74,67,64]), (.OutsideIn, [60,74,64,67,60,74])
+    ] {
+        cfg.order = order
+        s.set_arpeggiator(0, cfg)?
+        let score = arp_score(s.tracks[0], s.conductor, s.song_bars)
+        for j in 0..6 {
+            assert score[j].pitch == notes[j] && score[j].start_tick == j.to_u32() * 80 && score[j].dur_tick == 80
+            let at = score[j].start_tick + 70
+            s.seek(at)
+            render_source(mut s.tracks[0], s.conductor, render_clock(s.conductor, s.playhead_frames, 1), 1, true)
+            assert s.tracks[0].sequence[notes[j].to_u64()] == score[j].velocity
+        }
+    }
+    cfg.order = .Random
+    s.set_arpeggiator(0, cfg)?
+    let a = arp_score(s.tracks[0], s.conductor, s.song_bars)
+    let b = arp_score(s.tracks[0], s.conductor, s.song_bars)
+    assert a == b && a[0].velocity == 110
+    cfg.seed += 1
+    s.set_arpeggiator(0, cfg)?
+    assert arp_score(s.tracks[0], s.conductor, s.song_bars) != a
+}
+
+test "Arpeggiator idle live input advances while stopped and recording captures source chords" {
+    let s = DawSession.new_project()
+    let cfg = ArpConfig { enabled: true, order: .Down, gate: 100, step_ticks: 120 }
+    s.set_arpeggiator(0, cfg)?
+    live_key(mut s, 0, 52, 87)
+    live_key(mut s, 1, 55, 91)
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].sequence[55] == 91 && s.tracks[0].sequence[52] == 0
+    for _ in 0..23 { let _ = playback_budget(mut s) }
+    assert s.tracks[0].sequence[55] == 0 && s.tracks[0].sequence[52] == 87 && s.playhead_frames == 0
+    live_key(mut s, 0, 52, 0)
+    live_key(mut s, 1, 55, 0)
+    assert !s.tracks[0].arp_player.open && s.tracks[0].sequence[52] == 0
+    begin_recording(mut s, TakeSettings { count_in: false, mode: .Replace })?
+    live_key(mut s, 0, 60, 101)
+    live_key(mut s, 0, 64, 95)
+    for _ in 0..51 { let _ = playback_budget(mut s) }
+    assert s.tracks[0].sequence[64] == 95 && s.tracks[0].sequence[60] == 0
+    finish_recording(mut s, false)?
+    assert s.tracks[0].notes.len() == 2 && s.tracks[0].notes[1].dur_tick > 240 && s.tracks[0].arp.enabled
+    assert !s.tracks[0].live.dirty && !s.tracks[0].arp_player.open
+    assert s.history_step(false) && s.tracks[0].notes.is_empty() && s.tracks[0].arp.enabled
+}
+
+test "Arpeggiator MCP review validates config, preserves source on print failures and restores notes through undo" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: arp_fixture()? }
+        let before = studio.session.tracks[0].notes.clone()
+        let empty = r#"{"track_idx":0,"config":{"enabled":true,"pattern":0}}"#
+        let _ = call_studio(mut studio, "set_arpeggiator", empty)?
+        assert handle_mcp_tool(mut studio, "print_arpeggiator", r#"{"track_idx":0}"#) is .Err(_)
+        assert handle_mcp_tool(mut studio, "set_arpeggiator", r#"{"track_idx":0,"config":{"enabled":true,"step_ticks":0}}"#) is .Err(_)
+        assert studio.session.tracks[0].notes == before && studio.session.revision() == 1
+        assert studio.session.history_step(false)
+        let _ = call_studio(mut studio, "propose_edits", r#"{"title":"Arp","reason":"Open space","expected_revision":2,"edits":[{"tool":"set_arpeggiator","arguments":{"track_idx":0,"config":{"enabled":true,"order":"outside_in","swing":56}}}]}"#)?
+        studio.session.review(1, .Preview)?
+        assert studio.session.tracks[0].arp.order == .OutsideIn && studio.session.tracks[0].notes == before
+        studio.session.review(1, .Apply)?
+        let _ = call_studio(mut studio, "print_arpeggiator", r#"{"track_idx":0}"#)?
+        assert !studio.session.tracks[0].arp.enabled && studio.session.tracks[0].notes != before
+        assert studio.session.history_step(false) && studio.session.tracks[0].notes == before && studio.session.tracks[0].arp.enabled
+        studio.session.set_song_bars(2)
+        assert (try studio.session.print_arpeggiator(0)).is_err() && studio.session.tracks[0].notes == before
+        let doc = StudioSessionDoc.from_session(studio.session)
+        doc.tracks[0].arp.gate = 0
+        assert (try doc.to_session()).is_err()
+    }
+}
+
+test "Arpeggiator panel routes the final pattern step, accents and print through real clicks at both sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: light_test_state() }
+            open_page(mut p.state, .Perform)
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let panel = ui.Id.root().child("root").child("perform")
+            let device = panel.child("panels").child("input")
+            let controls = device.child("heading").child("actions")
+            let last = device.child("steps").index(15)
+            let ti = p.state.session.selected_track
+            let chords = p.state.session.tracks[ti].notes.clone()
+            for id in [panel.child("header").child("links").child("arp"), controls.child("enable"), device.child("order").child("Random"),
+                device.child("division").child("rate80"), last, last, controls.child("print")] {
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(r) = scene.rect_of(id) else { assert false; return }
+                assert r.x + r.w <= size.w && r.w > 15.0 && r.y + r.h < size.h
+                let x = r.x + r.w * 0.5f32
+                let y = r.y + r.h * 0.5f32
+                studio_input(mut scene, mut p, .Down { x, y })
+                studio_input(mut scene, mut p, .Up { x, y })
+            }
+            assert p.state.keys.arp_panel && !p.state.session.tracks[ti].arp.enabled
+            assert p.state.session.tracks[ti].notes != chords && p.state.session.revision() == 6
+            assert p.state.session.history_step(false)
+            assert p.state.session.tracks[ti].notes == chords && p.state.session.tracks[ti].arp.order == .Random
+            assert p.state.session.tracks[ti].arp.enabled && p.state.session.tracks[ti].arp.step_ticks == 80
+            assert p.state.session.tracks[ti].arp.pattern == 32767 && p.state.session.tracks[ti].arp.accents == 0
+            assert p.state.session.history_step(false) && p.state.session.tracks[ti].arp.accents == 32768
+        }
+    }
+}

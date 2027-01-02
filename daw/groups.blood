@@ -1,0 +1,130 @@
+/// A group owns a real mixer strip. Only instrument strips may feed it,
+/// so moving the bus before its inputs never creates a render dependency.
+namespace tympanic.daw
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct GroupArgs {
+    name: str
+    members: Vec<u64>
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct RouteArgs {
+    track_idx: u64
+    group_idx: i32
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct FoldArgs {
+    track_idx: u64
+    folded: bool
+}
+
+priv fn fold_group(mut s: DawSession, args: FoldArgs) fails { StudioError } {
+    let i = checked_track(s,args.track_idx)?
+    if !s.tracks[i].bus { fail StudioError { detail: "Select a group to fold" } }
+    s.tracks[i].folded = args.folded
+}
+
+priv fn audio_only(r: ParallelRack) -> bool {
+    for chain in r.chains { if chain.preset.is_some() { return false } }
+    true
+}
+
+// A bus uses the common strip representation, but never consumes MIDI.
+priv fn valid_bus_inputs(s: DawSession) -> bool {
+    for tr in s.tracks {
+        if tr.bus && (!tr.notes.is_empty() || !tr.pads.is_empty() || !tr.midi_chain.is_empty() ||
+            tr.arp.enabled || !audio_only(tr.parallel)) { return false }
+    }
+    true
+}
+
+priv fn create_group(mut s: DawSession, args: GroupArgs) -> u64 fails { StudioError } {
+    check_name(args.name)?
+    let seen = [false; 16]
+    for i in args.members {
+        let _ = checked_track(s,i)?
+        if s.tracks[i].bus || seen[i] { fail StudioError { detail: "Choose distinct instrument tracks" } }
+        seen[i] = true
+    }
+    let bus = s.add_track(.Modal { kind: .FeltPiano },args.name)?
+    s.tracks[bus].bus = true
+    s.tracks[bus].volume = 1.0
+    for i in args.members { s.tracks[i].group = .Some(bus) }
+    bus
+}
+
+priv fn route_group(mut s: DawSession, args: RouteArgs) fails { StudioError } {
+    let i = checked_track(s,args.track_idx)?
+    let k = args.group_idx
+    if s.tracks[i].bus || k < -1 || k >= s.tracks.len().to_i32() || (k >= 0 && !s.tracks[k.to_u64()].bus) {
+        fail StudioError { detail: "Route an instrument to a group index or -1 for Main" }
+    }
+    s.tracks[i].group = if k == -1 { .None } else { .Some(k.to_u64()) }
+}
+
+priv fn audible_strip(s: DawSession, i: u64, solo: bool) -> bool {
+    let tr = s.tracks[i]
+    if tr.muted { return false }
+    if tr.group is .Some(k) {
+        return !s.tracks[k].muted && (!solo || tr.soloed || s.tracks[k].soloed)
+    }
+    if !solo || tr.soloed { return true }
+    if tr.bus {
+        for child in s.tracks { if child.soloed && child.group == .Some(i) { return true } }
+    }
+    false
+}
+
+// Accumulate post-fader children once. Scratch lives on the stack. Children
+// still have their own analysis taps, but only top-level strips print stems.
+priv fn route_strips(mut s: DawSession, offset: u64, n: u64, solo: bool, time: RenderClock) {
+    let left = [0.0f32; 256]
+    let right = [0.0f32; 256]
+    for ti in 0..s.tracks.len() {
+        if s.tracks[ti].bus { continue }
+        let hear = audible_strip(s,ti,solo)
+        if s.tracks[ti].group is .Some(k) {
+            for j in 0..n { left[j] = 0.0; right[j] = 0.0 }
+            mix_track(mut s.tracks[ti],mut left,mut right,mut s.aux,time.origin,time.tpf,s.playing,hear,ti,n)
+            for j in 0..n {
+                s.tracks[k].source_l[j] += left[j]
+                s.tracks[k].source_r[j] += right[j]
+            }
+        } else {
+            mix_track(mut s.tracks[ti],mut s.mix_l.slice_mut(offset,offset+n),mut s.mix_r.slice_mut(offset,offset+n),
+                mut s.aux,time.origin,time.tpf,s.playing,hear,ti,n)
+        }
+    }
+    for ti in 0..s.tracks.len() {
+        if !s.tracks[ti].bus { continue }
+        let hear = audible_strip(s,ti,solo)
+        if !s.tracks[ti].layers.is_empty() {
+            let start = 0u64
+            while start < n {
+                let end = std.num.min(start+32,n)
+                render_layers(mut s.tracks[ti],start,end,(time.origin+start.to_f64()*time.tpf).to_f32(),s.playing,time.bpm)
+                start = end
+            }
+        }
+        strip_inserts(mut s,time,n,ti)
+        mix_track(mut s.tracks[ti],mut s.mix_l.slice_mut(offset,offset+n),mut s.mix_r.slice_mut(offset,offset+n),
+            mut s.aux,time.origin,time.tpf,s.playing,hear,ti,n)
+    }
+}
+
+priv fn arrange_order(s: DawSession) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..s.tracks.len() {
+        if s.tracks[i].group.is_some() { continue }
+        order.push(i)
+        if s.tracks[i].bus && !s.tracks[i].folded {
+            for j in 0..s.tracks.len() { if s.tracks[j].group == .Some(i) { order.push(j) } }
+        }
+    }
+    order
+}

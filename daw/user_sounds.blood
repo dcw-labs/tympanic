@@ -1,0 +1,284 @@
+/// The personal bank is separate from projects and model requests. Projects
+/// embed the resulting instrument, so another machine needs no local library.
+namespace tympanic.daw
+
+priv const MAX_SOUNDS: u64 = 256
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedSound {
+    name: str
+    preset: DawPresetId
+    voices: u64
+    patch_json: str
+    favorite: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SoundBank {
+    schema: str
+    sounds: Vec<SavedSound>
+    favorites: Vec<DawPresetId>
+}
+
+@derive(std.Json)
+priv struct UserSoundInfo {
+    name: str
+    preset: DawPresetId
+    favorite: bool
+}
+
+@derive(std.Json)
+priv struct UserCatalog {
+    sounds: Vec<UserSoundInfo> = []
+    favorite_presets: Vec<DawPresetId>
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct UserSoundArgs {
+    track_idx: u64
+    /// A name in the personal bank, never a filesystem path.
+    name: str
+}
+
+pub fn user_sounds_path() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if dir.starts_with("/") { return "$dir/tympanic/sounds.json" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { return "$home/.local/share/tympanic/sounds.json" }
+    ""
+}
+
+priv fn empty_sounds() -> SoundBank {
+    SoundBank { schema: "tympanic.sounds.v1", sounds: [], favorites: [] }
+}
+
+priv fn sound_index(bank: SoundBank, name: str) -> Option<u64> {
+    let key = std.text.ascii_lower_str(name.trim())
+    for i in 0..bank.sounds.len() {
+        if std.text.ascii_lower_str(bank.sounds[i].name) == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn favorite_index(bank: SoundBank, preset: DawPresetId) -> Option<u64> {
+    for i in 0..bank.favorites.len() { if bank.favorites[i] == preset { return .Some(i) } }
+    .None
+}
+
+priv fn read_sounds(path: str) -> SoundBank needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    if path.is_empty() || !std.sys.Fs.exists(path)? { return empty_sounds() }
+    let bytes = std.sys.Fs.read_regular_bounded(path, STUDIO_JSON_BYTES)?
+    let bank = std.json.decode_bytes<SoundBank>(bytes.view_of()) catch {
+        std.json.Bad { .. } => fail StudioError { detail: "Cannot read the user sound bank. Check sounds.json" }
+    }
+    if bank.schema != "tympanic.sounds.v1" || bank.sounds.len() > MAX_SOUNDS || bank.favorites.len() > 256 {
+        fail StudioError { detail: "Unsupported or oversized user sound bank" }
+    }
+    for preset in bank.favorites { check_preset(preset)? }
+    for i in 0..bank.sounds.len() {
+        let item = bank.sounds[i]
+        check_preset(item.preset)?
+        check_name(item.name)?
+        if item.voices == 0 || item.voices > tympanic.synth.WT_MAX_VOICES || item.patch_json.len() > 262144 ||
+            sound_index(bank, item.name) != .Some(i) {
+            fail StudioError { detail: "Invalid or duplicate sound in the user bank" }
+        }
+    }
+    bank
+}
+
+priv fn sound_catalog(bank: SoundBank) -> str {
+    let catalog = UserCatalog { favorite_presets: bank.favorites.clone() }
+    for item in bank.sounds {
+        catalog.sounds.push(UserSoundInfo { name: item.name.clone(), preset: item.preset, favorite: item.favorite })
+    }
+    std.json.encode(catalog)
+}
+
+priv fn capture_sound(tr: DawTrack, name: str) -> SavedSound fails { StudioError } {
+    let clean = name.trim()
+    check_name(clean)?
+    SavedSound { name: clean.clone(), preset: tr.preset, voices: tr.inst.max_voices(), patch_json: tr.inst.to_compact_preset_json() }
+}
+
+priv fn sound_instrument(item: SavedSound, bpm: f32) -> DawInstrument fails { StudioError } {
+    check_preset(item.preset)?
+    if item.voices == 0 || item.voices > tympanic.synth.WT_MAX_VOICES { fail StudioError { detail: "Invalid polyphony" } }
+    let kind: SynthEngineKind = match item.preset {
+        .Wt { .. } => SynthEngineKind.Wavetable
+        .Fm { .. } | .Dx7 { .. } => .Fm
+        .Va { .. } => .Analog
+        .Modal { .. } => .Modal
+        .Drums { .. } => .Drums
+    }
+    // Start with identity only. Building a second WT bank just to replace
+    // it while auditioning a custom patch can stall the interface.
+    let inst = DawInstrument { kind, preset: item.preset, voice_cap: item.voices }
+    if kind == .Wavetable {
+        require_patch_fields(std.json.Cursor.new(item.patch_json)) catch {
+            std.json.Bad { .. } => fail StudioError { detail: "Incomplete WT patch in ${item.name}" }
+        }
+    }
+    inst.apply_preset_json(item.patch_json, bpm, item.voices) catch {
+        std.json.Bad { .. } => fail StudioError { detail: "Invalid instrument in ${item.name}" }
+    }
+    if inst.kind != kind || ((kind == .Drums || kind == .Modal) && inst.preset != item.preset) {
+        fail StudioError { detail: "Patch and instrument disagree in ${item.name}" }
+    }
+    inst.preset = item.preset
+    inst
+}
+
+priv fn use_sound(mut s: DawSession, i: u64, item: SavedSound, add: bool) -> u64 fails { StudioError } {
+    let _ = checked_track(s, i)?
+    let built = sound_instrument(item, s.tempo_now())?
+    let index = if add { s.add_track(item.preset, item.name)? } else { i }
+    s.tracks[index].inst = move built
+    s.tracks[index].preset = item.preset
+    build_pads(mut s.tracks[index])
+    if item.preset is .Wt { kind } { s.tracks[index].preset_kind = kind }
+    s.tracks[index].name = item.name.clone()
+    reset_track_voices(mut s.tracks[index])
+    index
+}
+
+priv enum BankChange {
+    Save { item: SavedSound }
+    Replace { item: SavedSound, expected: SavedSound }
+    Favorite { preset: DawPresetId, user: Option<str> }
+}
+
+// Lock a sibling, not the file replaced by rename. Concurrent Studio and
+// stdio clients re-read the latest complete bank under the same lock.
+priv fn change_bank(path: str, move change: BankChange) -> SoundBank
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    if path.is_empty() { fail StudioError { detail: "Set HOME or XDG_DATA_HOME to use a personal sound bank" } }
+    output_parent(path)?
+    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let bank = read_sounds(path)?
+    match move change {
+        .Save { item } => {
+            if bank.sounds.len() >= MAX_SOUNDS { fail StudioError { detail: "User bank full ($MAX_SOUNDS sounds)" } }
+            if sound_index(bank, item.name).is_some() {
+                fail StudioError { detail: "Name in use. Choose a new sound name" }
+            }
+            if item.patch_json.len() > 262144 { fail StudioError { detail: "Sound exceeds 256 KiB" } }
+            bank.sounds.push(move item)
+        }
+        .Replace { item, expected } => {
+            if item.patch_json.len() > 262144 { fail StudioError { detail: "Sound exceeds 256 KiB" } }
+            // Compare under the bank lock. Another window may have saved while
+            // the confirmation was on screen. A favorite toggle is independent.
+            let .Some(i) = sound_index(bank, item.name) else { fail StudioError { detail: "Sound removed. Reopen Save." } }
+            let current = bank.sounds[i]
+            if current.name != expected.name || current.preset != expected.preset ||
+                current.voices != expected.voices || current.patch_json != expected.patch_json {
+                fail StudioError { detail: "Sound changed. Reopen Save." }
+            }
+            item.favorite = current.favorite
+            bank.sounds[i] = move item
+        }
+        .Favorite { preset, user } => {
+            if user is .Some(name) {
+                let .Some(i) = sound_index(bank, name) else { fail StudioError { detail: "Refresh the user sound bank" } }
+                bank.sounds[i].favorite = !bank.sounds[i].favorite
+            } else if favorite_index(bank, preset) is .Some(i) {
+                let _ = bank.favorites.remove(i) catch { NotFound { .. } => fail StudioError { detail: "Favorite missing" } }
+            } else { bank.favorites.push(preset) }
+        }
+    }
+    let data = std.json.encode(bank)
+    if data.len() > STUDIO_JSON_BYTES { fail StudioError { detail: "Sound bank exceeds 16 MiB" } }
+    std.sys.Fs.write_durable(path, data, .Ordered)?
+    bank
+}
+
+priv fn user_sound_tool(mut s: DawSession, tool: str, args: UserSoundArgs) -> str
+    needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
+{
+    let track = checked_track(s, args.track_idx)?
+    if tool == "save_user_sound" {
+        let patch = capture_sound(s.tracks[track], args.name)?
+        let bank = change_bank(s.sounds_path, .Save { item: move patch })?
+        return sound_catalog(bank)
+    }
+    let bank = read_sounds(s.sounds_path)?
+    let .Some(i) = sound_index(bank, args.name) else { fail StudioError { detail: "Unknown user sound" } }
+    let _ = use_sound(mut s, track, bank.sounds[i], false)?
+    std.json.encode(track_info(s.tracks[track], track))
+}
+
+priv fn browser_favorite(b: InstrumentBrowser, index: u64) -> bool {
+    if index >= b.factory_count { return b.user.sounds[index - b.factory_count].favorite }
+    favorite_index(b.user, b.entries[index].preset).is_some()
+}
+
+priv fn install_bank(mut b: InstrumentBrowser, move bank: SoundBank) {
+    b.entries.truncate(b.factory_count)
+    b.search_keys.truncate(b.factory_count)
+    for item in bank.sounds {
+        let engine = match item.preset {
+            .Wt { .. } => "wt"
+            .Fm { .. } => "fm"
+            .Dx7 { .. } => "dx7 fm"
+            .Va { .. } => "va"
+            .Modal { .. } => "model"
+            .Drums { .. } => "kit"
+        }
+        b.search_keys.push(std.text.ascii_lower_str("user $engine ${item.name}"))
+        b.entries.push(FactoryEntry { preset: item.preset, name: item.name.clone(), bank: "User" })
+    }
+    b.user = move bank
+    if b.selected >= b.entries.len() { b.selected = 0 }
+    filter_library(mut b)
+}
+
+priv fn refresh_bank(mut s: StudioState) needs { std.sys.Fs } {
+    let bank = read_sounds(s.session.sounds_path) catch {
+        StudioError { detail } => { s.session.status_msg = detail; return }
+        std.sys.IoError { .. } => { s.session.status_msg = "Cannot read sounds.json"; return }
+    }
+    install_bank(mut s.browser, move bank)
+}
+
+priv fn browser_store(mut s: StudioState, favorite: bool) needs { std.sys.Fs } fails { StudioError } {
+    if s.session.auditioning() && !favorite { fail StudioError { detail: "Finish previewing the proposal first" } }
+    let i = s.browser.selected
+    let change = if favorite {
+        if s.browser.matches.is_empty() { return }
+        let row = s.browser.entries[i]
+        BankChange.Favorite { preset: row.preset, user: if i >= s.browser.factory_count { .Some(row.name.clone()) } else { .None } }
+    } else {
+        BankChange.Save { item: capture_sound(s.session.tracks[s.session.selected_track], s.browser.sound_name)? }
+    }
+    let bank = change_bank(s.session.sounds_path, move change) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail StudioError { detail: "Library busy. Try saving again" }
+        std.sys.IoError { .. } => fail StudioError { detail: "Cannot write the user sound bank" }
+        _ => ?
+    }
+    if !favorite {
+        s.browser.selected = s.browser.factory_count + bank.sounds.len() - 1
+        s.browser.sound_name = ""
+        s.browser.bank = 8
+        s.browser.query = ""
+    }
+    s.session.preview = .None
+    install_bank(mut s.browser, move bank)
+    s.session.status_msg = if favorite { "Favorites updated" } else { "Saved a copy of the track instrument" }
+}
+
+priv fn preview_sound(mut s: StudioState, pitch: u8) fails { StudioError } {
+    if s.browser.matches.is_empty() { return }
+    let i = s.browser.selected
+    let inst = if i < s.browser.factory_count {
+        DawInstrument.from_preset(s.browser.entries[i].preset, s.session.tempo_now(), 4)
+    } else { sound_instrument(s.browser.user.sounds[i - s.browser.factory_count], s.session.tempo_now())? }
+    inst.note_on(pitch, 0.78)
+    s.session.preview = .Some(PreviewVoice { inst, pitch, index: .Some(i) })
+}

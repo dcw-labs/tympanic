@@ -1,0 +1,162 @@
+namespace tympanic.daw
+
+priv fn studio_key(mut scene: ui.Scene<StudioMsg>, mut p: StudioProbe, key: ui.KeyIn, mods: ui.Mods = ui.Mods {})
+    needs { LiveAudio, std.sys.Fs }
+{
+    let shell = ui.FakeShell {}
+    let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+    studio_input(mut scene, mut p, .Key { key, mods })
+}
+
+test "UX9B primary history keys work across pages and never escape a text field" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let root = ui.Id.root().child("root")
+        let size = ui.Size.new(1024.0, 720.0)
+        for (page, field) in [
+            (StudioPage.Library, root.child("library").child("sounds").child("header").child("filter")),
+            (.Project, root.child("project").child("body").child("session").child("path")),
+            (.Assistant, root.child("assistant").child("body").child("local").child("request").child("brief"))
+        ] {
+            let p = StudioProbe { state: light_test_state() }
+            p.state.co.tab = .Ask
+            open_page(mut p.state, page)
+            if page == .Project { p.state.files.manual = true }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let cmds = ui.Cmds.new<StudioMsg>()
+            update_studio(mut p.state, .ToggleMute { idx: 0 }, mut cmds)
+            for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+                studio_key(mut scene, mut p, .Char { ch: 'z' }, mods)
+                assert !p.state.session.tracks[0].muted
+                studio_key(mut scene, mut p, .Char { ch: 'y' }, mods)
+                assert p.state.session.tracks[0].muted
+                studio_key(mut scene, mut p, .Char { ch: 'z' }, mods)
+                assert !p.state.session.tracks[0].muted
+                let shifted = mods
+                shifted.shift = true
+                studio_key(mut scene, mut p, .Char { ch: 'z' }, shifted)
+                assert p.state.session.tracks[0].muted && p.state.page == page
+            }
+            // Leave a real frame available on each side of the journal.
+            update_studio(mut p.state, .ToggleLoop, mut cmds)
+            update_studio(mut p.state, .Undo, mut cmds)
+            scene.invalidate()
+            let rev = p.state.session.revision()
+            let ti = p.state.session.selected_track
+            click_studio_control(mut scene, mut p, field, size)
+            assert scene.focused() == field
+            studio_key(mut scene, mut p, .Char { ch: 'x' })
+            if page == .Library { assert p.state.browser.query == "x" }
+            if page == .Project { assert p.state.files.path.contains("x") }
+            if page == .Assistant { assert p.state.co.request == "x" }
+            studio_key(mut scene, mut p, .Char { ch: 'z' }, ui.Mods { cmd: true })
+            if page == .Library { assert p.state.browser.query.is_empty() }
+            if page == .Project { assert !p.state.files.path.contains("x") }
+            if page == .Assistant { assert p.state.co.request.is_empty() }
+            studio_key(mut scene, mut p, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+            if page == .Library { assert p.state.browser.query == "x" }
+            if page == .Project { assert p.state.files.path.contains("x") }
+            if page == .Assistant { assert p.state.co.request == "x" }
+            for mods in [ui.Mods { cmd: true }, ui.Mods { ctrl: true }] {
+                for key in [ui.KeyIn.Char { ch: 'z' }, .Char { ch: 'y' }, .PageUp, .PageDown, .Char { ch: '1' }] {
+                    studio_key(mut scene, mut p, key, mods)
+                    assert p.state.session.revision() == rev && p.state.session.selected_track == ti
+                }
+                let shifted = mods
+                shifted.shift = true
+                studio_key(mut scene, mut p, .Char { ch: 'z' }, shifted)
+                assert p.state.session.revision() == rev
+            }
+        }
+    }
+}
+
+test "UX9B previous and next reach all sixteen tracks without editing or dropping a proposal" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: light_test_state() }
+        let scene = ui.Scene.open<StudioMsg>(2048, 1320.0, 820.0)
+        let primary = ui.Mods { cmd: true }
+        p.state.co.tab = .Ask
+        let _ = session_call(mut p.state.session, "propose_edits", PAN_REVIEW, true, "Guest")?
+        for page in [StudioPage.Roll, .Beats, .Arrange, .Clips, .Tempo, .Library, .Device, .Perform, .Mixer, .Focus, .Master, .Scope, .Assistant, .Project] {
+            open_page(mut p.state, page)
+            scene.invalidate()
+            studio_key(mut scene, mut p, .Char { ch: '4' }, primary)
+            assert p.state.session.selected_track == 3
+            studio_key(mut scene, mut p, .Char { ch: '7' }, primary)
+            assert p.state.session.selected_track == 3
+            studio_key(mut scene, mut p, .PageDown, primary)
+            assert p.state.session.selected_track == 0
+            studio_key(mut scene, mut p, .PageUp, primary)
+            assert p.state.session.selected_track == 3 && p.state.page == page
+            assert p.state.session.proposal is .Some(draft) && draft.info.id == 1
+            assert !p.state.session.can_undo() && p.state.session.revision() == 0
+        }
+        p.state.session.review(1, .Reject)?
+        while p.state.session.tracks.len() < STUDIO_MAX_TRACKS {
+            let _ = p.state.session.add_track(.Modal { kind: .FeltPiano }, "")?
+        }
+        open_page(mut p.state, .Mixer)
+        scene.invalidate()
+        let ctrl = ui.Mods { ctrl: true }
+        for i in 0..9u64 {
+            studio_key(mut scene, mut p, .Char { ch: '1' + i.to_u32() }, ctrl)
+            assert p.state.session.selected_track == i
+        }
+        for i in 9..STUDIO_MAX_TRACKS {
+            studio_input(mut scene, mut p, .Key { key: .PageDown, mods: ctrl })
+            assert p.state.session.selected_track == i
+        }
+        studio_key(mut scene, mut p, .PageDown, ctrl)
+        assert p.state.session.selected_track == 0
+        studio_key(mut scene, mut p, .PageUp, ctrl)
+        assert p.state.session.selected_track == 15 && !p.state.session.can_undo()
+    }
+}
+
+test "UX9B history buttons stay in place and shortcuts respect confirmation, preview and takes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: light_test_state() }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let group = ui.Id.root().child("root").child("topbar").child("scale_grp")
+            let undo = group.child("undo")
+            let redo = group.child("redo")
+            let frame = scene.rect_of(undo)
+            assert scene.rect_of(undo.child("label")).is_some() && scene.rect_of(redo.child("label")).is_some()
+            let status = p.state.session.status_msg.clone()
+            click_studio_control(mut scene, mut p, undo, size)
+            assert p.state.session.status_msg == status
+            let cmds = ui.Cmds.new<StudioMsg>()
+            let primary = ui.Mods { cmd: true }
+            let _ = session_call(mut p.state.session, "propose_edits", PAN_REVIEW, true, "Guest")?
+            update_studio(mut p.state, .ToggleLoop, mut cmds)
+            p.state.session.review(1, .Preview)?
+            scene.invalidate()
+            studio_key(mut scene, mut p, .Char { ch: 'z' }, primary)
+            click_studio_control(mut scene, mut p, undo, size)
+            assert scene.rect_of(undo) == frame && p.state.session.auditioning() && p.state.session.revision() == 1
+            p.state.session.review(1, .Reject)?
+            update_studio(mut p.state, .File { action: .Quit }, mut cmds)
+            scene.invalidate()
+            assert p.state.files.confirm.is_some()
+            studio_key(mut scene, mut p, .Char { ch: 'z' }, primary)
+            studio_key(mut scene, mut p, .Char { ch: 'p' }, primary)
+            click_studio_control(mut scene, mut p, undo, size)
+            assert !p.state.finder.visible && p.state.files.confirm.is_some() && p.state.session.revision() == 1
+            studio_key(mut scene, mut p, .Escape)
+            click_studio_control(mut scene, mut p, undo, size)
+            assert scene.rect_of(undo) == frame && !p.state.session.can_undo()
+            click_studio_control(mut scene, mut p, redo, size)
+            assert p.state.session.revision() == 3
+            let _ = remote_record(mut p.state, r#"{"action":"start","settings":{"count_in":false}}"#)?
+            scene.invalidate()
+            studio_key(mut scene, mut p, .Char { ch: 'z' }, primary)
+            studio_key(mut scene, mut p, .Char { ch: '1' }, primary)
+            studio_key(mut scene, mut p, .Char { ch: 'p' }, primary)
+            assert p.state.session.selected_track == 3 && p.state.session.revision() == 3 && !p.state.finder.visible
+            assert p.state.session.take.active && scene.rect_of(undo).is_none()
+        }
+    }
+}

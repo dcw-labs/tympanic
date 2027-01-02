@@ -1,0 +1,553 @@
+/// Native file and track controls. Confirmation is scoped to one revision
+/// and is cancelled when the user changes the path or leaves the page.
+namespace tympanic.daw
+
+@derive(Copy, Eq)
+pub enum FileAction {
+    Browse, CancelPicker, Recent, ClearRecent, UseRecent { index: u64 }, Manual,
+    New, Example, Open, Save, QuickSave, ImportMidi, ExportMidi, Render, Quit, Rename,
+    Confirm, Cancel, SaveAs, Backups, RefreshRecovery, Recover, DeleteRecovery, PrevRecovery, NextRecovery,
+    CycleMode, CycleTail, ToggleFormat, ToggleStems, ToggleRange,
+    StemPanel, ChooseStem, StemNew, StemSelected, StemBend, StemExpression, StemScale, StemStrength, Transcribe
+}
+
+@derive(Copy, Eq)
+pub enum StudioField { Title, Track, Path, MidiPath, WavPath, FlacPath, StemFolder, StemInput, Search, SoundName, PatchName, Request, ModelPort, AudioServer, AudioPath, AudioTracks, VariationName }
+
+priv struct ProjectForm {
+    saved_path: str = ""
+    path: str = "out/song.tympanic.json"
+    midi: str = "out/song.mid"
+    wav: str = "out/song.wav"
+    flac: str = "out/song.flac"
+    folder: str = "out/stems"
+    stems: bool = false
+    transcribe: bool = false
+    stem: TranscribeArgs = TranscribeArgs { in_path: "", expected_revision: 0, new_track: true, pitch_bend: true, expression: true }
+    format: StemFormat = .Wav
+    loop_only: bool = false
+    title: str = ""
+    track: str = ""
+    render_mode: RenderMode = .Project
+    tail_seconds: f32 = 0.0
+    confirm: Option<FileAction> = .None
+    destination: Option<std.sys.Stat> = .None
+    revision: u64 = 0
+    proposal: Option<u64> = .None
+    confirm_path: str = ""
+    recent: bool = false
+    manual: bool = false
+    error: str = ""
+}
+
+priv fn edit_field(mut s: StudioState, field: StudioField, move value: str) {
+    s.files.confirm = .None
+    s.files.error = ""
+    match field {
+        .VariationName => s.variation_name = move value
+        .ModelPort => {
+            if !s.model.busy && !s.model.discovering && s.model.port_text != value {
+                s.model.port_text = move value
+                s.model.models.clear()
+                s.model.name = ""
+                s.model.history.clear()
+            }
+        }
+        .AudioServer => s.neural.endpoint = move value
+        .AudioPath => s.neural.path = move value
+        .AudioTracks => s.neural.selection = move value
+        .Request => s.co.request = move value
+        .SoundName => s.browser.sound_name = move value
+        .PatchName => s.device.patch_draft = move value
+        .Search => {
+            s.browser.query = move value
+            filter_library(mut s.browser)
+            s.device.patch_page = 0
+        }
+        .Path => s.files.path = move value
+        .Title => s.files.title = move value
+        .Track => s.files.track = move value
+        .MidiPath => s.files.midi = move value
+        .WavPath => s.files.wav = move value
+        .FlacPath => s.files.flac = move value
+        .StemFolder => s.files.folder = move value
+        .StemInput => s.files.stem.in_path = move value
+    }
+}
+
+// Focused fields claim Space and R before window shortcuts. Keep the draft
+// visible without an editor while the desktop or a linked client records.
+priv fn project_field(mut v: ui.View<StudioMsg>, s: StudioState, key: str, label: str, value: str, field: StudioField) {
+    let spec = text_field_style(mut v)
+    if s.session.take.active {
+        let muted = studio_text(mut v, .Body, INK_MUTED)
+        v.text_box(key, if value.is_empty() { label } else { short_text(value, 50) }, spec.w, spec.h, muted)
+        return
+    }
+    v.field(key, label, value, spec) { move text => .Input { field, value: move text } }
+    v.on_input_masked(ui.InputMask.keys(), studio_field_keys)
+}
+
+priv fn output_parent(path: str) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    check_path(path)?
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+}
+
+priv fn adopt_project(mut s: StudioState, move session: DawSession, path: str, imported: bool = false) needs { LiveAudio } {
+    replace_studio_session(mut s.session, move session)
+    project_opened(mut s, path, imported)
+}
+
+priv fn reset_song_path(mut s: StudioState) {
+    s.files = ProjectForm { title: s.session.title.clone(), track: s.session.tracks[s.session.selected_track].name.clone() }
+    s.model.history.clear()
+    s.model.turns.clear()
+}
+
+priv fn project_opened(mut s: StudioState, path: str, imported: bool = false) needs { LiveAudio } {
+    hum_sync_held(mut s.keys.hum, mut s.session)
+    s.files = ProjectForm {}
+    s.ride = MixerRide {}
+    s.finder = StudioFinder {}
+    s.recovery.visible = false
+    if !path.is_empty() {
+        s.files.saved_path = path.clone()
+        s.files.path = path.clone()
+    } else { s.session.origin = .None }
+    s.lane = LaneEditor {}
+    s.brush = ShapeEditor {}
+    s.arrange = ArrangePanel {}
+    s.launcher = ClipPanel {}
+    s.spotlight = FocusDesk {}
+    s.tempo = TempoPanel {}
+    s.beats = BeatPanel {}
+    s.device = DeviceEditor {}
+    s.co = AssistPanel {}
+    s.variation_name = ""
+    s.model.history.clear()
+    s.model.turns.clear()
+    s.model.discovering = false
+    s.model.measuring = .None
+    s.model.pending = .None
+    s.model.batch = .None
+    s.model.sent_mix = .None
+    s.model.measured = .None
+    s.model.busy = false
+    s.desk = MasterForm { args: AnalyzeArgs { target_lufs: s.session.master.target_lufs, ceiling_dbtp: s.session.master.ceiling_dbtp } }
+    s.offline.bounce = .None
+    s.offline.stems = .None
+    s.popup = EditPopup {}
+    s.clip_hold = false
+    s.pointer_drag = false
+    s.page = .Roll
+    let message = if imported { s.session.status_msg.clone() } else { s.session.title.clone() }
+    let selected = s.session.selected_track
+    select_track(mut s, selected)
+    let span = s.session.bar_start(std.num.min(8u32, s.session.song_bars)).to_f32()
+    let start = s.session.playhead_tick
+    set_view(mut s, start, span)
+    if s.audio_live { LiveAudio.clear() }
+    s.session.status_msg = move message
+}
+
+priv fn confirm_text(action: FileAction) -> str {
+    match action {
+        .New => "Discard changes and start a new project?"
+        .Example => "Discard changes and load the example?"
+        .Open => "Discard changes and open this project?"
+        .ImportMidi => "Discard changes and import the MIDI file as a new project?"
+        .Quit => "Discard changes and quit Studio?"
+        .Recover => "Discard current changes and open the recovery copy?"
+        .DeleteRecovery => "Permanently delete this recovery copy?"
+        .Save => "Replace the existing project file?"
+        .ExportMidi => "Replace the existing MIDI file?"
+        .Render => "Replace the existing WAV file?"
+        _ => "Continue?"
+    }
+}
+
+priv fn needs_confirm(s: StudioState, action: FileAction, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match action {
+        .DeleteRecovery => true
+        .New | .Example | .Open | .ImportMidi | .Recover | .Quit => s.session.modified() || s.session.proposal.is_some()
+        .Save => save_conflict(s.session, path, s.files.destination)
+        .ExportMidi => std.sys.Fs.exists(s.files.midi)?
+        .Render => !s.files.stems && s.files.format == .Wav && std.sys.Fs.exists(s.files.wav)?
+        _ => false
+    }
+}
+
+priv fn queue_export(mut s: StudioState) needs { std.sys.Fs } fails { StudioError, std.sys.IoError } {
+    let start = if s.files.loop_only { s.session.loop_start_bar } else { 0u32 }
+    let end = if s.files.loop_only { s.session.loop_end_bar } else { s.session.song_bars }
+    let range = Option<u32>.Some(end - start)
+    let tail = s.files.tail_seconds
+    if s.files.stems {
+        check_delivery_path(s.files.folder)?
+        output_parent(s.files.folder)?
+        check_export_destination(s.files.folder)?
+        let args = StemArgs { out_dir: s.files.folder.clone(), format: s.files.format, start_bar: start, bars: range, tail_seconds: tail }
+        queue_offline(mut s, .Stems { args }, false)?
+        return
+    }
+    let flac = s.files.format == .Flac
+    let path = if flac { s.files.flac.clone() } else { s.files.wav.clone() }
+    if flac { check_flac_path(path)? }
+    else if !std.text.ascii_lower_str(path).ends_with(".wav") { fail StudioError { detail: "Choose a file ending in .wav" } }
+    output_parent(path)?
+    if flac { check_export_destination(path)? }
+    let args = RenderArgs { out_path: path, mode: s.files.render_mode, start_bar: start, bars: range, tail_seconds: tail }
+    if flac { queue_offline(mut s, .Flac { args }, false)? }
+    else { queue_offline(mut s, .Render { args }, false)? }
+}
+
+priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds<StudioMsg>, selection: str = "")
+    needs { std.sys.Fs, LiveAudio } fails { StudioError, std.sys.IoError, std.json.Bad }
+{
+    s.files.error = ""
+    if requested == .CancelPicker {
+        s.picker = .None
+        s.session.status_msg = "File selection cancelled"
+        return
+    }
+    if requested == .Quit { s.finder.visible = false }
+    let pending = std.mem.replace(mut s.files.confirm, .None)
+    let action = requested
+    if action == .Cancel { return }
+    if action == .Browse || action == .SaveAs || (action == .QuickSave && s.files.saved_path.is_empty()) {
+        request_picker(mut s, action != .Browse)?
+        return
+    }
+    let path = selection.clone()
+    if action is .UseRecent { index } {
+        if index >= s.recent_projects.paths.len() { return }
+        path = s.recent_projects.paths[index].clone()
+        if project_stamp(path)?.is_none() { fail StudioError { detail: "Recent project not found. Use Open… to locate it." } }
+        action = .Open
+    }
+    if action == .QuickSave {
+        path = s.files.saved_path.clone()
+        action = .Save
+    }
+    if path.is_empty() { path = if action == .ImportMidi { s.files.midi.clone() } else { s.files.path.clone() } }
+    if action == .Save { s.files.destination = project_stamp(path)? }
+    if action == .Confirm {
+        let .Some(original) = pending else { return }
+        if s.files.revision != s.session.revision() || s.files.proposal != pending_proposal_id(s.session) {
+            fail StudioError { detail: "Project changed. Check the action again" }
+        }
+        path = s.files.confirm_path.clone()
+        action = original
+    } else if needs_confirm(s, action, path)? {
+        open_page(mut s, .Project)
+        s.files.confirm = .Some(action)
+        s.files.confirm_path = path.clone()
+        s.files.revision = s.session.revision()
+        s.files.proposal = pending_proposal_id(s.session)
+        return
+    }
+    if (action == .Open || action == .ImportMidi) && (s.session.in_gesture() || s.ride.active) {
+        fail StudioError { detail: "Finish the current edit before opening a file" }
+    }
+    if s.offline.busy && (action == .Quit || action == .New || action == .Example || action == .Open || action == .ImportMidi || action == .Recover) {
+        fail StudioError { detail: "A background render is still running" }
+    }
+    match action {
+        .Quit => { s.recovery.clean_exit = true; cmds.quit() }
+        .Manual => s.files.manual = !s.files.manual
+        .Recent => {
+            open_page(mut s, .Project)
+            s.recovery.visible = false
+            s.files.recent = !s.files.recent
+            if s.files.recent { refresh_recent(mut s.recent_projects) }
+        }
+        .ClearRecent => {
+            if !s.recent_projects.session_only {
+                let _ = read_recent(s.recent_projects.file)?
+                store_recent(RecentProjects { file: s.recent_projects.file.clone() })?
+            }
+            s.recent_projects.paths.clear()
+            s.session.status_msg = if s.recent_projects.session_only { "Cleared this session’s list only." }
+                else { "Recent list cleared. Project files are unchanged." }
+        }
+        .Backups => {
+            s.files.recent = false
+            s.recovery.visible = !s.recovery.visible
+            if s.recovery.visible { scan_recovery(mut s.recovery)? }
+        }
+        .RefreshRecovery => scan_recovery(mut s.recovery)?
+        .PrevRecovery | .NextRecovery => {
+            let len = s.recovery.cards.len()
+            if len > 0 {
+                s.recovery.index = (s.recovery.index + (if action == .NextRecovery { 1u64 } else { len - 1 })) % len
+            }
+        }
+        .Recover | .DeleteRecovery => recovery_action(mut s, action == .Recover)?
+        .New => adopt_project(mut s, DawSession.new_project(), "")
+        .Example => adopt_project(mut s, starter_session(), "")
+        .Open => {
+            let session = load_project(path)?
+            adopt_project(mut s, move session, path)
+            remember_project(mut s, path)
+        }
+        .ImportMidi => {
+            let session = read_studio_midi(path)?
+            adopt_project(mut s, move session, "", true)
+        }
+        .Save => {
+            if s.session.auditioning() || s.session.in_gesture() { fail StudioError { detail: "Finish editing or auditioning before saving" } }
+            if !s.recent_projects.file.is_empty() && std.sys.Fs.resolve(path)? == s.recent_projects.file {
+                fail StudioError { detail: "Choose a project file outside Studio’s recent list" }
+            }
+            output_parent(path)?
+            save_open_project(mut s.session, path, s.files.destination)?
+            s.files.path = path.clone()
+            s.files.saved_path = path.clone()
+            s.session.status_msg = "Saved $path"
+            remember_project(mut s, path)
+        }
+        .ExportMidi => {
+            output_parent(s.files.midi)?
+            write_studio_midi(s.session, s.files.midi)?
+            s.session.status_msg = "Exported ${s.files.midi}"
+        }
+        .StemPanel => s.files.transcribe = !s.files.transcribe
+        .ChooseStem => request_picker(mut s, false, .Stem)?
+        .StemNew | .StemSelected => s.files.stem.new_track = action == .StemNew
+        .StemBend => s.files.stem.pitch_bend = !s.files.stem.pitch_bend
+        .StemExpression => s.files.stem.expression = !s.files.stem.expression
+        .StemScale => s.files.stem.snap_scale = !s.files.stem.snap_scale
+        .StemStrength => s.files.stem.strength = (s.files.stem.strength + 25) % 125
+        .Transcribe => {
+            let args = s.files.stem.clone()
+            args.expected_revision = s.session.revision()
+            queue_offline(mut s, .Transcribe { args }, false)?
+        }
+        .Render => queue_export(mut s)?
+        .ToggleStems => s.files.stems = !s.files.stems
+        .ToggleFormat => s.files.format = if s.files.format == .Wav { .Flac } else { .Wav }
+        .ToggleRange => s.files.loop_only = !s.files.loop_only
+        .Rename => {
+            check_name(s.files.title)?
+            s.session.title = s.files.title.trim().clone()
+            s.session.status_msg = "Renamed project"
+        }
+        .CycleMode => s.files.render_mode = match s.files.render_mode {
+            .Project => .Mix
+            .Mix => .Preview
+            .Preview => .Project
+        }
+        .CycleTail => s.files.tail_seconds = if s.files.tail_seconds < 1.0 { 1.0 }
+            else if s.files.tail_seconds < 3.0 { 3.0 } else if s.files.tail_seconds < 6.0 { 6.0 } else { 0.0 }
+        _ => ()
+    }
+}
+
+priv fn dispatch_file(mut s: StudioState, action: FileAction, mut cmds: ui.Cmds<StudioMsg>, path: str = "")
+    needs { std.sys.Fs, LiveAudio }
+{
+    file_action(mut s, action, mut cmds, path) catch {
+        StudioError { detail } => project_error(mut s, move detail)
+        std.json.Bad { .. } => project_error(mut s, "Invalid Studio JSON")
+        std.sys.IoError { kind: .NotFound, .. } => project_error(mut s, "File not found. Use Open to locate it.")
+        err => project_error(mut s, "File operation failed: $err")
+    }
+}
+
+priv fn project_error(mut s: StudioState, move text: str) {
+    s.session.status_msg = text.clone()
+    s.files.error = move text
+}
+
+priv fn transcribe_panel(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let note = studio_text(mut v, .Body, INK_SECONDARY)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let title = studio_text(mut v, .Title, INK_TEXT)
+    let a = s.files.stem
+    v.row("heading", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("title", "Transcribe WAV", title)
+        pill_btn(mut v, "back", "Back to MIDI and audio", false, BORDER_HI, .File { action: .StemPanel })
+    }
+    v.text("hint", "Choose a solo voice, bass or lead. The file starts at bar 1.", note)
+    v.row("source", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        project_field(mut v, s, "input", "WAV file path", a.in_path, .StemInput)
+        pill_btn(mut v, "browse", "Browse…", false, ACCENT_CYAN, .File { action: .ChooseStem })
+    }
+    v.text("destination", "Add notes to", caption)
+    v.row("target", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        let track = s.session.selected_track
+        let name = short_text(s.session.tracks[track].name, 24)
+        pill_btn(mut v, "new", "New track", a.new_track, ACCENT_CYAN, .File { action: .StemNew })
+        pill_btn(mut v, "selected", "${track + 1}  $name", !a.new_track, ACCENT_CYAN, .File { action: .StemSelected })
+    }
+    v.text("curves", "Automation over the take", caption)
+    v.row("lanes", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        pill_btn(mut v, "bend", "Pitch bend", a.pitch_bend, ACCENT_VIOLET, .File { action: .StemBend })
+        pill_btn(mut v, "expression", "Expression  CC11", a.expression, ACCENT_VIOLET, .File { action: .StemExpression })
+    }
+    let key = "${tympanic.theory.pitch_name(s.session.root_pc)} ${studio_mode(s.session.mode)}"
+    v.text("timing", "Project key and grid  ·  $key  ·  ${grid_label(s.session.grid_ticks)}", caption)
+    v.row("snap", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        pill_btn(mut v, "key", "Snap to scale", a.snap_scale, ACCENT_GOLD, .File { action: .StemScale })
+        pill_btn(mut v, "grid", "Quantize  ${a.strength}%", a.strength > 0, ACCENT_GOLD, .File { action: .StemStrength })
+    }
+    v.row("stage", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+        pill_btn(mut v, "start", if s.offline.busy { "Working…" } else { "Create proposal" }, true,
+            ACCENT_PLAY, .File { action: .Transcribe }, true)
+        v.text("hint", "Compare A and B before applying.", note)
+    }
+}
+
+priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let title = studio_text(mut v, .Title, INK_TEXT)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let note = studio_text(mut v, .Body, INK_SECONDARY)
+    let good = studio_text(mut v, .Body, ACCENT_PLAY)
+    let warn = studio_text(mut v, .Body, ACCENT_MUTE)
+    let panel = studio_card(mut v, palette(s.theme).panel, 18.0)
+    let group = studio_card(mut v, BG_CARD, 12.0)
+    let confirm = studio_card(mut v, 0x291D29, 12.0)
+    let index = s.session.selected_track
+    let tr = s.session.tracks[index]
+    v.col("project", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), gap: 12.0 }) { mut v =>
+        if s.files.confirm is .Some(action) {
+            v.row("confirm", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: confirm }) { mut v =>
+                let changed = action == .Save && s.files.saved_path == s.files.confirm_path
+                let prompt = if changed { "Project changed on disk. Replace it with this version?" } else { confirm_text(action) }
+                let show_path = action == .Save || action == .Open || action == .ImportMidi
+                let tail = path_tail(s.files.confirm_path, if w < 1200.0 { 36u64 } else { 55u64 })
+                v.text("message", if show_path { "$prompt  $tail" } else { prompt }, warn)
+                v.row("answers", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    pill_btn(mut v, "cancel", "Cancel", false, BORDER_DIM, .File { action: .Cancel })
+                    pill_btn(mut v, "confirm", "Confirm", true, ACCENT_MUTE, .File { action: .Confirm })
+                }
+            }
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            v.col("session", ui.Box { w: .Fill, h: .Fill, gap: 11.0, style: panel }) { mut v =>
+                v.row("heading", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("name", if s.recovery.visible { "Recovery" } else { "Project" }, title)
+                    v.row("buttons", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                        let count = s.recovery.cards.len()
+                        let recovery = if s.recovery.visible { "Project" } else if count > 0 { "Recover  $count" } else { "Recovery" }
+                        pill_btn(mut v, "recovery", recovery, s.recovery.visible || count > 0, ACCENT_CYAN, .File { action: .Backups })
+                        pill_btn(mut v, "new", "New", false, ACCENT_GOLD, .File { action: .New })
+                        pill_btn(mut v, "example", "Open example", false, BORDER_HI, .File { action: .Example })
+                    }
+                }
+                if s.recovery.visible { draw_recovery(mut v, s, w); return }
+                v.row("file_actions", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    pill_btn(mut v, "open", "Open…", true, ACCENT_CYAN, .File { action: .Browse }, true)
+                    pill_btn(mut v, "recent", if s.files.recent { "Back to project" } else { "Recent projects" }, s.files.recent, ACCENT_CYAN, .File { action: .Recent })
+                    pill_btn(mut v, "save", "Save", true, ACCENT_GOLD, .File { action: .QuickSave })
+                    pill_btn(mut v, "save_as", "Save As…", false, BORDER_HI, .File { action: .SaveAs })
+                    if !s.files.recent { pill_btn(mut v, "manual", "Path", s.files.manual, BORDER_HI, .File { action: .Manual }) }
+                }
+                if s.files.recent { draw_recent(mut v, s, w); return }
+                v.text("title_hdr", "Project title", caption)
+                v.row("title", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    project_field(mut v, s, "name", "Project title", s.files.title, .Title)
+                    pill_btn(mut v, "rename", "Rename", false, BORDER_HI, .File { action: .Rename })
+                }
+                if s.files.manual {
+                    project_field(mut v, s, "path", "Project path", s.files.path, .Path)
+                    v.row("manual_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        pill_btn(mut v, "open", "Open path", false, BORDER_HI, .File { action: .Open })
+                        pill_btn(mut v, "save", "Save to path", false, ACCENT_GOLD, .File { action: .Save })
+                        v.text("file_hdr", "Studio project  ·  .tympanic.json", caption)
+                    }
+                } else {
+                    let hint = if s.files.saved_path.is_empty() { "Drop a Studio project or MIDI file anywhere to open it." }
+                        else { path_tail(s.files.saved_path, if w < 1200.0 { 52u64 } else { 72u64 }) }
+                    v.text("file_hdr", hint, note)
+                }
+                v.row("file_status", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("saved", if s.session.modified() { "Unsaved" } else if s.files.saved_path.is_empty() { "New project" } else { "Saved" }, caption)
+                    v.text("safety", if s.recovery.error.is_empty() { s.recovery.status } else { "Recovery failed" }, if s.recovery.error.is_empty() { caption } else { warn })
+                }
+                v.col("track", ui.Box { w: .Fill, style: group, gap: 12.0 }) { mut v =>
+                    track_buttons(mut v, s)
+                    v.row("title", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        project_field(mut v, s, "track", "Track name", s.files.track, .Track)
+                        pill_btn(mut v, "rename", "Rename", false, BORDER_HI, .Track { action: .Rename })
+                    }
+                    track_colors(mut v,tr.color_rgb)
+                    v.row("track_actions", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                        pill_btn(mut v, "copy", "Duplicate", false, ACCENT_CYAN, .Track { action: .Duplicate })
+                        pill_btn(mut v, "up", "Move up", false, BORDER_HI, .Track { action: .Up })
+                        pill_btn(mut v, "down", "Move down", false, BORDER_HI, .Track { action: .Down })
+                        edit_button(mut v, "delete", "Remove track…", track_can_remove(s.session), .Panel { action: .Remove })
+                    }
+                }
+                if s.session.drums_on {
+                    v.row("groove", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        pill_btn(mut v, "print", "Print drums to MIDI", true, ACCENT_CYAN, .Track { action: .PrintGroove })
+                        v.text("hint", "Make the starter beat editable.", note)
+                    }
+                }
+            }
+            v.col("export", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: panel }) { mut v =>
+                if s.files.transcribe { transcribe_panel(mut v, s); return }
+                v.row("appearance",ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                    v.text("title", "MIDI and audio", title)
+                    theme_buttons(mut v,s)
+                }
+                let count = s.session.tracks.len() + (if s.session.drums_on { 1u64 } else { 0u64 })
+                v.text("midi_hdr", "Standard MIDI  ·  480 PPQN    •    $count tracks    •    ${s.session.song_bars} bars", caption)
+                project_field(mut v, s, "midi_path", "MIDI file path", s.files.midi, .MidiPath)
+                v.row("midi_actions", ui.Box { w: .Fill, gap: 9.0, align: .Center }) { mut v =>
+                    pill_btn(mut v, "import", "Import MIDI", false, BORDER_HI, .File { action: .ImportMidi })
+                    pill_btn(mut v, "export", "Export MIDI", true, ACCENT_CYAN, .File { action: .ExportMidi })
+                    pill_btn(mut v, "transcribe", "Transcribe WAV", false, ACCENT_VIOLET, .File { action: .StemPanel })
+                    co_button(mut v, "audio", "Audio to MIDI…", false, ACCENT_CYAN, .Tab { tab: .Audio })
+                }
+                let stems = s.files.stems
+                let lossless = s.files.format == .Flac
+                let format = if lossless { "FLAC" } else { "WAV" }
+                v.row("audio_hdr", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    pill_btn(mut v, "type", if stems { "Stems" } else { "Stereo" }, stems, ACCENT_CYAN, .File { action: .ToggleStems })
+                    pill_btn(mut v, "codec", format, false, BORDER_HI, .File { action: .ToggleFormat })
+                    v.text("depth", if lossless { "48 kHz  ·  24-bit PCM" } else { "48 kHz  ·  32-bit float" }, caption)
+                }
+                if stems { project_field(mut v, s, "folder", "New folder", s.files.folder, .StemFolder) }
+                else if lossless { project_field(mut v, s, "flac_path", "New FLAC file", s.files.flac, .FlacPath) }
+                else { project_field(mut v, s, "wav_path", "WAV file path", s.files.wav, .WavPath) }
+                let mode = match s.files.render_mode { .Project => "Project", .Mix => "Pre-master", .Preview => "Preview" }
+                v.row("wav_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    if !stems { pill_btn(mut v, "mode", mode, false, BORDER_HI, .File { action: .CycleMode }) }
+                    pill_btn(mut v, "range", if s.files.loop_only { "Loop" } else { "Full song" }, s.files.loop_only, ACCENT_GOLD, .File { action: .ToggleRange })
+                    pill_btn(mut v, "tail", "Tail  ${s.files.tail_seconds.to_u32()}s", false, BORDER_HI, .File { action: .CycleTail })
+                    let render = if stems { "Print stems" } else { "Render $format" }
+                    pill_btn(mut v, "render", if s.offline.busy { "Working…" } else { render }, true, ACCENT_PLAY, .File { action: .Render }, true)
+                }
+                v.text("print_rules", if stems { "New folder with pre-master tracks and separate wet returns." }
+                else { match s.files.render_mode {
+                    .Project => if s.session.master.enabled { "Print the saved master chain." } else { "Master off. Export the unprocessed mix." }
+                    .Mix => "Skip mastering and preserve mix headroom."
+                    .Preview => "Use the master chain or normalize to -14 LUFS."
+                } }, note)
+                if s.offline.bounce is .Some(info) {
+                    v.col("result", ui.Box { w: .Fill, gap: 8.0, style: group }) { mut v =>
+                        v.text("header", "Last render", caption)
+                        v.text("path", short_text(info.out_path, 48), note)
+                        let lufs = audio.fmt_fixed(info.lufs_i, 2)
+                        let peak = audio.fmt_fixed(info.true_peak_dbtp, 2)
+                        v.text("metrics", "$lufs LUFS-I   •   $peak dBTP   •   ${info.frames} frames", good)
+                    }
+                } else if s.offline.stems is .Some(report) {
+                    v.col("result", ui.Box { w: .Fill, gap: 8.0, style: group }) { mut v =>
+                        v.text("header", "Last stem export", caption)
+                        v.text("path", short_text(report.out_dir, 48), note)
+                        v.text("metrics", "${report.files.len()} stems   •   ${report.bars} bars   •   ${report.frames} frames", good)
+                    }
+                }
+            }
+        }
+        let message = if s.files.error.is_empty() { s.session.status_msg } else { s.files.error }
+        v.row("footer", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("status", short_text(message, ((w - 196.0) / 8.0).to_u64()), if s.files.error.is_empty() { note } else { warn })
+            v.text("version", "Tympanic Studio  0.1.0 RC1", caption)
+        }
+    }
+}

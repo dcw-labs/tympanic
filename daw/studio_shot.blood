@@ -1,0 +1,290 @@
+namespace tympanic.daw
+
+priv fn user_sounds_fixture(mut state: StudioState) fails { StudioError } {
+    let bank = empty_sounds()
+    let names = ["Amber Current", "Blown Glass", "Vespers", "Rain on Slate", "Arc Light"]
+    let count = std.num.min(state.session.tracks.len(), names.len())
+    for i in 0..count {
+        let item = capture_sound(state.session.tracks[i], names[i])?
+        item.favorite = i == 2 || i == 3
+        bank.sounds.push(move item)
+    }
+    state.browser.bank = 8
+    state.browser.selected = state.browser.factory_count + 3
+    install_bank(mut state.browser, move bank)
+    preview_sound(mut state, 64)?
+}
+
+/// Render a UI fixture to a real offscreen GPU surface.
+pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool needs { ui.WindowHost } {
+    let state = StudioState.new(true)
+    if page == "ember" { state.theme = .Ember }
+    if page == "ink" { state.theme = .Ink }
+    if page == "project" || page == "transcribe" {
+        open_page(mut state, .Project)
+        state.files.transcribe = page == "transcribe"
+    }
+    if page == "tempo" || page == "mixed-roll" || page == "mixed-arrange" {
+        state.session.edit_conductor(ConductorEdit {
+            tempos: .Some([
+                TempoPoint { tick: 480, bpm: 120.0 }, TempoPoint { tick: 960, bpm: 115.0 },
+                TempoPoint { tick: 1440, bpm: 110.0 }, TempoPoint { tick: 1920, bpm: 104.0 },
+                TempoPoint { tick: 2640, bpm: 98.0 }, TempoPoint { tick: 3360, bpm: 148.0 },
+                TempoPoint { tick: 4800, bpm: 156.0 }, TempoPoint { tick: 5040, bpm: 132.0 }
+            ]), meters: .Some([MeterPoint { bar: 1, num: 6, den: 8 }, MeterPoint { bar: 2, num: 7, den: 8 },
+                MeterPoint { bar: 3, num: 4, den: 4 }])
+        }) catch { StudioError { .. } => return false }
+        let len = state.session.song_ticks().to_f32()
+        set_view(mut state, 0.0, len)
+        if page == "tempo" { open_page(mut state, .Tempo); state.tempo.tick = 3360 }
+        if page == "mixed-arrange" { open_page(mut state, .Arrange) }
+    }
+    if page == "recovery" {
+        open_page(mut state, .Project)
+        state.recovery.status = "Recovery on"
+        state.recovery.visible = true
+        state.recovery.cards.push(RecoveryCard { path: "~/.local/state/tympanic/recovery/window-1.tympanic.json", title: "Aether Sketch — variation",
+            stamp: std.sys.Stat { kind: .File, len: 185734, modified: std.time.Timestamp { ns: 1798700400000000000 }, inode: 1 } })
+        state.session.status_msg = "Unsaved work from an earlier session is available"
+    }
+    if page == "stems" {
+        open_page(mut state, .Project)
+        state.files.stems = true
+        state.files.format = .Flac
+        state.files.loop_only = true
+        state.files.tail_seconds = 3.0
+    }
+    if page == "beats" || page == "choose-kit" || page == "drum-rack" {
+        if page != "choose-kit" { state.session.selected_track = 5 }
+        if page == "drum-rack" {
+            state.beats.pad_panel = true
+            state.beats.pitch = 46
+            edit_pad(mut state.session,PadArgs { track_idx: 5,pad: DrumPad { pitch: 46,choke: 1,send_room: 0.25,
+                insert: ChainInsert { kind: .Tape } } }) catch { StudioError { .. } => return false }
+        }
+        open_page(mut state, .Beats)
+    }
+    if page == "focus" { focus_fixture_view(mut state) catch { StudioError { .. } => return false } }
+    if page == "groups" || page == "group-mixer" {
+        let _ = create_group(mut state.session,GroupArgs { name: "Rhythm",members: [1,5] }) catch { StudioError { .. } => return false }
+        open_page(mut state,if page == "groups" { .Arrange } else { .Mixer })
+    }
+    if page == "takes" {
+        open_page(mut state,.Perform)
+        state.keys.take_panel = true
+        state.keys.settings.passes = 4
+        state.session.selected_track = 0
+        for i in 0..4 {
+            let notes = state.session.tracks[0].notes.clone()
+            for n in mut notes { n.id = 0; n.pitch = std.num.min(108u8,n.pitch+i.to_u8()) }
+            let end = state.session.song_ticks()
+            state.session.tracks[0].takes.push(TakeLane { start_tick: 0,end_tick: end,notes,controllers: [] })
+        }
+    }
+    if page == "mixer" || page == "console" {
+        mixer_fixture(mut state)
+        state.show_inserts = page != "console"
+    }
+    if page == "scope" { scope_fixture(mut state) }
+    if page.starts_with("device") { device_fixture(mut state, page) }
+    if page == "perform" { performance_fixture(mut state) }
+    if page == "recording" || page == "count-in" {
+        if page == "recording" { performance_fixture(mut state) }
+        state.keys.settings = TakeSettings { passes: 3, count_in: page == "count-in" }
+        begin_recording(mut state.session, state.keys.settings) catch { StudioError { .. } => return false }
+        if page == "recording" {
+            for pitch in [66u8,69u8,73u8] { live_key(mut state.session, 16, pitch, 96) }
+            for _ in 0..120 { let _ = state.session.render_block_interleaved() }
+            for pitch in [66u8,69u8,73u8] { live_key(mut state.session, 16, pitch, 0) }
+            live_key(mut state.session, 16, 71, 99)
+            for _ in 0..130 { let _ = state.session.render_block_interleaved() }
+        }
+    }
+    if page == "midi-chain" || page == "cc-control" {
+        performance_fixture(mut state)
+        state.keys.chain_panel = true
+        set_chain(mut state.session,ChainArgs { track_idx: state.session.selected_track, devices: [
+            MidiStage { kind: .Chord,amount: 7 }, MidiStage { kind: .Arp }, MidiStage { kind: .Scale,amount: 6,minor: true },
+            MidiStage { kind: .Velocity,amount: -8 }, MidiStage { kind: .NoteLength,amount: 120,gate: 65 },
+            MidiStage { kind: .CcControl,controller: .Some(.ModWheel),amount: 48 }
+        ] }) catch { StudioError { .. } => return false }
+        state.keys.stage = if page == "cc-control" { 5 } else { 4 }
+    }
+    if page == "arpeggiator" {
+        performance_fixture(mut state)
+        state.keys.arp_panel = true
+        let cfg = ArpConfig { enabled: true, order: .UpDown, step_ticks: 120, swing: 54, octaves: 2, accents: 4369, pattern: 65367 }
+        state.session.set_arpeggiator(state.session.selected_track, cfg) catch { StudioError { .. } => return false }
+        state.session.status_msg = "Play a chord or start the transport"
+    }
+    if page == "expanded" {
+        state.roll.expanded = true
+        state.roll.tool = .Box
+        state.session.grid_ticks = 80
+    }
+    if page == "clips" { clip_fixture_view(mut state) catch { StudioError { .. } => return false } }
+    if page == "dock" || page == "dock-lane" {
+        arrangement_fixture(mut state) catch { StudioError { .. } => return false }
+        state.arrange.dock = true
+        state.theme = .Ink
+        if page == "dock-lane" {
+            state.arrange.mix = true
+            choose_lane(mut state, .Some(LaneId { control: .Expression }))
+        }
+        fit_region(mut state)
+    }
+    if page == "arrange" || page == "arrange-mix" || page == "delete-time" {
+        arrangement_fixture(mut state) catch { StudioError { .. } => return false }
+        state.arrange.mix = page == "arrange-mix"
+        if page == "delete-time" { state.popup = edit_popup(state, .DeleteTime) }
+    }
+    if page == "find" { search_studio(mut state, "automation") }
+    if page == "transform" || page == "generate" {
+        let config = roll_defaults(state,if page == "transform" { .Ornament } else { .Euclidean })
+        state.roll.inspector = .Some(config)
+    }
+    if page == "audio-to-midi" {
+        open_page(mut state, .Assistant)
+        state.co.tab = .Audio
+        state.session.status_msg = "Choose a local WAV file or stem folder"
+    }
+    if page == "groove" {
+        for i in 0..6u64 {
+            state.session.tracks[1].notes[i].start_tick = [0u32, 387u32, 700u32, 965u32, 1340u32, 1666u32][i]
+            state.session.tracks[1].notes[i].velocity = [113u8, 73u8, 91u8, 110u8, 84u8, 78u8][i]
+        }
+        open_page(mut state, .Assistant)
+        state.co.tab = .Groove
+        state.co.feel.guide.track_idx = 1
+        state.session.status_msg = "Choose the guide and destination, then review the timing and accents"
+    }
+    if page == "chords" {
+        state.session.edit_chords([ChordEdit { bar: 0, symbol: "F#m7" }, ChordEdit { bar: 1, half: .Some(0), symbol: "A/E" },
+            ChordEdit { bar: 1, half: .Some(1), symbol: "rest" }]) catch { StudioError { .. } => return false }
+        open_page(mut state, .Assistant)
+        state.co.tab = .Chords
+        focus_chord(mut state)
+        state.co.pad.bar = 2
+        state.session.status_msg = "Choose a chord, then pin it to the chart"
+    }
+    if page == "assistant" || page == "midi-fx" || page == "review" || page == "brief" || page == "connections" || page == "request" || page == "offline" {
+        open_page(mut state, .Assistant)
+        if page == "midi-fx" { state.co.tab = .MidiFx }
+        if page == "offline" { state.co.tab = .Ask }
+        if page == "brief" || page == "connections" || page == "request" {
+            state.co.tab = .Ask
+            state.model.name = "local-model"
+            state.mcp_live = true
+            state.review_only = true
+            state.socket_path = "/tmp/tympanic-1000-review.sock"
+            state.listeners = 1
+            state.linked_clients = ["Studio companion"]
+            if page == "connections" { state.popup = edit_popup(state, .Connections) }
+            if page == "request" {
+                post_brief(mut state.session, "Give the lead more room in the chorus.", MusicRange {}) catch { StudioError { .. } => return false }
+                let _ = reply_to_artist(mut state.session, ReplyArgs { id: 1, expected_revision: 0,
+                    message: "I pulled the bass back a little and moved the pluck to the left. Listen for the lead over the second bar." },
+                    "Studio companion") catch { StudioError { .. } => return false }
+                let original = StudioSessionDoc.from_session(state.session)
+                let proposed = original.clone()
+                proposed.tracks[0].volume = 0.32
+                proposed.tracks[1].pan = -0.55
+                let _ = stage_proposal(mut state.session, "Make room for the lead", "Reduce masking without changing the notes.",
+                    ["Lower bass", "Pan pluck"], move original, move proposed,
+                    ProposalOrigin { source: .Mcp, client: "Studio companion", brief_id: .Some(1) }) catch { StudioError { .. } => return false }
+            }
+        }
+        if page == "review" {
+            let req = PartRequest { kind: .Answer, expected_revision: 0 }
+            let _ = state.session.suggest_part(req) catch { StudioError { .. } => return false }
+        }
+    }
+    if page == "master" || page == "auto-master" || page == "master-bars" {
+        open_page(mut state, .Master)
+        if page != "master" { state.desk.args.style = .Auto }
+        state.desk.by_bar = page == "master-bars"
+        let doc = StudioSessionDoc.from_session(state.session)
+        let analysis = analyze_doc(doc, state.session.revision(), state.desk.args) catch { StudioError { .. } => return false }
+        state.session.monitor.suggestion = analysis.report.config.enabled
+        state.session.analysis = .Some(move analysis)
+        state.session.status_msg = "Master suggestion ready"
+    }
+    if page == "library" || page == "kits" || page == "user-sounds" {
+        open_page(mut state, .Library)
+        if page == "user-sounds" {
+            user_sounds_fixture(mut state) catch { StudioError { .. } => return false }
+        }
+        if page == "kits" {
+            state.browser.bank = 5
+            filter_library(mut state.browser)
+            start_audition(mut state.session, .Drums { kind: .DeepCircuit }, 36)
+        }
+    }
+    if page == "automation" || page == "lanes" || page == "midi-learn" || page == "shapes" {
+        let target = LaneId { control: .Expression }
+        choose_lane(mut state, .Some(target))
+        state.lane.picker = page == "lanes"
+        if state.lane.picker {
+            state.session.tracks[3].inserts = [tympanic.synth.InsertKind.Compressor.defaults(), tympanic.synth.InsertKind.Stereo.defaults(),
+                tympanic.synth.InsertKind.BeatDelay.defaults(), tympanic.synth.InsertKind.Compressor.defaults()]
+        }
+        state.session.tracks[3].automation.push(AutomationLane { target, points: [
+            ControlPoint { tick: 0, value: 0.32, curve: .Smooth }
+            ControlPoint { tick: 840, value: 0.85, curve: .EaseIn }
+            ControlPoint { tick: 1680, value: 0.6 }
+            ControlPoint { tick: 1920, value: 0.45, curve: .Smooth }
+            ControlPoint { tick: 2640, value: 0.95, curve: .EaseOut }
+            ControlPoint { tick: 3360, value: 0.54, curve: .Hold }
+            ControlPoint { tick: 4320, value: 0.78, curve: .Smooth }
+            ControlPoint { tick: 5040, value: 0.97, curve: .EaseOut }
+            ControlPoint { tick: 6000, value: 0.26, curve: .Smooth }
+            ControlPoint { tick: 6720, value: 0.83, curve: .EaseIn }
+            ControlPoint { tick: 7680, value: 0.32 }
+        ] })
+        if page == "midi-learn" {
+            edit_mapping(mut state.session, MapArgs { track_idx: 3, target, cc: .Some(74) }) catch { StudioError { .. } => return false }
+            midi_event(mut state.session, 0x564AB0)
+        }
+        state.lane.selected = .Some(2640)
+        state.lane.shape = .EaseOut
+        if page == "shapes" {
+            state.brush = ShapeEditor { active: true, form: .Some(.Sine), cycles: 4,
+                selection: .Some(TickRange { start: 1920, end: 5760 }) }
+            state.session.draw_envelope(DrawEnvelope { track_idx: 3, target, form: .Sine, cycles: 4,
+                start_tick: 1920, end_tick: 5760, from_value: 0.28, to_value: 0.94 }) catch { StudioError { .. } => return false }
+            state.session.status_msg = "Drag across the lane to draw a shape"
+        }
+    }
+    if page == "history" {
+        for control in [Control.Volume, .Pan, .Send] {
+            let target = LaneId { control }
+            state.session.begin_edit("mix")
+            let i = state.session.selected_track
+            apply_control(mut state.session, SetKnobArgs { track_idx: i, target, value: 0.65 }) catch { StudioError { .. } => return false }
+            let caption = parameter_caption(state, .Strip { index: i, target })
+            let _ = state.session.finish_edit(caption)
+        }
+        state.popup = edit_popup(state, .History)
+    }
+    if page == "clear-notes" { state.popup = edit_popup(state, .Clear) }
+    // Simulate a few live playback blocks so oscilloscope, peak meters, & playhead show real live energy!
+    state.session.playing = true
+    for _ in 0..140u64 { let _ = state.session.render_block_interleaved() }
+    // Highlight one note so the Ableton-12 selection outline + resize handle are clearly visible!
+    if state.session.tracks.len() > 3 && state.session.tracks[3].notes.len() > 2 {
+        state.session.tracks[3].notes[2].selected = true
+    }
+
+    let w_pt = if compact { 1024.0f32 } else { 1320.0f32 }
+    let h_pt = if compact { 720.0f32 } else { 820.0f32 }
+    let sh = ui.Window.open(w_pt, h_pt, "Tympanic Studio", .Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() { return false }
+    defer sh.close()
+
+    let scene = ui.Scene.open<StudioMsg>(1024u64, w_pt, h_pt)
+    for _ in 0..2u64 {
+        let kind = scene.step_host(state, mut sh)
+        let _ = sh.present_offscreen(mut scene, kind, true)
+    }
+    sh.screenshot(out_png)
+}

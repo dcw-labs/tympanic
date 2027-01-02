@@ -1,0 +1,235 @@
+/// One opt-in chat completion in flight. Keep the process handle outside
+/// serializable app state, and perform bounded pipe I/O between GUI frames.
+namespace tympanic.daw
+
+priv linear struct ModelCall {
+    child: std.sys.IoChild
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    rx: std.bytes.Bytes
+    eof: bool = false
+    stream: ModelStream = ModelStream {}
+    id: u64
+    revision: u64
+    started: u64
+}
+
+priv fn start_model(port: u16, payload: str, id: u64, revision: u64) -> ModelCall
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError }
+{
+    // No shell, user config, inherited proxy, redirects or project data on
+    // argv. The local service itself must be trusted by the musician.
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some([])
+    cmd.args = ["--disable", "--silent", "--fail", "--noproxy", "*", "--proto", "=http",
+        "--no-buffer", "--connect-timeout", "2", "--max-time", if id == 0 { "5" } else { "90" }, "--max-filesize", "2097152"]
+    if id == 0 {
+        cmd.args.push("--url")
+        cmd.args.push("http://127.0.0.1:$port/v1/models")
+    } else {
+        for arg in ["--header", "Content-Type: application/json", "--data-binary", "@-", "--url"] { cmd.args.push(arg.clone()) }
+        cmd.args.push("http://127.0.0.1:$port/v1/chat/completions")
+    }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(payload)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    ModelCall { child: move child, tx, rx: std.bytes.Bytes.new(), id, revision, started: std.sys.Clock.now() }
+}
+
+priv fn close_model(move call: Option<ModelCall>) needs { std.sys.Process } {
+    if move call is .Some(c) {
+        let ModelCall { child, .. } = move c
+        child.abort()
+    }
+}
+
+priv fn model_ready(mut c: ModelCall) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    if c.sent < c.tx.len() {
+        let n = c.child.write_some(c.tx.view_of()[c.sent..]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return false
+            _ => ?
+        }
+        c.sent += n
+        if c.sent < c.tx.len() { return false }
+        c.child.close_stdin()
+    }
+    if !c.eof {
+        let count = c.child.read_stdout_within(mut c.rx, 0) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return false
+            _ => ?
+        }
+        if c.rx.len() > 2097152 { fail std.sys.IoError { kind: .Invalid, path: "Oversized model response" } }
+        c.eof = count == 0
+        if c.id != 0 { read_events(mut c.stream, c.rx.view_of())? }
+    }
+    c.eof && c.child.try_wait()?.is_some()
+}
+
+priv fn finish_model(mut s: StudioState, move call: ModelCall) needs { std.sys.Process } {
+    s.model.busy = false
+    s.model.discovering = false
+    let ModelCall { child, rx, id, revision, stream, .. } = move call
+    let status = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    if status != (.Code { code: 0 }) {
+        s.session.status_msg = "Local model failed. Check the model name and service on port ${s.model.port}"
+        return
+    }
+    if id == 0 {
+        discover_models(mut s, rx.view_of())
+        return
+    }
+    if stream.events > 0 {
+        if !stream.done || stream.invalid { s.session.status_msg = "Incomplete model stream"; return }
+        let envelope = ModelCompletion { choices: [ModelChoice { message: ModelAnswer { content: move stream.content } }] }
+        rx.clear()
+        rx.push_str(std.json.encode(envelope))
+    }
+    let reading = model_read(mut s, id, revision, rx.view_of()) catch {
+        StudioError { detail } => { s.session.status_msg = detail; return }
+    }
+    if reading { return }
+    accept_studio_reply(mut s, id, revision, rx.view_of()) catch {
+        StudioError { detail } => { s.session.status_msg = detail; return }
+    }
+    if !s.model.busy { remember_turn(mut s) }
+    s.co.change_page = 0
+    s.co.reply_page = 0
+}
+
+priv fn pump_model(mut s: StudioState, mut call: Option<ModelCall>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let prior = std.mem.replace(mut call, .None)
+    if move prior is .Some(c) {
+        let same = (c.id == 0 && s.model.discovering) || s.session.brief is .Some(b) && b.id == c.id && b.revision == c.revision && b.reply.is_none()
+        if !same || (!s.model.busy && !s.model.discovering) || std.sys.Clock.now() - c.started > 92_000_000_000u64 {
+            close_model(.Some(move c))
+            if same && s.model.busy { s.session.status_msg = "Model request timed out" }
+            s.model.discovering = false
+            s.model.busy = s.model.pending.is_some()
+            return true
+        }
+        let ready = model_ready(mut c) catch {
+            std.sys.IoError { .. } => {
+                close_model(.Some(move c))
+                s.model.busy = false
+                s.model.discovering = false
+                s.session.status_msg = "Could not read the local model response"
+                return true
+            }
+        }
+        let changed = s.model.chunks != c.stream.events
+        s.model.chunks = c.stream.events
+        if ready { finish_model(mut s, move c) }
+        else { close_model(std.mem.replace(mut call, .Some(move c))) }
+        return ready || changed
+    }
+    if s.model.discovering {
+        let scan = start_model(s.model.port, "", 0, 0) catch {
+            std.sys.IoError { .. } => {
+                s.model.busy = false
+                s.model.discovering = false
+                s.session.status_msg = "Cannot start model discovery"
+                return true
+            }
+        }
+        close_model(std.mem.replace(mut call, .Some(move scan)))
+        return true
+    }
+    if s.model.measuring.is_some() { return false }
+    if s.model.batch.is_some() {
+        submit_model_batch(mut s)
+        return s.model.batch.is_none()
+    }
+    if s.model.pending.is_none() && s.offline.model_id.is_some() { return false }
+    let pending = std.mem.replace(mut s.model.pending, .None)
+    if move pending is .Some(payload) && s.session.brief is .Some(b) {
+        let live = start_model(s.model.port, payload, b.id, b.revision) catch {
+            std.sys.IoError { .. } => {
+                s.model.busy = false
+                s.session.status_msg = "Could not start /usr/bin/curl for local chat"
+                return true
+            }
+        }
+        close_model(std.mem.replace(mut call, .Some(move live)))
+    } else { s.model.busy = false }
+    true
+}
+
+@derive(std.Json)
+priv struct DeltaText { content: Option<str> = .None }
+@derive(std.Json)
+priv struct DeltaChoice { delta: DeltaText, finish_reason: Option<str> = .None }
+@derive(std.Json)
+priv struct ChatEvent { choices: Vec<DeltaChoice> }
+
+priv struct ModelStream {
+    first: u64 = 0
+    cursor: u64 = 0
+    events: u64 = 0
+    content: str = ""
+    done: bool = false
+    invalid: bool = false
+}
+
+// Consume complete SSE lines only. A pipe read can end inside a UTF-8 scalar.
+// Keep the original bytes for servers that return a single JSON completion.
+priv fn read_events(mut stream: ModelStream, bytes: [u8]) fails { std.sys.IoError } {
+    while stream.cursor < bytes.len() {
+        stream.cursor += 1
+        if bytes[stream.cursor - 1] != 10 { continue }
+        let line = std.text.from_utf8_slice(bytes[stream.first..stream.cursor]) catch {
+            std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: "Local model stream" }
+        }
+        stream.first = stream.cursor
+        if !line.starts_with("data:") { continue }
+        let data = line[5..line.len()].trim()
+        if data == "[DONE]" { stream.done = true; continue }
+        let event: ChatEvent = std.json.decode(data) catch {
+            std.json.Bad { .. } => { stream.invalid = true; continue }
+        }
+        if event.choices.is_empty() { continue }
+        if event.choices.len() != 1 || stream.done { stream.invalid = true; continue }
+        stream.events += 1
+        if event.choices[0].delta.content is .Some(chunk) { stream.content.push(chunk) }
+        if event.choices[0].finish_reason is .Some(reason) && reason != "stop" { stream.invalid = true }
+        if stream.content.len() > 131072 { fail std.sys.IoError { kind: .Invalid, path: "Oversized model answer" } }
+    }
+}
+
+@derive(std.Json)
+priv struct LocalName { id: str }
+@derive(std.Json)
+priv struct LocalList { data: Option<Vec<LocalName>> }
+
+priv fn discover_models(mut s: StudioState, bytes: [u8]) {
+    let response: LocalList = std.json.decode_bytes(bytes) catch {
+        std.json.Bad { .. } => { s.session.status_msg = "Invalid local model list"; return }
+    }
+    s.model.models.clear()
+    s.model.name = ""
+    let models = response.data ?? []
+    for item in models {
+        let id = item.id
+        if id.trim().is_empty() || id.len() > 128 || id.contains("://") || id.contains("\n") ||
+            id.contains("\r") || id.contains("\0") || std.text.ascii_lower_str(id).contains("cloud") { continue }
+        s.model.models.push(id.clone())
+        if s.model.models.len() >= 128 { break }
+    }
+    if s.model.models.is_empty() { s.session.status_msg = "No local models on this port"; return }
+    s.model.name = s.model.models[0].clone()
+    s.session.status_msg = "Found ${s.model.models.len()} local models"
+}
+
+priv fn scan_models(mut s: StudioState) fails { StudioError } {
+    if s.model.busy || s.model.discovering { fail StudioError { detail: "Wait for the current request or withdraw it" } }
+    let port = std.num.parse_u16(s.model.port_text) catch { _ => fail StudioError { detail: "Choose port 1–65535" } }
+    if port == 0 { fail StudioError { detail: "Choose port 1–65535" } }
+    s.model.models.clear()
+    s.model.name = ""
+    s.model.port = port
+    s.model.history.clear()
+    s.model.scanned = true
+    s.model.discovering = true
+    s.session.status_msg = "Discovering local models…"
+}

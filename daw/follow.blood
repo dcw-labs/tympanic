@@ -1,0 +1,149 @@
+/// Rules belong to source bars. Projected MIDI and all possible destinations
+/// are built before launch, never during a callback.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum FollowAction { Off, Next, Prev, First, Random, Any, Stop }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum CellMode { Legato, Trigger, Toggle, Gate }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct FollowRule {
+    start_bar: u32
+    action: FollowAction
+    after_bars: u32 = 1
+    mode: CellMode = .Legato
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct FollowArgs {
+    track_idx: u64
+    rule: FollowRule
+}
+
+priv fn rule_at(tr: DawTrack, bar: u32) -> FollowRule {
+    for r in tr.follows { if r.start_bar == bar { return r } }
+    FollowRule { start_bar: bar, action: .Off }
+}
+
+priv fn validate_rules(rules: [FollowRule]) fails { StudioError } {
+    let seen = [false; 64]
+    for r in rules {
+        if r.start_bar >= STUDIO_MAX_BARS || r.after_bars < 1 || r.after_bars > 64 || seen[r.start_bar.to_u64()] {
+            fail StudioError { detail: "Choose distinct clip starts and a 1..64 bar follow interval" }
+        }
+        seen[r.start_bar.to_u64()] = true
+    }
+}
+
+priv fn set_follow(mut s: DawSession, args: FollowArgs) fails { StudioError } {
+    let ti = checked_track(s,args.track_idx)?
+    let r = args.rule
+    if r.start_bar >= s.song_bars || s.tracks[ti].bus { fail StudioError { detail: "Choose an instrument cell in the song" } }
+    let rules: Vec<FollowRule> = []
+    for old in s.tracks[ti].follows { if old.start_bar != r.start_bar { rules.push(old) } }
+    if r.action != .Off || r.mode != .Legato { rules.push(r) }
+    validate_rules(rules.view_of())?
+    s.tracks[ti].follows = move rules
+}
+
+priv struct FollowState {
+    track: u64
+    options: Vec<ClipMedia> = []
+    silence: ClipMedia = ClipMedia {}
+    left: u32 = 0
+    bars: u32 = 0
+    draws: u64 = 0
+}
+
+priv fn follow_period(s: DawSession) -> u32 {
+    let tick = s.conductor.next_tick(s.playhead_frames+1)-1
+    if tick >= s.loop_finish_tick() && s.loop_enabled { tick = s.loop_begin_tick() }
+    s.bar_ticks(std.num.min(s.bar_index(tick),s.song_bars-1))
+}
+
+priv fn follow_span(s: DawSession, frame: u64, n: u64) -> u64 {
+    if s.clips.active.follows.is_empty() { return n }
+    let tick = s.conductor.next_tick(frame+1)-1
+    let count = n
+    for f in s.clips.active.follows {
+        if f.bars == 0 { continue }
+        let at = s.frame_at((tick+f.left).to_f64())
+        if at > frame { count = std.num.min(count,at-frame) }
+    }
+    count
+}
+
+priv fn follow_destination(r: FollowRule, columns: u64, step: u32, draw: u64) -> i32 {
+    let k = r.start_bar.to_u64()/step.to_u64()
+    let next = match r.action {
+        .Off => return r.start_bar.to_i32()
+        .Stop => return CLIP_STOP
+        .Next => (k+1)%columns
+        .Prev => (k+columns-1)%columns
+        .First => 0u64
+        .Any => draw%columns
+        .Random => if columns == 1 { 0u64 } else { (k+1+draw%(columns-1))%columns }
+    }
+    (next*step.to_u64()).to_i32()
+}
+
+priv fn advance_follows(mut s: DawSession, frame: u64) {
+    if s.clips.active.follows.is_empty() { return }
+    let elapsed = s.conductor.next_tick(s.playhead_frames+1)-s.conductor.next_tick(frame+1)
+    if elapsed == 0 { return }
+    let period = follow_period(s)
+    let step = s.clips.active.pattern.bars
+    for j in 0..s.clips.active.follows.len() {
+        if s.clips.active.follows[j].bars == 0 { continue }
+        if elapsed < s.clips.active.follows[j].left {
+            s.clips.active.follows[j].left -= elapsed
+            continue
+        }
+        s.clips.active.follows[j].bars -= 1
+        s.clips.active.follows[j].left = period
+        if s.clips.active.follows[j].bars > 0 { continue }
+        let ti = s.clips.active.follows[j].track
+        let old = s.clips.active.pattern.picks[ti].to_u32()
+        let r = rule_at(s.tracks[ti],old)
+        let draw = std.rand.splitmix_word(ti+1,s.clips.active.follows[j].draws)
+        s.clips.active.follows[j].draws += 1
+        let next = follow_destination(r,s.clips.active.follows[j].options.len(),step,draw)
+        if next >= 0 {
+            let k = next.to_u64()/step.to_u64()
+            // The previous slot always holds an empty buffer while active.
+            if old%step == 0 {
+                std.mem.swap(mut s.clips.active.media[ti],mut s.clips.active.follows[j].options[(old/step).to_u64()])
+            }
+            std.mem.swap(mut s.clips.active.media[ti],mut s.clips.active.follows[j].options[k])
+            let rule = rule_at(s.tracks[ti],next.to_u32())
+            if rule.action != .Off { s.clips.active.follows[j].bars = rule.after_bars }
+        } else {
+            std.mem.swap(mut s.clips.active.media[ti],mut s.clips.active.follows[j].silence)
+        }
+        s.clips.active.pattern.picks[ti] = next
+        reset_track_voices(mut s.tracks[ti])
+    }
+}
+
+priv fn follow_label(rules: [FollowRule], bar: u32) -> str {
+    for r in rules {
+        if r.start_bar == bar { return "${mode_title(r.mode)}  /  ${follow_title(r.action)}  ${r.after_bars} bars" }
+    }
+    "Legato  /  Off"
+}
+
+priv fn mode_title(mode: CellMode) -> str {
+    match mode { .Legato => "Legato", .Trigger => "Trigger", .Toggle => "Toggle", .Gate => "Gate" }
+}
+
+priv fn follow_title(action: FollowAction) -> str {
+    match action {
+        .Off => "Off", .First => "First", .Prev => "Prev", .Next => "Next", .Any => "Any", .Random => "Random", .Stop => "Stop"
+    }
+}

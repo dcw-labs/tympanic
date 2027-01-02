@@ -1,0 +1,185 @@
+namespace tympanic.daw
+
+test "Timed MIDI preserves the physical key and recording while the monitored gate expires or extends" {
+    let s = DawSession.new_project()
+    set_chain(mut s,ChainArgs { track_idx: 0,devices: [MidiStage { kind: .NoteLength, amount: 20, gate: 50 }] })?
+    // Ten ticks at 120 BPM = 500 frames. Test the exact release, not just the next block.
+    live_key(mut s,0,60,94)
+    render_mix_block(mut s,200)
+    live_key(mut s,0,60,0)
+    assert s.tracks[0].live.held[60] == 0 && s.tracks[0].references[60] == 1
+    render_mix_block(mut s,200)
+    render_mix_block(mut s,99)
+    assert s.tracks[0].references[60] == 1
+    render_mix_block(mut s,1)
+    assert s.tracks[0].references[60] == 0
+    live_key(mut s,1,64,102)
+    let _ = playback_budget(mut s)
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].live.velocity[64] == 102 && s.tracks[0].live.held[64] == 2
+    assert s.tracks[0].references[64] == 0
+    live_key(mut s,1,64,0)
+    live_key(mut s,1,64,110)
+    live_key(mut s,1,64,0)
+    clear_input(mut s)
+    assert s.tracks[0].references[64] == 0
+    live_key(mut s,0,62,90)
+    live_key(mut s,0,62,0)
+    assert s.tracks[0].references[62] == 1
+    for _ in 0..3 { let _ = playback_budget(mut s) }
+    assert s.tracks[0].references[62] == 0
+    begin_recording(mut s, TakeSettings { count_in: false })?
+    live_key(mut s,0,60,108)
+    for _ in 0..20 { let _ = playback_budget(mut s) }
+    assert s.tracks[0].references[60] == 0
+    live_key(mut s,0,60,0)
+    finish_recording(mut s,false)?
+    assert s.tracks[0].notes.len() == 1 && s.tracks[0].notes[0].dur_tick > 90
+    assert s.to_midi_file().tracks[0].notes[0].dur_tick == 10
+}
+
+test "Timed MIDI shares pre-arp and post-arp gates across the live clock, project, print and export" {
+    let live = DawSession.new_project()
+    let _ = live.add_note(0,0,40,60,100)
+    set_chain(mut live,ChainArgs { track_idx: 0,devices: [
+        MidiStage { kind: .NoteLength, amount: 240, gate: 150 }, MidiStage { kind: .Chord, amount: 7 },
+        MidiStage { kind: .Arp }, MidiStage { kind: .NoteLength, amount: 120, gate: 50 },
+        MidiStage { kind: .CcControl, controller: .Some(.Expression), amount: 70 },
+        MidiStage { kind: .CcControl, controller: .Some(.ModWheel), amount: 96 }
+    ] })?
+    let wire = live.to_midi_file()
+    assert wire.tracks[0].notes.len() == 3 && wire.tracks[0].notes[1].note == 67
+    for note in wire.tracks[0].notes { assert note.dur_tick == 60 }
+    let json = std.json.encode(StudioSessionDoc.from_session(live))
+    let copy = StudioSessionDoc.decode_json(json)?.to_session()?
+    print_chain(mut copy,0)?
+    assert copy.tracks[0].automation.len() == 2 && live.tracks[0].automation.is_empty()
+    assert copy.tracks[0].notes[2].dur_tick == 60 && live.tracks[0].notes[0].dur_tick == 40
+    assert tympanic.midi.encode_smf(copy.to_midi_file()) == tympanic.midi.encode_smf(wire)
+    live.playing = true
+    copy.playing = true
+    for _ in 0..86 {
+        let _ = playback_budget(mut live)
+        let _ = playback_budget(mut copy)
+        for j in 0..DAW_BLOCK { assert (live.mix_l[j]-copy.mix_l[j]).abs() < 0.00001 }
+    }
+    let list = chain_devices(live.tracks[0])
+    list[2].bypass = true
+    set_chain(mut live,ChainArgs { track_idx: 0,devices: list })?
+    assert live.to_midi_file().tracks[0].notes[0].dur_tick == 60
+}
+
+test "Timed MIDI changing length chases a held note and clips its release at the song end" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0,0,40,60,100)
+    let _ = s.add_note(0,s.song_ticks()-60,40,64,100)
+    set_chain(mut s,ChainArgs { track_idx: 0,devices: [MidiStage { kind: .NoteLength,amount: 240 }] })?
+    s.seek(120)
+    s.playing = true
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].sequence[60] == 100
+    s.seek(240)
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].sequence[60] == 0
+    assert s.to_midi_file().tracks[0].notes[1].dur_tick == 60
+    print_chain(mut s,0)?
+    assert s.tracks[0].notes[1].dur_tick == 60 && s.tracks[0].notes[0].dur_tick == 240
+}
+
+test "Timed MIDI controller automation wins, disabled lanes survive and duplicate devices resolve in order" {
+    let s = DawSession.new_project()
+    let _ = s.add_note(0,0,480,60,100)
+    let target = LaneId { control: .Expression }
+    set_chain(mut s,ChainArgs { track_idx: 0,devices: [
+        MidiStage { kind: .CcControl,controller: .Some(.Expression),amount: 0 },
+        MidiStage { kind: .CcControl,controller: .Some(.Expression),amount: 80 },
+        MidiStage { kind: .CcControl,controller: .Some(.Expression),amount: 100,bypass: true },
+        MidiStage { kind: .CcControl,controller: .Some(.Pressure),amount: 72 },
+        MidiStage { kind: .CcControl,controller: .Some(.PitchBend),amount: 64 },
+        MidiStage { kind: .CcControl,controller: .Some(.Sustain),amount: 127 }
+    ] })?
+    let wire = s.to_midi_file()
+    assert s.tracks[0].lane_base(target) == 80.0f32 / 127.0f32
+    assert s.tracks[0].lane_base(LaneId { control: .PitchBend }) == 0.5
+    assert s.tracks[0].lane_base(LaneId { control: .Sustain }) == 1.0
+    assert wire.tracks[0].pitch_bends[0].value == 0 && wire.tracks[0].aftertouches[0].pressure == 72
+    assert wire.tracks[0].ccs[2].cc == 11 && wire.tracks[0].ccs[2].value == 80
+    assert wire.tracks[0].ccs[3].value == 127 && wire.tracks[0].ccs[4].value == 0
+    s.tracks[0].replace_lane(AutomationLane { target,enabled: false,points: [ControlPoint { tick: 0,value: 0.0 }] })?
+    let old = std.json.encode(StudioSessionDoc.from_session(s))
+    assert (try print_chain(mut s,0)).is_err()
+    assert old == std.json.encode(StudioSessionDoc.from_session(s))
+    s.tracks[0].automation[0].enabled = true
+    s.playing = true
+    let _ = playback_budget(mut s)
+    for sample in s.mix_l { assert sample == 0.0 }
+    live_control(mut s,.Expression,1.0,0)
+    let _ = playback_budget(mut s)
+    assert s.tracks[0].peak_l > 0.0
+    print_chain(mut s,0)?
+    assert s.tracks[0].automation.len() == 4 && s.tracks[0].automation[0].points[0].value == 0.0
+}
+
+test "Timed MIDI model and Review accept the same stage schema and reject invalid settings atomically" {
+    provide { std.sys.MemFs } {
+        let s = light_test_session()
+        let .Ok(schema) = describe_edit(r#"{"tool":"set_midi_fx"}"#) else { assert false; return }
+        assert schema.contains("cc_control") && schema.contains("note_length") && schema.contains("controller")
+        for bad in [
+            r#"{"kind":"note_length","amount":0}"#
+            r#"{"kind":"note_length","amount":60,"gate":201}"#
+            r#"{"kind":"cc_control","amount":45}"#
+            r#"{"kind":"cc_control","controller":"expression","amount":128}"#
+            r#"{"kind":"pitch","controller":"pressure","amount":8}"#
+        ] {
+            let data = r#"{"track_idx":3,"devices":["#
+            data.push(bad)
+            data.push("]}")
+            assert handle_session_tool(mut s,"set_midi_fx",data,false).is_err()
+        }
+        let edit = r#"{"tool":"set_midi_fx","arguments":{"track_idx":3,"devices":[{"kind":"note_length","amount":120,"gate":75},{"kind":"cc_control","controller":"mod_wheel","amount":32}]}}"#
+        let batch = r#"{"title":"Pulse","reason":"Lighter","expected_revision":0,"edits":[EDIT]}"#.replace("EDIT",edit)
+        assert handle_session_tool(mut s,"propose_edits",batch,true) is .Ok(_)
+        assert s.tracks[3].midi_chain.is_empty()
+        s.review(1,.Preview)?
+        let preview = performance_info(s,"get_midi_fx",3)
+        s.review(1,.Reject)?
+        post_brief(mut s,"Shorten the gates and add wheel",MusicRange {})?
+        let reply = mock_model(r#"{"reply":"Shorter gates","performance":[EDIT]}"#.replace("EDIT",edit))
+        accept_model_reply(mut s,1,0,reply.view_of())?
+        s.review(2,.Apply)?
+        assert preview == performance_info(s,"get_midi_fx",3)
+        assert s.history_step(false) && s.tracks[3].midi_chain.is_empty()
+    }
+}
+
+test "Timed MIDI desktop controls keep four aligned columns and print in one undo step" {
+    provide { std.sys.MemFs, LiveAudio } {
+        for size in [ui.Size.new(1024.0,720.0), ui.Size.new(1320.0,820.0)] {
+            let p = StudioProbe { state: light_test_state() }
+            open_page(mut p.state,.Perform)
+            let scene = ui.Scene.open<StudioMsg>(2048,size.w,size.h)
+            let page = ui.Id.root().child("root").child("perform")
+            let panel = page.child("panels").child("input")
+            let add = panel.child("add").index(1)
+            let amount = panel.child("amount")
+            let ti = p.state.session.selected_track
+            for id in [page.child("header").child("links").child("chain"), add.child("add6"),
+                amount.child("longer"), add.child("add7"), amount.child("target"), amount.child("up")] {
+                click_studio_control(mut scene,mut p,id,size)
+            }
+            let .Some(button) = scene.rect_of(add.child("add6")) else { assert false; return }
+            let .Some(slot) = scene.rect_of(panel.child("order").index(0).child("stage0")) else { assert false; return }
+            assert (button.w-slot.w).abs() < 1.0
+            assert p.state.session.tracks[ti].midi_chain[0].gate == 105
+            assert p.state.session.tracks[ti].midi_chain[1].controller == .Some(.Expression)
+            assert p.state.session.tracks[ti].midi_chain[1].amount == 72
+            click_studio_control(mut scene,mut p,panel.child("heading").child("print"),size)
+            assert p.state.session.tracks[ti].midi_chain.is_empty()
+            assert p.state.session.tracks[ti].notes[0].dur_tick == 126
+            assert p.state.session.tracks[ti].automation.len() == 1
+            assert p.state.session.history_step(false) && p.state.session.tracks[ti].midi_chain.len() == 2
+            assert p.state.session.tracks[ti].automation.is_empty()
+        }
+    }
+}

@@ -1,0 +1,137 @@
+/// Modern electronic voices, appended after the two original synth banks.
+namespace tympanic.synth
+
+priv fn edm_voice(move c: WtCorePatch, move fx: FxRackConfig) -> WtPatch {
+    c.matrix.route(.ModWheel, .OscAPos, 0.42)
+    c.matrix.route(.Aftertouch, .OscBLevel, 0.09)
+    c.matrix.route(.Macro1, .FilterCutoff, 1.5)
+    c.matrix.route(.Macro2, .OscAWarp, 0.28)
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 26.0 }
+    WtPatch { core: c, fx }
+}
+
+// Randomized upper stack against a narrow, phase-locked octave.
+priv fn horizon_saw() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Horizon Hypersaw", master_gain: 0.21
+        osc_a: WtOscConfig { wt: .AnalogSaw, unison: 16, unison_width: 0.97, rand_phase: 1.0,
+            unison_detune_cents: 29.0, unison_blend: 0.82, wt_pos: 0.22, level: 0.69 }
+        osc_b: WtOscConfig { wt: .PwmSuper, octave: -1, rand_phase: 0.0, level: 0.16 }
+        filter: WtFilterConfig { mode: .ObXd12, cutoff_hz: 5300.0, resonance: 0.18, drive: 1.16 }
+        env1: EnvConfig { attack_ms: 16.0, sustain: 0.86, release_ms: 245.0 }
+    }
+    c.matrix.route(.Env2, .FilterCutoff, 1.7)
+    c.matrix.route(.ModWheel, .OscADetune, 0.27)
+    edm_voice(move c, FxRackConfig {
+        hyper: HyperConfig { dim_mix: 0.14 }
+        reverb: ReverbConfig { mix: 0.19, decay_s: 1.6 }
+        echo: EchoConfig { mix: 0.11, left_beats: 0.75, right_beats: 0.5, feedback: 0.18 }
+    })
+}
+
+// A short onset drives the carrier hard. The dotted wobble then takes
+// over, leaving the octave-down sine outside the resonant filter.
+priv fn undercurrent_bass() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Undercurrent Neuro Bass", master_gain: 0.32, mono: true, legato: true, glide_ms: 23.0
+        osc_a: WtOscConfig { wt: .MonsterGrowl, wt_pos: 0.13, warp_mode: .FmFromB, warp_amt: 0.14,
+            spectral: .Formant, spectral_amount: 0.32, unison: 3, unison_detune_cents: 13.0 }
+        osc_b: WtOscConfig { wt: .BasicShapes, wt_pos: 0.0, octave: 1, semi: 7, level: 0.06, rand_phase: 0.0 }
+        sub: SubConfig { enabled: true, level: 0.48 }
+        filter: WtFilterConfig { mode: .DiodeAcid, cutoff_hz: 580.0, resonance: 0.51, drive: 2.05 }
+        env1: EnvConfig.bass(), lfo1: MsegConfig.wobble(0.75)
+    }
+    c.matrix.route(.Lfo1, .OscAPos, 0.52)
+    c.matrix.route(.Lfo1, .FilterCutoff, 3.35)
+    c.matrix.route(.Env3, .OscAWarp, 0.43)
+    edm_voice(move c, FxRackConfig {
+        order: [.Eq, .Crunch, .Ott, .Hyper, .Phaser, .Echo, .Reverb, .Glue]
+        crunch: CrunchConfig { mode: .SineFold, drive: 3.25, mix: 0.24, tone_hz: 19000.0 }
+        ott: OttConfig { enabled: true, depth: 0.45, time: 0.24, low_db: -1.0, up_max_db: 7.0 }
+    })
+}
+
+priv fn steel_cable() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Steel Cable Bass", master_gain: 0.35, mono: true
+        osc_a: WtOscConfig { wt: .MetallicBell, wt_pos: 0.26, warp_mode: .FmFromSub, warp_amt: 0.13,
+            level: 0.62, spectral: .Stretch, spectral_amount: 0.27 }
+        osc_b: WtOscConfig { wt: .AnalogSaw, level: 0.12, semi: 7 }
+        noise: NoiseConfig { kind: .AttackClick, level: 0.36 }
+        sub: SubConfig { enabled: true, level: 0.52 }
+        filter: WtFilterConfig { mode: .CombPlus, cutoff_hz: 523.25, key_track: 1.0, resonance: 0.87, drive: 1.44 }
+        env1: EnvConfig { attack_ms: 1.0, decay_ms: 450.0, sustain: 0.25, release_ms: 145.0 }
+    }
+    c.matrix.route(.Env2, .OscAWarp, 0.42)
+    edm_voice(move c, FxRackConfig {
+        crunch: CrunchConfig { mode: .HardClip, drive: 3.6, mix: 0.16, tone_hz: 17000.0 }
+        phaser: PhaserConfig { mix: 0.12, rate_hz: 0.19 }
+    })
+}
+
+priv fn prism_pluck() -> WtPatch {
+    let c = WtCorePatch {
+        name: "Prism OTT Pluck", master_gain: 0.22
+        osc_a: WtOscConfig { wt: .DigitalCrunch, wt_pos: 0.11, warp_mode: .Sync, warp_amt: 0.12, unison: 3 }
+        osc_b: WtOscConfig { wt: .BasicShapes, wt_pos: 0.05, level: 0.19, octave: 1 }
+        filter: WtFilterConfig { mode: .K35, cutoff_hz: 890.0, resonance: 0.59, drive: 1.25 }
+        env1: EnvConfig { attack_ms: 2.1, decay_ms: 630.0, sustain: 0.075, release_ms: 127.0 }, env2: EnvConfig.pluck(168.0)
+    }
+    c.matrix.route(.Env2, .FilterCutoff, 3.6)
+    c.matrix.route(.Env2, .OscAWarp, 0.25)
+    edm_voice(move c, FxRackConfig {
+        ott: OttConfig { enabled: true, depth: 0.84, time: 0.17, high_db: 2.3, up_max_db: 9.0 }
+        echo: EchoConfig { mix: 0.16, left_beats: 0.375, right_beats: 0.75, feedback: 0.28 }
+        reverb: ReverbConfig { mix: 0.105, decay_s: 1.35 }
+    })
+}
+
+priv fn furnace_bass(mut c: VaCorePatch, mut fx: FxRackConfig) {
+    c.name = "Furnace Ladder Bass"
+    c.mono = true
+    c.filter_mode = .VintageLadder
+    c.master_gain = 0.48
+    c.analog = audio.AnalogPatch {
+        osc1_shape: .Saw, osc1_level: 0.78, osc2_shape: .Pulse, osc2_pw: 0.29, osc2_level: 0.41,
+        sub_oct: 1, sub_level: 0.35, sub_shape: .Sine, pan_spread: 0.0, glide_ms: 18.0,
+        lpf_cutoff_hz: 190.0, lpf_res: 0.73, lpf_drive: 2.25, lpf_env_oct: 3.6, lpf_vel_oct: 0.92,
+        mod_attack_ms: 3.5, mod_decay_ms: 265.0, mod_sustain: 0.12, amp_release_ms: 96.0,
+        mod_wheel_cutoff_oct: 1.6, gain: 0.52
+    }
+    fx.crunch = CrunchConfig { mode: .Diode, drive: 1.85, mix: 0.18, tone_hz: 16000.0 }
+    fx.eq.bands[0] = VisualEqBand { kind: .HiPass, freq_hz: 24.0 }
+}
+
+priv fn flare_brass(mut c: VaCorePatch, mut fx: FxRackConfig) {
+    c.name = "Flare Brass"
+    c.filter_mode = .ObXd12
+    c.master_gain = 0.32
+    c.analog = audio.AnalogPatch {
+        osc1_shape: .Saw, osc1_level: 0.72, osc2_shape: .Saw, osc2_detune: 8.0, osc2_level: 0.59,
+        unison: 2, unison_detune: 5.8, unison_spread: 0.42, hpf_cutoff_hz: 106.0,
+        lpf_cutoff_hz: 580.0, lpf_env_oct: 3.92, lpf_drive: 1.5, lpf_res: 0.56,
+        amp_attack_ms: 18.0, amp_sustain: 0.7, amp_release_ms: 165.0,
+        mod_attack_ms: 105.0, mod_decay_ms: 490.0, mod_sustain: 0.29, mod_pitch_st: 0.15,
+        mod_wheel_pitch_cents: 19.0, drift: 0.35, gain: 0.4
+    }
+    c.controls.matrix.route(.Env3, .NoiseLevel, 0.075)
+    fx.hyper = HyperConfig { dim_mix: 0.23 }
+    fx.reverb = ReverbConfig { mix: 0.13, decay_s: 1.6 }
+}
+
+priv fn night_tide(mut c: VaCorePatch, mut fx: FxRackConfig) {
+    c.name = "Night Tide Pad"
+    c.filter_mode = .ObXd24
+    c.master_gain = 0.34
+    c.analog = audio.AnalogPatch {
+        osc1_shape: .Pulse, osc1_pw: 0.38, osc1_level: 0.58, osc2_shape: .Saw, osc2_level: 0.64,
+        osc2_semi: 12.0, osc2_detune: -6.0, drift: 0.46, unison: 3, unison_spread: 0.71,
+        hpf_cutoff_hz: 126.0, lpf_cutoff_hz: 730.0, lpf_res: 0.34, lpf_drive: 1.31, lpf_env_oct: 1.5,
+        amp_attack_ms: 275.0, amp_sustain: 0.85, amp_release_ms: 910.0,
+        mod_attack_ms: 1280.0, mod_sustain: 0.48, lfo2_rate_hz: 0.24, lfo2_pwm: 0.16,
+        mod_wheel_cutoff_oct: 1.88, gain: 0.39
+    }
+    c.controls.matrix.route(.Lfo2, .FilterCutoff, 0.59)
+    fx.hyper = HyperConfig { chorus_mix: 0.33, chorus_rate_hz: 0.36, dim_mix: 0.11 }
+    fx.reverb = ReverbConfig { mix: 0.24, decay_s: 2.15, predelay_ms: 32.0 }
+}

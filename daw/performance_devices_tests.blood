@@ -1,0 +1,146 @@
+namespace tympanic.daw
+
+test "Live MIDI chain orders chord and arp, prints and exports the same pitches without heap traffic" {
+    let live = DawSession.new_project()
+    let _ = live.add_note(0,0,480,61,100)
+    let devices: Vec<MidiStage> = [MidiStage { kind: .Scale },MidiStage { kind: .Chord,amount: 7 },
+        MidiStage { kind: .Arp },MidiStage { kind: .Pitch,amount: 12 },MidiStage { kind: .Velocity,amount: -10 }]
+    set_chain(mut live,ChainArgs { track_idx: 0,devices })?
+    let wire = live.to_midi_file()
+    let print = StudioSessionDoc.from_session(live).to_session()?
+    print_chain(mut print,0)?
+    assert print.tracks[0].notes.len() == 4 && print.tracks[0].midi_chain.is_empty() && !print.tracks[0].arp.enabled
+    assert live.tracks[0].notes.len() == 1 && live.tracks[0].notes[0].pitch == 61
+    for i in 0..4u64 {
+        let n = print.tracks[0].notes[i]
+        assert n.velocity == 90 && n.pitch == (if i%2 == 0 { 72u8 } else { 79u8 })
+        assert n.pitch == wire.tracks[0].notes[i].note && n.start_tick == wire.tracks[0].notes[i].start_tick
+    }
+    live.playing = true
+    print.playing = true
+    let energy = 0.0f32
+    for _ in 0..110 {
+        energy += playback_budget(mut live)
+        let _ = playback_budget(mut print)
+        for j in 0..DAW_BLOCK { assert (live.mix_l[j]-print.mix_l[j]).abs() < 0.00001 }
+    }
+    assert energy > 0.01
+    let swapped = chain_devices(live.tracks[0])
+    swapped.swap(1,2)
+    set_chain(mut live,ChainArgs { track_idx: 0,devices: swapped })?
+    assert chain_score(live.tracks[0],live.conductor,1).len() == 8
+}
+
+test "Converging MIDI pitches release only their last owner and random keeps its seeded mapping" {
+    let s = DawSession.new_project()
+    set_chain(mut s,ChainArgs { track_idx: 0,devices: [MidiStage { kind: .Scale }] })?
+    live_key(mut s,0,60,90)
+    live_key(mut s,0,61,110)
+    let p = outgoing(s.tracks[0],60,90).keys[0].to_u64()
+    assert s.tracks[0].references[p] == 2
+    live_key(mut s,0,60,0)
+    assert s.tracks[0].references[p] == 1
+    live_key(mut s,0,61,0)
+    assert s.tracks[0].references[p] == 0
+    set_chain(mut s,ChainArgs { track_idx: 0,devices: [MidiStage { kind: .Random,amount: 5,seed: 9 }] })?
+    for j in 0..12u32 {
+        let _ = s.add_note(0,j*120,90,60,100)
+        live_key(mut s,0,60,90)
+        live_key(mut s,0,60,0)
+    }
+    for r in s.tracks[0].references { assert r == 0 }
+    let score = chain_score(s.tracks[0],s.conductor,s.song_bars)
+    assert score == chain_score(s.tracks[0],s.conductor,s.song_bars)
+    let varied = for n in score { if n.pitch != score[0].pitch { break true } } else { false }
+    assert varied
+    let bad = ChainArgs { track_idx: 0,devices: [MidiStage { kind: .Arp },MidiStage { kind: .Arp }] }
+    assert (try set_chain(mut s,bad)).is_err() && !s.tracks[0].arp.enabled
+}
+
+test "Custom drum pads render an independent instrument, route sends, choke and survive project recall" {
+    let s = light_test_session()
+    let i = 2u64
+    edit_pad(mut s,PadArgs { track_idx: i,pad: DrumPad { pitch: 46,preset: .Some(8),play_pitch: .Some(64),
+        choke: 2,send_room: 0.4,send_echo: 0.2,insert: ChainInsert { kind: .Tape } } })?
+    edit_pad(mut s,PadArgs { track_idx: i,pad: DrumPad { pitch: 42,choke: 2 } })?
+    let json = std.json.encode(StudioSessionDoc.from_session(s))
+    let copy = StudioSessionDoc.decode_json(json)?.to_session()?
+    assert copy.tracks[i].pads == s.tracks[i].pads && copy.tracks[i].pad_voices.len() == 2
+    copy.selected_track = i
+    live_key(mut copy,0,46,120)
+    let energy = 0.0f32
+    for _ in 0..12 { energy += playback_budget(mut copy) }
+    assert energy > 0.001 && copy.aux.room_tail > 0 && copy.aux.echo_tail > 0
+    assert copy.tracks[i].inst.active_voices() == 0 && copy.tracks[i].pad_voices[0].level == 1.0
+    live_key(mut copy,0,42,100)
+    let _ = playback_budget(mut copy)
+    assert copy.tracks[i].pad_voices[0].level == 0.0 && copy.tracks[i].pad_voices[1].level == 1.0
+    let bad = PadArgs { track_idx: i,pad: DrumPad { pitch: 46,choke: 17 } }
+    assert (try edit_pad(mut copy,bad)).is_err() && copy.tracks[i].pads == s.tracks[i].pads
+}
+
+priv fn capture_fixture(mut s: DawSession) {
+    for j in 0..4u64 {
+        s.recent.now = j*600_000_000
+        live_key(mut s,0,60+j.to_u8(),90)
+        s.recent.now += 300_000_000
+        live_key(mut s,0,60+j.to_u8(),0)
+    }
+}
+
+test "Capture MIDI estimates an idle pulse, keeps buffer private and commits one review step" {
+    provide { std.sys.MemFs } {
+        let s = DawSession.new_project()
+        let before = std.json.encode(StudioSessionDoc.from_session(s))
+        capture_fixture(mut s)
+        assert capture_size(s,0) == 4 && before == std.json.encode(StudioSessionDoc.from_session(s))
+        let args = r#"{"track_idx":0}"#
+        assert handle_session_tool(mut s,"capture_midi",args,true) is .Err(_)
+        let batch = r#"{"title":"Keep phrase","reason":"Recent playing","expected_revision":0,"edits":[{"tool":"capture_midi","arguments":{"track_idx":0}}]}"#
+        assert handle_session_tool(mut s,"propose_edits",batch,true) is .Ok(_)
+        assert s.tracks[0].notes.is_empty() && s.bpm == 120.0
+        s.review(1,.Preview)?
+        assert s.bpm == 100.0 && s.tracks[0].notes.len() == 4
+        assert s.tracks[0].notes[2].dur_tick == 240 && s.tracks[0].notes[2].start_tick == 960
+        s.review(1,.Apply)?
+        assert s.history_step(false) && s.tracks[0].notes.is_empty() && s.bpm == 120.0
+        s.recent.now += MEMORY_NS + 1
+        assert capture_size(s,0) == 0 && (try capture_recent(mut s,CaptureArgs { track_idx: 0 })).is_err()
+    }
+}
+
+test "Rolling Capture MIDI bounds memory and preserves actual playhead positions" {
+    let s = DawSession.new_project()
+    s.playing = true
+    for j in 0..270u64 {
+        s.recent.now = j*25_000_000
+        s.playhead_frames = s.frame_at((2*j).to_f64())
+        live_key(mut s,1,60,88)
+        s.playhead_frames = s.frame_at((2*j+1).to_f64())
+        live_key(mut s,1,60,0)
+    }
+    assert capture_size(s,0) == MEMORY_NOTES
+    let _ = capture_recent(mut s,CaptureArgs { track_idx: 0 })?
+    assert s.tracks[0].notes[0].start_tick == 28 && s.tracks[0].notes[255].start_tick == 538
+    assert s.tracks[0].notes[255].dur_tick == 1 && s.bpm == 120.0
+}
+
+test "Model performance edits freeze live input for the worker, reject unrelated commands and remain reversible" {
+    let state = light_test_state()
+    state.session = DawSession.new_project()
+    capture_fixture(mut state.session)
+    post_brief(mut state.session,"Capture my chords",MusicRange {})?
+    let plan = r#"{"reply":"Keep this","performance":[{"tool":"capture_midi","arguments":{"track_idx":0}},{"tool":"set_midi_fx","arguments":{"track_idx":0,"devices":[{"kind":"chord","amount":7}]}}]}"#
+    let bad = mock_model(plan.replace("capture_midi","save_session_json"))
+    assert (try accept_model_reply(mut state.session,1,0,bad.view_of())).is_err()
+    let reply = mock_model(plan)
+    accept_studio_reply(mut state,1,0,reply.view_of())?
+    let .Some(job) = std.mem.replace(mut state.offline.pending,.None) else { assert false; return }
+    state.session.recent.now += MEMORY_NS + 1
+    provide { std.sys.Process.Test, std.sys.MemFs } { offline_done(mut state,run_offline(move job)) }
+    assert state.session.tracks[0].notes.is_empty()
+    state.session.review(1,.Preview)?
+    assert state.session.tracks[0].notes.len() == 4 && state.session.tracks[0].midi_chain.len() == 1
+    state.session.review(1,.Reject)?
+    assert state.session.tracks[0].notes.is_empty() && state.session.tracks[0].midi_chain.is_empty()
+}

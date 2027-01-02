@@ -1,0 +1,87 @@
+/// A musician can post a request to the local MCP session. The brief lives
+/// only in memory. Text replies never run a command or modify project data.
+namespace tympanic.daw
+
+@derive(std.Json)
+pub struct ArtistBrief {
+    pub id: u64
+    pub revision: u64
+    pub local_model: bool = false
+    pub model_name: str = ""
+    pub reply_client: str = ""
+    pub request: str
+    pub track_idx: u64
+    pub start_bar: u32
+    pub bars: u32
+    pub note_start_tick: u32
+    pub note_end_tick: u32
+    pub selected_ids: Vec<u64>
+    pub reply: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct BriefStatus {
+    revision: u64
+    brief: Option<ArtistBrief>
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct ReplyArgs {
+    id: u64
+    expected_revision: u64
+    message: str
+}
+
+priv fn brief_status(s: DawSession) -> str {
+    std.json.encode(BriefStatus { revision: s.revision(), brief: s.brief.clone() })
+}
+
+priv fn post_brief(mut s: DawSession, request: str, span: MusicRange, local_model: bool = false, loop_only: bool = false, model: str = "") fails { StudioError } {
+    check_proposal(s, s.revision())?
+    let b = music_bounds(s, span)?
+    // A brace can cut through a bar. Preserve exact attack bounds for
+    // note operations alongside the enclosing bars used by the arranger.
+    if loop_only { b.start = s.loop_begin_tick(); b.end = s.loop_finish_tick() }
+    let text = request.trim()
+    if text.is_empty() || text.len() > 1024 || text.contains("\0") {
+        fail StudioError { detail: "Write a request of 1–1024 bytes" }
+    }
+    let selected_ids: Vec<u64> = []
+    for n in s.tracks[s.selected_track].notes {
+        if n.selected && n.start_tick >= b.start && n.start_tick < b.end { selected_ids.push(n.id) }
+    }
+    s.brief_seq += 1
+    s.brief = .Some(ArtistBrief {
+        id: s.brief_seq, local_model, model_name: display_client(model), revision: s.revision(), request: text.clone(), track_idx: s.selected_track,
+        note_start_tick: b.start, note_end_tick: b.end, start_bar: span.start_bar, bars: span.bars ?? (s.song_bars - span.start_bar), selected_ids
+    })
+    s.status_msg = "Request posted · Waiting for a reply"
+}
+
+priv fn require_brief(s: DawSession, id: u64, revision: u64) fails { StudioError } {
+    if revision != s.revision() || !(s.brief is .Some(b) && b.id == id && b.revision == revision) {
+        fail StudioError { detail: "The artist request changed. Read get_brief again" }
+    }
+}
+
+priv fn require_mcp_brief(s: DawSession, id: u64, revision: u64) fails { StudioError } {
+    require_brief(s, id, revision)?
+    if s.brief is .Some(b) && b.local_model { fail StudioError { detail: "This request is for the local model" } }
+}
+
+priv fn reply_to_artist(mut s: DawSession, move args: ReplyArgs, client: str = "") -> str fails { StudioError } {
+    require_brief(s, args.id, args.expected_revision)?
+    if args.message.trim().is_empty() || args.message.len() > 2048 || args.message.contains("\0") {
+        fail StudioError { detail: "Reply with 1–2048 bytes" }
+    }
+    let prior = std.mem.replace(mut s.brief, .None)
+    if move prior is .Some(b) {
+        s.reply_seq += 1
+        b.reply_client = if b.local_model { b.model_name.clone() } else { display_client(client) }
+        b.reply = .Some(move args.message)
+        s.brief = .Some(move b)
+    }
+    s.status_msg = "Reply ready · Open Co-producer"
+    brief_status(s)
+}

@@ -1,0 +1,136 @@
+/// Off-line translation between absolute SMF ticks and Studio's 480 PPQN map.
+namespace tympanic.daw
+
+priv fn check_conductor_ppqn(ppqn: u64) fails { StudioError } {
+    if ppqn == 0 || ppqn > 32767 {
+        fail StudioError { detail: "MIDI requires 1–32767 ticks per quarter note (PPQN). Convert SMPTE timecode first." }
+    }
+}
+
+/// Count bars touched by an exclusive endpoint. Compare in source units
+/// before rounding so one sub-tick past a bar line requires the next bar.
+pub fn Conductor.bars_for_source_tick(c: Conductor, tick: u64, ppqn: u64) -> u32 fails { StudioError } {
+    check_conductor_ppqn(ppqn)?
+    if tick == 0 { return 1 }
+    if tick > c.bar_start(STUDIO_MAX_BARS).to_u64() * ppqn / DAW_PPQN.to_u64() {
+        fail StudioError { detail: "MIDI tick $tick at $ppqn PPQN exceeds 64 bars. Trim the song and its end-of-track silence." }
+    }
+    // Last occupied integer Studio tick = ceil(tick * 480 / ppqn) - 1.
+    c.bar_index(((tick * DAW_PPQN.to_u64() - 1) / ppqn).to_u32()) + 1
+}
+
+priv fn midi_conductor_bpm(p: tympanic.midi.MidiTempo) -> f32 fails { StudioError } {
+    // Wire resolution rounds 220 BPM to 272727 us/quarter. Accept exactly
+    // that value without widening the valid range for arbitrary f64 input.
+    let top = 60_000_000.0f64 / 272727.0f64
+    if !std.f64.is_finite(p.bpm) || p.bpm < 50.0 || (p.bpm > 220.0 && p.bpm != top) {
+        fail StudioError { detail: "MIDI tempo at tick ${p.tick} must be between 50 and 220 BPM" }
+    }
+    std.num.min(220.0f32, p.bpm.to_f32())
+}
+
+// Measure each change from the previous meter's downbeat. Require exact
+// alignment, even at high PPQN where rounding could hide a misplaced event.
+priv fn midi_conductor_meters(file: tympanic.midi.MidiFile) -> Vec<MeterPoint> fails { StudioError } {
+    let ppqn = file.ppqn.to_u64()
+    let meters: Vec<MeterPoint> = []
+    let previous = MeterPoint { bar: 0, num: 4, den: 4 }
+    let start = 0u32
+    for point in file.meters_by_time() {
+        let den = if point.time_den_pow2 == 2 { 4u8 } else if point.time_den_pow2 == 3 { 8u8 } else { 0u8 }
+        let m = MeterPoint { bar: 0, num: point.time_num, den }
+        if !m.valid() {
+            fail StudioError { detail: "Unsupported MIDI meter at tick ${point.tick}. Use 1–8 over 4 or 1–16 over 8." }
+        }
+        let scaled = point.tick.to_u64() * DAW_PPQN.to_u64()
+        let width = previous.ticks_per_bar()
+        let terminal = start + (STUDIO_MAX_BARS - previous.bar) * width
+        if scaled > terminal.to_u64() * ppqn {
+            fail StudioError { detail: "MIDI meter at tick ${point.tick} exceeds 64 bars" }
+        }
+        let tick = (scaled / ppqn).to_u32()
+        let aligned = scaled % ppqn == 0 && (tick - start) % width == 0
+        // Keep editable bar-aligned repeats. A repeated signature between
+        // bars (e.g. a click-byte update) never forces an extra downbeat.
+        let same = m.num == previous.num && m.den == previous.den
+        if same && (point.tick == 0 || !aligned || tick == terminal) { continue }
+        if !aligned {
+            fail StudioError { detail: "Invalid MIDI tempo or meter map. Move the meter change at tick ${point.tick} to an exact bar boundary." }
+        }
+        m.bar = previous.bar + (tick - start) / width
+        if m.bar >= STUDIO_MAX_BARS {
+            fail StudioError { detail: "MIDI meter changes must start within the first 64 bars" }
+        }
+        meters.push(m)
+        previous = m
+        start = tick
+    }
+    meters
+}
+
+/// Import from decoded or authored data. Resolve source ties before scaling,
+/// then give the latest source time each rounded Studio tick, including zero.
+pub fn Conductor.from_midi(file: tympanic.midi.MidiFile) -> Conductor fails { StudioError } {
+    let ppqn = file.ppqn.to_u64()
+    check_conductor_ppqn(ppqn)?
+    if file.timing_changes && file.tempo_changes.is_empty() && file.meter_changes.is_empty() {
+        fail StudioError { detail: "Missing MIDI tempo or meter events. Export the complete conductor map." }
+    }
+    let meters = midi_conductor_meters(file)?
+    let base = 120.0f32
+    let tempos: Vec<TempoPoint> = []
+    for p in file.tempos_by_time() {
+        let bpm = midi_conductor_bpm(p)?
+        let scaled = p.tick.to_u64() * DAW_PPQN.to_u64()
+        if scaled >= CONDUCTOR_END.to_u64() * ppqn {
+            fail StudioError { detail: "MIDI tempo change at tick ${p.tick} exceeds 64 bars" }
+        }
+        let tick = ((scaled + ppqn / 2) / ppqn).to_u32()
+        if tick == 0 { base = bpm; continue }
+        let count = tempos.len()
+        if count > 0 && tempos[count - 1].tick == tick {
+            tempos[count - 1].bpm = bpm
+        } else {
+            if count == MAX_TEMPO_POINTS { fail StudioError { detail: "Reduce the MIDI map to $MAX_TEMPO_POINTS tempo changes" } }
+            tempos.push(TempoPoint { tick, bpm })
+        }
+    }
+    let c = Conductor.new(base, tempos.view_of(), meters.view_of())?
+    let _ = c.bars_for_source_tick(file.end_tick.to_u64(), ppqn)?
+    c
+}
+
+priv fn MeterPoint.midi_meter(m: MeterPoint, tick: u32) -> tympanic.midi.MidiMeter {
+    let clocks = m.beat_bounds(0).1 * 24 / DAW_PPQN
+    tympanic.midi.MidiMeter { tick, time_num: m.num, time_den_pow2: if m.den == 4 { 2u8 } else { 3u8 },
+        clocks_per_click: clocks.to_u8() }
+}
+
+/// Replace only the timing of a Studio export. Tracks and markers must
+/// already be at 480 PPQN. Changes at the exclusive end remain hidden.
+pub fn Conductor.write_midi(c: Conductor, mut file: tympanic.midi.MidiFile, end_tick: u32) {
+    file.ppqn = DAW_PPQN.to_u16()
+    file.end_tick = std.num.min(end_tick, c.bar_start(STUDIO_MAX_BARS))
+    file.bpm = c.base_bpm.to_f64()
+    let initial = c.meter_at(0).midi_meter(0)
+    file.time_num = initial.time_num
+    file.time_den_pow2 = initial.time_den_pow2
+    file.clocks_per_click = initial.clocks_per_click
+    file.notated_32nds = initial.notated_32nds
+    file.tempo_changes.clear()
+    file.meter_changes.clear()
+    file.timing_changes = false
+    for p in c.tempos {
+        if p.tick >= file.end_tick { break }
+        file.tempo_changes.push(tympanic.midi.MidiTempo { tick: p.tick, bpm: p.bpm.to_f64() })
+        if p.bpm != c.base_bpm { file.timing_changes = true }
+    }
+    for m in c.meters {
+        if m.bar == 0 { continue }
+        let tick = c.bar_start(m.bar)
+        if tick >= file.end_tick { break }
+        let change = m.midi_meter(tick)
+        file.meter_changes.push(change)
+        if change.time_num != file.time_num || change.time_den_pow2 != file.time_den_pow2 { file.timing_changes = true }
+    }
+}

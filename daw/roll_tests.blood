@@ -1,0 +1,328 @@
+namespace tympanic.daw
+
+test "Roll box selects visible notes with group moves, edge clamps, flip back and one undo" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1320.0, 820.0), ui.Size.new(1024.0, 720.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            p.state.session.selected_track = 4
+            let _ = p.state.session.add_note(4, 480, 480, 80, 111)
+            let _ = p.state.session.add_note(4, 720, 360, 77, 97)
+            let _ = p.state.session.add_note(4, 2400, 120, 80, 103)
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let panel = ui.Id.root().child("root").child("center").child("piano_panel")
+            let .Some(r) = scene.rect_of(panel.child("roll_stack")) else { assert false; return }
+            let .Some(box) = scene.rect_of(panel.child("pr_hdr").child("tools").child("Box")) else { assert false; return }
+            studio_input(mut scene, mut p, .Down { x: box.x + 4.0, y: box.y + 8.0 })
+            studio_input(mut scene, mut p, .Up { x: box.x + 4.0, y: box.y + 8.0 })
+            assert p.state.roll.tool == .Box
+            let px = grid_w(r.w) / p.state.view_span_ticks
+            let row = r.h / 20.0f32
+            let left = r.x + KEY_GUTTER_W
+            let start = left + 1530.0 * px
+            let stop = left + 330.0 * px
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Down { x: start, y: r.y + row * 8.5 })
+            studio_input(mut scene, mut p, .Move { x: stop, y: r.y + row * 3.5 })
+            assert p.state.roll.box_rect.is_some()
+            studio_input(mut scene, mut p, .Up { x: stop, y: r.y + row * 3.5 })
+            assert p.state.roll.box_rect.is_none() && !p.state.session.modified()
+            assert p.state.session.tracks[4].notes[0].selected && p.state.session.tracks[4].notes[1].selected
+            assert !p.state.session.tracks[4].notes[2].selected
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let x = left + 720.0 * px
+            let y = r.y + 4.5 * row
+            studio_input(mut scene, mut p, .Down { x, y })
+            studio_input(mut scene, mut p, .Move { x: left - 10.0, y })
+            assert p.state.session.tracks[4].notes[0].start_tick == 0
+            assert p.state.session.tracks[4].notes[1].start_tick == 240
+            studio_input(mut scene, mut p, .Up { x: x + 360.0 * px, y: y - 2.0 * row })
+            assert p.state.session.tracks[4].notes[0].start_tick == 840 && p.state.session.tracks[4].notes[0].pitch == 82
+            assert p.state.session.tracks[4].notes[1].start_tick == 1080 && p.state.session.tracks[4].notes[1].pitch == 79
+            assert p.state.session.tracks[4].notes[2].start_tick == 2400 && p.state.session.tracks[4].notes[2].pitch == 80
+            assert p.state.session.revision() == 1
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { ctrl: true } })
+            assert !p.state.session.modified() && p.state.session.tracks[4].notes[0].start_tick == 480
+            assert p.state.session.tracks[4].notes[1].pitch == 77 && p.state.session.tracks[4].notes[1].selected
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'x' } })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(bigger) = scene.rect_of(panel.child("roll_stack")) else { assert false; return }
+            assert bigger.h == r.h + 198.0 && !p.state.session.modified()
+        }
+    }
+}
+
+test "Roll clipboard cuts, retains off-grid timing and crosses tracks, with undoable growth and no partial overflow" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: StudioState.new(false) }
+        p.state.session.selected_track = 4
+        let a = p.state.session.add_note(4, 135, 542, 80, 78)
+        let b = p.state.session.add_note(4, 455, 390, 74, 107)
+        p.state.session.select_all(4)
+        let scene = ui.Scene.open<StudioMsg>(1024, 1320.0, 820.0)
+        let shell = ui.FakeShell {}
+        let ctrl = ui.Mods { cmd: true }
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: 'x' }, mods: ctrl })
+        assert p.state.session.tracks[4].notes.is_empty() && p.state.roll.clipboard.notes.len() == 2
+        assert p.state.session.history_step(false) && !p.state.session.modified()
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: '1' }, mods: ctrl })
+        p.state.session.seek(7650)
+        let count = p.state.session.tracks[0].notes.len()
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: 'v' }, mods: ctrl })
+        assert p.state.session.song_bars == 5 && p.state.session.tracks[0].notes.len() == count + 2
+        let x = p.state.session.tracks[0].notes[count]
+        let y = p.state.session.tracks[0].notes[count + 1]
+        assert x.selected && y.selected && x.id != a && y.id != b
+        assert x.start_tick == 7560 && y.start_tick == 7880 && y.velocity == 107
+        assert p.state.session.history_step(false) && p.state.session.song_bars == 4
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        studio_input(mut scene, mut p, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true, shift: true } })
+        assert p.state.session.tracks[0].notes[count].start_tick == 135
+        assert p.state.session.tracks[0].notes[count + 1].start_tick == 455
+        p.state.session.set_song_bars(64)
+        p.state.session.seek(p.state.session.bar_start(STUDIO_MAX_BARS) - 2)
+        let before = std.json.encode(StudioSessionDoc.from_session(p.state.session))
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut p.state, .Roll { action: .Paste { at_source: false } }, mut cmds)
+        assert p.state.session.status_msg.contains("64 bars")
+        assert std.json.encode(StudioSessionDoc.from_session(p.state.session)) == before
+    }
+}
+
+test "Roll knife, join and a fast erase sweep are reversible and leave neighboring pitches alone" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        s.session.selected_track = 4
+        let id = s.session.add_note(4, 120, 600, 80, 101)
+        let _ = s.session.add_note(4, 500, 120, 79, 95)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let r = ui.Rect.new(276.0, 92.0, 1016.0, 400.0)
+        s.roll.tool = .Slice
+        for phase in [ui.DragKind.Start, .End] {
+            update_studio(mut s, .RollDrag { ev: local_drag(drag_at(phase, r, 115.0, 90.0, 115.0, 90.0)) }, mut cmds)
+        }
+        assert s.session.revision() == 1 && s.session.tracks[4].notes.len() == 3
+        assert s.session.tracks[4].notes[0].id == id && s.session.tracks[4].notes[0].dur_tick == 360
+        assert s.session.tracks[4].notes[2].start_tick == 480 && s.session.tracks[4].notes[2].dur_tick == 240
+        update_studio(mut s, .Roll { action: .Join }, mut cmds)
+        assert s.session.tracks[4].notes.len() == 2 && s.session.tracks[4].notes[0].dur_tick == 600
+        assert s.session.tracks[4].notes[0].velocity == 101 && s.session.tracks[4].notes[0].id == id
+        update_studio(mut s, .Undo, mut cmds)
+        assert s.session.tracks[4].notes.len() == 3
+        s.roll.tool = .Erase
+        update_studio(mut s, .RollDrag { ev: local_drag(drag_at(.Start, r, 58.0, 90.0, 58.0, 90.0)) }, mut cmds)
+        update_studio(mut s, .RollDrag { ev: local_drag(drag_at(.End, r, 58.0, 90.0, 200.0, 90.0)) }, mut cmds)
+        assert s.session.tracks[4].notes.len() == 1 && s.session.tracks[4].notes[0].pitch == 79
+        update_studio(mut s, .Undo, mut cmds)
+        assert s.session.tracks[4].notes.len() == 3
+        update_studio(mut s, .Undo, mut cmds)
+        assert s.session.tracks[4].notes.len() == 2 && !s.session.modified()
+    }
+}
+
+test "Roll group resize clamps every note by the shortest duration and cancels without a revision" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        s.session.selected_track = 4
+        let _ = s.session.add_note(4, 240, 480, 80, 106)
+        let _ = s.session.add_note(4, 120, 240, 79, 85)
+        s.session.select_all(4)
+        let before = s.session.tracks[4].notes.clone()
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let r = ui.Rect.new(276.0, 92.0, 1016.0, 400.0)
+        let down = local_drag(drag_at(.Start, r, 143.0, 90.0, 143.0, 90.0))
+        let offset = local_drag(drag_at(.Move, r, 143.0, 90.0, 72.0, 90.0))
+        update_studio(mut s, .RollDrag { ev: down }, mut cmds)
+        update_studio(mut s, .RollDrag { ev: offset }, mut cmds)
+        assert s.session.tracks[4].notes[0].dur_tick == 360 && s.session.tracks[4].notes[1].dur_tick == 120
+        update_studio(mut s, .RollDrag { ev: local_drag(drag_at(.Cancel, r, 143.0, 90.0, 72.0, 90.0)) }, mut cmds)
+        assert s.session.tracks[4].notes == before && !s.session.in_gesture() && !s.session.can_undo()
+        s.roll.snap = false
+        update_studio(mut s, .RollDrag { ev: down }, mut cmds)
+        update_studio(mut s, .RollDrag { ev: local_drag(drag_at(.End, r, 143.0, 90.0, 149.0, 90.0)) }, mut cmds)
+        assert s.session.tracks[4].notes[0].dur_tick == 528 && s.session.tracks[4].notes[1].dur_tick == 288
+        update_studio(mut s, .Roll { action: .Velocity { delta: -4 } }, mut cmds)
+        assert s.session.tracks[4].notes[0].velocity == 102 && s.session.tracks[4].notes[1].velocity == 81
+    }
+}
+
+test "Roll straight, dotted, triplet and custom grid labels stay exact and bounded at full zoom" {
+    let s = StudioState.new(false)
+    s.session.set_song_bars(64)
+    s.view_span_ticks = s.session.song_ticks().to_f32()
+    s.visible_rows = 32
+    let pitches = pitch_window(s)
+    let area = ui.Rect.new(0.0, 0.0, 1320.0, 620.0)
+    for ticks in [30u32, 40, 45, 60, 80, 90, 120, 160, 180, 240, 320, 360, 480, 640, 720, 960, 1280, 1440, 1920, 123] {
+        s.session.grid_ticks = ticks
+        let c = ui.canvas.Ctx.new(area, 0)
+        paint_grid(mut c, s, pitches.view_of(), area.w, area.h, ui.Color.from_rgb(ACCENT_CYAN, 1.0))
+        assert c.dropped() == 0
+        assert next_grid(ticks) >= 30 && next_grid(ticks) <= BAR_TICKS
+        assert other_grid_family(ticks) >= 30 && other_grid_family(ticks) <= BAR_TICKS
+    }
+    assert grid_label(80) == "1/16T" && grid_label(180) == "1/16." && grid_label(123) == "123t"
+    assert other_grid_family(120) == 80 && other_grid_family(80) == 180 && other_grid_family(180) == 120
+}
+
+priv fn check_roll_row(mut scene: ui.Scene<StudioMsg>, mut p: StudioProbe, panel: ui.Rect, row: ui.Id, controls: [str])
+    needs { LiveAudio, std.sys.Fs }
+{
+    let .Some(bounds) = scene.rect_of(row) else { assert false; return }
+    assert bounds.h == CONTROL_H
+    let previous = panel.x
+    for key in controls {
+        let id = row.child(key)
+        let .Some(r) = scene.rect_of(id) else { assert false; return }
+        assert r.h == CONTROL_H && r.w > 0.0
+        assert r.x >= previous && r.right() <= panel.right()
+        assert r.y >= panel.y && r.bottom() <= panel.bottom()
+        previous = r.right()
+        // Disabled controls still need to show help when the pointer enters.
+        studio_input(mut scene, mut p, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+        assert scene.hovered() == id
+    }
+}
+
+test "UX8 Studio grouped workspaces remember sub-views and compact roll controls stay reachable" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            let root = ui.Id.root().child("root")
+            let top = root.child("nav").child("pages")
+            let sub = root.child("subnav").child("pages")
+            let roll = root.child("center").child("piano_panel")
+            let sidebar = root.child("center").child("sidebar")
+            for id in [
+                top.child("compose"), top.child("sound"), top.child("mix")
+                top.child("assistant"), top.child("project"),
+                root.child("topbar").child("scale_grp").child("exp")
+            ] {
+                let .Some(r) = scene.rect_of(id) else { assert false; return }
+                assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= size.w && r.y + r.h <= size.h
+            }
+            let .Some(panel) = scene.rect_of(roll) else { assert false; return }
+            let .Some(side) = scene.rect_of(sidebar) else { assert false; return }
+            let header = roll.child("pr_hdr")
+            let .Some(title) = scene.rect_of(header.child("pr_title")) else { assert false; return }
+            let .Some(tools) = scene.rect_of(header.child("tools")) else { assert false; return }
+            let .Some(view) = scene.rect_of(header.child("pr_scroll")) else { assert false; return }
+            let content = panel.inset(PANEL_GAP)
+            assert title.x >= content.x && title.right() <= tools.x && tools.right() <= view.x && view.right() <= content.right()
+            check_roll_row(mut scene, mut p, content, header.child("tools"), ["Draw", "Box", "Split", "Erase", "ghosts", "focus"])
+            check_roll_row(mut scene, mut p, content, header.child("pr_scroll"), ["zoom_out", "zoom_in", "rows_out", "rows_in", "sc_up", "sc_dn", "sel_all"])
+            let inner = side.inset(PANEL_GAP)
+            let .Some(last) = scene.rect_of(sidebar.index(3)) else { assert false; return }
+            let .Some(edit) = scene.rect_of(sidebar.child("edit")) else { assert false; return }
+            assert last.bottom() <= edit.y
+            check_roll_row(mut scene, mut p, inner, sidebar.child("edit"), ["dup", "del", "clr"])
+            check_roll_row(mut scene, mut p, inner, sidebar.child("pitch"), ["oct_d", "oct_u", "down", "up"])
+            check_roll_row(mut scene, mut p, inner, sidebar.child("timing"), ["qnt", "leg", "split", "join"])
+            check_roll_row(mut scene, mut p, inner, sidebar.child("clipboard"), ["cut", "copy", "paste"])
+            check_roll_row(mut scene, mut p, inner, sidebar.child("grid"), ["snap", "family", "fit"])
+            // Workspace tabs return to the last sub-view used in each group.
+            studio_input(mut scene, mut p, .Activate { id: top.child("sound") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Library
+            studio_input(mut scene, mut p, .Activate { id: sub.child("device") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Device
+            studio_input(mut scene, mut p, .Activate { id: top.child("compose") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Roll
+            studio_input(mut scene, mut p, .Activate { id: sub.child("tempo") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: top.child("sound") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Device
+            studio_input(mut scene, mut p, .Activate { id: top.child("compose") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            assert p.state.page == .Tempo
+        }
+    }
+}
+
+test "Ableton-style Loop Brace drags handles, slides, loops sub-bar spans, toggles LOOP and saves cleanly" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        s.session.set_bpm(120.0f32) // 50 frames per tick
+        // Select 3 notes on track 3 and press Ctrl+L (.LoopSelection) -> tight 3-note loop!
+        for j in 0..s.session.tracks[3].notes.len() { s.session.tracks[3].notes[j].selected = j < 3u64 }
+        update_studio(mut s, .LoopSelection, mut cmds)
+        assert s.session.loop_enabled && s.session.loop_begin_tick() == 240u32 && s.session.loop_finish_tick() == 1680u32
+        assert s.session.playhead_tick == 240.0f32
+
+        // Playback wraps sample-accurately inside the 3-note sub-bar loop (1440 ticks = 72000 frames = 281.25 blocks).
+        s.session.toggle_play()
+        for _ in 0..285u64 { let _ = s.session.render_block_interleaved() }
+        assert s.session.playing && s.session.playhead_tick >= 240.0f32 && s.session.playhead_tick < 1680.0f32
+
+        // Turning LOOP off lets playback pass right through tick 1680 and stop cleanly at song end.
+        update_studio(mut s, .ToggleLoop, mut cmds)
+        assert !s.session.loop_enabled
+        s.session.seek(1600u32)
+        for _ in 0..30u64 { let _ = s.session.render_block_interleaved() }
+        assert s.session.playing && s.session.playhead_tick > 1680.0f32
+
+        // Save/load preserves loop_enabled and exact tick brace.
+        let doc = StudioSessionDoc.from_session(s.session)
+        let restored = doc.to_session()?
+        assert !restored.loop_enabled && restored.loop_begin_tick() == 240u32 && restored.loop_finish_tick() == 1680u32
+
+        // Dragging right handle and sliding middle bar in Piano Roll ruler (960 px grid across 7680 ticks -> 1 px = 8 ticks).
+        s.session.playing = false
+        let r = ui.Rect.new(276.0f32, 92.0f32, 1016.0f32, RULER_H)
+        // Right handle is at 56 + 1680/8 = 266 px -> drag right to 56 + 2400/8 = 356 px.
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Start, r, 266.0f32, 5.0f32, 266.0f32, 5.0f32)) }, mut cmds)
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Move, r, 266.0f32, 5.0f32, 356.0f32, 5.0f32)) }, mut cmds)
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.End, r, 266.0f32, 5.0f32, 356.0f32, 5.0f32)) }, mut cmds)
+        assert s.session.loop_begin_tick() == 240u32 && s.session.loop_finish_tick() == 2400u32
+
+        // Slide the middle of the brace right by 480 ticks (60 px: 200 -> 260 px) preserving its 2160-tick length.
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Start, r, 200.0f32, 5.0f32, 200.0f32, 5.0f32)) }, mut cmds)
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.End, r, 200.0f32, 5.0f32, 260.0f32, 5.0f32)) }, mut cmds)
+        assert s.session.loop_begin_tick() == 720u32 && s.session.loop_finish_tick() == 2880u32
+
+        // Click on the brace without dragging toggles LOOP back on!
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Start, r, 220.0f32, 5.0f32, 220.0f32, 5.0f32)) }, mut cmds)
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.End, r, 220.0f32, 5.0f32, 220.0f32, 5.0f32)) }, mut cmds)
+        assert s.session.loop_enabled
+
+        // Dragging the loop brace live during playback must NOT seek or interrupt playback on .Move!
+        s.session.set_loop(0u32, 4u32)
+        s.session.seek(1920u32) // Bar 2
+        s.session.toggle_play()
+        for _ in 0..8u64 { let _ = s.session.render_block_interleaved() }
+        let mid_tick = s.session.playhead_tick
+        // Grab left handle (x = 56) and drag past the playhead to bar 3 (x = 56 + 3840/8 = 536) during .Move:
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Start, r, 56.0f32, 5.0f32, 56.0f32, 5.0f32)) }, mut cmds)
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.Move, r, 56.0f32, 5.0f32, 536.0f32, 5.0f32)) }, mut cmds)
+        assert s.session.playhead_tick == mid_tick && s.session.playing
+        // Only on .End (release), since playhead is outside [3840, 7680), jump cleanly once to 3840!
+        update_studio(mut s, .RulerDrag { ev: local_drag(drag_at(.End, r, 56.0f32, 5.0f32, 536.0f32, 5.0f32)) }, mut cmds)
+        assert s.session.loop_begin_tick() == 3840u32 && s.session.playhead_tick == 3840.0f32 && s.session.playing
+        s.session.toggle_play()
+
+        // Layout lint passes cleanly with transport LOOP button and expanded brace ruler at both sizes.
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            for page in [StudioPage.Roll, .Arrange, .Tempo] {
+                s.page = page
+                let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+                let shell = ui.FakeShell {}
+                let _ = scene.step(s, mut shell, ui.OutlineText {})
+                assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            }
+        }
+    }
+}

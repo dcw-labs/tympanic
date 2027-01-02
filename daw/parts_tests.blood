@@ -1,0 +1,166 @@
+namespace tympanic.daw
+
+test "Arrangement inspection counts clipped gates and real rests, ignoring drums and muted guide notes in harmony" {
+    let s = DawSession.new_project()
+    s.set_song_bars(4)
+    let _ = s.add_note(0, 1800, 360, 60, 90)
+    let _ = s.add_note(0, 1920, 960, 64, 95)
+    let _ = s.add_note(0, 1920, 960, 67, 90)
+    let _ = s.add_note(0, 2100, 240, 60, 80)
+    let _ = s.add_note(0, 2880, 120, 66, 78)
+    let _ = s.add_track(.Drums { kind: .DeepCircuit }, "")?
+    let _ = s.add_note(1, 3900, 80, 37, 95)
+    let _ = s.add_track(.Modal { kind: .FeltPiano }, "Guide")?
+    let _ = s.add_note(2, 1920, 3840, 25, 100)
+    s.tracks[2].muted = true
+    let args = MusicRange { start_bar: 1, bars: .Some(2) }
+    let view = read_music(s, args)?
+    let part = view.report.tracks[0]
+    assert part.notes == 5 && part.low == .Some(60) && part.high == .Some(67)
+    assert part.rest_ticks == 2760 && part.max_polyphony == 4 && part.same_pitch_overlaps == 1
+    assert part.out_of_scale == 1 && view.report.tracks[1].out_of_scale == 0
+    assert !view.report.tracks[2].audible
+    assert view.report.timeline[0].attacks == 4 && view.report.timeline[0].active_tracks == 1
+    assert view.report.timeline[1].attacks == 1 && view.report.timeline[1].harmony.is_empty()
+    assert view.chart.len() == 4 && view.chart[0].root % 12 == 0 && view.chart[0].third == 4
+    assert view.report.estimated_key.is_some() && !s.modified()
+    s.tracks[1].soloed = true
+    let kit = read_music(s, args)?
+    assert kit.chart.is_empty() && kit.report.estimated_key.is_none()
+    assert kit.report.timeline[0].active_tracks == 0
+    assert (try read_music(s, MusicRange { start_bar: 1, bars: .Some(std.u32.MAX) })).is_err()
+}
+
+test "Co-producer learns intervals, answers in gaps, protects the source and repeats from the same seed" {
+    let s = starter_session()
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    let req = PartRequest { kind: .Answer, expected_revision: 0, seed: 91, bars: .Some(3) }
+    let line = intersecting_notes(s.tracks[3], TickRange { start: 0, end: 5760 })
+    let model = learn_intervals(line.view_of())
+    assert model.steps[15] > 0 && model.pairs[15 * 25 + 14] > 0
+    let p = s.suggest_part(req)?
+    assert !s.auditioning() && s.tracks.len() == 6
+    assert (try s.suggest_part(req)).is_err()
+    s.review(p.id, .Preview)?
+    let fresh = s.tracks[6].notes.clone()
+    assert !fresh.is_empty()
+    for note in fresh {
+        assert s.is_in_scale(note.pitch) && note.start_tick + note.dur_tick <= 5760
+        for call in line {
+            assert note.start_tick + note.dur_tick <= call.start_tick || note.start_tick >= call.start_tick + call.dur_tick
+        }
+    }
+    s.review(p.id, .Reject)?
+    assert std.json.encode(StudioSessionDoc.from_session(s)) == before
+    let repeat = s.suggest_part(req)?
+    s.review(repeat.id, .Apply)?
+    assert s.tracks[6].notes == fresh && s.revision() == 1
+    assert (try s.suggest_part(req)).is_err()
+    assert s.history_step(false) && s.tracks.len() == 6
+}
+
+test "MCP stages voice-led backing for the requested bars with one undo and true empty bars" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        let _ = studio.session.add_note(0, 2040, 360, 60, 92)
+        let _ = studio.session.add_note(0, 2640, 720, 64, 100)
+        let _ = studio.session.add_note(0, 5760, 960, 67, 95)
+        let data = call_studio(mut studio, "inspect_arrangement", r#"{"start_bar":1,"bars":3}"#)?
+        let reading: MusicReading = std.json.decode(data)?
+        assert reading.timeline.len() == 3 && reading.timeline[1].active_tracks == 0
+        let pending: ProposalInfo = std.json.decode(call_studio(mut studio, "suggest_part",
+            r#"{"kind":"ensemble","expected_revision":0,"start_bar":1,"bars":3}"#)?)?
+        assert pending.steps.len() == 2 && !studio.session.modified()
+        let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"apply"}"#)?
+        assert studio.session.tracks.len() == 3 && studio.session.revision() == 1
+        for i in 1..3u64 {
+            assert !studio.session.tracks[i].notes.is_empty()
+            for n in studio.session.tracks[i].notes {
+                assert n.start_tick >= 1920 && n.start_tick + n.dur_tick <= 7680
+                assert n.start_tick + n.dur_tick <= 3840 || n.start_tick >= 5760
+                if i == 1 { assert n.pitch < 51 } else { assert n.pitch >= 55 && n.pitch <= 84 }
+            }
+        }
+        assert (try StudioSessionDoc.from_session(studio.session).validate()).is_ok()
+        assert studio.session.history_step(false) && studio.session.tracks.len() == 1
+        assert !studio.session.modified()
+    }
+}
+
+test "Co-producer rejects unavailable ideas before creating a project edit" {
+    let s = DawSession.new_project()
+    let req = PartRequest { kind: .Answer, expected_revision: 0 }
+    assert (try s.suggest_part(req)).is_err()
+    let _ = s.add_note(0, 0, s.song_ticks(), 61, 100)
+    assert (try s.suggest_part(req)).is_err()
+    req.kind = .Bass
+    req.preset_index = .Some(30)
+    assert (try s.suggest_part(req)).is_err()
+    assert !s.modified() && s.proposal_info().is_none()
+}
+
+test "Co-producer and local brief share the conductor grid and clip source gates in mixed meters" {
+    let s = mixed_take()?
+    let _ = s.add_note(0, 1200, 360, 60, 99)
+    let _ = s.add_note(0, 2160, 120, 65, 100)
+    let _ = s.add_note(0, 3120, 960, 71, 92)
+    let range = MusicRange { start_bar: 1, bars: .Some(1) }
+    let ctx = read_music(s, range)?
+    assert ctx.bounds == TickRange { start: 1440, end: 3120 }
+    assert ctx.report.bars == 1 && ctx.report.timeline[0].attacks == 1
+    assert ctx.report.tracks[0].rest_ticks == 1440 && ctx.report.tracks[0].notes == 2
+    assert ctx.slots.len() == 3 && ctx.slots[1] == 2400 && ctx.chart.len() == 2
+    assert ctx.sounding[0] && !ctx.sounding[1]
+    post_brief(mut s, "What fits this bar?", range)?
+    let request: ModelRequest = std.json.decode(model_request(s, "local", range)?)?
+    let input: ModelInput = std.json.decode(request.messages[1].content)?
+    assert input.start_tick == 1440 && input.end_tick == 3120 && input.bpm == 150.0
+    assert input.timeline.len() == 1 && input.timeline[0].meter == "7/8" && input.timeline[0].bar == 1
+    assert input.source_notes.len() == 1 && input.source_notes[0].start_tick == 2160
+    assert s.brief is .Some(b) && b.bars == 1
+    for kind in [PartIdea.Answer, .Ensemble] {
+        let p = s.suggest_part(PartRequest { kind, expected_revision: s.revision(), start_bar: 1, bars: .Some(1) })?
+        s.review(p.id, .Preview)?
+        for i in 1..s.tracks.len() {
+            assert !s.tracks[i].notes.is_empty()
+            for n in s.tracks[i].notes {
+                let end = n.start_tick + n.dur_tick
+                assert n.start_tick >= 1440 && end <= 3120
+                if kind == .Answer { assert n.start_tick >= 1560 && (end <= 2160 || n.start_tick >= 2280) }
+                else { assert end <= 2400 }
+            }
+        }
+        s.review(p.id, .Reject)?
+    }
+}
+
+test "Co-producer keeps even short strummed voicings and pickups inside every supported signature" {
+    let s = DawSession.new_project()
+    let meters: Vec<MeterPoint> = []
+    for den in [4u8, 8u8] {
+        for i in 1..(if den == 4 { 9u64 } else { 17u64 }) {
+            meters.push(MeterPoint { bar: meters.len().to_u32(), num: i.to_u8(), den })
+        }
+    }
+    s.edit_conductor(ConductorEdit { meters: .Some(meters) })?
+    s.set_song_bars(24)
+    for bar in 0..24u32 {
+        let width = s.bar_ticks(bar)
+        let split = harmony_split(s.conductor.meter_at(bar))
+        assert split >= 120 && width - split >= 120
+        let _ = s.add_note(0, s.bar_start(bar) + (if bar % 2 == 0 { 0u32 } else { split }), 60,
+            60 + (bar % 7).to_u8(), 100)
+    }
+    let ctx = read_music(s, MusicRange {})?
+    assert ctx.chart.len() == 48 && ctx.report.timeline.len() == 24
+    for seed in 0..8 {
+        let rng = std.rand.seeded(seed)
+        for line in [groove_bass(ctx, mut rng), groove_chords(ctx, mut rng)] {
+            assert line.notes.len() >= 24
+            for n in line.notes {
+                let slot = harmony_slot(ctx.slots.view_of(), n.start_tick)
+                assert ctx.sounding[slot] && n.dur_tick > 0 && n.start_tick + n.dur_tick <= ctx.slots[slot + 1]
+            }
+        }
+    }
+}

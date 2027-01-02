@@ -1,0 +1,259 @@
+namespace tympanic.synth
+
+// Keep the probe and analysis independent of the rack oscillator. Integer
+// cycles allow a rectangular window even at the 6.4 Hz drum offset.
+priv fn insert_probe(n: u64, hz: f64, rate: f64) -> Vec<f32> {
+    let signal = Vec.filled(n, 0.0f32)
+    let step = std.f64.TAU * hz / rate
+    for i in 0..n { signal[i] = std.f64.sin(step * i.to_f64()).to_f32() }
+    signal
+}
+
+priv fn insert_bin(samples: [f32], hz: f64, rate: f64) -> f64 {
+    let real = 0.0f64
+    let imag = 0.0f64
+    let step = std.f64.TAU * hz / rate
+    for i in 0..samples.len() {
+        let (sn, cs) = std.f64.sin_cos(step * i.to_f64())
+        real += samples[i].to_f64() * cs
+        imag += samples[i].to_f64() * sn
+    }
+    2.0 * std.f64.sqrt(real * real + imag * imag) / samples.len().to_f64()
+}
+
+test "doubler shifts stereo voices up and down in cents at three sample rates" {
+    for rate in [8000u64, 48000u64, 192000u64] {
+        // Measure a steady section between head changes.
+        let sr = rate.to_f64()
+        let n = rate / 4
+        let rack = InsertRack.new(rate.to_f32())
+        let cfg = InsertConfig { kind: .Doubler, params: [1.0, 0.25, 1.0, 1.0] }
+        let l = insert_probe(n, 1000.0, sr)
+        let r = l.clone()
+        rack.process_block(mut l.slice_mut(0, n), mut r.slice_mut(0, n), [], [], n, 120.0, insert_single(cfg))
+        let left = 1200.0 * std.f64.log2(insert_period_hz(l[rate / 20..n], sr) / 1000.0)
+        let right = 1200.0 * std.f64.log2(insert_period_hz(r[rate / 20..n], sr) / 1000.0)
+        assert (left - 20.0).abs() < 0.05 && (right + 20.0).abs() < 0.05
+        provide { std.sys.Host } {
+            std.sys.Stdio.write_out("Doubler at $rate Hz, L $left ct R $right ct\n")?
+        }
+    }
+}
+
+test "doubler holds a fixed delay at zero detune, folds width and crossfades delay edits" {
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .Doubler, params: [0.0, 0.25, 1.0, 1.0] }
+    let l = [0.0f32; 3072]
+    let r = [0.0f32; 3072]
+    l[0] = 0.5
+    r[1] = -0.75
+    rack.process_block(mut l, mut r, [], [], 3072, 120.0, insert_single(cfg))
+    for i in 0..3072u64 {
+        assert l[i] == (if i == 960 { 0.5 } else { 0.0 })
+        assert r[i] == (if i == 961 { -0.75 } else { 0.0 })
+    }
+    rack.reset()
+    cfg.params = [0.0, 0.0, 0.0, 1.0]
+    l = [1.0; 3072]
+    r = [0.0; 3072]
+    rack.process_block(mut l, mut r, [], [], 3072, 120.0, insert_single(cfg))
+    assert l == r && l[671] == 0.0 && l[672] == 0.5
+    // Replace the near head's source with silence. The old 14 ms read is
+    // silent for 14 ms after the edit, while the new 38 ms read is still live.
+    l = [0.0; 3072]
+    r = [0.0; 3072]
+    rack.process_block(mut l, mut r, [], [], 672, 120.0, insert_single(cfg))
+    cfg.params[1] = 1.0
+    l = [0.0; 3072]
+    r = [0.0; 3072]
+    rack.process_block(mut l, mut r, [], [], 3072, 120.0, insert_single(cfg))
+    assert l == r
+    for i in 0..960u64 {
+        assert (l[i] - 0.5 * (i + 1).to_f32() / 960.0).abs() < 0.00001
+    }
+    assert l[1000] == 0.5 && l[1152] == 0.0
+}
+
+test "doubler head wraps stay continuous and returning detune to zero removes all moving taps" {
+    let n = 144000u64
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .Doubler, params: [1.0, 0.25, 1.0, 1.0] }
+    let dry = insert_probe(n, 527.0, 48000.0)
+    let l = dry.clone()
+    let r = dry.clone()
+    rack.process_block(mut l.slice_mut(0, n), mut r.slice_mut(0, n), [], [], n, 120.0, insert_single(cfg))
+    let side = 0.0f32
+    for i in 2400..n {
+        assert (l[i] - l[i - 1]).abs() < 0.071 && (r[i] - r[i - 1]).abs() < 0.071
+        side += (l[i] - r[i]).abs()
+    }
+    assert side > 60000.0
+    cfg.params[0] = 0.0
+    let a = [0.0f32; 960]
+    let b = [0.0f32; 960]
+    rack.process_block(mut a, mut b, [], [], 960, 120.0, insert_single(cfg))
+    for i in 288..960u64 { assert a[i] == dry[n - 960 + i] && b[i] == a[i] }
+}
+
+test "rotary separates the bass and horn rates and applies Doppler as well as gain" {
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .Rotary, params: [1.0, 1.0, 0.0, 1.0] }
+    let n = 72000u64
+    let l = insert_probe(n, 80.0, 48000.0)
+    let r = insert_probe(n, 2400.0, 48000.0)
+    rack.process_block(mut l.slice_mut(0, n), mut r.slice_mut(0, n), [], [], n, 120.0, insert_single(cfg))
+    let drum = insert_bin(l[12000..n], 86.4, 48000.0)
+    let bleed = insert_bin(l[12000..n], 88.0, 48000.0)
+    let horn = insert_bin(r[12000..n], 2408.0, 48000.0)
+    let second = insert_bin(r[12000..n], 2416.0, 48000.0)
+    let low = insert_bin(r[12000..n], 2406.4, 48000.0)
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("Rotary 80 Hz offsets 6.4 $drum 8 $bleed, 2400 Hz offsets 6.4 $low 8 $horn 16 $second\n")?
+    }
+    assert drum > 0.1 && bleed < 0.01
+    assert horn > 0.1 && horn > 4.0 * low && second > 0.06
+}
+
+test "rotary crossover recombines flat, mic spread opens a mono source and the horn speeds up first" {
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .Rotary, params: [0.0, 0.0, 1.0, 1.0] }
+    for hz in [80.0f32, 800.0f32, 4000.0f32] {
+        assert (insert_tone_gain(mut rack, cfg, hz, 0.25) - 1.0).abs() < 0.003
+    }
+    rack.reset()
+    cfg.params = [0.0, 0.9, 0.0, 1.0]
+    let l = [0.0f32; 4800]
+    for i in 0..4800u64 { l[i] = audio.fast_sin01(i.to_f32() / 36.0) }
+    let source = l
+    let r = source
+    rack.process_block(mut l, mut r, [], [], 4800, 120.0, insert_single(cfg))
+    assert l == r
+    cfg.params[0] = 1.0
+    cfg.params[2] = 1.0
+    l = source
+    r = source
+    rack.process_block(mut l, mut r, [], [], 4800, 120.0, insert_single(cfg))
+    let side = 0.0f32
+    for i in 480..4800u64 { side += (l[i] - r[i]).abs() }
+    assert side > 1000.0
+    assert (rack.slots[0].state.rotor.horn - 1.7).abs() < 0.002
+    assert (rack.slots[0].state.rotor.drum - 0.8).abs() < 0.002
+    for _ in 0..16u64 {
+        l = source
+        r = source
+        rack.process_block(mut l, mut r, [], [], 4800, 120.0, insert_single(cfg))
+    }
+    assert rack.slots[0].state.rotor.horn == 8.0 && rack.slots[0].state.rotor.drum == 6.4
+}
+
+test "ring mod produces two balanced sidebands, rejects carrier and DC, and rotates stereo phase" {
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertConfig { kind: .RingMod, params: [0.5, 1.0, 1.0, 1.0] }
+    let n = 24000u64
+    let l = insert_probe(n, 1000.0, 48000.0)
+    let r = l.clone()
+    rack.process_block(mut l.slice_mut(0, n), mut r.slice_mut(0, n), [], [], n, 120.0, insert_single(cfg))
+    for i in 12000..n { assert (l[i] + r[i]).abs() < 0.000003 }
+    let lower = insert_bin(l[12000..n], 840.0, 48000.0)
+    let upper = insert_bin(l[12000..n], 1160.0, 48000.0)
+    let source = insert_bin(l[12000..n], 1000.0, 48000.0)
+    let carrier = insert_bin(l[12000..n], 160.0, 48000.0)
+    assert (lower - 0.5).abs() < 0.001 && (upper - 0.5).abs() < 0.001
+    assert source < 0.00001 && carrier < 0.00001
+    rack.reset()
+    cfg.params[1] = 0.0
+    l = insert_probe(n, 160.0, 48000.0)
+    r = l.clone()
+    rack.process_block(mut l.slice_mut(0, n), mut r.slice_mut(0, n), [], [], n, 120.0, insert_single(cfg))
+    let dc = insert_bin(l[12000..n], 0.0, 48000.0) * 0.5
+    assert l == r && dc < 0.00001
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("Ring 840 $lower 1160 $upper source $source carrier $carrier, matched-tone DC $dc\n")?
+    }
+}
+
+test "ring mod oversampling rejects the folded upper sideband and tone softens the input" {
+    let rack = InsertRack.new(8000.0)
+    let cfg = InsertConfig { kind: .RingMod, params: [0.9, 0.0, 1.0, 1.0] }
+    let n = 4000u64
+    let r = Vec.filled(n, 0.0f32)
+    let l = insert_probe(n, 3000.0, 8000.0)
+    rack.process_block(mut l.slice_mut(0, n), mut r.slice_mut(0, n), [], [], n, 120.0, insert_single(cfg))
+    // A 2,560 Hz carrier would fold 5,560 Hz to 2,440 Hz at 1x.
+    let wanted = insert_bin(l[2000..n], 440.0, 8000.0)
+    let fold = insert_bin(l[2000..n], 2440.0, 8000.0)
+    rack.reset()
+    cfg.params[2] = 0.0
+    l = insert_probe(n, 3000.0, 8000.0)
+    rack.process_block(mut l.slice_mut(0, n), mut r.slice_mut(0, n), [], [], n, 120.0, insert_single(cfg))
+    let dark = insert_bin(l[2000..n], 440.0, 8000.0)
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("Ring at 8 kHz wanted $wanted alias $fold relative ${20.0 * std.f64.log10(fold / wanted)} dB, dark $dark\n")?
+    }
+    assert wanted > 0.42 && fold < wanted * 0.00001 && dark < wanted * 0.02
+    for x in r { assert x == 0.0 }
+}
+
+test "ring mod rejects images close to Nyquist at both CD and Studio rates" {
+    let cfg = InsertConfig { kind: .RingMod, params: [1.0, 0.0, 1.0, 1.0] }
+    for rate in [44100u64, 48000u64] {
+        let rack = InsertRack.new(rate.to_f32())
+        let sr = rate.to_f64()
+        // Place either the input image or the wanted upper product close
+        // to the transition band. A half-second window spans whole cycles.
+        for offset in [1280.0f64, 3840.0f64] {
+            rack.reset()
+            let input = 0.5 * sr - offset
+            let l = insert_probe(rate, input, sr)
+            let r = Vec.filled(rate, 0.0f32)
+            rack.process_block(mut l.slice_mut(0, rate), mut r.slice_mut(0, rate), [], [], rate, 120.0, insert_single(cfg))
+            let tail = l[rate / 2..rate]
+            let wanted = insert_bin(tail, input - 5120.0, sr)
+            let image = insert_bin(tail, sr - input - 5120.0, sr)
+            assert wanted > 0.01 && image < wanted * 0.00003
+            provide { std.sys.Host } {
+                std.sys.Stdio.write_out("Ring at $rate Hz, input $input Hz, alias ${20.0 * std.f64.log10(image / wanted)} dBr\n")?
+            }
+        }
+    }
+}
+
+test "doubler returns to its fixed tap over the full ramp even at 8 kHz" {
+    let rack = InsertRack.new(8000.0)
+    let cfg = InsertConfig { kind: .Doubler, params: [1.0, 0.25, 1.0, 1.0] }
+    // After 200 ms the shifted and fixed heads are nearly opposite in phase.
+    let l = insert_probe(1600, 200.0, 8000.0)
+    let r = l.clone()
+    rack.process_block(mut l.slice_mut(0, 1600), mut r.slice_mut(0, 1600), [], [], 1600, 120.0, insert_single(cfg))
+    cfg.params[0] = 0.0
+    let fixed = insert_probe(96, 200.0, 8000.0)
+    let a = fixed.clone()
+    let b = fixed.clone()
+    rack.process_block(mut a.slice_mut(0, 96), mut b.slice_mut(0, 96), [], [], 96, 120.0, insert_single(cfg))
+    let step = 0.0f32
+    for i in 1..96u64 {
+        step = std.f32.max(step, std.f32.max((a[i] - a[i - 1]).abs(), (b[i] - b[i - 1]).abs()))
+        if i >= 47 { assert (a[i] - fixed[i]).abs() < 0.000001 && a[i] == b[i] }
+    }
+    assert step < 0.21
+    provide { std.sys.Host } { std.sys.Stdio.write_out("Doubler 8 kHz detune return, maximum step $step\n")? }
+}
+
+test "doubler handovers avoid long dropouts on sustained out-of-phase bass" {
+    // A 10 ms gap between the two left taps is exactly 1.5 cycles at 150 Hz.
+    // Check the 100 ms around the first handover at the default seven cents.
+    let rack = InsertRack.new(48000.0)
+    let cfg = InsertKind.Doubler.defaults()
+    cfg.params[3] = 1.0
+    let n = 67200u64
+    let l = insert_probe(n, 150.0, 48000.0)
+    let r = Vec.filled(n, 0.0f32)
+    rack.process_block(mut l.slice_mut(0, n), mut r.slice_mut(0, n), [], [], n, 120.0, insert_single(cfg))
+    let level = audio.level_db(l[57600..62400])
+    provide { std.sys.Host } { std.sys.Stdio.write_out("Doubler 150 Hz handover, 100 ms RMS $level dBFS\n")? }
+    assert level > -5.0
+    for i in 2400..n {
+        assert (l[i] - l[i - 1]).abs() < 0.021
+        assert r[i] == 0.0
+    }
+}

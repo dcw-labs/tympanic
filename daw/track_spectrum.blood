@@ -1,0 +1,135 @@
+/// Measure the same post-fader, pre-return stereo signals printed by stems.
+/// One pass reads all tracks so comparisons use identical transport history.
+namespace tympanic.daw
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct SpectrumArgs {
+    track_idx: Option<u64> = .None
+    start_bar: u32 = 0
+    bars: Option<u32> = .None
+}
+
+@derive(std.Json)
+priv struct TrackSpectrum {
+    track_idx: u64
+    bus: bool = false
+    group: Option<u64> = .None
+    rms_dbfs: f32 = -120.0
+    crest_db: f32 = 0.0
+    centroid_hz: f32 = 0.0
+    stereo_width: f32 = 0.0
+    transients_per_second: f32 = 0.0
+    energy_fraction: Vec<f32> = []
+}
+
+@derive(std.Json)
+priv struct SpectrumReport {
+    revision: u64
+    start_bar: u32
+    bars: u32
+    edges_hz: Vec<u32> = [0, 80, 250, 500, 2000, 6000, 24000]
+    tracks: Vec<TrackSpectrum> = []
+}
+
+priv struct SpectrumAccum {
+    bands: [f64; 6] = [0.0; 6]
+    weighted: f64 = 0.0
+    side: f64 = 0.0
+    prior: f64 = 0.0
+    hits: u64 = 0
+    next_hit: u64 = 0
+}
+
+priv fn spectrum_window(mut win: MaskWindow, ti: u64, mut data: SpectrumAccum) {
+    // Z = FFT(L + iR). Summing conjugate bin powers cancels cross terms.
+    let first = win.written % MASK_FFT
+    for j in 0..MASK_FFT {
+        let p = win.taps[ti].ring[(first + j) % MASK_FFT]
+        win.re[j] = p.l * win.taper[j]
+        win.im[j] = p.r * win.taper[j]
+    }
+    audio.fft_radix2_inplace(mut win.re, mut win.im, MASK_FFT)
+    let power = 0.0
+    for k in 1..=MASK_FFT / 2 {
+        let hz = k.to_f64() * audio.SR_F64 / MASK_FFT.to_f64()
+        let band = if hz < 80.0 { 0u64 } else if hz < 250.0 { 1u64 } else if hz < 500.0 { 2u64 }
+            else if hz < 2000.0 { 3u64 } else if hz < 6000.0 { 4u64 } else { 5u64 }
+        let e = 0.0
+        for bin in [k, MASK_FFT - k] {
+            let x = win.re[bin].to_f64()
+            let y = win.im[bin].to_f64()
+            e += x*x + y*y
+            if bin == MASK_FFT / 2 { break }
+        }
+        power += e
+        data.bands[band] += e
+        data.weighted += hz * e
+    }
+    // A rising edge of at least 6 dB over the preceding window, above
+    // roughly -60 dBFS, with a three-hop refractory interval.
+    if power > 1.6 && power > 4.0 * data.prior && win.written >= data.next_hit {
+        data.hits += 1
+        data.next_hit = win.written + 3 * MASK_HOP
+    }
+    data.prior = power
+}
+
+priv fn spectrum_report(doc: StudioSessionDoc, revision: u64, args: SpectrumArgs) -> SpectrumReport fails { StudioError } {
+    let bars = range_bars(doc, args.start_bar, args.bars)?
+    if args.track_idx is .Some(i) && i >= doc.tracks.len() { fail StudioError { detail: "Unknown spectrum track" } }
+    let (s, pass) = begin_mix_pass(doc, args.start_bar, bars, 0.0)?
+    let count = s.tracks.len()
+    let win = mask_taps(count, 0, pass.offset)
+    let data = Vec.filled(count, SpectrumAccum {})
+    s.aux.taps = Vec.filled(2 * DAW_BLOCK * (FIRST_TRACK_TAP + count), 0.0f32)
+    while next_mix_block(mut s, mut pass)? is .Some(span) {
+        let (pos, n) = span
+        while pos < n {
+            let take = std.num.min(n - pos, MASK_HOP - win.written % MASK_HOP)
+            mask_feed(mut win, s.aux.taps.view_of(), pos, take)?
+            for ti in 0..count {
+                for j in (win.written - take)..win.written {
+                    let p = win.taps[ti].ring[j % MASK_FFT]
+                    let side = p.l.to_f64() - p.r.to_f64()
+                    data[ti].side += 0.5 * side * side
+                }
+                if win.written % MASK_HOP == 0 { spectrum_window(mut win, ti, mut data[ti]) }
+            }
+            pos += take
+        }
+    }
+    let frames = win.written
+    let stop = ((frames + MASK_HOP - 1) / MASK_HOP + 1) * MASK_HOP
+    while win.written < stop {
+        let take = MASK_HOP - win.written % MASK_HOP
+        mask_feed(mut win, [], 0, take)?
+        for ti in 0..count { spectrum_window(mut win, ti, mut data[ti]) }
+    }
+    let report = SpectrumReport { revision, start_bar: args.start_bar, bars }
+    for ti in 0..count {
+        if args.track_idx is .Some(i) && ti != i { continue }
+        let row = TrackSpectrum { track_idx: ti, bus: s.tracks[ti].bus, group: s.tracks[ti].group }
+        let t = data[ti]
+        let sum = 0.0
+        for value in t.bands { sum += value }
+        for value in t.bands { row.energy_fraction.push((value / std.num.max(sum, 1.0e-30)).to_f32()) }
+        let sq = win.taps[ti].squares
+        if sq > 0.0 {
+            let rms = std.f64.sqrt(sq / (2.0 * frames.to_f64()))
+            row.rms_dbfs = audio.lin_to_db(rms)
+            row.crest_db = audio.lin_to_db(win.taps[ti].peak.to_f64() / rms)
+            row.stereo_width = std.f64.sqrt(t.side / sq).to_f32()
+            row.centroid_hz = (t.weighted / std.num.max(sum, 1.0e-30)).to_f32()
+            row.transients_per_second = (t.hits.to_f64() * audio.SR_F64 / frames.to_f64()).to_f32()
+        }
+        report.tracks.push(move row)
+    }
+    report
+}
+
+priv fn current_spectrum(s: DawSession, start: u32, bars: u32) -> Option<SpectrumReport> {
+    if !s.auditioning() && !s.in_gesture() && s.spectrum is .Some(r) && r.revision == s.revision() &&
+        r.start_bar == start && r.bars == bars { return .Some(r.clone()) }
+    .None
+}

@@ -1,0 +1,263 @@
+/// Four insert slots, a pre-insert compressor key and two post-fader
+/// stereo effects returns. Returns contain wet signal only.
+namespace tympanic.daw
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ReturnSettings {
+    pub room_level: f32 = 0.72
+    pub decay_s: f32 = 2.3
+    pub predelay_ms: f32 = 18.0
+    pub damping: f32 = 0.35
+    pub echo_level: f32 = 0.6
+    /// Normalized BeatDelay grid value, 0.875 is dotted eighth notes.
+    pub division: f32 = 0.875
+    pub feedback: f32 = 0.4
+    pub crossfeed: f32 = 0.82
+}
+
+pub fn ReturnSettings.valid(cfg: ReturnSettings) -> bool {
+    for val in [cfg.room_level, cfg.echo_level, cfg.damping, cfg.division, cfg.feedback, cfg.crossfeed] {
+        if !(val >= 0.0 && val <= 1.0) { return false }
+    }
+    cfg.decay_s >= 0.2 && cfg.decay_s <= 12.0 && cfg.predelay_ms >= 0.0 && cfg.predelay_ms <= 140.0
+}
+
+// Offline-only interleaved taps. Live sessions keep the buffer empty.
+// The three shared sources precede the variable number of track slots.
+priv const ROOM_TAP: u64 = 0
+priv const ECHO_TAP: u64 = 1
+priv const BEAT_TAP: u64 = 2
+priv const FIRST_TRACK_TAP: u64 = 3
+
+priv struct AuxMixer {
+    taps: Vec<f32> = []
+    tap_offset: u64 = 0
+    room_l: [f32; 256] = [0.0f32; 256]
+    room_r: [f32; 256] = [0.0f32; 256]
+    echo_l: [f32; 256] = [0.0f32; 256]
+    echo_r: [f32; 256] = [0.0f32; 256]
+    room: audio.HouseholderFdnReverb
+    echo: tympanic.synth.InsertRack
+    settings: ReturnSettings = ReturnSettings {}
+    room_tail: u64 = 0
+    echo_tail: u64 = 0
+    room_peak: f32 = 0.0
+    echo_peak: f32 = 0.0
+}
+
+@inline(always)
+priv fn capture_tap(mut a: AuxMixer, bus: u64, i: u64, l: f32, r: f32) {
+    if a.taps.is_empty() { return }
+    let pos = 2 * (bus * DAW_BLOCK + a.tap_offset + i)
+    a.taps[pos] = l
+    a.taps[pos + 1] = r
+}
+
+priv fn new_aux_mixer() -> AuxMixer {
+    let cfg = ReturnSettings {}
+    let room = audio.HouseholderFdnReverb.new(cfg.decay_s, cfg.predelay_ms, cfg.damping)
+    room.set_input_hpf_hz(210.0)
+    room.set_early_level(0.28)
+    AuxMixer { room, echo: tympanic.synth.InsertRack.new(audio.SR_F32) }
+}
+
+priv fn clear_aux(mut aux: AuxMixer, n: u64) {
+    for i in 0..n {
+        aux.room_l[i] = 0.0
+        aux.room_r[i] = 0.0
+        aux.echo_l[i] = 0.0
+        aux.echo_r[i] = 0.0
+    }
+}
+
+priv fn mix_returns(mut a: AuxMixer, cfg: ReturnSettings, mut l: [f32], mut r: [f32], bpm: f32) {
+    if a.settings != cfg {
+        a.room.set_params(cfg.decay_s, cfg.predelay_ms, cfg.damping)
+        a.settings = cfg
+    }
+    let n = l.len()
+    a.room_peak *= 0.86f32
+    a.echo_peak *= 0.86f32
+    // Continue emitting the tails even after every fader has been pulled down.
+    if a.room_tail > 0 {
+        for i in 0..n {
+            let (wl, wr) = a.room.step(a.room_l[i], a.room_r[i], (i & 31) == 0)
+            l[i] += wl * cfg.room_level
+            r[i] += wr * cfg.room_level
+            capture_tap(mut a, ROOM_TAP, i, wl * cfg.room_level, wr * cfg.room_level)
+            a.room_peak = std.num.max(a.room_peak, std.num.max(wl.abs(), wr.abs()) * cfg.room_level)
+        }
+        a.room_tail -= std.num.min(a.room_tail, n)
+    }
+    if a.echo_tail > 0 {
+        let slots = [tympanic.synth.InsertConfig {}; 4]
+        slots[0] = tympanic.synth.InsertConfig {
+            kind: .BeatDelay, params: [cfg.division, cfg.feedback, cfg.crossfeed, 1.0]
+        }
+        a.echo.process_block(mut a.echo_l, mut a.echo_r, [], [], n, bpm, slots)
+        for i in 0..n {
+            l[i] += a.echo_l[i] * cfg.echo_level
+            r[i] += a.echo_r[i] * cfg.echo_level
+            capture_tap(mut a, ECHO_TAP, i, a.echo_l[i] * cfg.echo_level, a.echo_r[i] * cfg.echo_level)
+            let peak = std.num.max(a.echo_l[i].abs(), a.echo_r[i].abs())
+            a.echo_peak = std.num.max(a.echo_peak, peak * cfg.echo_level)
+        }
+        a.echo_tail -= std.num.min(a.echo_tail, n)
+        if a.echo_tail == 0 { a.echo.reset() }
+    }
+}
+
+pub fn DawTrack.swap_inserts(mut tr: DawTrack, a: u64, b: u64) {
+    if a >= 4 || b >= 4 || a == b { return }
+    let tmp = tr.inserts[a]
+    tr.inserts[a] = tr.inserts[b]
+    tr.inserts[b] = tmp
+    // Both automation and physical controls follow the device.
+    for item in mut tr.mappings {
+        if item.target.control != .Insert { continue }
+        let slot = item.target.slot.to_u64() / 4
+        let dest = if slot == a { b } else if slot == b { a } else { continue }
+        item.target.slot = dest.to_u8() * 4 + item.target.slot % 4
+    }
+    for i in 0..4 { tr.live.inserts.swap(4 * a + i, 4 * b + i) }
+    for lane in mut tr.automation {
+        if lane.target.control != .Insert { continue }
+        let slot = lane.target.slot.to_u64() / 4
+        let dest = if slot == a { b } else if slot == b { a } else { continue }
+        lane.target.slot = dest.to_u8() * 4 + lane.target.slot % 4
+    }
+}
+
+pub fn DawTrack.insert_reduction(tr: DawTrack, slot: u64) -> f32 {
+    tr.rack.reduction_db(slot)
+}
+
+priv fn process_inserts(mut tr: DawTrack, side_l: [f32], side_r: [f32],
+    origin: f64, n: u64, tpf: f64, bpm: f32, playing: bool) {
+    let automated = playing && for lane in tr.automation {
+        if lane.target.control == .Insert && lane.enabled && !lane.points.is_empty() { break true }
+    } else { false }
+    if !automated && !tr.live.has_inserts {
+        tr.rack.process_block(mut tr.source_l.slice_mut(0, n), mut tr.source_r.slice_mut(0, n),
+            side_l, side_r, n, bpm, tr.inserts)
+        return
+    }
+    let offset = 0u64
+    while offset < n {
+        let stop = if automated { std.num.min(n, offset + 32) } else { n }
+        let tick = (origin + offset.to_f64() * tpf).to_f32()
+        let slots = tr.inserts
+        for lane in tr.automation {
+            if !automated || lane.target.control != .Insert || !lane.enabled || lane.points.is_empty() { continue }
+            let knob = lane.target.slot.to_u64()
+            slots[knob / 4].params[knob % 4] = lane.curve_at(tick)
+        }
+        if tr.live.has_inserts {
+            for k in 0..16 {
+                if tr.live.inserts[k] is .Some(x) { slots[k / 4].params[k % 4] = x }
+            }
+        }
+        let a = std.num.min(offset, side_l.len())
+        let b = std.num.min(stop, side_l.len())
+        tr.rack.process_block(mut tr.source_l.slice_mut(offset, stop), mut tr.source_r.slice_mut(offset, stop),
+            side_l[a..b], side_r[a..b], stop - offset, bpm, slots)
+        offset = stop
+    }
+}
+
+/// Capture every requested key before applying any user's inserts. This also
+/// supports two tracks keying each other without a circular audio dependency.
+priv fn insert_pass(mut s: DawSession, time: RenderClock, n: u64) {
+    for ti in 0..s.tracks.len() {
+        let .Some(key) = s.tracks[ti].sidechain else { continue }
+        if key >= s.tracks.len() || key >= STUDIO_MAX_TRACKS { continue }
+        let start = key * DAW_BLOCK
+        for j in 0..n {
+            s.keys_l[start + j] = if s.tracks[key].muted { 0.0 } else { s.tracks[key].source_l[j] }
+            s.keys_r[start + j] = if s.tracks[key].muted { 0.0 } else { s.tracks[key].source_r[j] }
+        }
+    }
+    for ti in 0..s.tracks.len() {
+        if !s.tracks[ti].bus { strip_inserts(mut s,time,n,ti) }
+    }
+}
+
+priv fn strip_inserts(mut s: DawSession, time: RenderClock, n: u64, ti: u64) {
+    let key = s.tracks[ti].sidechain ?? STUDIO_MAX_TRACKS
+    let external = key < s.tracks.len() && key < STUDIO_MAX_TRACKS
+    let start = if external { key * DAW_BLOCK } else { 0u64 }
+    let stop = if external { start + n } else { 0u64 }
+    process_inserts(mut s.tracks[ti], s.keys_l[start..stop], s.keys_r[start..stop], time.origin, n, time.tpf, time.bpm, s.playing)
+}
+
+test "Mixer automates insert knobs without changing the base device and moves curves with devices" {
+    let s = starter_session()
+    s.tracks[0].soloed = true
+    s.tracks[0].inserts[0] = tympanic.synth.InsertKind.Stereo.defaults()
+    let base = s.tracks[0].inserts[0]
+    s.tracks[0].replace_lane(AutomationLane {
+        target: LaneId { control: .Insert, slot: 1 }
+        points: [ControlPoint { tick: 0, value: 0.0 }]
+    })?
+    s.playing = true
+    assert playback_budget(mut s) > 0.0
+    assert s.tracks[0].peak_l > 0.0 && s.tracks[0].peak_r < 0.00001
+    assert s.tracks[0].inserts[0] == base
+    s.begin_edit("rack order")
+    s.tracks[0].swap_inserts(0, 3)
+    assert s.finish_edit()
+    assert s.tracks[0].automation[0].target.slot == 13 && s.tracks[0].inserts[3] == base
+    assert s.history_step(false)
+    assert s.tracks[0].automation[0].target.slot == 1 && s.tracks[0].inserts[0] == base
+    let doc = StudioSessionDoc.from_session(s)
+    let read = StudioSessionDoc.decode_json(std.json.encode(doc))?.to_session()?
+    assert read.tracks[0].inserts[0] == base
+    doc.tracks[2].sidechain = .Some(2)
+    assert (try doc.validate()).is_err()
+    doc.tracks[2].sidechain = .Some(0)
+    doc.tracks[1].inserts[2].params[3] = -0.01
+    assert (try doc.validate()).is_err()
+}
+
+test "Mixer taps a compressor key before inserts independent of processing order or solo" {
+    let s = starter_session()
+    s.tracks[1].inserts[0] = tympanic.synth.InsertKind.Compressor.defaults()
+    s.tracks[1].inserts[0].params = [0.4, 0.9, 0.2, 1.0]
+    s.tracks[1].sidechain = .Some(0)
+    s.tracks[1].soloed = true
+    s.tracks[0].inserts[0] = tympanic.synth.InsertKind.Stereo.defaults()
+    s.tracks[0].inserts[0].params = [0.0, 0.5, 0.0, 1.0]
+    for i in 0..DAW_BLOCK {
+        // Opposite channels cancel entirely in the source's first mono insert.
+        s.tracks[0].source_l[i] = 0.9
+        s.tracks[0].source_r[i] = -0.9
+        s.tracks[1].source_l[i] = 0.01
+        s.tracks[1].source_r[i] = 0.01
+    }
+    insert_pass(mut s, render_clock(s.conductor, 0, DAW_BLOCK), DAW_BLOCK)
+    assert s.tracks[0].source_l[255].abs() < 0.0001
+    assert s.tracks[1].insert_reduction(0) > 5.0 && s.tracks[1].source_l[255].abs() < 0.007
+    s.tracks[1].rack.reset()
+    s.tracks[0].muted = true
+    insert_pass(mut s, render_clock(s.conductor, 0, DAW_BLOCK), DAW_BLOCK)
+    assert s.tracks[1].insert_reduction(0) == 0.0
+}
+
+test "Mixer returns are wet only and echo trails remain after a send closes" {
+    let aux = new_aux_mixer()
+    let l: [f32; 256] = [0.0f32; 256]
+    let r: [f32; 256] = [0.0f32; 256]
+    let cfg = ReturnSettings { division: 0.0 }
+    aux.echo_l[0] = 0.5
+    aux.echo_tail = 48000
+    mix_returns(mut aux, cfg, mut l, mut r, 120.0)
+    for x in l { assert x.abs() < 1.0e-9 }
+    for _ in 0..12u64 {
+        clear_aux(mut aux, DAW_BLOCK)
+        mix_returns(mut aux, cfg, mut l, mut r, 120.0)
+    }
+    let peak = 0.0f32
+    for x in l { peak = std.num.max(peak, x.abs()) }
+    assert peak > 0.02
+}

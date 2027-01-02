@@ -1,0 +1,294 @@
+/// Editable tick-time control envelopes. Values are normalized to the target's
+/// display range, so points survive preset swaps without changing time or scale.
+namespace tympanic.daw
+
+pub const MAX_LANE_POINTS: u64 = 4096
+pub const MAX_TRACK_POINTS: u64 = 16384
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Control {
+    Volume, Pan, Expression, PitchBend, ModWheel, Sustain, Pressure,
+    Synth, Fx, Insert, Send, Macro, RackMacro, ChainSelector, Variation
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct LaneId {
+    pub control: Control
+    /// Zero-based knob index. Macros are 0..7. Insert knobs are 0..15 in rack order.
+    pub slot: u8 = 0
+}
+
+pub fn LaneId.valid(id: LaneId) -> bool {
+    match id.control {
+        .Synth => id.slot < 5
+        .Macro | .RackMacro => id.slot < 8
+        .Fx => id.slot < 4
+        .Insert => id.slot < 16
+        .Send => id.slot < 2
+        _ => id.slot == 0
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Curve {
+    Linear, Hold, Smooth, EaseIn, EaseOut
+}
+
+pub fn Curve.label(curve: Curve) -> str {
+    match curve {
+        .Linear => "Linear"
+        .Hold => "Hold"
+        .Smooth => "Smooth"
+        .EaseIn => "Ease in"
+        .EaseOut => "Ease out"
+    }
+}
+
+pub fn Curve.next(curve: Curve) -> Curve {
+    match curve {
+        .Linear => .Hold
+        .Hold => .Smooth
+        .Smooth => .EaseIn
+        .EaseIn => .EaseOut
+        .EaseOut => .Linear
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ControlPoint {
+    pub tick: u32
+    /// 0..1. Pan and pitch bend are centered at 0.5. Fader unity is 0.8.
+    pub value: f32
+    /// Shape of the segment going *out* of this point.
+    pub curve: Curve = .Linear
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct AutomationLane {
+    pub target: LaneId
+    pub enabled: bool = true
+    pub points: Vec<ControlPoint> = []
+}
+
+pub fn ControlPoint.valid(p: ControlPoint) -> bool {
+    p.tick <= CONDUCTOR_END && std.f32.is_finite(p.value) && p.value >= 0.0 && p.value <= 1.0
+}
+
+priv fn check_lane_end(lane: AutomationLane, limit: u32) fails { StudioError } {
+    for pt in lane.points {
+        if pt.tick > limit { fail StudioError { detail: "Automation exceeds 64 bars at the current meter" } }
+    }
+}
+
+pub fn AutomationLane.valid(lane: AutomationLane) -> bool {
+    if !lane.target.valid() || lane.points.len() > MAX_LANE_POINTS { return false }
+    for i in 0..lane.points.len() {
+        if !lane.points[i].valid() || (i > 0 && lane.points[i - 1].tick >= lane.points[i].tick) { return false }
+    }
+    true
+}
+
+priv fn validate_lanes(lanes: [AutomationLane]) fails { StudioError } {
+    let total = 0u64
+    for i in 0..lanes.len() {
+        if !lanes[i].valid() {
+            fail StudioError { detail: "Invalid target or envelope. Use up to $MAX_LANE_POINTS strictly increasing ticks and values in [0, 1]." }
+        }
+        total += lanes[i].points.len()
+        if total > MAX_TRACK_POINTS { fail StudioError { detail: "Too many automation points on one track" } }
+        for j in 0..i {
+            if lanes[i].target == lanes[j].target { fail StudioError { detail: "Duplicate automation target" } }
+        }
+    }
+}
+
+/// An exact point hit always wins over the previous segment, including Hold.
+/// Outside the envelope we chase the closest endpoint, independent of transport history.
+pub fn AutomationLane.value_at(lane: AutomationLane, tick: f32, base: f32) -> f32 {
+    if !lane.enabled || lane.points.is_empty() { return base }
+    lane.curve_at(tick)
+}
+
+pub fn AutomationLane.curve_at(lane: AutomationLane, tick: f32) -> f32 {
+    if lane.points.is_empty() { return 0.0 }
+    let i = lane.points.view_of().partition_point { p => p.tick.to_f32() <= tick }
+    if i == 0 { return lane.points[0].value }
+    let a = lane.points[i - 1]
+    if i == lane.points.len() || a.curve == .Hold { return a.value }
+    let b = lane.points[i]
+    let x = (tick - a.tick.to_f32()) / (b.tick - a.tick).to_f32()
+    std.f32.lerp(a.value, b.value, curve_weight(a.curve, x))
+}
+
+priv fn curve_weight(curve: Curve, x: f32) -> f32 {
+    match curve {
+        .Linear => x
+        .Hold => if x >= 1.0 { 1.0f32 } else { 0.0f32 }
+        .Smooth => std.f32.smoothstep(0.0, 1.0, x)
+        .EaseIn => x * x
+        .EaseOut => x * (2.0f32 - x)
+    }
+}
+
+pub fn AutomationLane.put(mut lane: AutomationLane, p: ControlPoint) -> bool {
+    if !p.valid() { return false }
+    let i = lane.points.view_of().partition_point { v => v.tick < p.tick }
+    if i < lane.points.len() && lane.points[i].tick == p.tick {
+        if lane.points[i] == p { return false }
+        lane.points[i] = p
+    } else {
+        if lane.points.len() >= MAX_LANE_POINTS { return false }
+        lane.points.insert(i, p) catch { NotFound { .. } => return false }
+    }
+    true
+}
+
+pub fn AutomationLane.erase(mut lane: AutomationLane, tick: u32) -> bool {
+    let i = lane.points.view_of().partition_point { v => v.tick < tick }
+    if i == lane.points.len() || lane.points[i].tick != tick { return false }
+    let _ = lane.points.remove(i) catch { NotFound { .. } => return false }
+    true
+}
+
+pub fn DawTrack.lane_index(tr: DawTrack, target: LaneId) -> Option<u64> {
+    for i in 0..tr.automation.len() {
+        if tr.automation[i].target == target { return .Some(i) }
+    }
+    .None
+}
+
+pub fn DawTrack.point_count(tr: DawTrack) -> u64 {
+    let count = 0u64
+    for lane in tr.automation { count += lane.points.len() }
+    count
+}
+
+pub fn DawTrack.control_at(tr: DawTrack, target: LaneId, tick: f32, base: f32) -> f32 {
+    let .Some(i) = tr.lane_index(target) else { return base }
+    tr.automation[i].value_at(tick, base)
+}
+
+/// Replace a whole envelope, or remove it with an empty points array. All
+/// validation runs before the edit, also when invoked by the assistant.
+pub fn DawTrack.replace_lane(mut tr: DawTrack, move lane: AutomationLane) fails { StudioError } {
+    if !lane.valid() { fail StudioError { detail: "Invalid automation lane. Check slots, tick order and normalized values." } }
+    let count = tr.point_count() + lane.points.len()
+    let old = tr.lane_index(lane.target)
+    if old is .Some(i) { count -= tr.automation[i].points.len() }
+    if count > MAX_TRACK_POINTS { fail StudioError { detail: "Too many automation points on track" } }
+    if old is .Some(i) {
+        if lane.points.is_empty() {
+            let _ = tr.automation.remove(i) catch { NotFound { .. } => return }
+        } else {
+            tr.automation[i] = move lane
+        }
+    } else if !lane.points.is_empty() {
+        tr.automation.push(move lane)
+    }
+}
+
+priv fn LaneId.cc(target: LaneId) -> Option<u8> {
+    match target.control {
+        .Volume => .Some(7)
+        .Pan => .Some(10)
+        .Expression => .Some(11)
+        .ModWheel => .Some(1)
+        .Sustain => .Some(64)
+        .Fx if target.slot == 2 => .Some(94)
+        .Fx if target.slot == 3 => .Some(91)
+        _ => .None
+    }
+}
+
+priv fn to_wire_value(target: LaneId, value: f32) -> i32 {
+    if target.control == .PitchBend {
+        return std.num.clamp(std.f32.round((value - 0.5f32) * 16384.0f32).to_i32(), -8192, 8191)
+    }
+    if target.control == .Sustain { return if value >= 0.5 { 127 } else { 0 } }
+    std.num.clamp(std.f32.round(value * 127.0f32).to_i32(), 0, 127)
+}
+
+/// Resample interpolated segments at 1/32 of a beat, keeping all off-grid
+/// breakpoints. Suppress duplicate wire values and leave native-only knobs out.
+pub fn AutomationLane.emit_controls(lane: AutomationLane, mut tr: tympanic.midi.MidiTrack, end: u32, start: u32 = 0) {
+    if start > end || !lane.enabled || lane.points.is_empty() { return }
+    let cc = lane.target.cc()
+    let kind = lane.target.control
+    if cc is .None && kind != .PitchBend && kind != .Pressure { return }
+    let tick = start
+    let point = 0u64
+    let last = std.i32.MIN
+    loop {
+        let value = to_wire_value(lane.target, lane.curve_at(tick.to_f32()))
+        if value != last {
+            if cc is .Some(num) {
+                tr.ccs.push(tympanic.midi.MidiCc { tick: tick - start, channel: tr.channel, cc: num, value: value.to_u8() })
+            } else if kind == .PitchBend {
+                tr.pitch_bends.push(tympanic.midi.MidiPitchBend { tick: tick - start, channel: tr.channel, value: value.to_i16() })
+            } else {
+                tr.aftertouches.push(tympanic.midi.MidiAftertouch { tick: tick - start, channel: tr.channel, pressure: value.to_u8() })
+            }
+            last = value
+        }
+        if tick == end { break }
+        while point < lane.points.len() && lane.points[point].tick <= tick { point += 1 }
+        if point >= lane.points.len() { break }
+        let next = std.num.min(end, lane.points[point].tick)
+        tick = if point == 0 || lane.points[point - 1].curve == .Hold { next }
+            else { std.num.min(next, tick + DAW_PPQN / 32) }
+    }
+    if kind == .Sustain && last != 0 {
+        tr.ccs.push(tympanic.midi.MidiCc { tick: end - start, channel: tr.channel, cc: 64, value: 0 })
+    }
+}
+
+test "Automation is ordered, replaceable, chaseable, editable and bounded" {
+    let lane = AutomationLane { target: LaneId { control: .Volume } }
+    assert lane.put(ControlPoint { tick: 120, value: 1.0 })
+    assert lane.put(ControlPoint { tick: 20, value: 0.0 })
+    assert lane.valid() && lane.value_at(0.0, 0.4) == 0.0
+    assert lane.value_at(70.0, 0.4) == 0.5 && lane.value_at(1000.0, 0.4) == 1.0
+    assert lane.put(ControlPoint { tick: 20, value: 0.0, curve: .Hold })
+    assert lane.points.len() == 2 && lane.curve_at(119.99) == 0.0 && lane.curve_at(120.0) == 1.0
+    lane.points[0].curve = .EaseIn
+    assert lane.curve_at(70.0) == 0.25
+    lane.points[0].curve = .EaseOut
+    assert lane.curve_at(70.0) == 0.75
+    lane.points[0].curve = .Smooth
+    assert lane.curve_at(45.0) == 0.15625
+    lane.enabled = false
+    assert lane.value_at(70.0, 0.4) == 0.4
+    assert !lane.put(ControlPoint { tick: 10, value: std.f32.NAN })
+    assert !lane.put(ControlPoint { tick: CONDUCTOR_END + 1, value: 0.0 })
+    assert lane.erase(20) && !lane.erase(20) && lane.points.len() == 1
+    assert !(LaneId { control: .Insert, slot: 16 }).valid()
+}
+
+test "Automation exports interpolated and stepped CCs, channel pressure and 14-bit bend at authored ticks" {
+    let s = starter_session()
+    let points = [ControlPoint { tick: 0, value: 0.0 }, ControlPoint { tick: 71, value: 1.0 }]
+    for control in [Control.Volume, .Pan, .Pressure, .PitchBend, .Sustain, .Synth] {
+        let lane = AutomationLane { target: LaneId { control }, points: points.to_vec() }
+        s.tracks[2].replace_lane(move lane)?
+    }
+    let midi = tympanic.midi.decode_smf(tympanic.midi.encode_smf(s.to_midi_file()))?
+    let tr = midi.tracks[2]
+    assert tr.pitch_bends[0].value == -8192 && tr.pitch_bends[5].value == 8191 && tr.pitch_bends[5].tick == 71
+    assert tr.aftertouches[5].pressure == 127 && tr.aftertouches[5].note is .None
+    let end = s.song_ticks()
+    let saw_pan = false
+    let saw_volume = false
+    let sustain_off = false
+    for cc in tr.ccs {
+        assert cc.channel == 2
+        if cc.cc == 10 && cc.tick == 71 && cc.value == 127 { saw_pan = true }
+        if cc.cc == 7 && cc.tick == 30 && cc.value > 0 && cc.value < 127 { saw_volume = true }
+        if cc.cc == 64 && cc.tick == end && cc.value == 0 { sustain_off = true }
+    }
+    assert saw_pan && saw_volume && sustain_off
+}

@@ -1,0 +1,934 @@
+/// Unified pure-Blood synthesizer rack (`DawInstrument`) combining:
+/// - `TympWT` (FFT-mipmapped crunchy wavetable synth)
+/// - `TympFM` (6-operator matrix PM/FM + native Yamaha DX7 `.syx` 64-voice JRPG banks!)
+/// - `TympVA` (lush polyphonic subtractive analog on `audio.AnalogPolySynth`)
+/// - `TympModal` (16-mode string, key, bar and organ models)
+/// - `TympDrums` (synthesized GM percussion)
+///
+/// All five engines share one consistent real-time zero-allocation audio interface,
+/// live waveform preview, Visual 8-Band Parametric EQ, 3-band OTT telemetry, and JSON preset export.
+namespace tympanic.daw
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SynthEngineKind {
+    Wavetable
+    Fm
+    Analog
+    Modal
+    Drums
+}
+
+pub fn SynthEngineKind.label(k: SynthEngineKind) -> str {
+    match k {
+        .Wavetable => "TYMPWT"
+        .Fm        => "TYMPFM"
+        .Analog    => "TYMPVA"
+        .Modal     => "TYMPMODAL"
+        .Drums     => "TYMPDRUMS"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Dx7CartKind {
+    SnesJrpg
+    Ps1Jrpg
+}
+
+/// Unified preset selector covering the native factory banks and both DX7 cartridges.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DawPresetId {
+    Wt { kind: tympanic.synth.WtFactoryPatch }
+    Fm { kind: tympanic.synth.FmFactoryPatch }
+    Va { kind: tympanic.synth.VaFactoryPatch }
+    Dx7 { cart: Dx7CartKind, voice_idx: u8 }
+    Modal { kind: tympanic.synth.ModalFactoryPatch }
+    Drums { kind: tympanic.synth.DrumFactoryPatch }
+}
+
+/// Return the 32 voice names inside either built-in forged JRPG DX7 cartridge.
+pub fn dx7_voice_names(cart: Dx7CartKind) -> Vec<str> {
+    let voices = match cart {
+        .SnesJrpg => tympanic.presets.build_jrpg_dx7_voices()
+        .Ps1Jrpg  => tympanic.ps1_presets.build_ps1_dx7_voices()
+    }
+    let out: Vec<str> = Vec.with_capacity(voices.len())
+    for v in voices { out.push(v.name.trim().clone()) }
+    out
+}
+
+/// Load any of Tympanic's 64 forged JRPG DX7 voices natively into pure-Blood `TympFM` (zero Dexed!).
+pub fn load_dx7_fm_patch(cart: Dx7CartKind, voice_idx: u8) -> tympanic.synth.FmPatch {
+    let voices = match cart {
+        .SnesJrpg => tympanic.presets.build_jrpg_dx7_voices()
+        .Ps1Jrpg  => tympanic.ps1_presets.build_ps1_dx7_voices()
+    }
+    let syx = tympanic.presets.encode_dx7_cartridge(voices.view_of())
+    let idx = voice_idx % 32u8
+    let patch = tympanic.synth.import_dx7_syx_voice(syx.view_of(), idx)
+    // Add tasteful studio space so classic DX7 patches sit naturally alongside TympWT/TympVA.
+    patch.fx.eq = tympanic.synth.VisualEqConfig {
+        bands: [
+            tympanic.synth.VisualEqBand { kind: .HiPass, freq_hz: 85.0f32, q: 0.707f32 }
+            tympanic.synth.VisualEqBand { kind: .Bell, freq_hz: 2800.0f32, gain_db: 1.5f32, q: 0.9f32 }
+            tympanic.synth.VisualEqBand { kind: .HiShelf, freq_hz: 8000.0f32, gain_db: 1.8f32, q: 0.707f32 }
+            tympanic.synth.VisualEqBand {}, tympanic.synth.VisualEqBand {}, tympanic.synth.VisualEqBand {},
+            tympanic.synth.VisualEqBand {}, tympanic.synth.VisualEqBand {},
+        ]
+    }
+    patch.fx.echo = tympanic.synth.EchoConfig { mix: 0.16f32, left_beats: 0.5f32, right_beats: 0.75f32, feedback: 0.28f32 }
+    patch.fx.reverb = tympanic.synth.ReverbConfig { mix: 0.24f32, decay_s: 2.0f32, predelay_ms: 22.0f32 }
+    patch
+}
+
+/// Live polymorphic instrument backing any `DawTrack` (single-slot Vec storage allows direct
+/// in-place `&mut` dispatch with zero copies and zero heap allocations in the audio loop).
+pub struct DawInstrument {
+    pub kind: SynthEngineKind
+    pub preset: DawPresetId
+    pub voice_cap: u64 = 8u64
+    pub wt: Vec<tympanic.synth.TympWtInstrument> = []
+    pub fm: Vec<tympanic.synth.TympFmInstrument> = []
+    pub va: Vec<tympanic.synth.TympVaInstrument> = []
+    pub modal: Vec<tympanic.synth.TympModalInstrument> = []
+    pub drums: Vec<tympanic.synth.TympDrumInstrument> = []
+}
+
+priv fn modal_instrument(move p: tympanic.synth.ModalPatch, bpm: f32, max_voices: u64) -> DawInstrument {
+    let voice_cap = std.num.clamp(max_voices, 1u64, tympanic.synth.MODAL_MAX_VOICES)
+    DawInstrument {
+        kind: .Modal, preset: .Modal { kind: p.core.kind }, voice_cap
+        modal: [tympanic.synth.TympModalInstrument.new(move p, voice_cap, audio.SR_F32, bpm)]
+    }
+}
+
+priv fn drum_instrument(move p: tympanic.synth.DrumPatch, bpm: f32, max_voices: u64) -> DawInstrument {
+    let voice_cap = std.num.clamp(max_voices, 1u64, tympanic.synth.DRUM_MAX_VOICES)
+    DawInstrument {
+        kind: .Drums, preset: .Drums { kind: p.core.kind }, voice_cap
+        drums: [tympanic.synth.TympDrumInstrument.new(move p, voice_cap, audio.SR_F32, bpm)]
+    }
+}
+
+pub fn DawInstrument.from_preset(preset: DawPresetId, bpm: f32, max_voices: u64) -> DawInstrument {
+    match preset {
+        .Wt { kind } => {
+            let p = tympanic.synth.factory_patch(kind)
+            DawInstrument {
+                kind: .Wavetable, preset, voice_cap: max_voices
+                wt: [tympanic.synth.TympWtInstrument.new(move p, max_voices, 32u64, audio.SR_F32, bpm)]
+            }
+        }
+        .Fm { kind } => {
+            let p = tympanic.synth.factory_fm_patch(kind)
+            DawInstrument {
+                kind: .Fm, preset, voice_cap: max_voices
+                fm: [tympanic.synth.TympFmInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+        .Va { kind } => {
+            let p = tympanic.synth.factory_va_patch(kind)
+            DawInstrument {
+                kind: .Analog, preset, voice_cap: max_voices
+                va: [tympanic.synth.TympVaInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+        .Modal { kind } => modal_instrument(tympanic.synth.factory_modal_patch(kind), bpm, max_voices)
+        .Drums { kind } => drum_instrument(tympanic.synth.factory_drum_patch(kind), bpm, max_voices)
+        .Dx7 { cart, voice_idx } => {
+            let p = load_dx7_fm_patch(cart, voice_idx)
+            DawInstrument {
+                kind: .Fm, preset, voice_cap: max_voices
+                fm: [tympanic.synth.TympFmInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+    }
+}
+
+pub fn DawInstrument.engine_kind(d: DawInstrument) -> SynthEngineKind { d.kind }
+
+pub fn DawInstrument.patch_name(d: DawInstrument) -> str {
+    if !d.wt.is_empty() { return d.wt[0].synth.patch.name.clone() }
+    if !d.fm.is_empty() { return d.fm[0].synth.patch.name.clone() }
+    if !d.va.is_empty() { return d.va[0].synth.patch.name.clone() }
+    if !d.modal.is_empty() { return d.modal[0].synth.patch.name.clone() }
+    if !d.drums.is_empty() { return d.drums[0].synth.patch.name.clone() }
+    "Empty"
+}
+
+pub fn DawInstrument.set_patch_name(mut d: DawInstrument, name: str) {
+    if !d.wt.is_empty() { d.wt[0].synth.patch.name = name.clone() }
+    else if !d.fm.is_empty() { d.fm[0].synth.patch.name = name.clone() }
+    else if !d.va.is_empty() { d.va[0].synth.patch.name = name.clone() }
+    else if !d.modal.is_empty() { d.modal[0].synth.patch.name = name.clone() }
+    else if !d.drums.is_empty() { d.drums[0].synth.patch.name = name.clone() }
+}
+
+/// Clean playable Init voice for the current engine (Dexed INIT / modern synth Init).
+pub fn DawInstrument.init_for_preset(preset: DawPresetId, bpm: f32, max_voices: u64) -> DawInstrument {
+    match preset {
+        .Wt { .. } => {
+            let p = tympanic.synth.WtPatch {}
+            p.core.name = "Init Wavetable"
+            DawInstrument {
+                kind: .Wavetable, preset, voice_cap: max_voices
+                wt: [tympanic.synth.TympWtInstrument.new(move p, max_voices, 32u64, audio.SR_F32, bpm)]
+            }
+        }
+        .Fm { .. } => {
+            let p = tympanic.synth.FmPatch {}
+            p.core.name = "Init FM"
+            DawInstrument {
+                kind: .Fm, preset, voice_cap: max_voices
+                fm: [tympanic.synth.TympFmInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+        .Dx7 { .. } => {
+            let p = tympanic.synth.FmPatch {}
+            p.core.name = "Init DX7"
+            DawInstrument {
+                kind: .Fm, preset, voice_cap: max_voices
+                fm: [tympanic.synth.TympFmInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+        .Va { .. } => {
+            let p = tympanic.synth.VaPatch {}
+            p.core.name = "Init Analog"
+            DawInstrument {
+                kind: .Analog, preset, voice_cap: max_voices
+                va: [tympanic.synth.TympVaInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+        .Modal { kind } => {
+            let p = tympanic.synth.factory_modal_patch(kind)
+            p.fx = tympanic.synth.FxRackConfig {}
+            p.core.name = "Init Acoustic"
+            modal_instrument(move p, bpm, max_voices)
+        }
+        .Drums { kind } => {
+            let p = tympanic.synth.factory_drum_patch(kind)
+            p.fx = tympanic.synth.FxRackConfig {}
+            p.core.name = "Init Drums"
+            drum_instrument(move p, bpm, max_voices)
+        }
+    }
+}
+
+pub fn DawInstrument.note_on(mut d: DawInstrument, midi: u8, vel: f32) {
+    if !d.wt.is_empty() { d.wt[0].synth.note_on(midi, vel) }
+    else if !d.fm.is_empty() { d.fm[0].synth.note_on(midi, vel) }
+    else if !d.va.is_empty() { d.va[0].synth.note_on(midi, vel) }
+    else if !d.modal.is_empty() { d.modal[0].synth.note_on(midi, vel) }
+    else if !d.drums.is_empty() { d.drums[0].synth.note_on(midi, vel) }
+}
+
+pub fn DawInstrument.note_off(mut d: DawInstrument, midi: u8) {
+    if !d.wt.is_empty() { d.wt[0].synth.note_off(midi) }
+    else if !d.fm.is_empty() { d.fm[0].synth.note_off(midi) }
+    else if !d.va.is_empty() { d.va[0].synth.note_off(midi) }
+    else if !d.modal.is_empty() { d.modal[0].synth.note_off(midi) }
+    // GM drum hits run to their natural decay or a matching choke pad.
+}
+
+pub fn DawInstrument.all_notes_off(mut d: DawInstrument) {
+    if !d.wt.is_empty() { d.wt[0].synth.all_notes_off() }
+    else if !d.fm.is_empty() { d.fm[0].synth.all_notes_off() }
+    else if !d.va.is_empty() { d.va[0].synth.all_notes_off() }
+    else if !d.modal.is_empty() { d.modal[0].synth.all_notes_off() }
+    else if !d.drums.is_empty() { d.drums[0].synth.all_notes_off() }
+}
+
+pub fn DawInstrument.active_voices(d: DawInstrument) -> u64 {
+    if !d.wt.is_empty() { return d.wt[0].synth.active_voices() }
+    if !d.fm.is_empty() { return d.fm[0].synth.active_voices() }
+    if !d.va.is_empty() { return d.va[0].synth.active_voices() }
+    if !d.modal.is_empty() { return d.modal[0].synth.active_voices() }
+    if !d.drums.is_empty() { return d.drums[0].synth.active_voices() }
+    0u64
+}
+
+pub fn DawInstrument.set_bpm(mut d: DawInstrument, bpm: f32) {
+    if !d.wt.is_empty() { d.wt[0].synth.bpm = bpm; d.wt[0].fx.bpm = bpm }
+    else if !d.fm.is_empty() { d.fm[0].synth.bpm = bpm; d.fm[0].fx.bpm = bpm }
+    else if !d.va.is_empty() { d.va[0].synth.bpm = bpm; d.va[0].fx.bpm = bpm }
+    else if !d.modal.is_empty() { d.modal[0].synth.bpm = bpm; d.modal[0].fx.bpm = bpm }
+    else if !d.drums.is_empty() { d.drums[0].synth.bpm = bpm; d.drums[0].fx.bpm = bpm }
+}
+
+pub fn DawInstrument.render_block(mut d: DawInstrument, mut l: [f32], mut r: [f32], frames: u64) {
+    if !d.wt.is_empty() { d.wt[0].render_block(mut l, mut r, frames) }
+    else if !d.fm.is_empty() { d.fm[0].render_block(mut l, mut r, frames) }
+    else if !d.va.is_empty() { d.va[0].render_block(mut l, mut r, frames) }
+    else if !d.modal.is_empty() { d.modal[0].render_block(mut l, mut r, frames) }
+    else if !d.drums.is_empty() { d.drums[0].render_block(mut l, mut r, frames) }
+}
+
+/// Waveform preview for the bottom device visualizer.
+pub fn DawInstrument.scope_waveform(d: DawInstrument, points: u64) -> Vec<f32> {
+    let n = std.num.clamp(points, 16u64, 256u64)
+    if !d.wt.is_empty() {
+        return d.wt[0].synth.wt_a.frame_snapshot(d.wt[0].synth.patch.osc_a.wt_pos, n)
+    }
+    if !d.fm.is_empty() {
+        let out: Vec<f32> = Vec.with_capacity(n)
+        let p = d.fm[0].synth.patch
+        let car = 0u64
+        for i in 0..6u64 { if p.out_levels[i] > p.out_levels[car] { car = i } }
+        let mod_i = 0u64
+        let mod_amt = 0.0f32
+        for j in 0..6u64 {
+            if p.mod_matrix[j][car] > mod_amt { mod_amt = p.mod_matrix[j][car]; mod_i = j }
+        }
+        let r_car = audio.clamp_f32(p.ops[car].ratio, 0.5f32, 8.0f32)
+        let r_mod = audio.clamp_f32(p.ops[mod_i].ratio, 0.5f32, 12.0f32)
+        let fb = audio.clamp_f32(p.mod_matrix[car][car], 0.0f32, 2.0f32)
+        let prev = 0.0f32
+        for i in 0..n {
+            let ph = i.to_f32() / n.to_f32()
+            let m = audio.fast_sin01(audio.wrap01(ph * r_mod)) * mod_amt * 0.35f32
+            let y = audio.fast_sin01(audio.wrap01(ph * r_car + m + prev * fb * 0.2f32))
+            prev = y
+            out.push(y)
+        }
+        return out
+    }
+    if !d.va.is_empty() {
+        let out: Vec<f32> = Vec.with_capacity(n)
+        let ap = d.va[0].synth.patch.analog
+        for i in 0..n {
+            let ph = i.to_f32() / n.to_f32()
+            let s1 = match ap.osc1_shape {
+                .Sine  => audio.fast_sin01(ph)
+                .Saw   => 2.0f32 * ph - 1.0f32
+                .Pulse => if ph < audio.clamp_f32(ap.osc1_pw, 0.08f32, 0.92f32) { 1.0f32 } else { -1.0f32 }
+                .Tri   => if ph < 0.25f32 { 4.0f32 * ph } else if ph < 0.75f32 { 2.0f32 - 4.0f32 * ph } else { 4.0f32 * ph - 4.0f32 }
+            }
+            let ph2 = audio.wrap01(ph + 0.13f32)
+            let s2 = match ap.osc2_shape {
+                .Sine  => audio.fast_sin01(ph2)
+                .Saw   => 2.0f32 * ph2 - 1.0f32
+                .Pulse => if ph2 < 0.5f32 { 1.0f32 } else { -1.0f32 }
+                .Tri   => 4.0f32 * std.f32.abs(ph2 - 0.5f32) - 1.0f32
+            }
+            let sub = audio.fast_sin01(ph) * ap.sub_level * 0.5f32
+            out.push(audio.tanh7((s1 * ap.osc1_level + s2 * ap.osc2_level + sub) * 0.95f32))
+        }
+        return out
+    }
+    if !d.modal.is_empty() { return d.modal[0].synth.scope_waveform(n) }
+    if !d.drums.is_empty() { return d.drums[0].synth.scope_waveform(n) }
+    Vec.filled(n, 0.0f32)
+}
+
+pub fn DawInstrument.eq_curve_snapshot(d: DawInstrument, min_hz: f32, max_hz: f32, points: u64) -> Vec<f32> {
+    if !d.wt.is_empty() { return d.wt[0].fx.eq.curve_snapshot(min_hz, max_hz, points) }
+    if !d.fm.is_empty() { return d.fm[0].fx.eq.curve_snapshot(min_hz, max_hz, points) }
+    if !d.va.is_empty() { return d.va[0].fx.eq.curve_snapshot(min_hz, max_hz, points) }
+    if !d.modal.is_empty() { return d.modal[0].fx.eq.curve_snapshot(min_hz, max_hz, points) }
+    if !d.drums.is_empty() { return d.drums[0].fx.eq.curve_snapshot(min_hz, max_hz, points) }
+    Vec.filled(points, 0.0f32)
+}
+
+pub fn DawInstrument.fx_telemetry(d: DawInstrument) -> tympanic.synth.FxTelemetry {
+    if !d.wt.is_empty() { return d.wt[0].fx.telemetry() }
+    if !d.fm.is_empty() { return d.fm[0].fx.telemetry() }
+    if !d.va.is_empty() { return d.va[0].fx.telemetry() }
+    if !d.modal.is_empty() { return d.modal[0].fx.telemetry() }
+    if !d.drums.is_empty() { return d.drums[0].fx.telemetry() }
+    tympanic.synth.FxTelemetry {}
+}
+
+pub fn DawInstrument.eq_config(d: DawInstrument) -> tympanic.synth.VisualEqConfig {
+    if !d.wt.is_empty() { return d.wt[0].fx.cfg.eq }
+    if !d.fm.is_empty() { return d.fm[0].fx.cfg.eq }
+    if !d.va.is_empty() { return d.va[0].fx.cfg.eq }
+    if !d.modal.is_empty() { return d.modal[0].fx.cfg.eq }
+    if !d.drums.is_empty() { return d.drums[0].fx.cfg.eq }
+    tympanic.synth.VisualEqConfig {}
+}
+
+pub fn DawInstrument.eq_response_db(d: DawInstrument, freq_hz: f32) -> f32 {
+    if !d.wt.is_empty() { return d.wt[0].fx.eq.response_db(freq_hz) }
+    if !d.fm.is_empty() { return d.fm[0].fx.eq.response_db(freq_hz) }
+    if !d.va.is_empty() { return d.va[0].fx.eq.response_db(freq_hz) }
+    if !d.modal.is_empty() { return d.modal[0].fx.eq.response_db(freq_hz) }
+    if !d.drums.is_empty() { return d.drums[0].fx.eq.response_db(freq_hz) }
+    0.0f32
+}
+
+pub fn DawInstrument.eq_bands(d: DawInstrument) -> [tympanic.synth.VisualEqBand; 8] {
+    d.eq_config().bands
+}
+
+priv fn update_rack_eq(mut fx: tympanic.synth.StudioFxRack, band_idx: u64, freq_hz: f32, gain_db: f32) {
+    if band_idx >= tympanic.synth.VISUAL_EQ_BANDS { return }
+    if fx.cfg.eq.bands[band_idx].kind == .Off { fx.cfg.eq.bands[band_idx].kind = .Bell }
+    fx.cfg.eq.bands[band_idx].freq_hz = audio.clamp_f32(freq_hz, 24.0f32, 18000.0f32)
+    fx.cfg.eq.bands[band_idx].gain_db = audio.clamp_f32(gain_db, -14.0f32, 14.0f32)
+    fx.eq.update(fx.cfg.eq, fx.sr_hz)
+}
+
+/// Live-update one Parametric EQ band's frequency & gain across any synth engine.
+pub fn DawInstrument.set_eq_band(mut d: DawInstrument, band_idx: u64, freq_hz: f32, gain_db: f32) {
+    if !d.wt.is_empty() { update_rack_eq(mut d.wt[0].fx, band_idx, freq_hz, gain_db) }
+    else if !d.fm.is_empty() { update_rack_eq(mut d.fm[0].fx, band_idx, freq_hz, gain_db) }
+    else if !d.va.is_empty() { update_rack_eq(mut d.va[0].fx, band_idx, freq_hz, gain_db) }
+    else if !d.modal.is_empty() { update_rack_eq(mut d.modal[0].fx, band_idx, freq_hz, gain_db) }
+    else if !d.drums.is_empty() { update_rack_eq(mut d.drums[0].fx, band_idx, freq_hz, gain_db) }
+}
+
+priv fn set_rack_eq_band(mut fx: tympanic.synth.StudioFxRack, band_idx: u64, band: tympanic.synth.VisualEqBand) {
+    if band_idx >= tympanic.synth.VISUAL_EQ_BANDS { return }
+    fx.cfg.eq.bands[band_idx] = band
+    fx.eq.update(fx.cfg.eq, fx.sr_hz)
+}
+
+pub fn DawInstrument.set_eq_band_full(mut d: DawInstrument, band_idx: u64, band: tympanic.synth.VisualEqBand) {
+    if !d.wt.is_empty() { set_rack_eq_band(mut d.wt[0].fx, band_idx, band) }
+    else if !d.fm.is_empty() { set_rack_eq_band(mut d.fm[0].fx, band_idx, band) }
+    else if !d.va.is_empty() { set_rack_eq_band(mut d.va[0].fx, band_idx, band) }
+    else if !d.modal.is_empty() { set_rack_eq_band(mut d.modal[0].fx, band_idx, band) }
+    else if !d.drums.is_empty() { set_rack_eq_band(mut d.drums[0].fx, band_idx, band) }
+}
+
+pub fn DawInstrument.disable_eq_band(mut d: DawInstrument, band_idx: u64) {
+    if band_idx >= tympanic.synth.VISUAL_EQ_BANDS { return }
+    let band = d.eq_config().bands[band_idx]
+    band.kind = .Off
+    d.set_eq_band_full(band_idx, band)
+}
+
+priv fn refresh_rack_eq(mut fx: tympanic.synth.StudioFxRack) {
+    let cfg = fx.cfg.eq
+    let sr = fx.sr_hz
+    fx.eq.update(cfg, sr)
+}
+
+pub fn DawInstrument.refresh_eq(mut d: DawInstrument) {
+    if !d.wt.is_empty() { refresh_rack_eq(mut d.wt[0].fx) }
+    else if !d.fm.is_empty() { refresh_rack_eq(mut d.fm[0].fx) }
+    else if !d.va.is_empty() { refresh_rack_eq(mut d.va[0].fx) }
+    else if !d.modal.is_empty() { refresh_rack_eq(mut d.modal[0].fx) }
+    else if !d.drums.is_empty() { refresh_rack_eq(mut d.drums[0].fx) }
+}
+
+pub fn DawInstrument.max_voices(d: DawInstrument) -> u64 { d.voice_cap }
+
+pub fn DawInstrument.bpm(d: DawInstrument) -> f32 {
+    if !d.wt.is_empty() { return d.wt[0].synth.bpm }
+    if !d.fm.is_empty() { return d.fm[0].synth.bpm }
+    if !d.va.is_empty() { return d.va[0].synth.bpm }
+    if !d.modal.is_empty() { return d.modal[0].synth.bpm }
+    if !d.drums.is_empty() { return d.drums[0].synth.bpm }
+    120.0f32
+}
+
+pub fn DawInstrument.fx_bpm(d: DawInstrument) -> f32 {
+    if !d.wt.is_empty() { return d.wt[0].fx.bpm }
+    if !d.fm.is_empty() { return d.fm[0].fx.bpm }
+    if !d.va.is_empty() { return d.va[0].fx.bpm }
+    if !d.modal.is_empty() { return d.modal[0].fx.bpm }
+    if !d.drums.is_empty() { return d.drums[0].fx.bpm }
+    120.0f32
+}
+
+pub fn DawInstrument.knob_value_text(d: DawInstrument, slot: u64) -> str {
+    if slot == 2u64 {
+        if !d.wt.is_empty() { return "${d.wt[0].synth.patch.filter.cutoff_hz.to_u32()}Hz" }
+        if !d.va.is_empty() { return "${d.va[0].synth.patch.analog.lpf_cutoff_hz.to_u32()}Hz" }
+    }
+    let v = d.get_synth_knob(slot)
+    if slot == 0 && !d.drums.is_empty() { return "${audio.fmt_fixed(d.drums[0].synth.patch.controls.semitones(), 1)}st" }
+    if slot == 1 && !d.modal.is_empty() { return "${audio.fmt_fixed(d.modal[0].synth.patch.controls.attack_ms(), 1)}ms" }
+    "${audio.clamp_f32(v * 100.0f32, 0.0f32, 100.0f32).to_u32()}%"
+}
+
+pub fn DawInstrument.header_label(d: DawInstrument) -> str {
+    match d.preset {
+        .Wt { .. } => if !d.wt.is_empty() {
+            "TYMPWT  •  ${d.wt[0].synth.wt_a.name}"
+        } else { "TYMPWT" }
+        .Fm { .. } => "TYMPFM  •  ${d.patch_name()}"
+        .Va { .. } => "TYMPVA  •  ${d.patch_name()}"
+        .Modal { .. } | .Drums { .. } => "${d.kind.label()}  •  ${d.patch_name()}"
+        .Dx7 { cart, voice_idx } => {
+            let tag = match cart { .SnesJrpg => "DX7 SNES", .Ps1Jrpg => "DX7 PS1" }
+            "$tag #${voice_idx.to_u32() + 1u32}  •  ${d.patch_name()}"
+        }
+    }
+}
+
+pub fn DawInstrument.from_wt_doc(doc: tympanic.synth.WtPresetDoc, preset: DawPresetId, max_voices: u64, bpm: f32) -> DawInstrument {
+    DawInstrument {
+        kind: .Wavetable
+        preset
+        voice_cap: max_voices
+        wt: [tympanic.synth.TympWtInstrument.new(tympanic.synth.wt_patch_from_doc(doc), max_voices, DAW_WT_FRAMES, audio.SR_F32, bpm)]
+    }
+}
+
+pub fn DawInstrument.to_compact_preset_json(d: DawInstrument) -> str {
+    if !d.wt.is_empty() {
+        let p = tympanic.synth.WtPatch { core: d.wt[0].synth.patch.clone(), fx: d.wt[0].fx.cfg.clone() }
+        return std.json.encode(p.to_doc())
+    }
+    if !d.fm.is_empty() {
+        let p = tympanic.synth.FmPatch { core: d.fm[0].synth.patch.clone(), fx: d.fm[0].fx.cfg.clone() }
+        return std.json.encode(p.to_doc())
+    }
+    if !d.va.is_empty() {
+        let p = tympanic.synth.VaPatch { core: d.va[0].synth.patch.clone(), fx: d.va[0].fx.cfg.clone() }
+        return std.json.encode(p.to_doc())
+    }
+    if !d.modal.is_empty() {
+        let p = tympanic.synth.ModalPatch { core: d.modal[0].synth.patch.clone(), fx: d.modal[0].fx.cfg.clone() }
+        return std.json.encode(p.to_doc())
+    }
+    if !d.drums.is_empty() {
+        let p = tympanic.synth.DrumPatch { core: d.drums[0].synth.patch.clone(), fx: d.drums[0].fx.cfg.clone() }
+        return std.json.encode(p.to_doc())
+    }
+    "{}"
+}
+
+/// 5 contextual synth knob labels for the active engine.
+pub fn DawInstrument.synth_knob_labels(d: DawInstrument) -> [str; 5] {
+    match d.kind {
+        .Wavetable => ["WT POS", "WARP", "CUTOFF", "RESO", "DRIVE"]
+        .Fm        => ["MOD", "FDBK", "OP2", "SPREAD", "GAIN"]
+        .Analog    => ["OSC2", "DETUNE", "CUTOFF", "RESO", "DRIVE"]
+        .Modal     => ["TONE", "ATTACK", "RING", "WIDTH", "GAIN"]
+        .Drums     => ["TUNE", "DECAY", "SNAP", "TONE", "GAIN"]
+    }
+}
+
+pub fn DawInstrument.get_synth_knob(d: DawInstrument, slot: u64) -> f32 {
+    if !d.wt.is_empty() {
+        let p = d.wt[0].synth.patch
+        if slot == 0u64 { return audio.clamp_f32(p.osc_a.wt_pos, 0.0f32, 1.0f32) }
+        if slot == 1u64 { return audio.clamp_f32(p.osc_a.warp_amt, 0.0f32, 1.0f32) }
+        if slot == 2u64 { return audio.clamp_f32((std.f64.log2((std.num.max(p.filter.cutoff_hz, 40.0f32) / 40.0f32).to_f64()).to_f32()) / 8.8f32, 0.0f32, 1.0f32) }
+        if slot == 3u64 { return audio.clamp_f32(p.filter.resonance / 0.95f32, 0.0f32, 1.0f32) }
+        return audio.clamp_f32((p.filter.drive - 0.5f32) / 5.5f32, 0.0f32, 1.0f32)
+    }
+    if !d.fm.is_empty() {
+        let p = d.fm[0].synth.patch
+        if slot == 0u64 { return audio.clamp_f32(p.ops[1].level / 2.0f32, 0.0f32, 1.0f32) }
+        if slot == 1u64 { return audio.clamp_f32(p.mod_matrix[5][5] / 1.5f32, 0.0f32, 1.0f32) }
+        if slot == 2u64 { return audio.clamp_f32(p.ops[2].level / 2.0f32, 0.0f32, 1.0f32) }
+        if slot == 3u64 { return audio.clamp_f32(p.pan_spread, 0.0f32, 1.0f32) }
+        return audio.clamp_f32((p.master_gain - 0.08f32) / 0.77f32, 0.0f32, 1.0f32)
+    }
+    if !d.va.is_empty() {
+        let a = d.va[0].synth.patch.analog
+        if slot == 0u64 { return audio.clamp_f32(a.osc2_level, 0.0f32, 1.0f32) }
+        if slot == 1u64 { return audio.clamp_f32(a.unison_detune / 35.0f32, 0.0f32, 1.0f32) }
+        if slot == 2u64 { return audio.clamp_f32((std.f64.log2((std.num.max(a.lpf_cutoff_hz, 40.0f32) / 40.0f32).to_f64()).to_f32()) / 8.8f32, 0.0f32, 1.0f32) }
+        if slot == 3u64 { return audio.clamp_f32(a.lpf_res / 0.90f32, 0.0f32, 1.0f32) }
+        return audio.clamp_f32((a.lpf_drive - 0.5f32) / 3.5f32, 0.0f32, 1.0f32)
+    }
+    if !d.modal.is_empty() { return d.modal[0].synth.patch.controls.values()[std.num.min(slot, 4u64)] }
+    if !d.drums.is_empty() { return d.drums[0].synth.patch.controls.values()[std.num.min(slot, 4u64)] }
+    0.5f32
+}
+
+pub fn DawInstrument.set_synth_knob(mut d: DawInstrument, slot: u64, val: f32) {
+    let v = audio.clamp_f32(val, 0.0f32, 1.0f32)
+    if !d.wt.is_empty() {
+        if slot == 0u64 { d.wt[0].synth.patch.osc_a.wt_pos = v }
+        else if slot == 1u64 { d.wt[0].synth.patch.osc_a.warp_amt = v }
+        else if slot == 2u64 { d.wt[0].synth.patch.filter.cutoff_hz = 40.0f32 * audio.fast_exp2(v * 8.8f32) }
+        else if slot == 3u64 { d.wt[0].synth.patch.filter.resonance = v * 0.95f32 }
+        else { d.wt[0].synth.patch.filter.drive = 0.5f32 + v * 5.5f32 }
+    } else if !d.fm.is_empty() {
+        if slot == 0u64 { d.fm[0].synth.patch.ops[1].level = v * 2.0f32 }
+        else if slot == 1u64 { d.fm[0].synth.patch.mod_matrix[5][5] = v * 1.5f32 }
+        else if slot == 2u64 { d.fm[0].synth.patch.ops[2].level = v * 2.0f32 }
+        else if slot == 3u64 { d.fm[0].synth.patch.pan_spread = v }
+        else { d.fm[0].synth.patch.master_gain = 0.08f32 + v * 0.77f32 }
+    } else if !d.va.is_empty() {
+        if slot == 0u64 { d.va[0].synth.patch.analog.osc2_level = v }
+        else if slot == 1u64 { d.va[0].synth.patch.analog.unison_detune = v * 35.0f32 }
+        else if slot == 2u64 { d.va[0].synth.patch.analog.lpf_cutoff_hz = 40.0f32 * audio.fast_exp2(v * 8.8f32) }
+        else if slot == 3u64 { d.va[0].synth.patch.analog.lpf_res = v * 0.90f32 }
+        else { d.va[0].synth.patch.analog.lpf_drive = 0.5f32 + v * 3.5f32 }
+    } else if !d.modal.is_empty() {
+        let values = d.modal[0].synth.patch.controls.values()
+        values[std.num.min(slot, 4u64)] = v
+        d.modal[0].synth.patch.controls = tympanic.synth.ModalControls.from_values(values)
+    } else if !d.drums.is_empty() {
+        let values = d.drums[0].synth.patch.controls.values()
+        values[std.num.min(slot, 4u64)] = v
+        d.drums[0].synth.patch.controls = tympanic.synth.DrumControls.from_values(values)
+    }
+}
+
+pub fn DawInstrument.get_fx_knob(d: DawInstrument, slot: u64) -> f32 {
+    let f = if !d.wt.is_empty() { d.wt[0].fx.cfg }
+        else if !d.fm.is_empty() { d.fm[0].fx.cfg }
+        else if !d.va.is_empty() { d.va[0].fx.cfg }
+        else if !d.modal.is_empty() { d.modal[0].fx.cfg }
+        else if !d.drums.is_empty() { d.drums[0].fx.cfg }
+        else { tympanic.synth.FxRackConfig {} }
+    if slot == 0u64 { return if f.ott.enabled { audio.clamp_f32(f.ott.depth, 0.0f32, 1.0f32) } else { 0.0f32 } }
+    if slot == 1u64 { return audio.clamp_f32(f.crunch.mix, 0.0f32, 1.0f32) }
+    if slot == 2u64 { return audio.clamp_f32(f.echo.mix / 0.75f32, 0.0f32, 1.0f32) }
+    audio.clamp_f32(f.reverb.mix / 0.75f32, 0.0f32, 1.0f32)
+}
+
+priv fn apply_fx_knob(mut cfg: tympanic.synth.FxRackConfig, slot: u64, val: f32) {
+    let v = audio.clamp_f32(val, 0.0f32, 1.0f32)
+    if slot == 0u64 {
+        cfg.ott.enabled = v > 0.01f32
+        cfg.ott.depth = v
+    } else if slot == 1u64 {
+        if cfg.crunch.mode == .Off && v > 0.01f32 { cfg.crunch.mode = .SineFold }
+        cfg.crunch.mix = v
+    } else if slot == 2u64 {
+        cfg.echo.mix = v * 0.75f32
+    } else {
+        cfg.reverb.mix = v * 0.75f32
+    }
+}
+
+pub fn DawInstrument.set_fx_knob(mut d: DawInstrument, slot: u64, val: f32) {
+    if !d.wt.is_empty() { apply_fx_knob(mut d.wt[0].fx.cfg, slot, val) }
+    else if !d.fm.is_empty() { apply_fx_knob(mut d.fm[0].fx.cfg, slot, val) }
+    else if !d.va.is_empty() { apply_fx_knob(mut d.va[0].fx.cfg, slot, val) }
+    else if !d.modal.is_empty() { apply_fx_knob(mut d.modal[0].fx.cfg, slot, val) }
+    else if !d.drums.is_empty() { apply_fx_knob(mut d.drums[0].fx.cfg, slot, val) }
+}
+
+/// Authoritative macro capability of every preset. DX7 cartridges run as FM
+/// voices, so they expose the same eight macros as native TympFM patches.
+pub fn DawPresetId.has_macros(preset: DawPresetId) -> bool {
+    match preset {
+        .Wt { .. } | .Fm { .. } | .Dx7 { .. } | .Va { .. } => true
+        _ => false
+    }
+}
+
+pub fn DawInstrument.has_macros(d: DawInstrument) -> bool {
+    d.preset.has_macros()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DawInstrument.macros(d: DawInstrument) -> [f32; 8] {
+    if !d.wt.is_empty() { return d.wt[0].synth.patch.macros }
+    if !d.fm.is_empty() { return d.fm[0].synth.patch.controls.macros }
+    if !d.va.is_empty() { return d.va[0].synth.patch.controls.macros }
+    [0.0f32; 8]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DawInstrument.set_macro(mut d: DawInstrument, index: u64, x: f32) {
+    if !d.wt.is_empty() { d.wt[0].synth.set_macro(index, x) }
+    else if !d.fm.is_empty() { d.fm[0].synth.set_macro(index, x) }
+    else if !d.va.is_empty() { d.va[0].synth.set_macro(index, x) }
+}
+
+/// Exact pre-automation patch values. Normalizing via the display getters
+/// would clip custom patches and lose the disabled state of OTT and Crunch.
+pub struct KnobSnapshot {
+    priv macros: [f32; 8] = [0.0; 8]
+    priv kind: SynthEngineKind
+    priv synth: [f32; 5]
+    priv ott_enabled: bool
+    priv ott_depth: f32
+    priv crunch_mode: tympanic.synth.CrunchMode
+    priv crunch_mix: f32
+    priv echo_mix: f32
+    priv reverb_mix: f32
+}
+
+priv fn capture_knobs(kind: SynthEngineKind, synth: [f32; 5], fx: tympanic.synth.FxRackConfig,
+    macros: [f32; 8] = [0.0; 8]) -> KnobSnapshot {
+    KnobSnapshot {
+        kind, synth, macros, ott_enabled: fx.ott.enabled, ott_depth: fx.ott.depth,
+        crunch_mode: fx.crunch.mode, crunch_mix: fx.crunch.mix,
+        echo_mix: fx.echo.mix, reverb_mix: fx.reverb.mix,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DawInstrument.snapshot_knobs(d: DawInstrument) -> KnobSnapshot {
+    if !d.wt.is_empty() {
+        let p = d.wt[0].synth.patch
+        return capture_knobs(.Wavetable, [
+            p.osc_a.wt_pos, p.osc_a.warp_amt, p.filter.cutoff_hz, p.filter.resonance, p.filter.drive,
+        ], d.wt[0].fx.cfg, p.macros)
+    }
+    if !d.fm.is_empty() {
+        let p = d.fm[0].synth.patch
+        return capture_knobs(.Fm, [
+            p.ops[1].level, p.mod_matrix[5][5], p.ops[2].level, p.pan_spread, p.master_gain,
+        ], d.fm[0].fx.cfg, p.controls.macros)
+    }
+    if !d.va.is_empty() {
+        let a = d.va[0].synth.patch.analog
+        return capture_knobs(.Analog, [
+            a.osc2_level, a.unison_detune, a.lpf_cutoff_hz, a.lpf_res, a.lpf_drive,
+        ], d.va[0].fx.cfg, d.va[0].synth.patch.controls.macros)
+    }
+    if !d.modal.is_empty() {
+        return capture_knobs(.Modal, d.modal[0].synth.patch.controls.values(), d.modal[0].fx.cfg)
+    }
+    if !d.drums.is_empty() {
+        return capture_knobs(.Drums, d.drums[0].synth.patch.controls.values(), d.drums[0].fx.cfg)
+    }
+    capture_knobs(d.kind, [0.0; 5], tympanic.synth.FxRackConfig {})
+}
+
+priv fn restore_fx_knobs(mut fx: tympanic.synth.FxRackConfig, snapshot: KnobSnapshot) {
+    fx.ott.enabled = snapshot.ott_enabled
+    fx.ott.depth = snapshot.ott_depth
+    fx.crunch.mode = snapshot.crunch_mode
+    fx.crunch.mix = snapshot.crunch_mix
+    fx.echo.mix = snapshot.echo_mix
+    fx.reverb.mix = snapshot.reverb_mix
+}
+
+/// Restore only the editable targets. Live envelopes, smoothing and delay
+/// lines must keep advancing from one automated render span to the next.
+@budget(max_heap_allocs: 0)
+pub fn DawInstrument.restore_knobs(mut d: DawInstrument, snapshot: KnobSnapshot) {
+    if snapshot.kind != d.kind { return }
+    let v = snapshot.synth
+    if !d.wt.is_empty() {
+        d.wt[0].synth.patch.macros = snapshot.macros
+        d.wt[0].synth.patch.osc_a.wt_pos = v[0]
+        d.wt[0].synth.patch.osc_a.warp_amt = v[1]
+        d.wt[0].synth.patch.filter.cutoff_hz = v[2]
+        d.wt[0].synth.patch.filter.resonance = v[3]
+        d.wt[0].synth.patch.filter.drive = v[4]
+        restore_fx_knobs(mut d.wt[0].fx.cfg, snapshot)
+    } else if !d.fm.is_empty() {
+        d.fm[0].synth.patch.controls.macros = snapshot.macros
+        d.fm[0].synth.patch.ops[1].level = v[0]
+        d.fm[0].synth.patch.mod_matrix[5][5] = v[1]
+        d.fm[0].synth.patch.ops[2].level = v[2]
+        d.fm[0].synth.patch.pan_spread = v[3]
+        d.fm[0].synth.patch.master_gain = v[4]
+        restore_fx_knobs(mut d.fm[0].fx.cfg, snapshot)
+    } else if !d.va.is_empty() {
+        d.va[0].synth.patch.controls.macros = snapshot.macros
+        d.va[0].synth.patch.analog.osc2_level = v[0]
+        d.va[0].synth.patch.analog.unison_detune = v[1]
+        d.va[0].synth.patch.analog.lpf_cutoff_hz = v[2]
+        d.va[0].synth.patch.analog.lpf_res = v[3]
+        d.va[0].synth.patch.analog.lpf_drive = v[4]
+        restore_fx_knobs(mut d.va[0].fx.cfg, snapshot)
+    } else if !d.modal.is_empty() {
+        d.modal[0].synth.patch.controls = tympanic.synth.ModalControls.from_values(v)
+        restore_fx_knobs(mut d.modal[0].fx.cfg, snapshot)
+    } else if !d.drums.is_empty() {
+        d.drums[0].synth.patch.controls = tympanic.synth.DrumControls.from_values(v)
+        restore_fx_knobs(mut d.drums[0].fx.cfg, snapshot)
+    }
+}
+
+pub fn DawInstrument.bank_label(d: DawInstrument) -> str {
+    match d.preset {
+        .Wt { .. } => "TYMPWT"
+        .Fm { .. } => "TYMPFM"
+        .Va { .. } => "TYMPVA"
+        .Modal { .. } | .Drums { .. } => d.kind.label()
+        .Dx7 { cart, .. } => match cart {
+            .SnesJrpg => "DX7 SNES"
+            .Ps1Jrpg  => "DX7 PS1"
+        }
+    }
+}
+
+/// Musician-facing instrument name (never internal acronyms like TYMPWT/TYMPVA).
+pub fn DawInstrument.engine_display(d: DawInstrument) -> str {
+    match d.preset {
+        .Wt { .. } => "Wavetable"
+        .Fm { .. } => "FM Synth"
+        .Va { .. } => "Analog"
+        .Modal { .. } => "Acoustic"
+        .Drums { .. } => "Drums"
+        .Dx7 { cart, .. } => match cart {
+            .SnesJrpg => "DX7 · SNES"
+            .Ps1Jrpg  => "DX7 · PS1"
+        }
+    }
+}
+
+pub fn DawInstrument.short_engine_display(d: DawInstrument) -> str {
+    match d.preset {
+        .Wt { .. } => "Wavetable"
+        .Fm { .. } => "FM"
+        .Va { .. } => "Analog"
+        .Modal { .. } => "Acoustic"
+        .Drums { .. } => "Drums"
+        .Dx7 { cart, .. } => match cart {
+            .SnesJrpg => "DX7 SNES"
+            .Ps1Jrpg  => "DX7 PS1"
+        }
+    }
+}
+
+pub fn wt_factory_list() -> [tympanic.synth.WtFactoryPatch; 20] {
+    [
+        .NeuroGrowlBass, .HyperSupersawLead, .CyberCombPluck, .CelestialChoirPad,
+        .AcidReeseDrive, .CrystalJrpgLead, .SubPunch808, .QuantumArpBell,
+        .KestrelLead, .CirrusPad, .RainGlassKeys, .WireKoto,
+        .RicochetBass, .LatchGate, .ArcadeFifth, .TidalBowPad,
+        .HorizonSaw, .UndercurrentBass, .SteelCable, .PrismPluck,
+    ]
+}
+
+pub fn fm_factory_list() -> [tympanic.synth.FmFactoryPatch; 14] {
+    [
+        .CrystalEp, .SlapFmBass, .CathedralOrgan, .CyberBellPluck, .ProgLeadFm, .DarkChoirFm,
+        .CopperReed, .VesperPad, .DynamoGrand, .TinLantern,
+        .FretlessBass, .PaperShamisen, .OrbitRelay, .OverpassLead,
+    ]
+}
+
+pub fn va_factory_list() -> [tympanic.synth.VaFactoryPatch; 17] {
+    [
+        .MoogSubBass, .JunoWarmPad, .Cs80BrassSwell, .ProphetPolyStab, .VelvetSoloLead, .DreamyTapeKeys,
+        .BeaconLead, .DuskStrings, .RotorKeys, .PalmPluck,
+        .EmberBass, .CanalAccordion, .SwitchyardPoly, .VectorBrass,
+        .FurnaceBass, .FlareBrass, .NightTide,
+    ]
+}
+
+priv fn initial_model_bank() -> [tympanic.synth.ModalFactoryPatch; 10] {
+    [
+        .FeltPiano, .TineKeys, .SilkStrings, .ConcertHarp, .NylonGuitar,
+        .RoseMarimba, .GlassVibes, .Tonewheel, .UprightBass, .HammerDulcimer,
+    ]
+}
+
+pub fn modal_factory_list() -> [tympanic.synth.ModalFactoryPatch; 16] {
+    let bank = [tympanic.synth.ModalFactoryPatch.FeltPiano; 16]
+    let original = initial_model_bank()
+    let winds_and_strings = tympanic.synth.orchestral_factory_list()
+    for i in 0..original.len() { bank[i] = original[i] }
+    for i in 0..winds_and_strings.len() { bank[i + original.len()] = winds_and_strings[i] }
+    bank
+}
+
+pub fn drum_factory_list() -> [tympanic.synth.DrumFactoryPatch; 4] {
+    [.DeepCircuit, .NeonDrive, .DustRoom, .PrismKit]
+}
+
+priv fn wrap_index(idx: i64, len: u64) -> u64 {
+    let n = len.to_i64()
+    let r = idx % n
+    (if r < 0i64 { r + n } else { r }).to_u64()
+}
+
+priv fn step_in_list<T: std.Eq + std.Clone>(list: [T], kind: T, delta: i64) -> T {
+    let pos = for i in 0..list.len() { if list[i] == kind { break i } } else { 0u64 }
+    list[wrap_index(pos.to_i64() + delta % list.len().to_i64(), list.len())].clone()
+}
+
+/// Step to the previous or next preset inside the currently active engine or DX7 cartridge bank.
+pub fn step_preset_in_bank(cur: DawPresetId, delta: i64) -> DawPresetId {
+    match cur {
+        .Wt { kind } => .Wt { kind: step_in_list(wt_factory_list(), kind, delta) }
+        .Fm { kind } => .Fm { kind: step_in_list(fm_factory_list(), kind, delta) }
+        .Va { kind } => .Va { kind: step_in_list(va_factory_list(), kind, delta) }
+        .Modal { kind } => .Modal { kind: step_in_list(modal_factory_list(), kind, delta) }
+        .Drums { kind } => .Drums { kind: step_in_list(drum_factory_list(), kind, delta) }
+        .Dx7 { cart, voice_idx } => {
+            let next_v = wrap_index(voice_idx.to_i64() + delta, 32u64).to_u8()
+            .Dx7 { cart, voice_idx: next_v }
+        }
+    }
+}
+
+/// Switch to the next synthesizer engine / DX7 cartridge bank (`WT -> FM -> VA -> DX7 SNES -> DX7 PS1 -> Modal -> Drums -> WT`).
+pub fn cycle_engine_bank(cur: DawPresetId) -> DawPresetId {
+    match cur {
+        .Wt { .. } => .Fm { kind: .CrystalEp }
+        .Fm { .. } => .Va { kind: .JunoWarmPad }
+        .Va { .. } => .Dx7 { cart: .SnesJrpg, voice_idx: 0u8 }
+        .Dx7 { cart, .. } => match cart {
+            .SnesJrpg => .Dx7 { cart: .Ps1Jrpg, voice_idx: 0u8 }
+            .Ps1Jrpg  => .Modal { kind: .FeltPiano }
+        }
+        .Modal { .. } => .Drums { kind: .DeepCircuit }
+        .Drums { .. } => .Wt { kind: .HyperSupersawLead }
+    }
+}
+
+pub fn DawInstrument.to_preset_json(d: DawInstrument) -> str {
+    let raw = d.to_compact_preset_json()
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+// Legacy patch schemas lack factory IDs. Recover a named factory on a
+// cross-engine import and retain the selected bank for custom patch edits.
+priv fn legacy_preset(current: DawPresetId, kind: SynthEngineKind, name: str) -> DawPresetId {
+    match kind {
+        .Wavetable => {
+            for item in wt_factory_list() {
+                if tympanic.synth.factory_patch(item).core.name == name { return .Wt { kind: item } }
+            }
+            if current is .Wt { .. } { return current }
+            .Wt { kind: .HyperSupersawLead }
+        }
+        .Fm => {
+            for item in fm_factory_list() {
+                if tympanic.synth.factory_fm_patch(item).core.name == name { return .Fm { kind: item } }
+            }
+            let carts: [Dx7CartKind; 2] = [.SnesJrpg, .Ps1Jrpg]
+            for cart in carts {
+                let names = dx7_voice_names(cart)
+                for i in 0..names.len() {
+                    if names[i] == name { return .Dx7 { cart, voice_idx: i.to_u8() } }
+                }
+            }
+            if current is .Fm { .. } || current is .Dx7 { .. } { return current }
+            .Fm { kind: .CrystalEp }
+        }
+        .Analog => {
+            for item in va_factory_list() {
+                if tympanic.synth.factory_va_patch(item).core.name == name { return .Va { kind: item } }
+            }
+            if current is .Va { .. } { return current }
+            .Va { kind: .JunoWarmPad }
+        }
+        _ => current
+    }
+}
+
+/// Decode the top-level schema, then replace all slots atomically. Text in a
+/// patch name or a nested field must never select an engine. Older WT
+/// documents may omit schema and use the WtPresetDoc default.
+pub fn DawInstrument.apply_preset_json(mut d: DawInstrument, raw_json: str, bpm: f32, max_voices: u64) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw_json)
+    let schema = if root.get_field("schema")? is .Some(field) { field.as_str()? }
+        else if root.get_field("kind")?.is_none() && root.get_field("controls")?.is_none() { "tympanic.wt.v1" }
+        else { "" }
+    d = match schema {
+        "tympanic.modal.v1" => modal_instrument(tympanic.synth.decode_modal_preset_json(raw_json)?, bpm, max_voices)
+        "tympanic.drums.v1" => drum_instrument(tympanic.synth.decode_drum_preset_json(raw_json)?, bpm, max_voices)
+        "tympanic.fm.v1" => {
+            let p = tympanic.synth.decode_fm_preset_json(raw_json)?
+            DawInstrument {
+                kind: .Fm, preset: legacy_preset(d.preset, .Fm, p.core.name), voice_cap: max_voices
+                fm: [tympanic.synth.TympFmInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+        "tympanic.va.v1" => {
+            let p = tympanic.synth.decode_va_preset_json(raw_json)?
+            DawInstrument {
+                kind: .Analog, preset: legacy_preset(d.preset, .Analog, p.core.name), voice_cap: max_voices
+                va: [tympanic.synth.TympVaInstrument.new(move p, max_voices, audio.SR_F32, bpm)]
+            }
+        }
+        "tympanic.wt.v1" => {
+            let p = tympanic.synth.decode_wt_preset_json(raw_json)?
+            DawInstrument {
+                kind: .Wavetable, preset: legacy_preset(d.preset, .Wavetable, p.core.name), voice_cap: max_voices
+                wt: [tympanic.synth.TympWtInstrument.new(move p, max_voices, 32u64, audio.SR_F32, bpm)]
+            }
+        }
+        _ => fail std.json.Bad { at: 0, field: .Some("schema"), expected: "supported Tympanic preset schema", found: .Other }
+    }
+}
