@@ -1,0 +1,164 @@
+namespace tympanic.daw
+
+test "Studio file actions protect unsaved work, failed loads and existing outputs" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = light_test_state()
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut s, .File { action: .New }, mut cmds)
+        assert s.session.tracks.len() == 1 && s.session.tracks[0].inst.kind == .Modal
+        update_studio(mut s, .File { action: .QuickSave }, mut cmds)
+        assert s.picker is .Some(dialog) && dialog.save && !std.sys.Fs.exists("out/song.tympanic.json")?
+        s.picker = .None
+        update_studio(mut s, .Input { field: .Title, value: "Orbit" }, mut cmds)
+        update_studio(mut s, .File { action: .Rename }, mut cmds)
+        assert s.session.modified() && s.session.title == "Orbit"
+        update_studio(mut s, .File { action: .Quit }, mut cmds)
+        assert s.files.confirm == .Some(.Quit) && cmds.is_empty()
+        update_studio(mut s, .File { action: .Cancel }, mut cmds)
+        update_studio(mut s, .File { action: .Save }, mut cmds)
+        assert !s.session.modified() && s.files.saved_path == "out/song.tympanic.json"
+        update_studio(mut s, .Track { action: .Duplicate }, mut cmds)
+        update_studio(mut s, .Input { field: .Track, value: "Tines" }, mut cmds)
+        update_studio(mut s, .Track { action: .Rename }, mut cmds)
+        update_studio(mut s, .Track { action: .Up }, mut cmds)
+        assert s.session.tracks[0].name == "Tines" && s.session.modified()
+        update_studio(mut s, .File { action: .Open }, mut cmds)
+        assert s.files.confirm == .Some(.Open) && s.session.tracks.len() == 2
+        update_studio(mut s, .Track { action: .Duplicate }, mut cmds)
+        update_studio(mut s, .File { action: .Confirm }, mut cmds)
+        assert s.session.tracks.len() == 3 && !s.files.error.is_empty()
+        update_studio(mut s, .File { action: .Open }, mut cmds)
+        update_studio(mut s, .File { action: .Confirm }, mut cmds)
+        assert s.session.tracks.len() == 1 && !s.session.modified() && s.session.title == "Orbit"
+        update_studio(mut s, .Input { field: .Path, value: "missing.json" }, mut cmds)
+        update_studio(mut s, .File { action: .Open }, mut cmds)
+        assert !s.files.error.is_empty() && s.session.title == "Orbit"
+        update_studio(mut s, .File { action: .ExportMidi }, mut cmds)
+        assert tympanic.midi.read_midi("out/song.mid")?.end_tick == s.session.song_ticks()
+        update_studio(mut s, .File { action: .ExportMidi }, mut cmds)
+        assert s.files.confirm == .Some(.ExportMidi)
+        update_studio(mut s, .File { action: .Cancel }, mut cmds)
+        update_studio(mut s, .File { action: .Quit }, mut cmds)
+        assert !cmds.is_empty()
+    }
+}
+
+test "Studio navigation and track controls route at compact and desktop sizes" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: light_test_state() }
+            let scene = ui.Scene.open<StudioMsg>(1024, size.w, size.h)
+            let shell = ui.FakeShell {}
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let root = ui.Id.root().child("root")
+            let nav = root.child("nav").child("pages")
+            let sub = root.child("subnav").child("pages")
+            studio_input(mut scene, mut p, .Activate { id: nav.child("project") })
+            assert p.state.page == .Project
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let group = root.child("project").child("body").child("session")
+            let field = group.child("title").child("name")
+            let .Some(bounds) = scene.rect_of(field) else { assert false; return }
+            let x = bounds.x + 10.0
+            let y = bounds.y + bounds.h * 0.5
+            studio_input(mut scene, mut p, .Down { x, y })
+            studio_input(mut scene, mut p, .Up { x, y })
+            studio_input(mut scene, mut p, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+            studio_input(mut scene, mut p, .Commit { text: "Grid A" })
+            assert p.state.files.title == "Grid A"
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: group.child("title").child("rename") })
+            assert p.state.session.title == "Grid A"
+            studio_input(mut scene, mut p, .Activate { id: nav.child("compose") })
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            studio_input(mut scene, mut p, .Activate { id: sub.child("roll") })
+            for _ in 4..16 { let _ = p.state.session.add_track(.Modal { kind: .FeltPiano }, "")? }
+            scene.invalidate()
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let sidebar = root.child("center").child("sidebar")
+            let .Some(fader) = scene.rect_of(sidebar.index(15).child("fader")) else { assert false; return }
+            assert fader.y > 95.0 && fader.y + fader.h < size.h - 198.0
+            studio_input(mut scene, mut p, .Activate { id: sidebar.child("tracks").child("controls").child("next") })
+            assert p.state.session.selected_track == 0
+        }
+    }
+}
+
+test "Studio loop exports use captured paths and never overwrite existing FLAC or stem names" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: light_test_state() }
+        p.state.session.set_bpm(120.0)
+        p.state.session.set_loop(1, 2)
+        open_page(mut p.state, .Project)
+        let scene = ui.Scene.open<StudioMsg>(1024, 1024.0, 720.0)
+        let shell = ui.FakeShell {}
+        let root = ui.Id.root().child("root").child("project").child("body").child("export")
+        let cmds = ui.Cmds.new<StudioMsg>()
+        for (group, key) in [("audio_hdr", "codec"), ("wav_actions", "range"), ("wav_actions", "tail"), ("wav_actions", "render")] {
+            let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+            let .Some(ctrl) = scene.rect_of(root.child(group).child(key)) else { assert false; return }
+            assert ctrl.x + ctrl.w < 1024.0 && ctrl.y + ctrl.h < 720.0
+            studio_input(mut scene, mut p, .Down { x: ctrl.x + 7.0, y: ctrl.y + 7.0 })
+            studio_input(mut scene, mut p, .Up { x: ctrl.x + 7.0, y: ctrl.y + 7.0 })
+        }
+        assert p.state.files.format == .Flac && p.state.files.loop_only && p.state.files.tail_seconds == 1.0
+        assert p.state.offline.busy
+        let .Some(job) = std.mem.replace(mut p.state.offline.pending, .None) else { assert false; return }
+        update_studio(mut p.state, .Input { field: .FlacPath, value: "out/next.flac" }, mut cmds)
+        p.state.session.set_loop(0, 4)
+        offline_done(mut p.state, run_offline(move job))
+        assert p.state.offline.bounce is .Some(info) && info.frames == 144000 && info.out_path == "out/song.flac"
+        assert p.state.offline.bounce is .Some(info) && info.true_peak_dbtp < -3.0
+        assert std.sys.Fs.exists("out/song.flac")? && !std.sys.Fs.exists("out/next.flac")?
+        update_studio(mut p.state, .Input { field: .FlacPath, value: "out/song.flac" }, mut cmds)
+        update_studio(mut p.state, .File { action: .Render }, mut cmds)
+        assert !p.state.offline.busy && !p.state.files.error.is_empty()
+        p.state.session.set_loop(2, 3)
+        update_studio(mut p.state, .File { action: .ToggleStems }, mut cmds)
+        update_studio(mut p.state, .File { action: .ToggleFormat }, mut cmds)
+        update_studio(mut p.state, .File { action: .Render }, mut cmds)
+        let .Some(stems) = std.mem.replace(mut p.state.offline.pending, .None) else { assert false; return }
+        offline_done(mut p.state, run_offline(move stems))
+        assert p.state.offline.bounce.is_none()
+        assert p.state.offline.stems is .Some(report) && report.format == .Wav && report.files.len() == 6 &&
+            report.frames == 144000 && report.start_bar == 2 && report.bars == 1
+        update_studio(mut p.state, .File { action: .Render }, mut cmds)
+        assert !p.state.offline.busy && !p.state.files.error.is_empty()
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let .Some(done) = scene.rect_of(root.child("result")) else { assert false; return }
+        assert done.y + done.h < 680.0
+    }
+}
+
+test "Studio quick-save confirms disk changes, rejects a second race and preserves undo" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let first = light_test_state()
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut first, .File { action: .New }, mut cmds)
+        first.files.path = "contest.json"
+        update_studio(mut first, .File { action: .Save }, mut cmds)
+        let other = load_project("contest.json")?
+        other.title = "Newer session"
+        update_studio(mut first, .Track { action: .Duplicate }, mut cmds)
+        save_project(other, "contest.json")?
+        update_studio(mut first, .File { action: .QuickSave }, mut cmds)
+        assert first.page == .Project && first.files.confirm == .Some(.Save) && first.session.modified()
+        other.title = "Another update"
+        save_project(other, "contest.json")?
+        update_studio(mut first, .File { action: .Confirm }, mut cmds)
+        assert first.files.error.contains("changed on disk") && first.session.modified()
+        assert load_project("contest.json")?.title == other.title
+        update_studio(mut first, .File { action: .QuickSave }, mut cmds)
+        update_studio(mut first, .File { action: .Confirm }, mut cmds)
+        assert !first.session.modified() && load_project("contest.json")?.tracks.len() == 2
+        assert first.session.history_step(false)
+        update_studio(mut first, .File { action: .QuickSave }, mut cmds)
+        assert first.files.confirm.is_none() && load_project("contest.json")?.tracks.len() == 1
+        std.sys.Fs.remove("contest.json")?
+        update_studio(mut first, .File { action: .QuickSave }, mut cmds)
+        assert first.files.confirm == .Some(.Save) && !std.sys.Fs.exists("contest.json")?
+        update_studio(mut first, .Input { field: .Path, value: "copy.json" }, mut cmds)
+        update_studio(mut first, .File { action: .Confirm }, mut cmds)
+        assert !std.sys.Fs.exists("copy.json")?
+    }
+}

@@ -36,25 +36,25 @@ test "Group path sums children once through the fader, supports solo and produce
 }
 
 test "Group routing survives reorder, project recall and undo while rejecting nested or invalid paths" {
-    let s = starter_session()
+    let s = light_test_session()
     s.begin_edit("Group")
-    let g = create_group(mut s,GroupArgs { name: "Rhythm", members: [1,5] })?
+    let g = create_group(mut s,GroupArgs { name: "Rhythm", members: [1,3] })?
     assert s.finish_edit()
     assert (try route_group(mut s,RouteArgs { track_idx: g,group_idx: g.to_i32() })).is_err()
     assert (try route_group(mut s,RouteArgs { track_idx: 0,group_idx: 2 })).is_err()
     s.move_track(g,0)?
-    assert s.tracks[2].group == .Some(0) && s.tracks[6].group == .Some(0)
+    assert s.tracks[2].group == .Some(0) && s.tracks[4].group == .Some(0)
     assert arrange_order(s)[1] == 2
     s.tracks[0].folded = true
-    assert arrange_order(s).len() == 5
+    assert arrange_order(s).len() == 3
     let doc: StudioSessionDoc = std.json.decode(std.json.encode(StudioSessionDoc.from_session(s)))?
     let copy = doc.to_session()?
-    assert copy.tracks[0].bus && copy.tracks[0].folded && copy.tracks[6].group == .Some(0)
+    assert copy.tracks[0].bus && copy.tracks[0].folded && copy.tracks[4].group == .Some(0)
     doc.tracks[0].group = .Some(0)
     assert (try doc.validate()).is_err()
     copy.remove_track(0)?
-    assert copy.tracks[1].group.is_none() && copy.tracks[5].group.is_none()
-    assert s.history_step(false) && s.tracks.len() == 6 && s.tracks[1].group.is_none()
+    assert copy.tracks[1].group.is_none() && copy.tracks[3].group.is_none()
+    assert s.history_step(false) && s.tracks.len() == 4 && s.tracks[1].group.is_none()
 }
 
 test "Multi-pass take wraps split held keys without allocations and retain raw CCs through undo" {

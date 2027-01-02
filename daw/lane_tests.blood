@@ -90,33 +90,36 @@ test "Automation Studio cancellation, bypass, curves and dense views stay revers
 }
 
 test "Automation renders synth and effect targets on all engines without writing the preset" {
-    let s = starter_session()
+    let s = DawSession.from_tracks([
+        DawTrack.new("Lead", 0xF6BD60u32, .NeuroGrowlBass, 0.34f32, 126.0f32, 4u64)
+    ])
+    s.selected_track = 0
     s.playing = true
-    s.tracks[4].soloed = true
+    s.tracks[0].soloed = true
     for control in [Control.Synth, .Fx] {
         for k in 0..(if control == .Synth { 5u64 } else { 4u64 }) {
-            s.tracks[4].replace_lane(AutomationLane {
+            s.tracks[0].replace_lane(AutomationLane {
                 target: LaneId { control, slot: k.to_u8() }
                 points: [ControlPoint { tick: 0, value: 0.24 }, ControlPoint { tick: 360, value: 0.8 }]
             })?
         }
     }
-    let _ = s.add_note(4, 0, 480, 49, 112)
+    let _ = s.add_note(0, 0, 480, 49, 112)
     let presets: [DawPresetId; 6] = [
         .Wt { kind: .HyperSupersawLead }, .Fm { kind: .SlapFmBass }, .Va { kind: .DreamyTapeKeys },
         .Dx7 { cart: .Ps1Jrpg, voice_idx: 3 }, .Modal { kind: .NylonGuitar }, .Drums { kind: .DeepCircuit }
     ]
     for preset in presets {
-        s.tracks[4].swap_daw_preset(preset, s.bpm)
-        let saved = s.tracks[4].inst.to_compact_preset_json()
+        s.tracks[0].swap_daw_preset(preset, s.bpm)
+        let saved = s.tracks[0].inst.to_compact_preset_json()
         s.rewind()
         let sum = 0.0f32
         for _ in 0..30u64 { sum += playback_budget(mut s) }
         assert sum > 0.001 && std.f32.is_finite(sum)
-        assert saved == s.tracks[4].inst.to_compact_preset_json()
+        assert saved == s.tracks[0].inst.to_compact_preset_json()
         let doc = StudioSessionDoc.from_session(s)
         let loaded = StudioSessionDoc.decode_json(std.json.encode(doc))?.to_session()?
-        assert loaded.tracks[4].preset == preset && loaded.tracks[4].inst.to_compact_preset_json() == saved
+        assert loaded.tracks[0].preset == preset && loaded.tracks[0].inst.to_compact_preset_json() == saved
     }
 }
 

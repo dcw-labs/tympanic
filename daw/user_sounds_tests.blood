@@ -32,7 +32,7 @@ test "User sounds round-trip every engine and both DX7 identities with device ef
 
 test "User sounds save, favorite, search and audition without dirtying the project, then undo a load or add" {
     provide { LiveAudio, std.sys.MemFs } {
-        let s = StudioState.new(false)
+        let s = light_test_state()
         s.session.sounds_path = "personal/sounds.json"
         let cmds = ui.Cmds.new<StudioMsg>()
         let before = std.json.encode(StudioSessionDoc.from_session(s.session))
@@ -55,9 +55,9 @@ test "User sounds save, favorite, search and audition without dirtying the proje
         for _ in 0..16 { energy += playback_budget(mut s.session) }
         assert energy > 0.0001 && std.json.encode(StudioSessionDoc.from_session(s.session)) == before && !s.session.modified()
         update_studio(mut s, .Browse { action: .Add }, mut cmds)
-        assert s.session.tracks.len() == 7 && s.session.tracks[6].name == "Rain on slate"
+        assert s.session.tracks.len() == 5 && s.session.tracks[4].name == "Rain on slate"
         update_studio(mut s, .Undo, mut cmds)
-        assert !s.session.modified() && s.session.tracks.len() == 6
+        assert !s.session.modified() && s.session.tracks.len() == 4
         select_track(mut s, 1)
         update_studio(mut s, .Browse { action: .Load }, mut cmds)
         assert s.session.tracks[1].name == "Rain on slate" && s.session.tracks[1].preset == s.session.tracks[3].preset
@@ -68,7 +68,7 @@ test "User sounds save, favorite, search and audition without dirtying the proje
 
 test "User sounds MCP preview freezes a validated patch, rejects collisions and protects corrupt banks" {
     provide { std.sys.MemFs } {
-        let studio = McpStudio.new()
+        let studio = McpStudio { session: light_test_session() }
         studio.session.sounds_path = "user/sounds.json"
         let ask = r#"{"track_idx":2,"name":"Snow drop"}"#
         let _ = call_studio(mut studio, "save_user_sound", ask)?

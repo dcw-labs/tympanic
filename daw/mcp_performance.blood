@@ -68,29 +68,3 @@ priv fn remote_record(mut s: StudioState, json: str) -> str needs { LiveAudio } 
     }
     recording_status(s.session, s.keys, true)
 }
-
-test "Live MCP recording controls protect an active take while allowing inspection and visible stop" {
-    provide { LiveAudio, std.sys.MemFs } {
-        let s = StudioState.new(false)
-        s.session = DawSession.new_project()
-        let json = r#"{"action":"start","settings":{"count_in":false},"click":true}"#
-        assert handle_session_tool(mut s.session, "record_midi", json) is .Err(_)
-        let raw = std.bytes.Bytes.new()
-        raw.push_str(std.json.encode(LinkCall { tool: "record_midi", arguments: json }))
-        let .Some(response) = link_result(mut s, raw) else { assert false; return }
-        assert response.ok && s.session.take.active && s.session.click
-        assert link_result(mut s, raw) is .Some(again) && !again.ok && s.session.take.active
-        let status: RecordingStatus = std.json.decode(response.text)?
-        assert status.count_in_frames == 0 && status.desktop && status.track_idx == 0 && status.port_id.is_none()
-        assert handle_session_tool(mut s.session, "session_info", "{}") is .Ok(_)
-        assert handle_session_tool(mut s.session, "set_session", r#"{"bpm":90}"#) is .Err(_)
-        assert handle_session_tool(mut s.session, "save_session_json", r#"{"out_path":"pending.json"}"#) is .Err(_)
-        assert handle_session_tool(mut s.session, "transport", r#"{"seek_tick":120}"#) is .Err(_)
-        live_key(mut s.session, 0, 59, 86)
-        pump_silent(mut s, 1000)
-        pump_silent(mut s, 80_001_000)
-        assert handle_session_tool(mut s.session, "transport", r#"{"playing":false}"#) is .Ok(_)
-        assert !s.session.take.active && s.session.tracks[0].notes.len() == 1 && s.session.tracks[0].notes[0].dur_tick > 60
-        assert s.session.history_step(false) && !s.session.modified()
-    }
-}

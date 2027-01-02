@@ -1,0 +1,61 @@
+namespace tympanic.daw
+
+test "Structural snapshots treat signed zero as equal and reject non-finite values" {
+    let base = StudioSessionDoc.from_session(light_test_session())
+    let before = base.clone()
+    let after = base.clone()
+    before.tracks[0].volume = 0.0
+    after.tracks[0].volume = -0.0
+    assert !content_changed(before, after.clone())
+    // Identical non-finite snapshots must not compare dirty forever; new ones
+    // are rejected by document validation.
+    before.tracks[0].volume = std.f32.NAN
+    after.tracks[0].volume = std.f32.NAN
+    assert !content_changed(before, after.clone())
+    after.tracks[0].volume = 0.5
+    assert content_changed(before, after.clone())
+
+    let doc = StudioSessionDoc.from_session(light_test_session())
+    doc.tracks[0].volume = std.f32.NAN
+    assert (try doc.validate()).is_err()
+    doc.tracks[0].volume = 0.5
+    doc.tracks[0].pan = std.f32.INFINITY
+    assert (try doc.validate()).is_err()
+    doc.tracks[0].pan = 0.0
+    doc.tracks[0].patch.master_gain = std.f32.NAN
+    assert (try doc.validate()).is_err()
+    doc.tracks[0].patch.master_gain = 0.5
+    doc.master.trim_db = std.f32.INFINITY
+    assert (try doc.validate()).is_err()
+    doc.master.trim_db = 0.0
+    doc.bpm = std.f32.NAN
+    assert (try doc.validate()).is_err()
+    doc.bpm = 120.0
+    doc.returns.feedback = std.f32.NAN
+    assert (try doc.validate()).is_err()
+}
+
+test "Structural snapshot diff detects dense automation and mix edits without JSON fallback" {
+    let base = StudioSessionDoc.from_session(light_test_session())
+    let pts: Vec<ControlPoint> = []
+    for k in 0..4096u32 { pts.push(ControlPoint { tick: k * 4u32, value: 0.5f32 }) }
+    base.tracks[0].automation = [AutomationLane { target: LaneId { control: .Volume }, points: move pts }]
+    let same = base.clone()
+    assert !content_changed(base, move same)
+
+    let edited_auto = base.clone()
+    edited_auto.tracks[0].automation[0].points[4095].value = 0.75f32
+    assert content_changed(base, move edited_auto)
+
+    let edited_mix = base.clone()
+    edited_mix.tracks[0].pan = 0.25f32
+    assert content_changed(base, move edited_mix)
+
+    let nan_before = base.clone()
+    nan_before.tracks[0].automation[0].points[0].value = std.f32.NAN
+    let nan_after = nan_before.clone()
+    assert !content_changed(nan_before, move nan_after)
+    let nan_fixed = nan_before.clone()
+    nan_fixed.tracks[0].automation[0].points[0].value = 0.5f32
+    assert content_changed(nan_before, move nan_fixed)
+}

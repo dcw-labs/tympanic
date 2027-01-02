@@ -1,0 +1,48 @@
+namespace tympanic.daw
+
+// Shared lightweight session for non-wavetable DSP and edit/history tests.
+// Uses fast Modal, VA and drum presets instead of rebuilding five FFT-mipmapped
+// TympWT banks. Keep starter_session() for factory, WT-DSP and headroom coverage.
+priv fn light_test_session() -> DawSession {
+    let bpm = 126.0f32
+    let tracks: Vec<DawTrack> = [
+        DawTrack.new_with_preset("Felt Piano", 0xE85D75u32, .Modal { kind: .FeltPiano }, 0.39f32, bpm, 4u64)
+        DawTrack.new_with_preset("Juno Pad", 0x4CC9F0u32, .Va { kind: .JunoWarmPad }, 0.26f32, bpm, 8u64)
+        DawTrack.new_with_preset("Circuit drums", 0xFE8E68u32, .Drums { kind: .DeepCircuit }, 0.36f32, bpm, 16u64)
+        DawTrack.new_with_preset("Glass Lead", 0xF6BD60u32, .Modal { kind: .GlassVibes }, 0.34f32, bpm, 4u64)
+    ]
+    let sess = DawSession.from_tracks(move tracks)
+    sess.drum_vol = 0.36
+    sess.drums_on = false
+    let roots: [u8; 4] = [42u8, 42u8, 38u8, 37u8]
+    let chords: [[u8; 4]; 4] = [
+        [61u8, 64u8, 66u8, 69u8]
+        [63u8, 66u8, 69u8, 71u8]
+        [62u8, 66u8, 69u8, 73u8]
+        [61u8, 66u8, 68u8, 71u8]
+    ]
+    let mel: [u8; 8] = [73u8, 76u8, 78u8, 81u8, 80u8, 75u8, 78u8, 80u8]
+    for b in 0..4u64 {
+        let bt = (b * 1920u64).to_u32()
+        let _ = sess.add_note(0u64, bt, 660u32, roots[b], 118u8)
+        let _ = sess.add_note(0u64, bt + 960u32, 420u32, roots[b] + 7u8, 108u8)
+        for k in 0..4u64 {
+            let _ = sess.add_note(1u64, bt, 1860u32, chords[b][k], 86u8)
+        }
+        let _ = sess.add_note(2u64, bt, 120u32, 36u8, 110u8)
+        let _ = sess.add_note(2u64, bt + 960u32, 120u32, 38u8, 104u8)
+        let _ = sess.add_note(3u64, bt + 240u32, 360u32, mel[b * 2u64], 112u8)
+        let _ = sess.add_note(3u64, bt + 720u32, 240u32, mel[b * 2u64 + 1u64], 106u8)
+        let _ = sess.add_note(3u64, bt + 1200u32, 480u32, mel[b * 2u64] + 2u8, 110u8)
+    }
+    for i in 0..sess.tracks.len() {
+        for j in 0..sess.tracks[i].notes.len() { sess.tracks[i].notes[j].selected = false }
+    }
+    sess.selected_track = 3u64
+    sess
+}
+
+priv fn light_test_state() -> StudioState {
+    let sess = light_test_session()
+    StudioState { view_span_ticks: sess.song_ticks().to_f32(), session: sess }
+}
