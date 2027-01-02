@@ -714,3 +714,83 @@ test "Issue 21 Mix workspace keeps Mixer-only hints and proposal-withdrawal noti
         assert scene.rect_of(root.child("subnav").child("notice").child("reason")).is_some()
     }
 }
+
+test "Issue 21 keyboard track navigation during Gate hold or Touch/Latch drag never locks scrolling" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let sizes = [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)]
+        for size in sizes {
+            // 1. Gate clip held on track 16 -> wheel -> Ctrl+PageDown -> release / cancel -> wheel still works.
+            for cancel in [false, true] {
+                let p = StudioProbe { state: light_test_state() }
+                fill_tracks(mut p.state, 16)?
+                set_follow(mut p.state.session, FollowArgs { track_idx: 15,
+                    rule: FollowRule { start_bar: 0, action: .Off, mode: .Gate } })?
+                let cmds = ui.Cmds.new<StudioMsg>()
+                update_studio(mut p.state, .SelectTrack { idx: 15 }, mut cmds)
+                open_page(mut p.state, .Clips)
+                let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+                let shell = ui.FakeShell {}
+                let rows = ui.Id.root().child("root").child("clips").child("rows")
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(cr) = scene.rect_of(rows.index(15).child("cell0")) else { assert false; return }
+                let x = cr.x + cr.w * 0.5f32
+                let y = cr.y + cr.h * 0.5f32
+                studio_input(mut scene, mut p, .Down { x, y })
+                assert p.state.clip_hold && scene.is_dragging() && requested_clips(p.state.session).picks[15] == 0
+                let before = p.state.clips_first
+                wheel_over(mut scene, mut p, rows, 0.0f32, -120.0f32)
+                studio_input(mut scene, mut p, .Key { key: .PageDown, mods: ui.Mods { ctrl: true } })
+                assert p.state.session.selected_track == 15 && p.state.clips_first == before
+                assert p.state.clip_hold && scene.rect_of(rows.index(15).child("cell0")).is_some()
+                if cancel { studio_input(mut scene, mut p, .Cancel) }
+                else { studio_input(mut scene, mut p, .Up { x, y }) }
+                assert !p.state.clip_hold && !scene.is_dragging()
+                assert requested_clips(p.state.session).picks[15] == CLIP_STOP
+                wheel_over(mut scene, mut p, rows, 0.0f32, -120.0f32)
+                assert !p.state.clips_follow
+                let after_first = p.state.clips_first
+                wheel_over(mut scene, mut p, rows, 0.0f32, -120.0f32)
+                assert p.state.clips_first + 1u64 == after_first
+            }
+
+            // 2. Mixer Touch and Latch fader drag on track 16 -> wheel -> Ctrl+PageDown -> release/Esc -> wheel works.
+            for latch in [false, true] {
+                let p = StudioProbe { state: light_test_state() }
+                mixer_fixture(mut p.state)
+                fill_tracks(mut p.state, 16)?
+                let cmds = ui.Cmds.new<StudioMsg>()
+                update_studio(mut p.state, .SelectTrack { idx: 15 }, mut cmds)
+                open_page(mut p.state, .Mixer)
+                update_studio(mut p.state, .RideMode, mut cmds)
+                if latch { update_studio(mut p.state, .RideMode, mut cmds) }
+                update_studio(mut p.state, .TogglePlay, mut cmds)
+                let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+                let shell = ui.FakeShell {}
+                let strips = ui.Id.root().child("root").child("mixer").child("console").child("strips")
+                let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+                let .Some(f) = scene.rect_of(strips.index(15).child("levels").child("fader")) else { assert false; return }
+                let x = f.x + f.w * 0.37f32
+                let y = f.y + f.h * 0.5f32
+                studio_input(mut scene, mut p, .Down { x, y })
+                studio_input(mut scene, mut p, .Move { x, y: y - 8.0f32 })
+                assert p.state.ride.active && p.state.pointer_drag && scene.is_dragging()
+                let before = p.state.mixer_first
+                wheel_over(mut scene, mut p, strips, 0.0f32, -120.0f32)
+                studio_input(mut scene, mut p, .Key { key: .PageDown, mods: ui.Mods { ctrl: true } })
+                assert p.state.session.selected_track == 15 && p.state.mixer_first == before
+                assert p.state.pointer_drag && scene.rect_of(strips.index(15).child("levels").child("fader")).is_some()
+                studio_input(mut scene, mut p, .Up { x, y })
+                if latch {
+                    assert p.state.ride.active && !p.state.pointer_drag
+                    studio_input(mut scene, mut p, .Key { key: .Escape })
+                }
+                assert !p.state.ride.active && !p.state.pointer_drag && !p.state.session.in_gesture()
+                wheel_over(mut scene, mut p, strips, 0.0f32, -120.0f32)
+                assert !p.state.mixer_follow
+                let after_mix = p.state.mixer_first
+                wheel_over(mut scene, mut p, strips, 0.0f32, -120.0f32)
+                assert p.state.mixer_first + 1u64 == after_mix
+            }
+        }
+    }
+}
