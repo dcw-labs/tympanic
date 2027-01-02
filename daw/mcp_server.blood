@@ -740,6 +740,12 @@ priv fn session_call(mut s: DawSession, name: str, json: str, review_only: bool 
         return session_info(s, true)
     }
     if name == "propose_edits" { return propose_edits(mut s, std.json.decode<ProposalArgs>(json)?, review_only, mcp_origin(client))? }
+    if name == "transcribe_stem" {
+        let args = std.json.decode<TranscribeArgs>(json)?
+        check_proposal(s, args.expected_revision)?
+        let draft = prepare_transcription(StudioSessionDoc.from_session(s), args)?
+        return std.json.encode(publish_draft(mut s, move draft, mcp_origin(client))?)
+    }
     if name == "suggest_game_music" { return std.json.encode(suggest_game(mut s, std.json.decode<GameRequest>(json)?, mcp_origin(client))?) }
     if name == "suggest_part" { return std.json.encode(s.suggest_part(std.json.decode<PartRequest>(json)?, mcp_origin(client))?) }
     if name == "review_edits" {
@@ -898,6 +904,7 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<MasterMonitor>("monitor_master", "Audition a master, level-match, fold to mono or check small, phone, sides, bass or delta. Omitted switches reset. Never printed.")?
         studio_tool<RenderArgs>("render_preview_wav", "Write a stereo 48 kHz float WAV with measured LUFS-I and dBTP. Preview uses the project master, or -14 LUFS and -1.2 dBTP normalization when disabled.")?
         studio_tool<RenderArgs>("export_flac", "Write a new stereo 48 kHz 24-bit FLAC with loudness and true peak. Choose a new .flac filename in an existing folder. An overload fails safely.")?
+        studio_tool<TranscribeArgs>("transcribe_stem", "Stage a monophonic WAV from tick zero as editable notes and optional pitch bend and CC11. Full access only. Review with review_edits.")?
         studio_tool<StemArgs>("export_stems", "Print aligned pre-master tracks with effects, separate wet returns and any starter beat as WAV or FLAC. Choose a new folder in an existing directory.")?
         studio_tool<LoadArgs>("import_midi", "Open Type 0 or 1 MIDI with native instruments, automation, tempo and bar-aligned meter changes. Check import status for skipped events.")?
         studio_tool<OutputArgs>("export_midi", "Write all tracks, enabled starter drums, GM programs and performance controls as Standard MIDI.")?

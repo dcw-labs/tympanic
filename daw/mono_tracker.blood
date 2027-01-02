@@ -1,0 +1,121 @@
+/// Streaming monophonic pitch and gate detector. Allocate once per stream.
+/// Pass overlapping windows, advancing MONO_HOP samples each time. Sample
+/// MONO_LEAD is the start of the measured hop. Pad both ends with silence.
+/// No session, transport, sample storage or file dependency.
+namespace tympanic.daw
+
+pub const MONO_RATE: u32 = 8000
+pub const MONO_HOP: u64 = 80
+pub const MONO_LEAD: u64 = 160
+priv const FLUX_N: u64 = 256
+
+@derive(Copy)
+pub struct MonoFrame {
+    /// Fractional MIDI pitch, zero for an unvoiced frame.
+    pub pitch: f32 = 0.0
+    pub clarity: f32 = 0.0
+    pub rms: f32 = 0.0
+    pub onset: bool = false
+    pub offset: bool = false
+    /// Number of hops between the boundary and its confirmation.
+    pub back: u64 = 0
+}
+
+pub struct MonoTracker {
+    priv yin: audio.YinDetector = audio.YinDetector.new(MONO_RATE, 32.0, 1400.0, 256)
+    priv window: Vec<f32> = audio.hann_window(FLUX_N)
+    priv re: Vec<f32> = Vec.filled(FLUX_N, 0.0f32)
+    priv im: Vec<f32> = Vec.filled(FLUX_N, 0.0f32)
+    priv spectrum: [f32; 128] = [0.0; 128]
+    priv level: f32 = 0.0
+    priv prev: f32 = 0.0
+    priv older: f32 = 0.0
+    priv center: f32 = 0.0
+    priv age: u64 = 0
+    priv missing: u64 = 0
+    priv attack: u64 = 0
+    priv glides: bool
+}
+
+pub fn MonoTracker.new(glides: bool = true) -> MonoTracker { MonoTracker { glides } }
+pub fn MonoTracker.span(t: MonoTracker) -> u64 { t.yin.span() }
+
+// Positive spectral flux relative to current magnitude. The energy test
+// distinguishes a new articulation from motion of the harmonics in vibrato.
+priv fn MonoTracker.flux(mut t: MonoTracker, x: [f32]) -> f32 {
+    let start = MONO_LEAD + MONO_HOP / 2 - FLUX_N / 2
+    for i in 0..FLUX_N {
+        t.re[i] = x[start + i] * t.window[i]
+        t.im[i] = 0.0
+    }
+    audio.fft_radix2_inplace(mut t.re, mut t.im, FLUX_N)
+    let rise = 0.0f32
+    let total = 0.0f32
+    for i in 1..(FLUX_N / 2) {
+        let amp = std.f32.sqrt(t.re[i] * t.re[i] + t.im[i] * t.im[i])
+        rise += std.num.max(0.0f32, amp - t.spectrum[i])
+        total += amp
+        t.spectrum[i] = amp
+    }
+    rise / std.num.max(total, 0.000001f32)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn MonoTracker.frame(mut t: MonoTracker, x: [f32]) -> MonoFrame {
+    if x.len() < t.span() { return MonoFrame {} }
+    let energy = 0.0f32
+    for i in MONO_LEAD..(MONO_LEAD + MONO_HOP) { energy += x[i] * x[i] }
+    let rms = if std.f32.is_finite(energy) { std.f32.sqrt(energy / MONO_HOP.to_f32()) } else { 0.0f32 }
+    let f = MonoFrame { rms }
+    let flux = t.flux(x)
+    let hot = rms >= (if t.age == 0 { 0.004f32 } else { 0.002f32 })
+    if hot && rms > 2.5f32 * t.level && flux > 0.28 { t.attack = 3 }
+    else if t.attack > 0 { t.attack -= 1 }
+    // A ten-millisecond hop can land in a trough of a low bass cycle.
+    // Compare attacks to the recent envelope, not just the last trough.
+    t.level = if hot { std.num.max(rms, t.level * 0.86f32) } else { 0.0 }
+    if hot && t.yin.detect(x) is .Some(reading) {
+        f.clarity = reading.clarity
+        if reading.clarity >= 0.82 && reading.hz >= 32.0 && reading.hz <= 1400.0 {
+            f.pitch = 69.0f32 + 12.0f32 * std.f32.log2(reading.hz / 440.0f32)
+        }
+    }
+    if f.pitch == 0.0 {
+        // Bridge short YIN dropouts at legato transitions. Real silence
+        // releases immediately, including a rest between identical pitches.
+        if t.age > 0 && (!hot || t.missing == 5) {
+            f.offset = true
+            f.back = if hot { t.missing } else { 0 }
+            t.age = 0
+        }
+        t.missing = if hot { std.num.min(6u64, t.missing + 1) } else { 0 }
+        if !hot { t.attack = 0 }
+        return f
+    }
+
+    let raw = f.pitch
+    if t.age == 0 || t.missing > 0 {
+        t.prev = raw
+        t.older = raw
+    }
+    f.pitch = std.num.clamp(raw, std.num.min(t.prev, t.older), std.num.max(t.prev, t.older))
+    let distance = (f.pitch - t.center).abs()
+    // Ignore small excursions about the sounding note. A slow slide can
+    // consume the standard +/-2 semitone bend range before re-articulation.
+    let step = !t.glides || t.missing > 0 || (f.pitch - t.older).abs() > 0.24 || distance >= 1.90
+    let retrigger = t.age >= 5 && t.attack > 0
+    if t.age == 0 || retrigger || (distance > 0.72 && step && t.age >= 3) {
+        f.onset = true
+        f.offset = t.age > 0
+        f.back = if t.attack > 0 { 3 - t.attack } else if t.age == 0 { 0 }
+            else if t.missing > 0 { (t.missing + 1) / 2 } else { 2 }
+        t.center = std.f32.round(f.pitch)
+        t.age = 0
+        t.attack = 0
+    }
+    t.older = t.prev
+    t.prev = raw
+    t.age += 1
+    t.missing = 0
+    f
+}

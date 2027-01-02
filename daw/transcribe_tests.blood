@@ -1,0 +1,339 @@
+namespace tympanic.daw
+
+priv fn stem_fixture(rate: u32 = MONO_RATE) -> audio.WavClip {
+    audio.WavClip { samples: [], sample_rate: rate, source_channels: 1, bits_per_sample: 32 }
+}
+
+priv fn stem_tone(mut clip: audio.WavClip, hz: f64, ms: u64, level: f64 = 0.6, slide: f64 = 0.0,
+    vibrato: f64 = 0.0, swell: f64 = 0.0) {
+    let phase = 0.0f64
+    let n = ms * clip.sample_rate.to_u64() / 1000
+    for i in 0..n {
+        let t = i.to_f64() / clip.sample_rate.to_f64()
+        let x = i.to_f64() / n.to_f64()
+        let semis = x * slide + vibrato * std.f64.sin(2.0 * std.f64.PI * 5.0 * t)
+        clip.samples.push(((level + x * swell) * std.f64.sin(phase)).to_f32())
+        phase += 2.0 * std.f64.PI * hz * std.f64.pow(2.0, semis / 12.0) / clip.sample_rate.to_f64()
+    }
+}
+
+priv fn stem_args() -> TranscribeArgs { TranscribeArgs { in_path: "take.wav", expected_revision: 0 } }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn mono_budget(mut t: MonoTracker, data: [f32]) -> MonoFrame {
+    t.frame(data)
+}
+
+test "Transcribe frame tracker measures bass to whistle, gates silence and rejects aperiodic noise without allocations" {
+    for (hz, pitch) in [(41.2034f64, 28.0f32), (220.0, 57.0), (440.0, 69.0), (1046.502, 84.0)] {
+        let tracker = MonoTracker.new()
+        let clip = stem_fixture()
+        stem_tone(mut clip, hz, 120)
+        let a = mono_budget(mut tracker, clip.samples)
+        assert a.onset && !a.offset && (a.pitch - pitch).abs() < 0.06 && a.clarity > 0.90
+        let b = mono_budget(mut tracker, clip.samples[MONO_HOP..])
+        assert !b.onset && !b.offset && (b.pitch - pitch).abs() < 0.06
+        let silence = Vec.filled(tracker.span(), 0.0f32)
+        assert mono_budget(mut tracker, silence).offset
+        assert mono_budget(mut tracker, silence).pitch == 0.0
+        let noise = Vec.filled(tracker.span(), 0.0f32)
+        let seed = 42u64
+        for v in mut noise {
+            seed = (seed * 48271) % 2147483647
+            v = seed.to_f32() / 2147483647.0f32 - 0.5f32
+        }
+        assert !mono_budget(mut tracker, noise).onset
+    }
+}
+
+test "Transcribe stepped melody preserves rests, repeated pitches, timing and velocity" {
+    let clip = stem_fixture()
+    stem_tone(mut clip, 0.0, 100)
+    stem_tone(mut clip, 220.0, 400, 0.15)
+    stem_tone(mut clip, 329.6276, 500)
+    stem_tone(mut clip, 0.0, 150)
+    stem_tone(mut clip, 329.6276, 350, 0.3)
+    let s = DawSession.new_project()
+    let take = analyze_stem(mut s, stem_args(), clip)?
+    assert take.notes.len() == 3
+    for (i, pitch, start, length) in [(0u64, 57u8, 96i32, 384i32), (1, 64, 480, 480), (2, 64, 1104, 336)] {
+        let n = take.notes[i]
+        assert n.pitch == pitch && (n.start_tick.to_i32() - start).abs() <= 12
+        assert (n.dur_tick.to_i32() - length).abs() <= 20
+    }
+    assert take.notes[0].velocity < take.notes[2].velocity && take.notes[2].velocity < take.notes[1].velocity
+    assert take.bend.points.is_empty() && take.expression.points.is_empty()
+}
+
+test "Transcribe vibrato, portamento and dynamics follow the note without chromatic retriggers" {
+    let args = stem_args()
+    args.expression = true
+    args.pitch_bend = true
+    let s = DawSession.new_project()
+    for (slide, vibrato) in [(0.0f64, 0.36f64), (1.6, 0.0)] {
+        let clip = stem_fixture()
+        stem_tone(mut clip, 440.0, 1000, 0.1, slide, vibrato, 0.7)
+        let take = analyze_stem(mut s, args, clip)?
+        assert take.notes.len() == 1 && take.notes[0].pitch == 69
+        assert take.notes[0].start_tick == 0 && take.notes[0].dur_tick == 960
+        assert take.expression.curve_at(96.0) < 0.3 && take.expression.curve_at(864.0) > 0.84
+        assert take.bend.valid() && take.expression.valid()
+        if slide > 0.0 {
+            assert (take.bend.curve_at(480.0) - 0.70).abs() < 0.03
+            assert (take.bend.curve_at(864.0) - 0.86).abs() < 0.03
+        } else {
+            assert take.bend.curve_at(240.0) > 0.57 && take.bend.curve_at(336.0) < 0.43
+        }
+        assert take.bend.curve_at(960.0) == 0.5 && take.expression.curve_at(960.0) == 1.0
+    }
+}
+
+test "Transcribe resamples mono and asymmetric stereo PCM16 PCM24 and float32 WAV" {
+    provide { std.sys.MemFs } {
+        let args = stem_args()
+        for stereo in [false, true] {
+            let clip = stem_fixture(if stereo { 44100 } else { 48000 })
+            stem_tone(mut clip, 261.6256, 500)
+            let pair = audio.Buffer { sample_rate: clip.sample_rate, samples: [] }
+            for x in clip.samples { pair.samples.push(0.0); pair.samples.push(x) }
+            for bits in [16u16, 24, 32] {
+                let bytes = if stereo { match bits {
+                    16 => audio.encode_wav_i16(pair)?
+                    24 => audio.encode_wav_i24(pair)?
+                    _ => audio.encode_wav_f32(pair)?
+                } } else { match bits {
+                    16 => audio.encode_wav_mono_i16(clip.samples, clip.sample_rate)?
+                    24 => audio.encode_wav_mono_i24(clip.samples, clip.sample_rate)?
+                    _ => audio.encode_wav_mono_f32(clip.samples, clip.sample_rate)?
+                } }
+                std.sys.Fs.write(args.in_path, bytes)?
+                let file = transcribe_midi(args, 120.0, 120, (0, .Ionian))?
+                let tr = file.tracks[0]
+                assert file.end_tick == 480 && tr.notes.len() == 1 && tr.notes[0].note == 60
+                assert tr.notes[0].start_tick == 0 && tr.notes[0].dur_tick == 480
+                assert (tr.notes[0].velocity.to_i32() - (if stereo { 70i32 } else { 98i32 })).abs() <= 2
+            }
+        }
+    }
+}
+
+test "Transcribe uses tempo spans, partial 7/8 cells and project mode without bending scale snaps back" {
+    let s = DawSession.new_project()
+    s.edit_conductor(ConductorEdit { tempos: .Some([TempoPoint { tick: 480, bpm: 60.0 }]),
+        meters: .Some([MeterPoint { bar: 0, num: 7, den: 8 }, MeterPoint { bar: 1, num: 3, den: 4 }]) })?
+    s.grid_ticks = 480
+    s.mode = .Dorian
+    s.root_pc = 2
+    s.set_song_bars(1)
+    let clip = stem_fixture()
+    stem_tone(mut clip, 0.0, 2800)
+    stem_tone(mut clip, 277.18263, 1100)
+    let args = stem_args()
+    args.pitch_bend = true
+    let raw = analyze_stem(mut s, args, clip)?
+    assert raw.notes[0].start_tick == 1584 && raw.notes[0].dur_tick == 528 && raw.notes[0].pitch == 61
+    assert s.song_bars == 2 && s.loop_end_bar == 2 && raw.end == 2112
+    args.snap_scale = true
+    args.strength = 50
+    let half = analyze_stem(mut s, args, clip)?
+    assert half.notes[0].start_tick == 1632 && half.notes[0].dur_tick == 504 && half.notes[0].pitch == 60
+    assert (half.bend.curve_at(1900.0) - 0.5).abs() < 0.005
+    args.strength = 100
+    let grid = analyze_stem(mut s, args, clip)?
+    assert grid.notes[0].start_tick == s.bar_start(1) && grid.notes[0].dur_tick == 480
+    assert grid.bend.points[0].tick == 1680 && grid.end == 2160
+    s.mode = .Ionian
+    assert analyze_stem(mut s, args, clip)?.notes[0].pitch == 61
+}
+
+priv fn write_stem_test(path: str) needs { std.sys.Fs } fails { audio.Error, std.sys.IoError } {
+    let clip = stem_fixture()
+    stem_tone(mut clip, 0.0, 100)
+    stem_tone(mut clip, 440.0, 400, 0.2, 0.0, 0.25, 0.5)
+    std.sys.Fs.write(path, audio.encode_wav_mono_i16(clip.samples, MONO_RATE)?)?
+}
+
+test "Transcribe Project chooser and controls at both sizes stage A/B, apply and undo one new track" {
+    provide { std.sys.MemFs, LiveAudio } {
+        write_stem_test("/take.wav")?
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let original = StudioSessionDoc.from_session(p.state.session)
+            let i = original.tracks.len()
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let cmds = ui.Cmds.new<StudioMsg>()
+            let panel = ui.Id.root().child("root").child("project").child("body").child("export")
+            open_page(mut p.state, .Project)
+            for (row, key) in [("midi_actions", "transcribe"), ("target", "selected"), ("target", "new"),
+                ("lanes", "bend"), ("lanes", "bend"), ("snap", "key"), ("snap", "grid"), ("source", "browse")] {
+                click_studio_control(mut scene, mut p, panel.child(row).child(key), size)
+            }
+            assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+            let .Some(dialog) = std.mem.replace(mut p.state.picker, .None) else { assert false; return }
+            assert dialog.stem && !dialog.save && p.state.files.stem.strength == 25 && p.state.files.stem.snap_scale
+            let .Some(chosen) = picker_result(mut p.state, dialog, .Code { code: 0 }, "/take.wav\n") else { assert false; return }
+            update_studio(mut p.state, move chosen, mut cmds)
+            click_studio_control(mut scene, mut p, panel.child("stage").child("start"), size)
+            assert p.state.offline.busy && p.state.session.proposal.is_none()
+            let .Some(job) = std.mem.replace(mut p.state.offline.pending, .None) else { assert false; return }
+            p.state.files.stem.in_path = "/other.wav"
+            offline_done(mut p.state, run_offline(move job))
+            assert p.state.session.proposal.is_some() && !p.state.session.modified()
+            assert std.json.encode(StudioSessionDoc.from_session(p.state.session)) == std.json.encode(original)
+            do_assist(mut p.state, .Review { id: 1, action: .Preview })?
+            assert p.state.session.tracks.len() == i + 1 && p.state.session.tracks[i].notes.len() == 1
+            assert p.state.session.tracks[i].automation.len() == 2 && p.state.session.tracks[i].notes[0].id >= original.next_note_id
+            do_assist(mut p.state, .Review { id: 1, action: .Original })?
+            assert std.json.encode(StudioSessionDoc.from_session(p.state.session)) == std.json.encode(original)
+            do_assist(mut p.state, .Review { id: 1, action: .Apply })?
+            assert p.state.session.revision() == 1 && p.state.session.tracks.len() == i + 1
+            assert p.state.session.history_step(false) && !p.state.session.can_undo()
+            assert p.state.session.tracks.len() == i && !p.state.session.modified()
+            assert p.state.session.history_step(true) && p.state.session.tracks[i].notes.len() == 1
+        }
+    }
+}
+
+test "Transcribe full MCP preserves selected-track notes and surrounding automation, rejects bad requests and undoes" {
+    provide { std.sys.MemFs } {
+        write_stem_test("take.wav")?
+        let s = DawSession.new_project()
+        let _ = s.add_note(0, 800, 100, 57, 73)
+        let old = AutomationLane { target: LaneId { control: .Expression }, points: [
+            ControlPoint { tick: 0, value: 0.25 }, ControlPoint { tick: 600, value: 0.75 }] }
+        s.tracks[0].replace_lane(old.clone())?
+        let json = r#"{"in_path":"take.wav","expected_revision":0,"expression":true}"#
+        assert handle_session_tool(mut s, "transcribe_stem", json, true).is_err()
+        for bad in [
+            r#"{"in_path":"take.wav","expected_revision":1}"#
+            r#"{"in_path":"take.wav","expected_revision":0,"track_idx":9}"#
+            r#"{"in_path":"take.wav","expected_revision":0,"new_track":true,"track_idx":0}"#
+            r#"{"in_path":"take.wav","expected_revision":0,"strength":101}"#
+            r#"{"in_path":"take.wav","expected_revision":0,"apply":true}"#
+            r#"{"in_path":"missing.wav","expected_revision":0}"#
+        ] { assert handle_session_tool(mut s, "transcribe_stem", bad).is_err() && s.proposal.is_none() }
+        let .Ok(text) = handle_session_tool(mut s, "transcribe_stem", json, false, "Test") else { assert false; return }
+        let info = std.json.decode<ProposalInfo>(text)?
+        assert info.source == .Mcp && info.source_client == "Test" && !info.previewing
+        assert s.tracks[0].notes.len() == 1 && s.tracks[0].automation[0] == old
+        assert handle_session_tool(mut s, "transcribe_stem", json).is_err()
+        let accept = std.json.encode(ReviewArgs { id: info.id, action: .Apply })
+        assert handle_session_tool(mut s, "review_edits", accept).is_ok()
+        assert s.tracks[0].notes.len() == 2 && s.tracks[0].notes[1].pitch == 69
+        assert s.tracks[0].automation.len() == 1
+        for tick in [0.0f32, 90.0, 480.0, 550.0, 600.0] {
+            assert (s.tracks[0].automation[0].curve_at(tick) - old.curve_at(tick)).abs() < 0.0001
+        }
+        assert s.history_step(false) && s.tracks[0].notes.len() == 1 && s.tracks[0].automation[0] == old
+    }
+}
+
+test "Transcribe linked requests enforce Review and discard stale worker drafts" {
+    provide { std.sys.MemFs, LiveAudio } {
+        let state = StudioState.new(false)
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(std.json.encode(LinkCall { tool: "transcribe_stem", arguments: std.json.encode(stem_args()), client: "Producer" }))
+        state.review_only = true
+        assert link_result(mut state, raw) is .Some(r) && !r.ok && r.text == REVIEW_DENIED
+        state.review_only = false
+        assert link_result(mut state, raw).is_none() && state.offline.busy
+        let .Some(job) = std.mem.replace(mut state.offline.pending, .None) else { assert false; return }
+        // The source need only exist when the worker actually runs.
+        write_stem_test("take.wav")?
+        let result = run_offline(move job)
+        assert result is .Draft { .. }
+        state.session.begin_edit("tempo")
+        state.session.set_bpm(149.0)
+        assert state.session.finish_edit()
+        offline_done(mut state, move result)
+        assert state.offline.reply is .Some(r) && !r.ok && r.text.contains("changed")
+        assert state.session.proposal.is_none() && state.session.bpm == 149.0
+    }
+}
+
+test "Transcribe close legato steps keep their own pitch even when the grid is coarser than the melody" {
+    let clip = stem_fixture()
+    let phase = 0.0f64
+    for k in 0..6 {
+        let hz = 220.0 * std.f64.pow(2.0, k.to_f64() / 12.0)
+        for _ in 0..800 {
+            clip.samples.push((0.6 * std.f64.sin(phase)).to_f32())
+            phase += 2.0 * std.f64.PI * hz / MONO_RATE.to_f64()
+        }
+    }
+    let args = stem_args()
+    args.pitch_bend = true
+    let s = DawSession.new_project()
+    s.grid_ticks = 480
+    for strength in [0u32, 100] {
+        args.strength = strength
+        let take = analyze_stem(mut s, args, clip)?
+        assert take.notes.len() == 6 && take.bend.valid()
+        let prev = 0u32
+        for i in 0..6u64 {
+            let n = take.notes[i]
+            assert n.pitch == 57 + i.to_u8() && n.start_tick >= prev && n.dur_tick > 0
+            if strength == 0 { assert (n.start_tick.to_i32() - i.to_i32() * 96).abs() <= 12 }
+            prev = n.start_tick + n.dur_tick
+        }
+    }
+}
+
+test "Transcribe distinguishes low harmonics from a fresh same-pitch attack" {
+    let bass = stem_fixture()
+    for i in 0..8000 {
+        let phase = 2.0 * std.f64.PI * 41.2034 * i.to_f64() / 8000.0
+        bass.samples.push((0.5 * std.f64.sin(phase) + 0.32 * std.f64.sin(2.0 * phase) + 0.12 * std.f64.sin(3.0 * phase)).to_f32())
+    }
+    let s = DawSession.new_project()
+    let low = analyze_stem(mut s, stem_args(), bass)?
+    assert low.notes.len() == 1 && low.notes[0].pitch == 28
+    let repeated = stem_fixture()
+    stem_tone(mut repeated, 440.0, 400, 0.08)
+    stem_tone(mut repeated, 440.0, 400, 0.65)
+    let loud = analyze_stem(mut s, stem_args(), repeated)?
+    assert loud.notes.len() == 2 && loud.notes[0].pitch == 69 && loud.notes[1].pitch == 69
+    assert (loud.notes[1].start_tick.to_i32() - 384).abs() <= 10 && loud.notes[1].velocity > loud.notes[0].velocity
+}
+
+test "Transcribe rejects silent, malformed and overlong WAV input without a proposal" {
+    provide { std.sys.MemFs } {
+        let s = DawSession.new_project()
+        let args = std.json.encode(stem_args())
+        std.sys.Fs.write("take.wav", [1, 2, 3])?
+        assert handle_session_tool(mut s, "transcribe_stem", args).is_err()
+        let silence = Vec.filled(8000, 0.0f32)
+        std.sys.Fs.write("take.wav", audio.encode_wav_mono_i16(silence, MONO_RATE)?)?
+        assert handle_session_tool(mut s, "transcribe_stem", args).is_err()
+        assert s.proposal.is_none() && s.revision() == 0 && !s.modified()
+        let long = stem_fixture()
+        long.samples = Vec.filled(128 * 8000 + 1, 0.0f32)
+        assert (try analyze_stem(mut s, stem_args(), long)).is_err()
+    }
+}
+
+test "Transcribe maps the standard wheel to a Studio instrument's configured bend range" {
+    let lane = AutomationLane { target: LaneId { control: .PitchBend },
+        points: [ControlPoint { tick: 0, value: 0.75 }, ControlPoint { tick: 15, value: 0.0 }] }
+    let tr = DawTrack.new_with_preset("WT", track_color(1), .Wt { kind: wt_factory_list()[0] }, 0.7, 120.0, 8)
+    let inst = tr.inst
+    inst.wt[0].synth.patch.pitch_bend_range = 4.0
+    fit_stem_bend(mut lane, inst)?
+    assert lane.points[0].value == 0.625 && lane.points[1].value == 0.25
+    inst.wt[0].synth.patch.pitch_bend_range = 0.0
+    assert (try fit_stem_bend(mut lane, inst)).is_err()
+}
+
+test "Transcribe keeps the expression envelope on the sample clock through a mid-note tempo change" {
+    let s = DawSession.new_project()
+    s.edit_conductor(ConductorEdit { tempos: .Some([TempoPoint { tick: 480, bpm: 60.0 }]) })?
+    let clip = stem_fixture()
+    stem_tone(mut clip, 440.0, 1500, 0.08, 0.0, 0.0, 0.72)
+    let args = stem_args()
+    args.expression = true
+    let take = analyze_stem(mut s, args, clip)?
+    assert take.notes.len() == 1 && take.notes[0].dur_tick == 960
+    // 0.5 and 1.0 seconds fall at ticks 480 and 720 on this map.
+    assert (take.expression.curve_at(480.0) - 0.4).abs() < 0.03
+    assert (take.expression.curve_at(720.0) - 0.7).abs() < 0.03
+}

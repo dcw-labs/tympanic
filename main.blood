@@ -23,6 +23,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  edm-demo   [out_dir]            Render unmastered WAV examples for factory voices 128-134\n")?
     std.sys.Stdio.write_out("  wt-bench                        Run zero-alloc TympWT + OTT + Visual EQ real-time throughput benchmark\n\n")?
     std.sys.Stdio.write_out("Utilities & Two-Way REAPER Workflow:\n")?
+    std.sys.Stdio.write_out("  transcribe-stem <in.wav> <out.mid> [--bpm N] [--grid ticks] [--strength 0..100] [--key K] [--pitch-bend] [--expression]\n")?
     std.sys.Stdio.write_out("  arrange-midi <in.mid|in.RPP> <out.RPP|out.tympanic.json> [options]\n")?
     std.sys.Stdio.write_out("      --style auto|field|town|battle|boss|dungeon\n")?
     std.sys.Stdio.write_out("      --fx dry|subtle|lush|dreamy  wet reverb/plate/echo depth (default lush)\n")?
@@ -82,6 +83,49 @@ priv fn companion_midi_path(rpp_path: str) -> str {
         return "$stem.mid"
     }
     "$rpp_path.mid"
+}
+
+priv fn transcribe_stem(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, tympanic.midi.MidiError } {
+    if args.len() < 3 || !std.text.ascii_lower_str(args[2]).ends_with(".mid") {
+        fail tympanic.midi.MidiError { detail: "usage: transcribe-stem <in.wav> <out.mid> [--bpm N] [--grid ticks] [--strength 0..100] [--key 'C Major'] [--pitch-bend] [--expression]" }
+    }
+    let options = tympanic.daw.TranscribeArgs { in_path: args[1].clone(), expected_revision: 0 }
+    let bpm = 120.0f32
+    let grid = 120u32
+    let key = (0u8, tympanic.theory.Mode.Ionian)
+    let i = 3u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--pitch-bend" { options.pitch_bend = true; continue }
+        if flag == "--expression" { options.expression = true; continue }
+        if i == args.len() { fail tympanic.midi.MidiError { detail: "missing value for $flag" } }
+        if flag == "--key" {
+            key = parse_key_flag(args[i])?
+            options.snap_scale = true
+        } else if flag == "--bpm" {
+            bpm = (std.num.parse_f64(args[i]) catch { _ => fail tympanic.midi.MidiError { detail: "invalid BPM" } }).to_f32()
+        } else if flag == "--strength" || flag == "--grid" {
+            let n = std.num.parse_u64(args[i]) catch { _ => fail tympanic.midi.MidiError { detail: "invalid $flag" } }
+            if n > 1920 { fail tympanic.midi.MidiError { detail: "invalid $flag" } }
+            if flag == "--grid" { grid = n.to_u32() } else { options.strength = n.to_u32() }
+        } else { fail tympanic.midi.MidiError { detail: "unknown option $flag" } }
+        i += 1
+    }
+    let path = args[2]
+    if std.sys.Fs.exists(path)? { fail tympanic.midi.MidiError { detail: "choose a new MIDI output path" } }
+    let file = tympanic.daw.transcribe_midi(options, bpm, grid, key) catch {
+        tympanic.daw.StudioError { detail } => fail tympanic.midi.MidiError { detail }
+    }
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    let bytes = tympanic.midi.encode_smf(file)
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    std.sys.Fs.write_all(fd, bytes) catch {
+        err => { std.sys.Fs.close_quiet(move fd); fail err }
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Stdio.write_out("Wrote $path at $bpm BPM\n")?
 }
 
 priv fn arrange_midi(args: [str])
@@ -258,6 +302,16 @@ pub fn main()
     if cmd == "orchestra-rpp" {
         let out_dir = if args.len() >= 2 { args[1] } else { "out/orchestral_demo" }
         tympanic.orchestra.export_crown_rpp(out_dir)?
+        return
+    }
+    if cmd == "transcribe-stem" {
+        transcribe_stem(args) catch {
+            tympanic.midi.MidiError { detail } => {
+                std.sys.Stdio.eprintln("transcribe-stem: $detail")
+                fail tympanic.midi.MidiError { detail }
+            }
+            err => fail err
+        }
         return
     }
     if cmd == "arrange-midi" {
