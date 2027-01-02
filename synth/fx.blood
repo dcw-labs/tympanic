@@ -224,6 +224,7 @@ priv struct OttBand {
 }
 
 priv struct OttComp {
+    releasing: bool = false
     lo_l: audio.Lr8Split
     lo_r: audio.Lr8Split
     hi_l: audio.Lr8Split
@@ -275,7 +276,7 @@ priv fn step_ott_band(
 
 priv fn OttComp.process_block(mut ott: OttComp, cfg: OttConfig, mut l: [f32], mut r: [f32], frames: u64, sr_hz: f32, depth_mod: f32) {
     let depth = audio.clamp_f32(cfg.depth + depth_mod, 0.0f32, 1.0f32)
-    if !cfg.enabled || depth < 0.001f32 { return }
+    if !cfg.enabled || depth < 0.001f32 { ott.releasing = false; return }
     let tscale = 0.35f32 + audio.clamp_f32(cfg.time, 0.0f32, 1.0f32) * 1.65f32
     let att_lo = 1.0f32 - audio.fast_exp(-1.0f32 / (0.014f32 * tscale * sr_hz))
     let rel_lo = 1.0f32 - audio.fast_exp(-1.0f32 / (0.140f32 * tscale * sr_hz))
@@ -288,6 +289,7 @@ priv fn OttComp.process_block(mut ott: OttComp, cfg: OttConfig, mut l: [f32], mu
     let g_md = audio.db_to_lin(cfg.mid_db)
     let g_hi = audio.db_to_lin(cfg.high_db)
     let up_cap = audio.clamp_f32(cfg.up_max_db, 0.0f32, 16.0f32)
+    let (lo, mid, hi) = (ott.b_lo.env, ott.b_mid.env, ott.b_hi.env)
 
     for i in 0..frames {
         let dl = l[i]
@@ -306,6 +308,13 @@ priv fn OttComp.process_block(mut ott: OttComp, cfg: OttConfig, mut l: [f32], mu
         l[i] = dl + (wl - dl) * depth
         r[i] = dr + (wr - dr) * depth
     }
+    // A release can pass through 0 dB before upward expansion starts.
+    // Ignore stable diode bias and envelopes below the -64 dB cutoff.
+    ott.releasing = ott_moving(lo, ott.b_lo.env) || ott_moving(mid, ott.b_mid.env) || ott_moving(hi, ott.b_hi.env)
+}
+
+priv fn ott_moving(before: f32, after: f32) -> bool {
+    after > 0.00063 && (after - before).abs() > before * 1.0e-5
 }
 
 // =============================================================================
@@ -672,6 +681,7 @@ pub struct FxRackConfig {
 pub struct FxTelemetry {
     pub ott_gr_db: [f32; 3] = [0.0f32; 3]
     pub glue_gr_db: f32 = 0.0f32
+    pub releasing: bool = false
 }
 
 pub struct StudioFxRack {
@@ -712,6 +722,7 @@ pub fn StudioFxRack.telemetry(r: StudioFxRack) -> FxTelemetry {
     FxTelemetry {
         ott_gr_db: [r.ott.b_lo.gr_db, r.ott.b_mid.gr_db, r.ott.b_hi.gr_db]
         glue_gr_db: gdb
+        releasing: r.ott.releasing || (r.cfg.glue_mix >= 0.001 && g < r.glue.makeup_lin)
     }
 }
 

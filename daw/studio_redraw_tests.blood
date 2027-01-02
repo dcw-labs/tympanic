@@ -41,7 +41,7 @@ test "Studio redraw sleeps on idle AudioTicks but still services the clock, play
         let stopped = state.session.playhead_frames
         assert redraw_tick(mut stage, mut state)
         for _ in 0..120 { std.sys.Clock.sleep(std.time.millis(100)); pump_silent(mut state, std.sys.Clock.now()) }
-        assert state.session.playhead_frames == stopped && !monitor_moving(state.session)
+        assert state.session.playhead_frames == stopped && !silent_tail(state.session)
         assert redraw_tick(mut stage, mut state)
         assert !redraw_tick(mut stage, mut state)
         studio_send(mut stage, mut state, .Page { page: .Mixer })
@@ -90,9 +90,27 @@ test "Studio redraw catches MIDI, typing gate expiry and the Perform capture tim
         let stage = ui.Session.open<StudioMsg>(1024, 1024.0, 720.0)
         let _ = redraw_tick(mut stage, mut state)
         assert !redraw_tick(mut stage, mut state)
+        // Perform uses Blood's hover-only Paint. Roll also rebuilds its hover hints.
+        let save = ui.Id.root().child("root").child("nav").child("identity").child("save")
+        let .Some(r) = stage.scene.rect_of(save) else { assert false; return }
+        stage.scene.input(mut state, .Move { x: r.x + 5.0, y: r.y + 5.0 })
+        assert stage.scene.pending == .Paint
+        studio_send(mut stage, mut state, .AudioTick)
+        assert stage.scene.pending == .Paint && !stage.dirty
         accept_midi(mut state, 0x4001B0, 0)
         assert redraw_tick(mut stage, mut state)
         assert !redraw_tick(mut stage, mut state)
+        for error in [-107i32, -28] {
+            for _ in 0..2 {
+                accept_midi(mut state, 0x7F40B0, 0)
+                assert redraw_tick(mut stage, mut state)
+                assert state.session.tracks[state.session.selected_track].live.pedal == .Some(true)
+                midi_error(mut state, error, 0)
+                assert redraw_tick(mut stage, mut state)
+                assert state.session.tracks[state.session.selected_track].live.pedal.is_none()
+                assert !redraw_tick(mut stage, mut state)
+            }
+        }
         perform_action(mut state, .Computer { offset: 0, down: true })?
         assert redraw_tick(mut stage, mut state)
         assert redraw_tick(mut stage, mut state)
@@ -164,4 +182,74 @@ test "Studio redraw keeps preview time separate from the next silent transport b
     assert state.session.playhead_frames == 0
     pump_silent(mut state, 12_000_001)
     assert state.session.playhead_frames == DAW_BLOCK
+}
+
+priv fn silent_hops(mut s: StudioState, count: u64) {
+    for _ in 0..count { pump_silent(mut s, s.keys.silent_clock + 100_000_000) }
+}
+
+test "Studio redraw follows OTT after peaks fall and ignores hidden or settled effects" {
+    let s = device_test_state(.Wt { kind: .NeuroGrowlBass })
+    s.device.tab = .Effects
+    pump_silent(mut s, 1)
+    s.session.toggle_play()
+    s.session.preview_note(0, 42, 120)
+    silent_hops(mut s, 1)
+    s.session.toggle_play()
+    silent_hops(mut s, 7)
+    assert !monitor_moving(s.session)
+    let db = visible_reduction(s)
+    assert db[0] > 0 || db[1] > 0 || db[2] > 0
+    s.device.drawer = true
+    assert visible_reduction(s) == [0; 4]
+    s.page = .Roll
+    assert visible_reduction(s)[0] == db[0]
+    assert tick_redraw(mut s) && !tick_redraw(mut s)
+    s.session.loudness = BusMeter {}
+    silent_hops(mut s, 25)
+    assert visible_reduction(s) == [0; 4] && !silent_tail(s.session)
+    assert tick_redraw(mut s) && !tick_redraw(mut s)
+}
+
+test "Studio redraw drains held gates and compressors without spinning at their resting gains" {
+    for kind in [tympanic.synth.InsertKind.Gate, .Compressor] {
+        let s = device_test_state(.Wt { kind: .NeuroGrowlBass })
+        s.page = .Mixer
+        let cfg = kind.defaults()
+        cfg.params[2] = 1.0
+        s.session.tracks[0].inserts[0] = cfg
+        let l: [f32; 4096] = [1.0; 4096]
+        let r = l
+        s.session.tracks[0].rack.process_block(mut l, mut r, [], [], 4096, 120.0, s.session.tracks[0].inserts)
+        assert silent_tail(s.session) && !monitor_moving(s.session)
+        assert tick_redraw(mut s) && !tick_redraw(mut s)
+        pump_silent(mut s, 1)
+        silent_hops(mut s, 8)
+        assert tick_redraw(mut s) && !tick_redraw(mut s)
+        silent_hops(mut s, 72)
+        assert visible_reduction(s)[1] == (if kind == .Gate { 1200 } else { 0 })
+        assert !silent_tail(s.session) && tick_redraw(mut s) && !tick_redraw(mut s)
+    }
+}
+
+test "Studio redraw drains limiter, dynamic EQ and independent loudness hops" {
+    let s = device_test_state(.Wt { kind: .NeuroGrowlBass })
+    s.page = .Master
+    s.session.master = tympanic.synth.MasterConfig { enabled: true, control_low: 1.0 }
+    let l: [f32; 4096] = [3.0; 4096]
+    let r = l
+    s.session.master_chain.process_block(mut l, mut r, 4096, s.session.master)
+    let db = visible_reduction(s)
+    assert db[0] > 0 && db[1] > 0 && silent_tail(s.session)
+    s.page = .Mixer
+    assert visible_reduction(s) == [db[0], 0, 0, 0]
+    pump_silent(mut s, 1)
+    silent_hops(mut s, 40)
+    assert !silent_tail(s.session)
+    s.session.loudness.momentary = -119.0
+    silent_hops(mut s, 2)
+    assert s.session.loudness.momentary == -120.0
+    s.session.loudness.correlation = 0.7
+    silent_hops(mut s, 2)
+    assert s.session.loudness.correlation == 0.0 && !silent_tail(s.session)
 }

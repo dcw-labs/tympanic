@@ -2104,7 +2104,8 @@ priv fn studio_send(mut stage: ui.Session<StudioMsg>, mut s: StudioState, move m
         let cmds = if tick { ui.Cmds.new<StudioMsg>() } else { stage.take_cmds() }
         live_update(mut s, move msg, mut cmds)
         if tick && cmds.is_empty() {
-            if tick_redraw(mut s) || stage.scene.is_dragging() || stage.scene.wants_frame_now() { stage.invalidate() }
+            if tick_redraw(mut s) || stage.scene.is_dragging() ||
+                (!stage.has_work() && stage.scene.wants_frame_now()) { stage.invalidate() }
             return
         }
         stage.queue_cmds(move cmds)
@@ -2301,6 +2302,15 @@ test "Studio user-sounds fixture bounds the starter tracks and selects a favorit
     assert browser_favorite(state.browser, first + 2) && browser_favorite(state.browser, first + 3)
     assert state.browser.entries[state.browser.selected].name == "Rain on Slate"
     assert state.session.preview is .Some(voice) && voice.index == .Some(state.browser.selected)
+    let row = ui.Id.root().child("root").child("library").child("sounds").index(1)
+    for size in [ui.Size.new(1320.0, 820.0), ui.Size.new(1024.0, 720.0)] {
+        let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(state, mut shell, ui.OutlineText {})
+        assert scene.rect_of(row.index(first + 2).child("index")).is_some()
+        assert scene.rect_of(row.index(state.browser.selected).child("name")).is_some()
+        assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
+    }
     state.session.tracks.truncate(2)
     user_sounds_fixture(mut state)?
     assert state.browser.matches.len() == 2 && state.browser.selected == first

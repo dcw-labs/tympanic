@@ -14,13 +14,11 @@ priv struct TickDisplay {
     momentary: f32
     short_term: f32
     correlation: f32
+    reduction: [i32; 4]
     scope_history: u64
 }
 
-// Match the -120 dBFS floor of meter_text. Held maxima, a completed
-// PreviewVoice and sticky controller overrides are not moving signals.
-priv const DISPLAY_FLOOR: f32 = 1.0e-6
-
+// Held maxima, a completed preview and sticky controller overrides are static.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn monitor_moving(s: DawSession) -> bool {
     if s.master_peak_l > DISPLAY_FLOOR || s.master_peak_r > DISPLAY_FLOOR ||
@@ -48,6 +46,50 @@ priv fn scope_history_visible(m: StudioScope) -> bool {
     false
 }
 
+// Match audio.fmt_fixed's widening and rounding without formatting strings.
+priv fn meter_units(db: f32, scale: f64) -> i32 {
+    std.f64.round(db.to_f64() * scale).to_i32()
+}
+
+priv fn master_reduction(chain: tympanic.synth.MasterChain) -> [i32; 4] {
+    [meter_units(chain.reduction_db(), 100.0), meter_units(chain.band_reduction_db(0), 100.0),
+        meter_units(chain.band_reduction_db(1), 100.0), meter_units(chain.band_reduction_db(2), 100.0)]
+}
+
+priv fn visible_reduction(s: StudioState) -> [i32; 4] {
+    let tr = s.session.tracks[s.session.selected_track]
+    let db: [i32; 4] = [0; 4]
+    if s.page == .Master { return master_reduction(s.session.master_chain) }
+    if s.page == .Mixer {
+        db[0] = meter_units(s.session.master_chain.reduction_db(), 100.0)
+        if s.show_inserts { db[1] = meter_units(tr.insert_reduction(s.insert_slot), 10.0) }
+        return db
+    }
+    let effects = s.page == .Device && !s.device.drawer && s.device.tab == .Effects
+    let slot = s.device.modules[module_bank(.Effects)]
+    let dynamics = effects && (!s.device.focused || slot == 1)
+    let graph = (s.page == .Roll && !s.roll.expanded) || (effects && (!s.device.focused || slot == 2))
+    if graph || dynamics {
+        let tel = tr.inst.fx_telemetry()
+        for i in 0..3u64 { db[i] = meter_units(tel.ott_gr_db[i], 10.0) }
+        if dynamics { db[3] = meter_units(tel.glue_gr_db, 10.0) }
+    }
+    db
+}
+
+// The silent clock must also drain hidden detectors, even while a visible
+// reading holds steady. Only the displayed values above drive redraws.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn silent_tail(s: DawSession) -> bool {
+    if monitor_moving(s) || s.loudness.short_term > -120.0 || s.loudness.momentary > -120.0 ||
+        s.loudness.correlation != 0.0 || scope_history_visible(s.meter_scope) { return true }
+    if master_reduction(s.master_chain) != [0; 4] { return true }
+    for tr in s.tracks {
+        if tr.rack.releasing() || (!tr.bus && tr.inst.fx_telemetry().releasing) { return true }
+    }
+    false
+}
+
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn tick_display(s: StudioState) -> TickDisplay {
     let moving = s.session.playing || s.session.take.active || s.session.in_gesture() ||
@@ -65,6 +107,7 @@ priv fn tick_display(s: StudioState) -> TickDisplay {
         momentary: if meter { s.session.loudness.momentary } else { -120.0f32 },
         short_term: if s.page == .Master { s.session.loudness.short_term } else { -120.0f32 },
         correlation: if meter { s.session.loudness.correlation } else { 0.0f32 },
+        reduction: visible_reduction(s),
         scope_history: if !moving && scope_history_visible(scope) { scope.next + 1 } else { 0u64 }
     }
 }

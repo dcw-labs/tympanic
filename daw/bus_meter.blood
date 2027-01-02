@@ -2,6 +2,10 @@
 /// give momentary and short-term LUFS. Integrated readings come from the bounce.
 namespace tympanic.daw
 
+// The display's -120 dBFS floor. Normalizing sub-floor filter residue
+// would otherwise produce a lively correlation meter even in silence.
+priv const DISPLAY_FLOOR: f32 = 1.0e-6
+
 @derive(Copy)
 priv struct WeightState {
     shelf_a: f64 = 0.0
@@ -71,7 +75,9 @@ pub fn BusMeter.push(mut meter: BusMeter, l: f32, r: f32) {
     meter.momentary = hop_lufs(moment, 4)
     meter.short_term = hop_lufs(short, 30)
     let denom = std.f64.sqrt(meter.ll * meter.rr)
-    meter.correlation = if denom > 1.0e-18 { audio.clamp_f64(meter.lr / denom, -1.0, 1.0).to_f32() } else { 0.0 }
+    meter.correlation = if meter.peak > DISPLAY_FLOOR && denom > 1.0e-18 {
+        audio.clamp_f64(meter.lr / denom, -1.0, 1.0).to_f32()
+    } else { 0.0 }
     meter.hold_db = std.num.max(meter.hold_db, audio.lin_to_db(meter.peak.to_f64()))
     meter.count = 0
     meter.power = 0.0
@@ -96,6 +102,8 @@ test "Studio bus meter tracks BS.1770 momentary and short-term windows, phase an
     assert meter.correlation < -0.99 && meter.hold_db < -17.0 && !meter.clipped
     for _ in 0..24000 { meter.push(0.0, 0.0) }
     assert meter.momentary < -80.0 && meter.short_term > -30.0
+    for _ in 0..4800 { meter.push(1.0e-7, 1.0e-7) }
+    assert meter.correlation == 0.0
     meter.push(1.01, 0.1)
     assert meter.clipped
 }

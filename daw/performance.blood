@@ -217,6 +217,21 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
     }
 }
 
+priv fn midi_error(mut s: StudioState, event: i32, latency: u64) needs { MidiPort } {
+    // An identical disconnect or overrun can clear newly held CCs again.
+    s.keys.received += 1
+    s.keys.learn = .None
+    release_controller(mut s.session, latency)
+    if event == -107 || event == -28 {
+        s.session.status_msg = if event == -107 { "MIDI disconnected  •  Held notes released" } else { "MIDI overrun  •  Held notes released" }
+    } else {
+        MidiPort.close()
+        s.keys.want_port = false
+        s.keys.port_id = -1
+        s.session.status_msg = "MIDI input stopped ($event)"
+    }
+}
+
 priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
     if !s.keys.want_port {
         s.keys.learn = .None
@@ -243,16 +258,7 @@ priv fn pump_midi(mut s: StudioState) needs { MidiPort, LiveAudio } {
         let event = MidiPort.read_event()
         if event == 0 { break }
         if event < 0 {
-            s.keys.learn = .None
-            release_controller(mut s.session, latency)
-            if event == -107 || event == -28 {
-                s.session.status_msg = if event == -107 { "MIDI disconnected  •  Held notes released" } else { "MIDI overrun  •  Held notes released" }
-            } else {
-                MidiPort.close()
-                s.keys.want_port = false
-                s.keys.port_id = -1
-                s.session.status_msg = "MIDI input stopped ($event)"
-            }
+            midi_error(mut s, event, latency)
             break
         }
         accept_midi(mut s, event, latency)
@@ -272,8 +278,7 @@ priv fn pump_silent(mut s: StudioState, now: u64) {
         s.keys.silent_budget = 0
         s.keys.silent_playing = playing
     }
-    if old == 0 || now <= old || (!playing && !monitor_moving(s.session) &&
-        s.session.loudness.short_term <= -120.0 && !scope_history_visible(s.session.meter_scope)) {
+    if old == 0 || now <= old || (!playing && !silent_tail(s.session)) {
         s.keys.silent_budget = 0
         return
     }
