@@ -77,6 +77,9 @@ pub enum StudioMsg {
     Param { id: StudioParam, axis: SliderAxis, ev: ui.DragEvent }
     OpenLane { index: u64, target: LaneId }
     Track { action: TrackAction }
+    TrackScroll { view: TrackScrollView, dx: f32, dy: f32, precise: bool, shown: u64 }
+    TrackPage { view: TrackScrollView, back: bool, shown: u64 }
+    TrackMenu { action: TrackMenuAction }
     File { action: FileAction }
     SelectedFile { path: str, save: bool }
     Input { field: StudioField, value: str }
@@ -163,6 +166,18 @@ pub struct StudioState {
     priv insert_slot: u64 = 0
     priv show_inserts: bool = true
     priv mixer_first: u64 = 0
+    priv roll_track_first: u64 = 0
+    priv arrange_first: u64 = 0
+    priv clips_first: u64 = 0
+    priv selected_seen: u64 = 0
+    priv roll_follow: bool = true
+    priv arrange_follow: bool = true
+    priv mixer_follow: bool = true
+    priv clips_follow: bool = true
+    priv roll_wheel_acc: f32 = 0.0f32
+    priv arrange_wheel_acc: f32 = 0.0f32
+    priv mixer_wheel_acc: f32 = 0.0f32
+    priv clips_wheel_acc: f32 = 0.0f32
     priv ride: MixerRide = MixerRide {}
     priv desk: MasterForm = MasterForm {}
     priv co: AssistPanel = AssistPanel {}
@@ -200,7 +215,8 @@ pub struct StudioState {
 
 pub fn StudioState.new(audio_live: bool) -> StudioState {
     let sess = starter_session()
-    StudioState { audio_live, view_span_ticks: sess.song_ticks().to_f32(), session: sess }
+    let selected = sess.selected_track
+    StudioState { audio_live, selected_seen: selected, view_span_ticks: sess.song_ticks().to_f32(), session: sess }
 }
 
 // =============================================================================
@@ -1362,19 +1378,20 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
         let scope = note_scope(s)
         v.row("center", ui.Box { w: .Fill, h: .Fill, gap: PANEL_GAP, pad: ui.Insets.all(PANEL_GAP) }) { mut v =>
             // LEFT SIDEBAR: TRACK MIXER & CLIP TOOLS
+            let rack_h = if s.roll.expanded { 0.0f32 } else { 198.0f32 }
+            let inner_h = std.num.max(vh - 48.0f32 - NAV_H - rack_h - 32.0f32, 180.0f32)
+            // Two navigation rows, five edit rows, and the gap after each strip.
+            let fixed_h = 7.0f32 * CONTROL_H + 6.0f32 * CONTROL_GAP
+            let shown = std.num.clamp((std.num.max(inner_h - fixed_h, 0.0f32) / 48.0f32).to_u64(), 1u64, STUDIO_MAX_TRACKS)
             v.col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: CONTROL_GAP, style: st_panel }) { mut v =>
                 note_tool_tabs(mut v, s)
                 if s.roll.inspector is .Some(config) {
                     note_inspector(mut v, s, config)
                     return
                 }
-                let rack_h = if s.roll.expanded { 0.0f32 } else { 198.0f32 }
-                let inner_h = std.num.max(vh - 48.0f32 - NAV_H - rack_h - 32.0f32, 180.0f32)
-                // Two navigation rows, five edit rows, and the gap after each strip.
-                let fixed_h = 7.0f32 * CONTROL_H + 6.0f32 * CONTROL_GAP
-                let shown = std.num.clamp((std.num.max(inner_h - fixed_h, 0.0f32) / 48.0f32).to_u64(), 1u64, STUDIO_MAX_TRACKS)
-                let first = sel_ti / shown * shown
+                let first = track_window_first(s.roll_track_first, s.roll_follow, sel_ti, shown, s.session.tracks.len())
                 track_header(mut v, s, first, shown, st_sec)
+                v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| track_scroll_input(ev, .Roll, shown))
                 for ti in first..std.num.min(first + shown, s.session.tracks.len()) {
                     let tr = s.session.tracks[ti]
                     let is_sel = ti == sel_ti
@@ -1391,25 +1408,27 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
                     let tr_vol = tr.volume
                     let tr_pk = std.num.max(tr.peak_l, tr.peak_r)
 
-                    v.col_ix(ti, ui.Box { w: .Fill, gap: 2.0f32, style: st_card }) { mut v =>
-                        v.row("top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0f32 }) { mut v =>
-                            v.text("nm", short_text(tr.name, 23), st_tr_name)
-                            v.row("ms", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
-                                pill_btn(mut v, "m", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: ti }, true)
-                                pill_btn(mut v, "s", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: ti }, true)
-                            }
+                    let card_g = v.open_col_ix(ti, ui.Box { w: .Fill, gap: 2.0f32, style: st_card })
+                    v.row("top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 4.0f32 }) { mut v =>
+                        v.text("nm", short_text(tr.name, 23), st_tr_name)
+                        v.row("ms", ui.Box { w: .Hug, gap: 3.0f32 }) { mut v =>
+                            pill_btn(mut v, "m", "M", tr.muted, ACCENT_MUTE, .ToggleMute { idx: ti }, true)
+                            pill_btn(mut v, "s", "S", tr.soloed, ACCENT_SOLO, .ToggleSolo { idx: ti }, true)
                         }
-                        v.canvas_static("fader", ui.Size.new(216.0f32, 12.0f32)) { mut c =>
-                            canvas_rect(mut c, 0.0f32, 2.0f32, 216.0f32, 8.0f32, ui.Color.from_rgb(0x11141Cu32, 1.0f32))
-                            let vw_bar = audio.clamp_f32(tr_vol / 1.25f32, 0.0f32, 1.0f32) * 216.0f32
-                            canvas_rect(mut c, 0.0f32, 2.0f32, vw_bar, 8.0f32, tr_color.with_alpha(0.55f32))
-                            let pk_w = audio.clamp_f32(tr_pk, 0.0f32, 1.0f32) * 216.0f32
-                            canvas_rect(mut c, 0.0f32, 4.0f32, pk_w, 4.0f32, ui.Color.from_rgb(ACCENT_PLAY, 0.95f32))
-                            stroke_line(mut c, vw_bar, 1.0f32, vw_bar, 11.0f32, 2.0f32, ui.Color.from_rgb(INK_TEXT, 1.0f32))
-                        }
-                        v.on_drag { ev => fader_message(ti, ev) }
                     }
+                    v.canvas_static("fader", ui.Size.new(216.0f32, 12.0f32)) { mut c =>
+                        canvas_rect(mut c, 0.0f32, 2.0f32, 216.0f32, 8.0f32, ui.Color.from_rgb(0x11141Cu32, 1.0f32))
+                        let vw_bar = audio.clamp_f32(tr_vol / 1.25f32, 0.0f32, 1.0f32) * 216.0f32
+                        canvas_rect(mut c, 0.0f32, 2.0f32, vw_bar, 8.0f32, tr_color.with_alpha(0.55f32))
+                        let pk_w = audio.clamp_f32(tr_pk, 0.0f32, 1.0f32) * 216.0f32
+                        canvas_rect(mut c, 0.0f32, 4.0f32, pk_w, 4.0f32, ui.Color.from_rgb(ACCENT_PLAY, 0.95f32))
+                        stroke_line(mut c, vw_bar, 1.0f32, vw_bar, 11.0f32, 2.0f32, ui.Color.from_rgb(INK_TEXT, 1.0f32))
+                    }
+                    v.on_drag { ev => fader_message(ti, ev) }
+                    v.end(move card_g)
                     v.on_click(.SelectTrack { idx: ti })
+                    v.on_right_click(.TrackMenu { action: .Open { track: ti } })
+                    v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| track_scroll_input(ev, .Roll, shown))
                 }
 
                 roll_actions(mut v, s, scope)
@@ -1624,10 +1643,26 @@ priv fn ui_edit(msg: StudioMsg) -> (str, Option<ui.DragKind>) {
 pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>)
     needs { LiveAudio, std.sys.Fs }
 {
+    let scrolling = msg is .TrackScroll { .. }
+    if msg is .TrackMenu { action } {
+        let .Some(command) = track_menu_action(mut s, action, mut cmds) else { return }
+        msg = move command
+    }
     if msg is .Panel { action } {
         let .Some(command) = panel_action(mut s, action, mut cmds) else { return }
         msg = move command
-    } else if s.popup.kind != .Closed && !(s.popup.kind == .Connections && setup_message(msg)) {
+    }
+    if !scrolling && (!s.session.in_gesture() || s.ride.active) {
+        let selected = s.session.selected_track
+        if s.selected_seen != selected {
+            s.selected_seen = selected
+            s.roll_follow = true
+            s.arrange_follow = true
+            s.mixer_follow = true
+            s.clips_follow = true
+        }
+    }
+    if s.popup.kind != .Closed && !(s.popup.kind == .Connections && setup_message(msg)) {
         match msg {
             .AudioTick | .Perform { action: .Panic } | .Perform { action: .Blur } => ()
             .File { action: .Quit } => { s.popup = EditPopup {}; s.full_warning = false }
@@ -1703,6 +1738,16 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     if phase.is_some() && !s.session.in_gesture() { return }
     let param = if phase == .Some(.End) { final_parameter(msg, s.session.selected_track) } else { Option<StudioParam>.None }
     apply_studio_message(mut s, move msg, mut cmds)
+    if !scrolling {
+        let selected = s.session.selected_track
+        if s.selected_seen != selected {
+            s.selected_seen = selected
+            s.roll_follow = true
+            s.arrange_follow = true
+            s.mixer_follow = true
+            s.clips_follow = true
+        }
+    }
     if s.ride.active && s.session.ride_monitor.is_none() { finish_ride(mut s, false, true) }
     if !label.is_empty() && (phase is .None || phase == .Some(.End)) {
         let caption = if param is .Some(id) { parameter_caption(s, id) } else { "" }
@@ -1718,7 +1763,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
 {
     let ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
     match move msg {
-        .Panel { .. } | .SetPlaying { .. } | .StepTrack { .. } | .CycleGrid | .TempoDraft { .. } => ()
+        .Panel { .. } | .SetPlaying { .. } | .StepTrack { .. } | .CycleGrid | .TempoDraft { .. } | .TrackMenu { .. } => ()
         .AudioTick => {
             if s.audio_live && LiveAudio.is_open() != 0i32 {
                 let target = if s.session.take.active || s.keys.want_port || s.page == .Perform || s.page == .Clips || (s.page == .Mixer && s.ride.mode != .Read) { 512u32 }
@@ -1941,6 +1986,8 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             s.files.error = ""
             track_action(mut s, action) catch { StudioError { detail } => project_error(mut s, move detail) }
         }
+        .TrackScroll { view, dx, dy, precise, shown } => scroll_tracks(mut s, view, dx, dy, precise, shown)
+        .TrackPage { view, back, shown } => page_tracks(mut s, view, back, shown)
         .File { action } => dispatch_file(mut s, action, mut cmds)
         .SelectedFile { path, save } => {
             if !can_choose_file(s) || s.picker.is_some() || !local_path(path) { return }
@@ -2283,6 +2330,13 @@ priv fn accept_field_edit(mut s: StudioState, msg: StudioMsg, mut cmds: ui.Cmds<
         s.popup.music.draft = text.clone()
         s.popup.music.invalid = false
         return true
+    }
+    if s.popup.kind == .RenameTrack {
+        if msg is .Input { field, value } && field == .Track {
+            edit_field(mut s, field, value.clone())
+            return true
+        }
+        return false
     }
     if s.session.take.active || s.ride.active || (s.popup.kind != .Closed &&
             !(s.popup.kind == .Connections && setup_message(msg))) { return false }

@@ -112,7 +112,7 @@ priv fn arrange_ruler(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, shown: 
     let px = w / s.session.song_ticks().to_f32()
     v.row("ruler", ui.Box { w: .Fill, h: ui.Sizing.fixed(ARR_RULE_H), align: .Center, gap: 8.0 }) { mut v =>
         v.row("head", ui.Box { w: ui.Sizing.fixed(ARR_HEADERS), align: .Center }) { mut v =>
-            track_header(mut v, s, first, shown, ink,order)
+            track_header(mut v, s, first, shown, ink, order)
         }
         v.stack("time", ui.Box.fixed(w, ARR_RULE_H)) { mut v =>
             v.canvas_static("loop", ui.Size.new(w, ARR_RULE_H)) { mut c =>
@@ -307,6 +307,7 @@ priv fn arrange_row(mut v: ui.View<StudioMsg>, s: StudioState, track: u64, w: f3
             }
         }
         v.on_click(.SelectTrack { idx: track })
+        v.on_right_click(.TrackMenu { action: .Open { track } })
         let size = ui.Size.new(w, h)
         v.stack("clips", ui.Box.fixed(w, h)) { mut v =>
             v.canvas_static("grid", size) { mut c => arrange_grid(mut c, s, track, w, h) }
@@ -383,28 +384,26 @@ priv fn draw_arrangement(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, 
     let fit = std.num.min(minimum + 45.0, (area + 4.0) / order.len().to_f32())
     let stride = std.num.max(minimum, fit) + s.arrange.row_size.to_f32() * 24.0
     let shown = std.num.clamp(((area + 4.0) / stride + 0.0001).to_u64(), 1u64, STUDIO_MAX_TRACKS)
-    let selected = for j in 0..order.len() {
-        if order[j] == s.session.selected_track || (s.session.tracks[order[j]].folded &&
-           s.session.tracks[s.session.selected_track].group == .Some(order[j])) { break j }
-    } else { 0u64 }
-    let first = selected / shown * shown
+    let selected = arrange_selected_position(s.session)
+    let first = track_window_first(s.arrange_first, s.arrange_follow, selected, shown, order.len())
     let count = std.num.min(shown,order.len()-first)
     let h = std.num.min(stride + 15.0, (area + 4.0) / std.num.min(shown,order.len()).to_f32() - 4.0)
     v.col("arrange", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
         arrange_toolbar(mut v, s, width)
         if !s.arrange.dock { arrange_markers(mut v, s, width) }
         arrange_ruler(mut v, s, w, shown, first,order.view_of())
-        v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-            for i in first..first + count { arrange_row(mut v, s, order[i], w, h) }
-            if area - count.to_f32() * (h + 4.0) >= 34.0 && s.session.tracks.len() < STUDIO_MAX_TRACKS {
-                v.row("add", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), gap: 10.0, align: .Center }) { mut v =>
-                    pill_btn(mut v, "track", "+ Instrument", false, ACCENT_PLAY, .Page { page: .Library })
-                    if s.session.drums_on {
-                        pill_btn(mut v, "drums", "Make starter beat editable", false, ACCENT_VIOLET, .Track { action: .PrintGroove })
-                    }
+        let rows_g = v.open_col("rows", ui.Box { w: .Fill, h: .Fill, gap: 4.0 })
+        for i in first..first + count { arrange_row(mut v, s, order[i], w, h) }
+        if area - count.to_f32() * (h + 4.0) >= 34.0 && s.session.tracks.len() < STUDIO_MAX_TRACKS {
+            v.row("add", ui.Box { w: .Fill, h: ui.Sizing.fixed(32.0), gap: 10.0, align: .Center }) { mut v =>
+                pill_btn(mut v, "track", "+ Instrument", false, ACCENT_PLAY, .Page { page: .Library })
+                if s.session.drums_on {
+                    pill_btn(mut v, "drums", "Make starter beat editable", false, ACCENT_VIOLET, .Track { action: .PrintGroove })
                 }
             }
         }
+        v.end(move rows_g)
+        v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| track_scroll_input(ev, .Arrange, shown))
         if s.arrange.dock {
             let span = width - 28.0
             v.canvas_static("divider", ui.Size.new(span, 12.0)) { mut c =>

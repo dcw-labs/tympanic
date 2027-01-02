@@ -148,6 +148,7 @@ priv fn clip_track_head(mut v: ui.View<StudioMsg>, s: StudioState, ti: u64, h: f
             if !tr.automation.is_empty() { v.text("lanes", "${tr.automation.len()} lane${if tr.automation.len() == 1 { "" } else { "s" }}", small) }
         }
     }
+    v.on_right_click(.TrackMenu { action: .Open { track: ti } })
 }
 
 priv fn clip_footer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
@@ -202,25 +203,25 @@ priv fn draw_clips(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height
     let w = (width - 29.0 - CLIP_HEAD) / columns.to_f32() - CLIP_GAP
     let area = std.num.max(72.0f32, height - NAV_H - 48.0 - 20.0 - 40.0 - 43.0 - 64.0 - 24.0)
     let shown = std.num.clamp(((area + CLIP_GAP) / 69.0).to_u64(), 1u64, STUDIO_MAX_TRACKS)
-    let first = s.session.selected_track / shown * shown
-    let last = std.num.min(first + shown, s.session.tracks.len())
-    let h = std.num.min(99.0f32, (area + CLIP_GAP) / std.num.min(shown, s.session.tracks.len()).to_f32() - CLIP_GAP)
+    let count = s.session.tracks.len()
+    let first = track_window_first(s.clips_first, s.clips_follow, s.session.selected_track, shown, count)
+    let last = std.num.min(first + shown, count)
+    let h = std.num.min(99.0f32, (area + CLIP_GAP) / std.num.min(shown, count).to_f32() - CLIP_GAP)
     let caption = studio_text(mut v, .Body, INK_MUTED)
     v.col("clips", ui.Box { w: .Fill, h: .Fill, gap: CLIP_GAP, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
         clip_toolbar(mut v, s, width)
         v.row("scenes", ui.Box { w: .Fill, h: ui.Sizing.fixed(43.0), align: .Center, gap: CLIP_GAP }) { mut v =>
-            v.row("paging", ui.Box { w: ui.Sizing.fixed(CLIP_HEAD), gap: 5.0, align: .Center }) { mut v =>
-                if s.session.tracks.len() > shown {
-                    let prev = if first >= shown { first - shown } else { (s.session.tracks.len() - 1) / shown * shown }
-                    let next = if last < s.session.tracks.len() { last } else { 0u64 }
-                    pill_btn(mut v, "up", "↑", false, BORDER_HI, .SelectTrack { idx: prev })
-                    pill_btn(mut v, "down", "↓", false, BORDER_HI, .SelectTrack { idx: next })
+            v.row("paging", ui.Box { w: ui.Sizing.fixed(CLIP_HEAD), gap: 4.0, align: .Center }) { mut v =>
+                if count > shown {
+                    pill_btn(mut v, "up", "↑", false, BORDER_HI, .TrackPage { view: .Clips, back: true, shown })
+                    pill_btn(mut v, "down", "↓", false, BORDER_HI, .TrackPage { view: .Clips, back: false, shown })
+                    v.text("range", "${first + 1}–$last / $count", caption)
                 }
                 if pages > 1 {
                     launch_button(mut v, "left", "‹", .Page { index: (page + pages - 1) % pages })
                     v.text("page", "${page + 1} / $pages", caption)
                     launch_button(mut v, "right", "›", .Page { index: (page + 1) % pages })
-                } else { v.text("legend", "Scenes   →", caption) }
+                } else if count <= shown { v.text("legend", "Scenes   →", caption) }
             }
             for col in start..end {
                 let source = col.to_u32() * bars
@@ -236,15 +237,16 @@ priv fn draw_clips(mut v: ui.View<StudioMsg>, s: StudioState, width: f32, height
                 }
             }
         }
-        v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: CLIP_GAP }) { mut v =>
-            for ti in first..last {
-                v.row_ix(ti, ui.Box { w: .Fill, h: ui.Sizing.fixed(h), align: .Center, gap: CLIP_GAP }) { mut v =>
-                    clip_track_head(mut v, s, ti, h)
-                    if s.session.tracks[ti].bus { v.text("group","Group bus   /   Launch the child tracks",caption) }
-                    else { for col in start..end { clip_cell(mut v, s, ti, col.to_u32() * bars, w, h) } }
-                }
+        let rows_g = v.open_col("rows", ui.Box { w: .Fill, h: .Fill, gap: CLIP_GAP })
+        for ti in first..last {
+            v.row_ix(ti, ui.Box { w: .Fill, h: ui.Sizing.fixed(h), align: .Center, gap: CLIP_GAP }) { mut v =>
+                clip_track_head(mut v, s, ti, h)
+                if s.session.tracks[ti].bus { v.text("group","Group bus   /   Launch the child tracks",caption) }
+                else { for col in start..end { clip_cell(mut v, s, ti, col.to_u32() * bars, w, h) } }
             }
         }
+        v.end(move rows_g)
+        v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| track_scroll_input(ev, .Clips, shown))
         clip_footer(mut v, s, width)
     }
 }
