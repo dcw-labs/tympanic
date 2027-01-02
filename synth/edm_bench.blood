@@ -1,0 +1,80 @@
+/// Release benchmarks use the existing wt-bench chord, sound and buffer size.
+/// Keep machine-specific timing thresholds out of the functional test suite.
+namespace tympanic.synth
+
+@budget(max_heap_allocs: 0)
+priv fn render_edm_second(mut inst: TympWtInstrument, mut l: Vec<f32>, mut r: Vec<f32>) {
+    inst.synth.note_on(42, 0.95)
+    inst.synth.note_on(49, 0.90)
+    inst.synth.note_on(54, 0.88)
+    inst.synth.note_on(57, 0.85)
+    let pos = 0u64
+    while pos < l.len() {
+        let end = std.num.min(pos + 256, l.len())
+        inst.render_block(mut l.slice_mut(pos, end), mut r.slice_mut(pos, end), end - pos)
+        pos = end
+    }
+}
+
+pub fn run_edm_benchmark() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let l = Vec.filled(48000, 0.0f32)
+    let r = l.clone()
+    let passed = true
+    for mode in [WtFilterMode.VintageLadder, .ObXd12, .ObXd24, .K35, .DiodeAcid] {
+        let times = [0u64; 5]
+        let count = 0u64
+        for i in 0..5u64 {
+            let p = factory_patch(.NeuroGrowlBass)
+            p.core.mono = false
+            p.core.osc_a.unison = 8
+            p.core.filter.mode = mode
+            p.fx.order = [.Crunch, .Ott, .Hyper, .Phaser, .Eq, .Echo, .Reverb, .Glue]
+            let inst = TympWtInstrument.new(move p, 8, WT_DEFAULT_FRAMES, 48000.0, 128.0)
+            let allocs = std.perf.heap_allocs()
+            let start = std.perf.now_ns()
+            render_edm_second(mut inst, mut l, mut r)
+            let elapsed = std.perf.now_ns() - start
+            count += std.perf.heap_allocs() - allocs
+            assert inst.synth.active_voices() == 4 && audio.level_db(l.view_of()) > -60.0
+            let j = i
+            while j > 0 && times[j - 1] > elapsed { times[j] = times[j - 1]; j -= 1 }
+            times[j] = elapsed
+        }
+        let speed = 1.0e9f32 / times[2].to_f32()
+        std.sys.Stdio.write_out("$mode 4 notes x 8 unison + FM + reordered rack, median of 5 at 48 kHz: ${times[2]} ns, ${audio.fmt_fixed(speed, 2)}x, heap allocs = $count\n")?
+        if times[2] > 100000000 || count != 0 { passed = false }
+    }
+    if !passed { fail std.sys.IoError { kind: .Invalid, path: "edm-bench requires 10x and zero allocations" } }
+}
+
+/// Render the same unmastered notes used in the bank tests.
+/// Keep release tails and relative levels intact for level and timbre review.
+pub fn export_edm_demo(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, audio.Error } {
+    std.sys.Fs.make_dir_all(dir)?
+    let bank = tympanic.daw.factory_library()
+    let notes = [67u8, 38, 40, 69, 36, 60, 65]
+    let gate = 48000u64
+    let total = gate * 4
+    let l = Vec.filled(total, 0.0f32)
+    let r = l.clone()
+    for i in 0..notes.len() {
+        let id = i + 128
+        let inst = tympanic.daw.DawInstrument.from_preset(bank[id].preset, 120.0, 8)
+        inst.note_on(notes[i], 0.82)
+        let pos = 0u64
+        for stop in [gate, total] {
+            while pos < stop {
+                let end = std.num.min(stop, pos + 256)
+                inst.render_block(mut l.slice_mut(pos, end), mut r.slice_mut(pos, end), end - pos)
+                pos = end
+            }
+            if stop == gate { inst.note_off(notes[i]) }
+        }
+        let samples = Vec.with_capacity<f32>(2 * total)
+        for j in 0..total { samples.push(l[j]); samples.push(r[j]) }
+        let snap = analyze_interleaved(samples.view_of(), audio.SR)
+        let buf = audio.Buffer { sample_rate: audio.SR, samples }
+        std.sys.Fs.write(std.path.join(dir, "$id.wav"), audio.encode_wav_f32(buf)?)?
+        std.sys.Stdio.write_out("$id ${bank[id].name} MIDI ${notes[i]} ${snap.summary()}\n")?
+    }
+}

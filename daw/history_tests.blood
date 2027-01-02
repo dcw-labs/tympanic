@@ -59,3 +59,44 @@ test "Structural snapshot diff detects dense automation and mix edits without JS
     nan_fixed.tracks[0].automation[0].points[0].value = 0.5f32
     assert content_changed(nan_before, move nan_fixed)
 }
+
+test "History and validation cover both spectral amounts and embedded wavetable samples" {
+    let base = StudioSessionDoc.from_session(light_test_session())
+    let bytes = std.bytes.of_str("vawt")
+    bytes.push_u32_le(2048)
+    bytes.push_u16_le(1)
+    bytes.push_u16_le(0)
+    for _ in 0..2047u64 { bytes.push_u32_le(0) }
+    for sample in [0.5f32, std.f32.NAN] {
+        let frame = bytes.clone()
+        frame.push_u32_le(sample.to_bits())
+        let source = std.enc.base64_str(frame.view_of(), .Standard)
+        for b in [false, true] {
+            let doc = base.clone()
+            if b { doc.tracks[0].patch.table_b = source.clone() }
+            else { doc.tracks[0].patch.table_a = source.clone() }
+            assert content_changed(base, doc.clone())
+            assert !content_changed(doc, doc.clone())
+            assert (try check_patch_finite(doc.tracks[0].patch)).is_ok() == std.f32.is_finite(sample)
+            assert (try doc.validate()).is_ok() == std.f32.is_finite(sample)
+            if std.f32.is_finite(sample) {
+                let reordered = doc.clone()
+                reordered.tracks[0].patch.order.swap(0, 1)
+                let allocs = std.perf.heap_allocs()
+                assert content_changed(doc, move reordered)
+                assert std.perf.heap_allocs() == allocs
+            }
+        }
+    }
+    for amount in [0.25f32, std.f32.NAN, std.f32.INFINITY] {
+        for b in [false, true] {
+            let doc = base.clone()
+            if b { doc.tracks[0].patch.osc_b.spectral_amount = amount }
+            else { doc.tracks[0].patch.osc_a.spectral_amount = amount }
+            assert content_changed(base, doc.clone())
+            assert !content_changed(doc, doc.clone())
+            assert doc_scalars_finite(doc) == std.f32.is_finite(amount)
+            assert (try doc.validate()).is_ok() == std.f32.is_finite(amount)
+        }
+    }
+}

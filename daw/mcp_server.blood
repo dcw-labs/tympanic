@@ -422,23 +422,30 @@ priv fn update_patch(mut s: DawSession, args: PatchArgs) -> str fails { StudioEr
     let raw = args.patch_json.as_str() ?? args.patch_json.encode()
     let voices = s.tracks[i].inst.max_voices()
     let schema = std.json.Cursor.new(raw).field("schema")?.as_str()?
-    if schema != "tympanic.wt.v1" {
-        s.tracks[i].inst.apply_preset_json(raw, s.tempo_now(), voices)?
-        s.tracks[i].preset = s.tracks[i].inst.preset
-        reset_track_voices(mut s.tracks[i])
-        return std.json.encode(track_info(s.tracks[i], i))
+    let next = DawInstrument { kind: s.tracks[i].inst.kind, preset: s.tracks[i].preset }
+    if schema == "tympanic.wt.v1" {
+        require_patch_fields(std.json.Cursor.new(raw))?
+        let doc: tympanic.synth.WtPresetDoc = std.json.decode(raw)?
+        check_patch(doc)?
+        // Legacy WT documents carry a name, with the current bank as fallback.
+        let base = DawPresetId.Wt { kind: s.tracks[i].preset_kind }
+        next = studio_instrument(doc, legacy_preset(base, .Wavetable, doc.name), voices, s.tempo_now())
+    } else {
+        next.apply_preset_json(raw, s.tempo_now(), voices)?
     }
-    require_patch_fields(std.json.Cursor.new(raw))?
-    let doc: tympanic.synth.WtPresetDoc = std.json.decode(raw)?
-    check_patch(doc)?
-    // A legacy WT document has no explicit preset key. Resolve named factory
-    // patches exactly, keeping the current WT bank for custom edits.
-    let base = DawPresetId.Wt { kind: s.tracks[i].preset_kind }
-    let preset = legacy_preset(base, .Wavetable, doc.name)
-    s.tracks[i].inst = studio_instrument(doc, preset, voices, s.tempo_now())
-    s.tracks[i].preset = preset
+    // Measure the exact save representation, including normalized defaults and
+    // escaped non-WT JSON. Keep the old live voices intact until it fits.
+    let previous_kind = s.tracks[i].preset_kind
+    if next.preset is .Wt { kind } { s.tracks[i].preset_kind = kind }
+    let previous_preset = std.mem.replace(mut s.tracks[i].preset, next.preset)
+    let previous = std.mem.replace(mut s.tracks[i].inst, move next)
+    if std.json.encode(StudioSessionDoc.from_session(s)).len() > STUDIO_JSON_BYTES {
+        s.tracks[i].inst = move previous
+        s.tracks[i].preset = previous_preset
+        s.tracks[i].preset_kind = previous_kind
+        fail StudioError { detail: "Session exceeds 16 MiB" }
+    }
     build_pads(mut s.tracks[i])
-    if preset is .Wt { kind } { s.tracks[i].preset_kind = kind }
     reset_track_voices(mut s.tracks[i])
     std.json.encode(track_info(s.tracks[i], i))
 }

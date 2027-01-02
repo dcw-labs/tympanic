@@ -130,23 +130,31 @@ pub fn Wavetable.sample_fast(wt: Wavetable, phase01: f32, lk: WtLookup) -> f32 {
     s0 + (s1 - s0) * lk.ffrac
 }
 
+// The four adjacent samples have the same morph factor. Interpolate
+// those vectors first, then evaluate just one Hermite polynomial per lane.
+@inline(always)
+priv fn morph_lane(data: [f32], phase: f32, lk: WtLookup) -> f32 {
+    let x = phase * 2048.0f32
+    let idx = x.to_u32()
+    let i = (idx & 2047u32).to_u64()
+    let a = std.simd.f32x4.load_slice(data, lk.base0 + i)
+    let v = if lk.interp {
+        let b = std.simd.f32x4.load_slice(data, lk.base1 + i)
+        std.simd.f32x4.fma(b - a, std.simd.f32x4.splat(lk.ffrac), a)
+    } else { a }
+    let t = std.simd.f32x4.to_array(v)
+    audio.hermite4(t[0], t[1], t[2], t[3], x - idx.to_f32())
+}
+
 /// Fast 4-lane SIMD unison lookup using quantum-cached `WtLookup`.
 @inline(always)
 pub fn Wavetable.sample_fast_x4(wt: Wavetable, phases: simd<f32, 4>, lk: WtLookup) -> simd<f32, 4> {
     let ps = std.simd.f32x4.to_array(audio.wrap01_x4(phases))
     let slice = wt.data.view_of()
-    let a0 = sample_mip_frame(slice, lk.base0, ps[0])
-    let a1 = sample_mip_frame(slice, lk.base0, ps[1])
-    let a2 = sample_mip_frame(slice, lk.base0, ps[2])
-    let a3 = sample_mip_frame(slice, lk.base0, ps[3])
-    let v0 = std.simd.f32x4.from_array([a0, a1, a2, a3])
-    if !lk.interp { return v0 }
-    let b0 = sample_mip_frame(slice, lk.base1, ps[0])
-    let b1 = sample_mip_frame(slice, lk.base1, ps[1])
-    let b2 = sample_mip_frame(slice, lk.base1, ps[2])
-    let b3 = sample_mip_frame(slice, lk.base1, ps[3])
-    let v1 = std.simd.f32x4.from_array([b0, b1, b2, b3])
-    std.simd.f32x4.fma(v1 - v0, std.simd.f32x4.splat(lk.ffrac), v0)
+    std.simd.f32x4.from_array([
+        morph_lane(slice, ps[0], lk), morph_lane(slice, ps[1], lk),
+        morph_lane(slice, ps[2], lk), morph_lane(slice, ps[3], lk),
+    ])
 }
 
 /// Zero-allocation cubic-Hermite wavetable lookup with smooth frame morphing (`frame_pos in 0..1`).
@@ -776,4 +784,66 @@ test "wavetable factory presets, spectral morph, and WAV import produce clean fi
     let imported = Wavetable.from_wav_bytes("ImportedSaw", wav_bytes.view_of(), 4u64)?
     assert imported.frames == 1u64
     assert std.f32.abs(imported.sample(0.25f32, 0.0f32, 0u64)) > 0.01f32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SpectralWarp { Off, Stretch, Formant, RandomPhase }
+
+/// Bake a stack of spectral frames before playback. Stretch moves complex
+/// partials, formant moves the smoothed magnitude envelope with fixed pitch,
+/// and phase diffusion uses the same seeded offsets on every frame.
+pub fn Wavetable.spectral_warp(wt: Wavetable, mode: SpectralWarp, amount: f32) -> Wavetable {
+    let a = audio.clamp_f32(amount, -1.0f32, 1.0f32)
+    if mode == .Off || a == 0.0f32 { return wt.clone() }
+    let ratio = audio.fast_exp2(a)
+    let raw: Vec<Vec<f32>> = []
+    let re = Vec.filled(WT_SIZE, 0.0f32)
+    let im = Vec.filled(WT_SIZE, 0.0f32)
+    let top = MIP_MAX_HARM[0]
+    for f in 0..wt.frames {
+        let seed = 0x57617270u64
+        let base = f * WT_MIPS * WT_STRIDE + 1
+        for i in 0..WT_SIZE { re[i] = wt.data[base+i]; im[i] = 0.0f32 }
+        audio.fft_radix2_inplace(mut re, mut im, WT_SIZE)
+        let out = Vec.filled(WT_SIZE, 0.0f32)
+        let quad = Vec.filled(WT_SIZE, 0.0f32)
+        for k in 1..=top {
+            if mode == .Stretch {
+                let dest = 1.0f32 + (k - 1).to_f32() * ratio
+                let bin = dest.to_u64()
+                let t = dest - bin.to_f32()
+                if dest > top.to_f32() { continue }
+                out[bin] += (1.0f32 - t) * re[k]
+                quad[bin] += (1.0f32 - t) * im[k]
+                out[bin+1] += t * re[k]
+                quad[bin+1] += t * im[k]
+            } else if mode == .Formant {
+                let src = std.num.clamp((k.to_f32() / ratio + 0.5f32).to_u64(), 1u64, top)
+                let ref_power = 0.000001f32
+                let shifted = 0.000001f32
+                for j in 0..3u64 {
+                    let h = k + j - 1
+                    let m = src + j - 1
+                    ref_power += re[h]*re[h] + im[h]*im[h]
+                    shifted += re[m]*re[m] + im[m]*im[m]
+                }
+                let gain = std.num.min(8.0f32, (shifted / ref_power).sqrt())
+                out[k] = re[k] * gain
+                quad[k] = im[k] * gain
+            } else {
+                let theta = a * 3.14159265f32 * audio.rng_bipolar(mut seed)
+                let c = std.f32.cos(theta)
+                let s = std.f32.sin(theta)
+                out[k] = re[k] * c - im[k] * s
+                quad[k] = re[k] * s + im[k] * c
+            }
+        }
+        for k in 1..=top {
+            out[WT_SIZE-k] = out[k]
+            quad[WT_SIZE-k] = -quad[k]
+        }
+        audio.ifft_radix2_inplace(mut out, mut quad, WT_SIZE)
+        raw.push(move out)
+    }
+    Wavetable.from_frames(wt.name, raw.view_of())
 }

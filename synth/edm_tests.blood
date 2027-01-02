@@ -1,0 +1,313 @@
+namespace tympanic.synth
+
+priv const SWEEP_N: u64 = 4096
+
+// Coherent tones. Discard one period of the FFT buffer to settle the IIR.
+// With an integer frequency ratio, all legitimate partials are multiples
+// of the stimulus bin. Count every other positive bin as foldback.
+priv fn alias_fraction(x: [f32], bin: u64) -> f32 {
+    let re = x[SWEEP_N..2*SWEEP_N].to_vec()
+    let im = Vec.filled(SWEEP_N, 0.0f32)
+    audio.fft_radix2_inplace(mut re, mut im, SWEEP_N)
+    let alias = 0.0f32
+    let total = 0.0f32
+    for k in 1..=2048u64 {
+        let power = re[k] * re[k] + im[k] * im[k]
+        total += power
+        if k % bin != 0 { alias += power }
+    }
+    assert total > 100.0f32
+    alias / total
+}
+
+priv fn sweep_sine(bin: u64, i: u64) -> f32 {
+    std.f64.sin(6.283185307179586 * ((bin*i) % SWEEP_N).to_f64() / SWEEP_N.to_f64()).to_f32()
+}
+
+test "EDM Crunch FFT sweep rejects foldback and retains 12 to 20 kHz air" {
+    let n = 2 * SWEEP_N
+    let l = Vec.filled(n, 0.0f32)
+    let r = l.clone()
+    let raw = l.clone()
+    for mode in [CrunchMode.SoftClip, .HardClip, .SineFold, .Diode] {
+        let cfg = FxRackConfig { crunch: CrunchConfig { mode, drive: 3.2, mix: 1.0, tone_hz: 20000.0 } }
+        let rack = StudioFxRack.new(move cfg, 48000.0, 120.0)
+        let before = 0.0f32
+        let after = 0.0f32
+        for bin in [337u64, 521, 721, 937, 1163] {
+            for i in 0..n {
+                let x = sweep_sine(bin, i) * 0.81f32
+                l[i] = x
+                r[i] = x
+                raw[i] = transfer(x.to_f64() * 3.2, mode).to_f32()
+            }
+            fx_rack_zero_alloc(mut rack, mut l, mut r)
+            assert l == r
+            before += alias_fraction(raw.view_of(), bin)
+            after += alias_fraction(l.view_of(), bin)
+        }
+        provide { std.sys.Host } { std.sys.Stdio.write_out("$mode foldback $before -> $after\n")? }
+        assert after < 0.001f32 * before
+    }
+    let clear = StudioFxRack.new(FxRackConfig {
+        crunch: CrunchConfig { mode: .HardClip, drive: 1.0, mix: 1.0, tone_hz: 20000.0 }
+    }, 48000.0, 120.0)
+    for bin in [1024u64, 1373, 1536, 1707] {
+        for i in 0..n { l[i] = 0.25f32 * sweep_sine(bin, i); r[i] = l[i] }
+        fx_rack_zero_alloc(mut clear, mut l, mut r)
+        let rms = audio.level_db(l[SWEEP_N..n])
+        assert rms > -15.75 && rms < -14.95
+        assert alias_fraction(l.view_of(), bin) < 0.000001f32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warp_probe(mut s: TympWtSynth, bin: u64, mut l: [f32], mut r: [f32]) {
+    s.note_on(60, 1.0)
+    // Hold the modulation quantum constant at an exact FFT bin. Exercise
+    // the real polyphonic renderer, including its modulator and decimators.
+    s.q_rem = l.len()
+    let dt = bin.to_f32() / SWEEP_N.to_f32()
+    s.voices[0].q_osc_a_dt = dt
+    s.voices[0].q_osc_b_dt = dt
+    s.voices[0].q_sub_dt = dt
+    s.voices[0].q_osc_a_warp = s.patch.osc_a.warp_amt
+    s.voices[0].q_osc_a_lvl = 1.0
+    s.voices[0].q_amp_gain = 1.0
+    s.render_block_add(mut l, mut r, l.len())
+}
+
+test "EDM warped oscillator FFT sweep beats the 1x phase map at matched pitch" {
+    let cycle = Vec.filled(WT_SIZE, 0.0f32)
+    for i in 0..WT_SIZE { cycle[i] = sweep_sine(2, i) }
+    let table = Wavetable.from_frames("Sine", [cycle])
+    let n = SWEEP_N * 2
+    for mode in [WarpMode.Sync, .FmFromB, .FmFromSub, .BendPlus, .BendMinus, .BendBoth, .Pwm, .Mirror, .PhaseDistort] {
+        let amount = if mode == .Sync { 0.38f32 } else { 0.83f32 }
+        let patch = WtCorePatch {
+            osc_a: WtOscConfig { warp_mode: mode, warp_amt: amount, rand_phase: 0.0 }
+            osc_b: WtOscConfig { enabled: false, rand_phase: 0.0 }
+            filter: WtFilterConfig { mode: .Off }
+        }
+        let s = TympWtSynth.with_tables(move patch, table.clone(), table.clone(), 1, 48000.0)
+        let before = 0.0f32
+        let after = 0.0f32
+        for bin in [337u64, 431, 569, 719] {
+            let l = Vec.filled(n, 0.0f32)
+            let r = l.clone()
+            let raw = l.clone()
+            warp_probe(mut s, bin, mut l.slice_mut(0, n), mut r.slice_mut(0, n))
+            for i in 0..n {
+                let ph = ((i * bin) % SWEEP_N).to_f32() / SWEEP_N.to_f32()
+                let modulator = if mode == .FmFromB { table.sample(ph, 0.0, 14) * 0.70710678f32 } else { audio.fast_sin01(ph) }
+                let (wp, gain) = warp_scalar(ph, mode, amount, modulator)
+                raw[i] = table.sample(wp, 0.0, 14) * gain
+            }
+            before += alias_fraction(raw.view_of(), bin)
+            after += alias_fraction(l.view_of(), bin)
+        }
+        provide { std.sys.Host } { std.sys.Stdio.write_out("$mode foldback $before -> $after\n")? }
+        assert after < 0.10f32 * before
+    }
+}
+
+test "EDM Sync retains the octave partial through 20 kHz" {
+    let cycle = Vec.filled(WT_SIZE, 0.0f32)
+    for i in 0..WT_SIZE { cycle[i] = sweep_sine(2, i) }
+    let table = Wavetable.from_frames("Sine", [cycle])
+    let n = SWEEP_N * 2
+    // A 2:1 sync ratio leaves a known carrier at twice the played bin.
+    // Compare that partial with the same 2:1 patch in the midrange.
+    let reference = 0.0f32
+    for bin in [127u64, 523, 641, 773, 853] {
+        let patch = WtCorePatch {
+            osc_a: WtOscConfig { warp_mode: .Sync, warp_amt: 1.0f32 / 7.0f32, rand_phase: 0.0 }
+            osc_b: WtOscConfig { enabled: false }
+            filter: WtFilterConfig { mode: .Off }
+        }
+        let s = TympWtSynth.with_tables(move patch, table.clone(), table.clone(), 1, 48000.0)
+        let l = Vec.filled(n, 0.0f32)
+        let r = l.clone()
+        warp_probe(mut s, bin, mut l.slice_mut(0, n), mut r.slice_mut(0, n))
+        let re = l[SWEEP_N..n].to_vec()
+        let im = Vec.filled(SWEEP_N, 0.0f32)
+        audio.fft_radix2_inplace(mut re, mut im, SWEEP_N)
+        let k = 2 * bin
+        let mag = (re[k] * re[k] + im[k] * im[k]).sqrt()
+        if bin == 127 { reference = mag; assert reference > 100.0f32 }
+        assert mag > 0.98f32 * reference && mag < 1.02f32 * reference
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn circuit_probe(mode: AnalogMode) -> f32 {
+    let f = AnalogStereo {}
+    let energy = 0.0f32
+    for hz in [28.0f32, 310.0, 2200.0, 10500.0, 21000.0] {
+        f.params = AnalogParams.new(mode, hz, 0.97, 8.0, 48000.0)
+        for i in 0..2048u64 {
+            let (l, r) = f.step(sweep_sine(59, i), 0.0)
+            assert r == 0.0f32 && l.abs() < 8.0f32
+            energy += l * l
+        }
+    }
+    energy
+}
+
+test "EDM 2x nonlinear circuits remain bounded with independent channels on WT and VA" {
+    let last = 0.0f32
+    for mode in [AnalogMode.VintageLadder, .ObXd12, .ObXd24, .K35, .DiodeAcid] {
+        let energy = circuit_probe(mode)
+        assert energy > 1.0 && (energy - last).abs() > 0.01
+        last = energy
+        let va = factory_va_patch(.FlareBrass)
+        va.core.filter_mode = mode
+        let saved = decode_va_preset_json(encode_va_preset_json(va))?
+        assert saved.core.filter_mode == mode
+        let inst = TympVaInstrument.new(move saved, 4, 48000.0, 125.0)
+        let l = Vec.filled(4096, 0.0f32)
+        let r = l.clone()
+        va_instrument_budget(mut inst, mut l, mut r)
+        check_synth_stereo(l.view_of(), r.view_of())
+    }
+}
+
+test "EDM WT file formats reject damaged sources and restore both oscillators and spectra" {
+    let raw = Vec.filled(4096, 0.0f32)
+    let wt = std.bytes.of_str("vawt")
+    wt.push_u32_le(2048)
+    wt.push_u16_le(2)
+    wt.push_u16_le(12)
+    for i in 0..4096u64 {
+        let value = sweep_sine(if i < 2048 { 2 } else { 6 }, i)
+        raw[i] = value
+        let n = (value * 32000.0f32).to_i32()
+        wt.push_u16_le((if n < 0 { n + 65536 } else { n }).to_u16())
+    }
+    let pcm = Wavetable.from_wt_bytes("integer", wt.view_of())?
+    assert pcm.frames == 2 && pcm.sample(0.25, 0.0, 0) > 0.8 && pcm.sample(0.25, 1.0, 0) < -0.8
+    assert (try table_source(wt[0..wt.len()-1])).is_err()
+    wt[10] = 4
+    assert (try table_source(wt.view_of())).is_ok()
+    wt[10] = 1
+    assert (try table_source(wt.view_of())).is_err()
+    wt[10] = 0
+    wt[8] = 1
+    wt.put_u32_le(12, 0x7fc00000)
+    assert (try table_source(wt.view_of())).is_err()
+    wt[4] = 1
+    assert (try table_source(wt.view_of())).is_err()
+    let partial = audio.encode_wav_mono_i16(raw[0..3000], 44100)?
+    assert (try table_source(partial.view_of())).is_err()
+    let wav = audio.encode_wav_mono_f32(raw.view_of(), 44100)?
+    let source = table_source(wav.view_of())?
+    let p = WtPatch {}
+    p.core.table_a = source.clone()
+    p.core.table_b = source
+    p.core.osc_b.enabled = true
+    p.core.osc_b.spectral = .Stretch
+    p.core.osc_b.spectral_amount = 1.0
+    let patch = decode_wt_preset_json(encode_wt_preset_json(p))?
+    let s = TympWtSynth.from_patch(move patch.core, 1, 8, 48000.0)
+    assert s.wt_a.frames == 2 && s.wt_b.frames == 2
+    // Stretch preserves the fundamental and maps partial 3 to 5.
+    assert s.wt_a.sample(0.25, 1.0, 0) < -0.8 && s.wt_b.sample(0.25, 1.0, 0) > 0.8
+    let spread = s.wt_a.spectral_warp(.RandomPhase, 0.84)
+    assert spread.data != s.wt_a.data
+    assert spread.data == s.wt_a.spectral_warp(.RandomPhase, 0.84).data
+    p.core.table_a = "bad"
+    assert (try decode_wt_preset_json(encode_wt_preset_json(p))).is_err()
+}
+
+test "EDM order is a permutation, survives v1 JSON and changes nonlinear routing" {
+    let patch = WtPatch {}
+    patch.fx.eq.bands[0] = VisualEqBand { kind: .Bell, freq_hz: 750.0, gain_db: 10.0 }
+    patch.fx.crunch = CrunchConfig { mode: .HardClip, drive: 2.2, mix: 1.0, tone_hz: 19000.0 }
+    let normal = StudioFxRack.new(patch.fx.clone(), 48000.0, 120.0)
+    assert patch.fx.move_slot(4, 0)
+    assert !patch.fx.move_slot(9, 1) && patch.fx.order[0] == .Eq && patch.fx.order[1] == .Crunch
+    let saved = decode_wt_preset_json(encode_wt_preset_json(patch))?
+    assert saved.fx.order == patch.fx.order
+    let moved = StudioFxRack.new(move saved.fx, 48000.0, 120.0)
+    let l = Vec.filled(4096, 0.0f32)
+    for i in 0..4096u64 { l[i] = 0.7f32 * sweep_sine(64, i) }
+    let r = l.clone()
+    let x = l.clone()
+    let y = r.clone()
+    fx_rack_zero_alloc(mut normal, mut l, mut r)
+    fx_rack_zero_alloc(mut moved, mut x, mut y)
+    assert audio.level_db(l.view_of()) > audio.level_db(x.view_of()) + 3.0
+    assert fx_order([FxSlot.Eq, .Eq, .Hyper, .Ott, .Echo, .Reverb, .Glue, .Crunch]) == DEFAULT_FX_ORDER
+    assert decode_wt_preset_json("{}")?.fx.order == DEFAULT_FX_ORDER
+    let va = factory_va_patch(.FlareBrass)
+    va.fx.order = patch.fx.order
+    let doc = va.to_doc()
+    let back = decode_va_preset_json(std.json.encode(doc))?
+    assert back.fx.order == patch.fx.order
+    doc.fx.order = []
+    let legacy = std.json.encode(doc).replace("\"filter_mode\":\"ObXd12\",", "")
+    assert decode_va_preset_json(legacy)?.core.filter_mode == .Classic
+    assert decode_va_preset_json(legacy)?.fx.order == DEFAULT_FX_ORDER
+}
+
+test "EDM OTT allpass sum is flat at both crossovers at partial depth" {
+    let n = SWEEP_N * 2
+    for bin in [7u64, 11, 18, 92, 213, 346, 1193] {
+        let rack = StudioFxRack.new(FxRackConfig {
+            ott: OttConfig { enabled: true, depth: 0.5, low_db: 0.0, high_db: 0.0, up_max_db: 0.0 }
+        }, 48000.0, 120.0)
+        let l = Vec.filled(n, 0.0f32)
+        for i in 0..n { l[i] = 0.03f32 * sweep_sine(bin, i) }
+        let r = l.clone()
+        let baseline = audio.level_db(r[SWEEP_N..n])
+        fx_rack_zero_alloc(mut rack, mut l, mut r)
+        assert (audio.level_db(l[SWEEP_N..n]) - baseline).abs() < 0.05
+        assert l == r
+    }
+}
+
+test "EDM nonfinite inputs cannot poison recursive halfbands or the ADAA history" {
+    let f = AnalogStereo { params: AnalogParams.new(.K35, 3500.0, 0.5, 1.0, 48000.0) }
+    let ch = AdaaChannel {}
+    let _ = f.step(std.f32.NAN, std.f32.INFINITY)
+    let _ = f.step_pair(std.f32.NAN, 0.0, 0.0, -std.f32.INFINITY)
+    let _ = ch.step(std.f32.NAN, .Diode, 2.0)
+    let _ = ch.step(0.0, .Diode, std.f32.INFINITY)
+    for _ in 0..32u64 {
+        let (l, r) = f.step(0.0, 0.0)
+        let (dry, wet) = ch.step(0.0, .Diode, 2.0)
+        assert l == 0.0 && r == 0.0 && dry == 0.0 && wet == 0.0
+    }
+}
+
+test "EDM WT 2x dry path stays primed at full wet and clocks fresh noise each substep" {
+    let p = WtCorePatch {
+        osc_a: WtOscConfig { warp_mode: .BendPlus, warp_amt: 0.42 }
+        filter: WtFilterConfig { mode: .ObXd24 }
+        noise: NoiseConfig { kind: .AttackClick }
+    }
+    let wet = TympWtSynth.from_patch(p.clone(), 1, 1, 48000.0)
+    p.filter.mix = 0.0
+    let dry = TympWtSynth.from_patch(move p, 1, 1, 48000.0)
+    wet.note_on(60, 1.0)
+    dry.note_on(60, 1.0)
+    let rng = wet.voices[0].noise_rng
+    let a = [0.0f32; 128]
+    let b = a
+    wet.render_block_add(mut a, mut b, 128)
+    dry.render_block_add(mut a, mut b, 128)
+    for _ in 0..256u64 { let _ = audio.rng_bipolar(mut rng) }
+    assert wet.voices[0].noise_rng == rng && wet.voices[0].attack_frames == 592
+    assert dry.voices[0].filt.analog.left.z == [0.0f32; 4]
+    wet.patch.filter.mix = 0.0
+    let wl = [0.0f32; 32]
+    let wr = wl
+    let dl = wl
+    let dr = wl
+    wet.render_block_add(mut wl, mut wr, 32)
+    dry.render_block_add(mut dl, mut dr, 32)
+    assert wl == dl && wr == dr && wl[0] != 0.0
+    wet.patch.filter.mode = .K35
+    wet.render_block_add(mut wl, mut wr, 32)
+    assert wet.voices[0].filt.analog.left.z == [0.0f32; 4]
+}

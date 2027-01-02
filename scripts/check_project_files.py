@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Drive Linux file pickers and a real GTK file drag in a private X display."""
+import base64
 import json
+import math
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import time
+import wave
 
 from check_live_studio import Client, process, request_close, run_isolated, studio_id, until
 
@@ -97,6 +101,30 @@ def exercise(binary, work):
             dialog(True, original)
             until(lambda: original.exists() and not info()["modified"], 5)
             baseline = original.read_bytes()
+
+            # Exercise real local drops into oscillator A through GTK.
+            ti = json.loads(baseline)["selected_track"]
+            prior = call("get_patch_json", track_idx=ti)
+            assert prior["schema"] == "tympanic.wt.v1"
+            cycle = [math.sin(math.tau * i / 2048) for i in range(2048)]
+            wav = work / "Table + tone.wav"
+            with wave.open(str(wav), "wb") as table:
+                table.setparams((1, 2, 44100, 0, "NONE", ""))
+                table.writeframes(struct.pack("<2048h", *(int(x * 30000) for x in cycle)))
+            wt = work / "Table #2.wt"
+            wt.write_bytes(struct.pack("<4sIHH4096f", b"vawt", 2048, 2, 0, *cycle, *cycle))
+            for frames, path in enumerate((wav, wt), 1):
+                drag(path)
+                until(lambda: info()["modified"] and f"loaded {frames} frames" in info()["status"], 5)
+                data = base64.b64decode(call("get_patch_json", track_idx=ti)["table_a"], validate=True)
+                assert struct.unpack_from("<4sIHH", data) == (b"vawt", 2048, frames, 0)
+                assert len(data) == 12 + 8192 * frames
+                path.unlink()
+                send("windowfocus", "--sync", wid, "key", "ctrl+z")
+                until(lambda: not info()["modified"], 5)
+                assert call("get_patch_json", track_idx=ti) == prior
+            print("Verified WAV and WT drops, embedded cycles and one-step undo.", flush=True)
+
             call("set_session", title="New version")
             send("key", "ctrl+shift+s")
             dialog(True, work / "New version")

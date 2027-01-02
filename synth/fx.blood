@@ -40,10 +40,8 @@ priv struct CrunchFx {
     grit: audio.GritFx
     tone_l: audio.CytomicSvf
     tone_r: audio.CytomicSvf
-    prev_l: f32 = 0.0f32
-    prev_r: f32 = 0.0f32
-    aa_l: f32 = 0.0f32
-    aa_r: f32 = 0.0f32
+    left: AdaaChannel = AdaaChannel {}
+    right: AdaaChannel = AdaaChannel {}
 }
 
 priv fn CrunchFx.new(sr_hz: f32) -> CrunchFx {
@@ -58,32 +56,12 @@ priv fn CrunchFx.new(sr_hz: f32) -> CrunchFx {
 }
 
 @inline(always)
-priv fn shape_sample(x: f32, mode: CrunchMode, drv: f32) -> f32 {
-    let g = x * drv
-    match mode {
-        .Off => x
-        .SoftClip | .Tube => audio.tanh7(g)
-        .HardClip => audio.clamp_f32(g, -0.95f32, 0.95f32)
-        .SineFold => {
-            // Classic Serum/Buchla sine wavefolder — dense, musical metallic crunch!
-            let s1 = audio.fast_sin01(audio.wrap01(g * 0.25f32))
-            0.82f32 * s1 + 0.18f32 * audio.tanh7(g * 0.65f32)
-        }
-        .Diode => {
-            // Asymmetric diode bias generates fat even harmonics without harsh fizz.
-            let shifted = g + 0.22f32
-            let pos = if shifted > 0.0f32 { audio.tanh7(shifted * 1.45f32) } else { audio.tanh7(shifted * 0.72f32) }
-            pos - 0.18f32
-        }
-        .Bitcrush => x
-    }
-}
-
-@inline(always)
 priv fn CrunchFx.step(mut fx: CrunchFx, cfg: CrunchConfig, l: f32, r: f32, drive_mod: f32) -> (f32, f32) {
     let mix = audio.clamp_f32(cfg.mix, 0.0f32, 1.0f32)
     if cfg.mode == .Off || mix < 0.001f32 { return (l, r) }
     let drv = audio.clamp_f32(cfg.drive + drive_mod * 6.0f32, 0.5f32, 18.0f32)
+    let dry_l = l
+    let dry_r = r
     let (wl, wr) = if cfg.mode == .Tube {
         let grit = audio.clamp_f32((drv - 1.0f32) * 0.14f32, 0.05f32, 1.0f32)
         fx.tape.step(l, r, grit, 0.55f32)
@@ -93,30 +71,15 @@ priv fn CrunchFx.step(mut fx: CrunchFx, cfg: CrunchConfig, l: f32, r: f32, drive
         fx.grit.set_params(bits, ds, 0.35f32, 0.0f32)
         fx.grit.step(l, r)
     } else {
-        // 4x oversampled waveshaper with 1-pole anti-aliasing filter at 4x rate.
-        let acc_l = 0.0f32
-        let acc_r = 0.0f32
-        let dl = (l - fx.prev_l) * 0.25f32
-        let dr = (r - fx.prev_r) * 0.25f32
-        let xl = fx.prev_l
-        let xr = fx.prev_r
-        for _ in 0..4u64 {
-            xl += dl
-            xr += dr
-            let sl = shape_sample(xl, cfg.mode, drv)
-            let sr = shape_sample(xr, cfg.mode, drv)
-            fx.aa_l = audio.denorm_guard(fx.aa_l + (sl - fx.aa_l) * 0.42f32)
-            fx.aa_r = audio.denorm_guard(fx.aa_r + (sr - fx.aa_r) * 0.42f32)
-            acc_l += fx.aa_l
-            acc_r += fx.aa_r
-        }
-        fx.prev_l = l
-        fx.prev_r = r
-        (acc_l * 0.25f32, acc_r * 0.25f32)
+        let (dl, sl) = fx.left.step(l, cfg.mode, drv)
+        let (dr, sr) = fx.right.step(r, cfg.mode, drv)
+        dry_l = dl
+        dry_r = dr
+        (sl, sr)
     }
     let tl = if cfg.tone_hz < 18000.0f32 { fx.tone_l.step(.LowPass, wl) } else { wl }
     let tr = if cfg.tone_hz < 18000.0f32 { fx.tone_r.step(.LowPass, wr) } else { wr }
-    (l + (tl - l) * mix, r + (tr - r) * mix)
+    (dry_l + (tl - dry_l) * mix, dry_r + (tr - dry_r) * mix)
 }
 
 // =============================================================================
@@ -218,6 +181,7 @@ pub struct OttConfig {
 
 @derive(Copy)
 priv struct OttBand {
+    power: f32 = 0.0
     env: f32 = 0.0001f32
     gain: f32 = 1.0f32
     gr_db: f32 = 0.0f32
@@ -229,17 +193,23 @@ priv struct OttComp {
     lo_r: audio.Lr8Split
     hi_l: audio.Lr8Split
     hi_r: audio.Lr8Split
+    align_l: audio.Lr8Split
+    align_r: audio.Lr8Split
     b_lo: OttBand = OttBand {}
     b_mid: OttBand = OttBand {}
     b_hi: OttBand = OttBand {}
 }
 
-priv fn OttComp.new() -> OttComp {
+priv fn OttComp.new(sr: f32) -> OttComp {
+    // Lr8Split takes frequencies referenced to audio.SR.
+    let scale = audio.SR_F32 / sr
     OttComp {
-        lo_l: audio.Lr8Split.new(125.0f32)
-        lo_r: audio.Lr8Split.new(125.0f32)
-        hi_l: audio.Lr8Split.new(2500.0f32)
-        hi_r: audio.Lr8Split.new(2500.0f32)
+        lo_l: audio.Lr8Split.new(125.0f32 * scale)
+        lo_r: audio.Lr8Split.new(125.0f32 * scale)
+        hi_l: audio.Lr8Split.new(2500.0f32 * scale)
+        hi_r: audio.Lr8Split.new(2500.0f32 * scale)
+        align_l: audio.Lr8Split.new(2500.0f32 * scale)
+        align_r: audio.Lr8Split.new(2500.0f32 * scale)
     }
 }
 
@@ -255,7 +225,9 @@ priv fn step_ott_band(
     up_max_db: f32,
     makeup_lin: f32,
 ) -> (f32, f32) {
-    let det = std.num.max(std.f32.abs(l), std.f32.abs(r))
+    let peak = std.num.max(std.f32.abs(l), std.f32.abs(r))
+    b.power = audio.denorm_guard(b.power + (0.5f32 * (l*l + r*r) - b.power) * att_c)
+    let det = 0.4f32 * peak + 0.6f32 * std.f32.sqrt(std.num.max(0.0f32, b.power))
     let coeff = if det > b.env { att_c } else { rel_c }
     b.env = audio.denorm_guard(b.env + (det - b.env) * coeff)
     let lv = std.num.max(b.env, 1.0e-5f32)
@@ -294,8 +266,14 @@ priv fn OttComp.process_block(mut ott: OttComp, cfg: OttConfig, mut l: [f32], mu
     for i in 0..frames {
         let dl = l[i]
         let dr = r[i]
-        let (lo_l, rest_l) = ott.lo_l.step(dl)
-        let (lo_r, rest_r) = ott.lo_r.step(dr)
+        let (low_l, rest_l) = ott.lo_l.step(dl)
+        let (low_r, rest_r) = ott.lo_r.step(dr)
+        // LP + HP at the second crossover is an allpass. Apply that
+        // same phase shift to the low band, then mix in this phase domain.
+        let (ll, lh) = ott.align_l.step(low_l)
+        let (rl, rh) = ott.align_r.step(low_r)
+        let lo_l = ll + lh
+        let lo_r = rl + rh
         let (mid_l, hi_l) = ott.hi_l.step(rest_l)
         let (mid_r, hi_r) = ott.hi_r.step(rest_r)
 
@@ -305,8 +283,10 @@ priv fn OttComp.process_block(mut ott: OttComp, cfg: OttConfig, mut l: [f32], mu
 
         let wl = clo_l + cmd_l + chi_l
         let wr = clo_r + cmd_r + chi_r
-        l[i] = dl + (wl - dl) * depth
-        r[i] = dr + (wr - dr) * depth
+        let dry_l = lo_l + mid_l + hi_l
+        let dry_r = lo_r + mid_r + hi_r
+        l[i] = dry_l + (wl - dry_l) * depth
+        r[i] = dry_r + (wr - dry_r) * depth
     }
     // A release can pass through 0 dB before upward expansion starts.
     // Ignore stable diode bias and envelopes below the -64 dB cutoff.
@@ -666,8 +646,25 @@ pub struct ReverbConfig {
 // COMPLETE STUDIO FX RACK
 // =============================================================================
 
+@derive(Copy, Eq, Show, std.Json)
+pub enum FxSlot { Crunch, Hyper, Ott, Phaser, Eq, Echo, Reverb, Glue }
+
+pub const DEFAULT_FX_ORDER: [FxSlot; 8] = [.Crunch, .Hyper, .Ott, .Phaser, .Eq, .Echo, .Reverb, .Glue]
+
+/// Missing order in a v1 document means the original signal path.
+pub fn fx_order(slots: [FxSlot]) -> [FxSlot; 8] {
+    if slots.len() != 8 { return DEFAULT_FX_ORDER }
+    let out = DEFAULT_FX_ORDER
+    for i in 0..8u64 {
+        for j in 0..i { if slots[j] == slots[i] { return DEFAULT_FX_ORDER } }
+        out[i] = slots[i]
+    }
+    out
+}
+
 @derive(Eq)
 pub struct FxRackConfig {
+    pub order: [FxSlot; 8] = DEFAULT_FX_ORDER
     pub crunch: CrunchConfig = CrunchConfig {}
     pub hyper: HyperConfig = HyperConfig {}
     pub ott: OttConfig = OttConfig {}
@@ -676,6 +673,20 @@ pub struct FxRackConfig {
     pub echo: EchoConfig = EchoConfig {}
     pub reverb: ReverbConfig = ReverbConfig {}
     pub glue_mix: f32 = 0.0f32
+}
+
+/// Move a slot without touching its delay lines, detectors or EQ state.
+pub fn FxRackConfig.move_slot(mut cfg: FxRackConfig, from: u64, to: u64) -> bool {
+    if from >= 8 || to >= 8 || from == to { return false }
+    let slot = cfg.order[from]
+    let i = from
+    while i != to {
+        let next = if i < to { i + 1 } else { i - 1 }
+        cfg.order[i] = cfg.order[next]
+        i = next
+    }
+    cfg.order[to] = slot
+    true
 }
 
 /// Live FX telemetry exposed for Visual Compressor, Visual EQ, and AI mixing inspection.
@@ -710,7 +721,7 @@ pub fn StudioFxRack.new(move cfg: FxRackConfig, sr_hz: f32, bpm: f32) -> StudioF
         cfg, eq, sr_hz, bpm,
         crunch: CrunchFx.new(sr_hz)
         hyper: HyperFx.new(sr_hz)
-        ott: OttComp.new()
+        ott: OttComp.new(sr_hz)
         phaser: PhaserFx.new()
         echo: StudioEchoFx.new(sr_hz)
         reverb: rev
@@ -733,49 +744,54 @@ pub fn StudioFxRack.process_block(mut rack: StudioFxRack, mut l: [f32], mut r: [
     let n = std.num.min(frames, std.num.min(l.len(), r.len()))
     if n == 0u64 { return }
 
-    // 1. Distortion / Wavefolder / Diode / Bitcrush
-    if rack.cfg.crunch.mode != .Off && rack.cfg.crunch.mix >= 0.001f32 {
-        rack.crunch.tone_l.set_params_at_sr(rack.cfg.crunch.tone_hz, 0.707f32, rack.sr_hz)
-        rack.crunch.tone_r.set_params_at_sr(rack.cfg.crunch.tone_hz, 0.707f32, rack.sr_hz)
-        for i in 0..n {
-            let (sl, sr) = rack.crunch.step(rack.cfg.crunch, l[i], r[i], 0.0f32)
-            l[i] = sl
-            r[i] = sr
-        }
-    }
-
-    // 2. Hyper / Dimension Stereo Expander
-    rack.hyper.process_block(rack.cfg.hyper, mut l, mut r, n, rack.sr_hz)
-
-    // 3. 3-Band OTT Upward + Downward Multiband Compression
-    rack.ott.process_block(rack.cfg.ott, mut l, mut r, n, rack.sr_hz, 0.0f32)
-
-    // 4. Stereo Phaser
-    rack.phaser.process_block(rack.cfg.phaser, mut l, mut r, n, rack.sr_hz)
-
-    // 5. Visual 8-Band Parametric EQ
-    rack.eq.process_block(mut l, mut r, n)
-
-    // 6. Tempo Stereo Ping-Pong Filtered Echo
-    rack.echo.process_block(rack.cfg.echo, mut l, mut r, n, rack.bpm, rack.sr_hz, 0.0f32)
-
-    // 7. Abbey-Road Studio FDN Reverb
-    let rmix = audio.clamp_f32(rack.cfg.reverb.mix, 0.0f32, 0.95f32)
-    if rmix >= 0.001f32 {
-        for i in 0..n {
-            let (wl, wr) = rack.reverb.step(l[i], r[i], (i & 31u64) == 0u64)
-            l[i] += wl * rmix
-            r[i] += wr * rmix
-        }
-    }
-
-    // 8. Optional Stereo Bus Glue
-    let gmix = audio.clamp_f32(rack.cfg.glue_mix, 0.0f32, 1.0f32)
-    if gmix >= 0.001f32 {
-        for i in 0..n {
-            let (gl, gr) = rack.glue.step(l[i], r[i])
-            l[i] = l[i] + (gl - l[i]) * gmix
-            r[i] = r[i] + (gr - r[i]) * gmix
+    for slot in rack.cfg.order {
+        match slot {
+            .Crunch => {
+                if rack.cfg.crunch.mode != .Off && rack.cfg.crunch.mix >= 0.001f32 {
+                    rack.crunch.tone_l.set_params_at_sr(rack.cfg.crunch.tone_hz, 0.707f32, rack.sr_hz)
+                    rack.crunch.tone_r.set_params_at_sr(rack.cfg.crunch.tone_hz, 0.707f32, rack.sr_hz)
+                    for i in 0..n {
+                        let (sl, sr) = rack.crunch.step(rack.cfg.crunch, l[i], r[i], 0.0f32)
+                        l[i] = sl
+                        r[i] = sr
+                    }
+                }
+            }
+            .Hyper => {
+                rack.hyper.process_block(rack.cfg.hyper, mut l, mut r, n, rack.sr_hz)
+            }
+            .Ott => {
+                rack.ott.process_block(rack.cfg.ott, mut l, mut r, n, rack.sr_hz, 0.0f32)
+            }
+            .Phaser => {
+                rack.phaser.process_block(rack.cfg.phaser, mut l, mut r, n, rack.sr_hz)
+            }
+            .Eq => {
+                rack.eq.process_block(mut l, mut r, n)
+            }
+            .Echo => {
+                rack.echo.process_block(rack.cfg.echo, mut l, mut r, n, rack.bpm, rack.sr_hz, 0.0f32)
+            }
+            .Reverb => {
+                let rmix = audio.clamp_f32(rack.cfg.reverb.mix, 0.0f32, 0.95f32)
+                if rmix >= 0.001f32 {
+                    for i in 0..n {
+                        let (wl, wr) = rack.reverb.step(l[i], r[i], (i & 31u64) == 0u64)
+                        l[i] += wl * rmix
+                        r[i] += wr * rmix
+                    }
+                }
+            }
+            .Glue => {
+                let gmix = audio.clamp_f32(rack.cfg.glue_mix, 0.0f32, 1.0f32)
+                if gmix >= 0.001f32 {
+                    for i in 0..n {
+                        let (gl, gr) = rack.glue.step(l[i], r[i])
+                        l[i] = l[i] + (gl - l[i]) * gmix
+                        r[i] = r[i] + (gr - r[i]) * gmix
+                    }
+                }
+            }
         }
     }
 }

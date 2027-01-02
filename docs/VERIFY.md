@@ -16,9 +16,11 @@ cc -std=c11 -O2 -pthread scripts/check_audio_ring.c -ldl -o out/check_audio_ring
 out/check_audio_ring
 blood build --release -o out/tympanic-studio
 out/tympanic-studio wt-bench
+out/tympanic-studio edm-bench
+out/tympanic-studio edm-demo out/edm
 ```
 
-Require zero lint findings, passing tests and zero heap allocations in the benchmark. The benchmark exercises one demanding wavetable patch. Its speed depends on CPU load. For native memory and bounds checks, run `blood test --release --asan`, `blood test --release --ubsan` and `blood test --release --guard=underflow` separately.
+Require zero lint findings, passing tests and zero heap allocations in the benchmark. The original benchmark exercises a wavetable patch with Ladder2x. Run the [EDM benchmark](EDM_SYNTH_DSP_AUDIT.md) on a quiet CPU. It checks 10× real time and zero allocations for each new circuit. The demo prints loudness, true peak and six-band balance for the seven WAV files. For native memory and bounds checks, run `blood test --release --asan`, `blood test --release --ubsan` and `blood test --release --guard=underflow` separately.
 
 ## Render and measure
 
@@ -46,7 +48,7 @@ done
 python3 -B scripts/check_midi_port.py
 ```
 
-The project file check needs Python GTK 3 bindings (PyGObject) and KDialog or Zenity (with xclip). It uses a temporary home, an isolated X display and a private data directory. It saves a copy, cancels from both windows, checks that playback advances with the chooser open and rejects a selection after a linked edit. It also opens a recent project after relaunch, rejects an oversized drop and drags both a project and a MIDI file from another window. Set `TYMPANIC_TEST_CHOOSER=zenity` to test Zenity when both helpers are installed.
+The project file check needs Python GTK 3 bindings (PyGObject) and KDialog or Zenity (with xclip). It uses a temporary home, an isolated X display and a private data directory. It saves a copy, cancels from both windows, checks that playback advances with the chooser open and rejects a selection after a linked edit. It also opens a recent project after relaunch, rejects an oversized drop and drags a project, MIDI file, WAV and Surge WT from another window. It verifies both tables through MCP and undoes each drop. Set `TYMPANIC_TEST_CHOOSER=zenity` to test Zenity when both helpers are installed.
 
 Test native Wayland drops under a nested KWin display with a private session bus. These checks need `kwin_wayland`, `dbus-run-session` and the Python bindings for the drag source. Run them against the extracted package too. Studio and the drag source run without an X display.
 

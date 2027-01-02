@@ -3,6 +3,7 @@
 namespace tympanic.synth
 
 pub struct VaCorePatch {
+    pub filter_mode: AnalogMode = .Classic
     pub name: str = "Init Analog"
     pub analog: audio.AnalogPatch = audio.AnalogPatch {}
     pub controls: SynthControls = SynthControls {}
@@ -227,6 +228,7 @@ priv fn va_analog_from_doc(p: VaAnalogDoc) -> audio.AnalogPatch {
 
 @derive(std.Json)
 pub struct VaPresetDoc {
+    pub filter_mode: AnalogMode = .Classic
     pub schema: str
     pub name: str
     pub analog: VaAnalogDoc
@@ -239,7 +241,7 @@ pub struct VaPresetDoc {
 
 pub fn VaPatch.to_doc(p: VaPatch) -> VaPresetDoc {
     VaPresetDoc {
-        schema: "tympanic.va.v1", name: p.core.name.clone(), analog: va_analog_doc(p.core.analog),
+        schema: "tympanic.va.v1", filter_mode: p.core.filter_mode, name: p.core.name.clone(), analog: va_analog_doc(p.core.analog),
         controls: controls_doc(p.core.controls), mono: p.core.mono,
         pitch_bend_range: p.core.pitch_bend_range, master_gain: p.core.master_gain, fx: rack_doc(p.fx),
     }
@@ -249,7 +251,7 @@ pub fn va_patch_from_doc(doc: VaPresetDoc) -> VaPatch fails { std.json.Bad } {
     if doc.schema != "tympanic.va.v1" { fail preset_error("schema", "tympanic.va.v1") }
     VaPatch {
         core: VaCorePatch {
-            name: doc.name.clone(), analog: va_analog_from_doc(doc.analog), controls: controls_from_doc(doc.controls)?,
+            filter_mode: doc.filter_mode, name: doc.name.clone(), analog: va_analog_from_doc(doc.analog), controls: controls_from_doc(doc.controls)?,
             mono: doc.mono, pitch_bend_range: doc.pitch_bend_range, master_gain: doc.master_gain,
         }
         fx: rack_from_doc(doc.fx)?
@@ -279,6 +281,7 @@ pub struct TympVaSynth {
     pub aftertouch: f32 = 0.0
     pub sustain_pedal: bool = false
     priv analog: audio.AnalogPolySynth
+    priv circuit: AnalogStereo = AnalogStereo {}
     priv lfos: [MsegLfo; 4] = [MsegLfo {}; 4]
     priv envs: [DahdsrEnv; 3] = [DahdsrEnv {}; 3]
     priv modulation: ModAccum = ModAccum {}
@@ -293,10 +296,51 @@ pub struct TympVaSynth {
     priv gain_r: f32 = 0.0
 }
 
+// The native ladder stays open while a shared circuit owns cutoff modulation.
+priv fn open_native_ladder(mut p: audio.AnalogPatch, sr: f32) {
+    p.lpf_cutoff_hz = sr * 0.44f32
+    p.lpf_res = 0.0f32
+    p.lpf_drive = 1.0f32
+    p.lpf_env_oct = 0.0f32
+    p.lpf_keytrack = 0.0f32
+    p.lpf_vel_oct = 0.0f32
+    p.mod_wheel_cutoff_oct = 0.0f32
+    p.lfo1_cutoff_oct = 0.0f32
+    p.lfo2_cutoff_oct = 0.0f32
+}
+
+// Read the native clocks without stepping them twice. Use the latest active
+// voice for the shared panel, including its delay ramp and sample-and-hold.
+priv fn panel_lfo(lfo: audio.AnalogLfo, shape: audio.LfoShape) -> f32 {
+    let p = lfo.phase
+    let value = match shape {
+        .Sine => audio.fast_sin01(p)
+        .Tri => 1.0f32 - 4.0f32 * (audio.wrap01(p + 0.25f32) - 0.5f32).abs()
+        .SampleHold => lfo.hold
+    }
+    value * lfo.delay_env
+}
+
+priv fn voice_cutoff(s: audio.AnalogPolySynth, p: audio.AnalogPatch) -> f32 {
+    if p.lfo1_cutoff_oct == 0.0 && p.lfo2_cutoff_oct == 0.0 { return 0.0 }
+    let newest = 0u64
+    let oct = 0.0f32
+    for v in s.voices {
+        if v.active && v.note_seq >= newest {
+            newest = v.note_seq
+            oct = panel_lfo(v.lfo1, p.lfo1_shape) * audio.clamp_f32(p.lfo1_cutoff_oct, -4.0, 4.0)
+                + panel_lfo(v.lfo2, p.lfo2_shape) * audio.clamp_f32(p.lfo2_cutoff_oct, -4.0, 4.0)
+        }
+    }
+    oct
+}
+
 pub fn TympVaSynth.from_patch(move patch: VaCorePatch, max_voices: u64, sr_hz: f32) -> TympVaSynth {
     let n = if patch.mono { 1u64 } else { std.num.clamp(max_voices, 1u64, 16u64) }
     let sr = audio.clamp_f32(sr_hz, 8000.0f32, 384000.0f32)
-    let analog = audio.AnalogPolySynth.with_config(patch.analog, n, sr, 0x5641_2026u64)
+    let native = patch.analog.clone()
+    if patch.filter_mode != .Classic { open_native_ladder(mut native, sr) }
+    let analog = audio.AnalogPolySynth.with_config(native, n, sr, 0x5641_2026u64)
     TympVaSynth { patch, analog, sr_hz: sr }
 }
 
@@ -382,6 +426,8 @@ pub fn TympVaSynth.set_sustain(mut s: TympVaSynth, down: bool) {
 
 pub fn TympVaSynth.all_notes_off(mut s: TympVaSynth) {
     s.analog.all_notes_off()
+    s.circuit = AnalogStereo {}
+    s.remaining = 0
     s.sustain_pedal = false
     s.held = [0u32; 128]
     s.sustained = [false; 128]
@@ -397,6 +443,7 @@ priv fn TympVaSynth.update(mut s: TympVaSynth) {
         env2: s.envs[1].advance(configs[1], s.sr_hz, SYNTH_QUANTUM)
         env3: s.envs[2].advance(configs[2], s.sr_hz, SYNTH_QUANTUM)
     }
+    let env = vals.env2
     let a = evaluate_controls(s.patch.controls, mut s.lfos, move vals, s.bpm, s.sr_hz)
     // AnalogPatch contains only scalar parameters. Always start with the
     // base patch to avoid integrating control offsets from the previous block.
@@ -414,6 +461,17 @@ priv fn TympVaSynth.update(mut s: TympVaSynth) {
     p.lpf_cutoff_hz *= audio.fast_exp2(audio.clamp_f32(a.filter_cutoff_oct, -8.0f32, 8.0f32))
     p.lpf_drive += a.filter_drive * 3.0f32
     p.lpf_res += a.filter_res
+    if s.patch.filter_mode != .Classic {
+        // AnalogPolySynth exposes a stereo sum only. Open its native
+        // ladder and apply the selected circuit at the shared panel.
+        let oct = 4.0f32 * s.key_track * p.lpf_keytrack + env * p.lpf_env_oct
+            + s.velocity * p.lpf_vel_oct + s.mod_wheel * p.mod_wheel_cutoff_oct + voice_cutoff(s.analog, p)
+        let hz = p.lpf_cutoff_hz * audio.fast_exp2(audio.clamp_f32(oct, -8.0f32, 8.0f32))
+        s.circuit.configure(AnalogParams.new(s.patch.filter_mode, hz, p.lpf_res, p.lpf_drive, s.sr_hz))
+        open_native_ladder(mut p, s.sr_hz)
+    } else if s.circuit.params.mode != .Classic {
+        s.circuit = AnalogStereo {}
+    }
     s.analog.set_patch(p)
     s.analog.set_pitch_bend(s.pitch_bend * s.patch.pitch_bend_range)
     s.analog.set_mod_wheel(s.mod_wheel)
@@ -429,14 +487,17 @@ pub fn TympVaSynth.render_block_add(mut s: TympVaSynth, mut l: [f32], mut r: [f3
     let n = std.num.min(frames, std.num.min(l.len(), r.len()))
     let pos = 0u64
     while pos < n {
-        if s.remaining == 0 { s.update() }
+        if s.remaining == 0 || s.circuit.params.mode != s.patch.filter_mode { s.update() }
         let chunk = std.num.min(s.remaining, n - pos)
         // The block path collects live voice indices once per quantum.
         let interleaved: [f32; 64] = [0.0f32; 64]
         s.analog.render_stereo_add(mut interleaved, chunk)
         for i in 0..chunk {
-            l[pos + i] += interleaved[2 * i] * s.gain_l
-            r[pos + i] += interleaved[2 * i + 1] * s.gain_r
+            let x = interleaved[2 * i]
+            let y = interleaved[2 * i + 1]
+            let (left, right) = if s.patch.filter_mode == .Classic { (x, y) } else { s.circuit.step(x, y) }
+            l[pos + i] += left * s.gain_l
+            r[pos + i] += right * s.gain_r
         }
         s.remaining -= chunk
         pos += chunk
@@ -479,6 +540,7 @@ pub fn render_va_track(
 pub enum VaFactoryPatch {
     MoogSubBass, JunoWarmPad, Cs80BrassSwell, ProphetPolyStab, VelvetSoloLead, DreamyTapeKeys
     BeaconLead, DuskStrings, RotorKeys, PalmPluck, EmberBass, CanalAccordion, SwitchyardPoly, VectorBrass
+    FurnaceBass, FlareBrass, NightTide
 }
 
 pub fn factory_va_patch(kind: VaFactoryPatch) -> VaPatch {
@@ -496,6 +558,9 @@ pub fn factory_va_patch(kind: VaFactoryPatch) -> VaPatch {
         .CanalAccordion => canal_accordion(mut core, mut fx)
         .SwitchyardPoly => switchyard_poly(mut core, mut fx)
         .VectorBrass => vector_brass(mut core, mut fx)
+        .FurnaceBass => furnace_bass(mut core, mut fx)
+        .FlareBrass => flare_brass(mut core, mut fx)
+        .NightTide => night_tide(mut core, mut fx)
         .MoogSubBass => {
             core.name = "Moog Sub Bass"
             core.mono = true
@@ -677,4 +742,32 @@ test "TympVA sustain, normalized bend, release, mono and non-accumulating FX mod
     inst.render_block(mut l.slice_mut(0, 12000), mut r.slice_mut(0, 12000), 12000)
     assert inst.synth.active_voices() == 0
     assert inst.fx.cfg.echo.mix == p.fx.echo.mix && inst.fx.cfg.reverb.mix == p.fx.reverb.mix
+}
+
+test "EDM VA routes both native LFOs to the active circuit and clears its histories" {
+    let p = VaCorePatch { filter_mode: .ObXd24 }
+    p.analog.lpf_cutoff_hz = 1000.0
+    p.analog.lpf_env_oct = 0.0
+    p.analog.lpf_vel_oct = 0.0
+    p.analog.lfo1_cutoff_oct = 1.0
+    p.analog.lfo2_cutoff_oct = 2.0
+    let s = TympVaSynth.from_patch(move p, 1, 48000.0)
+    s.note_on(60, 1.0)
+    s.analog.voices[0].lfo1 = audio.AnalogLfo { phase: 0.25, delay_env: 0.5 }
+    s.analog.voices[0].lfo2 = audio.AnalogLfo { phase: 0.25, hold: 1.0 }
+    s.patch.analog.lfo1_shape = .Tri
+    s.patch.analog.lfo2_shape = .SampleHold
+    s.update()
+    assert s.analog.patch.lfo1_cutoff_oct == 0.0 && s.analog.patch.lfo2_cutoff_oct == 0.0
+    let expected = AnalogParams.new(.ObXd24, 1000.0f32 * audio.fast_exp2(2.5), 0.0, 1.0, 48000.0)
+    assert (s.circuit.params.g - expected.g).abs() < 0.00001
+    for mode in [AnalogMode.K35, .Classic, .VintageLadder] {
+        let _ = s.circuit.step(1.0, 1.0)
+        s.patch.filter_mode = mode
+        s.update()
+        let (l, r) = s.circuit.step(0.0, 0.0)
+        assert s.circuit.params.mode == mode && l == 0.0 && r == 0.0
+    }
+    s.all_notes_off()
+    assert s.circuit.params.mode == .Classic && s.remaining == 0
 }

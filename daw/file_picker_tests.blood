@@ -1,11 +1,13 @@
 namespace tympanic.daw
 
-test "UX9D a drop accepts one local Studio or MIDI URI and preserves literal plus and escaped UTF-8" {
+test "UX9D a drop accepts one local Studio, MIDI or table URI and preserves literal plus and escaped UTF-8" {
     assert dropped_path("# comment\r\nfile:///tmp/%C3%89tude%20+%20%231.tympanic.json\r\n") == .Some("/tmp/Étude + #1.tympanic.json")
     assert dropped_path("file://localhost/home/me/song.MIDI\n") == .Some("/home/me/song.MIDI")
+    assert dropped_path("file:///tmp/table.WAV") == .Some("/tmp/table.WAV")
+    assert dropped_path("file:///tmp/table.wt") == .Some("/tmp/table.wt")
     for bad in ["", "file:///tmp/f.mid\nfile:///tmp/g.mid", "file://host/share/a.mid", "file:////host/a.mid",
             "https://site/a.mid", "file:///a.mid?x.mid", "file:///a%00.mid", "file:///bad%0A.json",
-            "file:///a%FF.mid", "file:///bad%2.mid", "file:///tmp/file.wav"] {
+            "file:///a%FF.mid", "file:///bad%2.mid", "file:///tmp/file.mp3"] {
         assert dropped_path(bad).is_none()
     }
 }
@@ -127,5 +129,40 @@ test "UX9D a damaged recent list stays intact and a missing entry never displace
         assert s.files.confirm.is_none() && s.files.error.contains("not found") && s.session.modified()
         update_studio(mut s, .File { action: .ClearRecent }, mut cmds)
         assert s.recent_projects.paths.is_empty() && std.sys.Fs.read_text(s.recent_projects.file)? == "{invalid"
+    }
+}
+
+test "WT drop is atomic, survives project restore without its source and supports undo" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let ti = s.session.selected_track
+        update_studio(mut s, .SwapPreset { kind: .HyperSupersawLead }, mut cmds)
+        std.sys.Fs.make_dir_all("/work")?
+        let path = "/work/Test.wav"
+        let cycle = Vec.filled(4096, 0.0f32)
+        for i in 0..4096u64 { cycle[i] = audio.fast_sin01(i.to_f32() / 2048.0f32) }
+        std.sys.Fs.write(path, audio.encode_wav_mono_f32(cycle.view_of(), 44100)?)?
+        update_studio(mut s, .SelectedFile { path: path.clone(), save: false }, mut cmds)
+        assert s.session.tracks[ti].inst.wt[0].synth.wt_a.frames == 2
+        let json = s.session.tracks[ti].inst.to_compact_preset_json()
+        let project = std.json.encode(StudioSessionDoc.from_session(s.session))
+        let rev = s.session.revision()
+        std.sys.Fs.write(path, [1u8, 2, 3])?
+        update_studio(mut s, .SelectedFile { path: path.clone(), save: false }, mut cmds)
+        assert s.session.revision() == rev
+        let loaded = StudioSessionDoc.decode_json(project)?.to_session()?
+        assert loaded.tracks[ti].inst.to_compact_preset_json() == json
+        assert loaded.tracks[ti].inst.wt[0].synth.wt_a.frames == 2
+        assert s.session.history_step(false)
+        assert s.session.tracks[ti].inst.wt[0].synth.patch.table_a.is_empty()
+        assert s.session.history_step(true)
+        assert s.session.tracks[ti].inst.wt[0].synth.wt_a.frames == 2
+        assert s.session.tracks[ti].inst.to_compact_preset_json() == json
+        update_studio(mut s, .Device { action: .SetTable { b: false, table: .AnalogSaw } }, mut cmds)
+        assert s.session.tracks[ti].inst.wt[0].synth.patch.table_a.is_empty()
+        assert s.session.tracks[ti].inst.wt[0].synth.wt_a.frames == DAW_WT_FRAMES
+        assert s.session.history_step(false)
+        assert s.session.tracks[ti].inst.to_compact_preset_json() == json
     }
 }

@@ -26,6 +26,10 @@ pub struct MsegDoc {
 /// (only serializes active MSEG points, active ModMatrix slots, and active Visual EQ bands).
 @derive(Eq, std.Json)
 pub struct WtPresetDoc {
+    @std.Json(omit_empty)
+    pub table_a: str = ""
+    @std.Json(omit_empty)
+    pub table_b: str = ""
     pub schema: str = "tympanic.wt.v1"
     pub name: str = "Init Wavetable"
     pub osc_a: WtOscConfig = WtOscConfig {}
@@ -48,6 +52,8 @@ pub struct WtPresetDoc {
     pub pitch_bend_range: f32 = 2.0f32
     pub master_gain: f32 = 0.78f32
     pub macros: Vec<f32> = []
+    @std.Json(omit_empty)
+    pub order: Vec<FxSlot> = []
     pub crunch: CrunchConfig = CrunchConfig {}
     pub hyper: HyperConfig = HyperConfig {}
     pub ott: OttConfig = OttConfig {}
@@ -95,6 +101,7 @@ pub fn WtPatch.to_doc(p: WtPatch) -> WtPresetDoc {
     let macs: Vec<f32> = Vec.with_capacity(8u64)
     for i in 0..8u64 { macs.push(p.core.macros[i]) }
     WtPresetDoc {
+        table_a: p.core.table_a.clone(), table_b: p.core.table_b.clone(),
         name: p.core.name.clone()
         osc_a: p.core.osc_a, osc_b: p.core.osc_b, sub: p.core.sub, noise: p.core.noise,
         filter: p.core.filter, env1: p.core.env1, env2: p.core.env2, env3: p.core.env3,
@@ -103,6 +110,7 @@ pub fn WtPatch.to_doc(p: WtPatch) -> WtPresetDoc {
         mod_slots: slots, mono: p.core.mono, legato: p.core.legato, glide_ms: p.core.glide_ms,
         vel_amp: p.core.vel_amp, pitch_bend_range: p.core.pitch_bend_range,
         master_gain: p.core.master_gain, macros: macs,
+        order: p.fx.order[0..8].to_vec(),
         crunch: p.fx.crunch, hyper: p.fx.hyper, ott: p.fx.ott, phaser: p.fx.phaser,
         eq_bands: eqs, echo: p.fx.echo, reverb: p.fx.reverb, glue_mix: p.fx.glue_mix,
     }
@@ -117,6 +125,7 @@ pub fn wt_patch_from_doc(doc: WtPresetDoc) -> WtPatch {
     for i in 0..std.num.min(doc.eq_bands.len(), VISUAL_EQ_BANDS) { eq_cfg.bands[i] = doc.eq_bands[i] }
     WtPatch {
         core: WtCorePatch {
+            table_a: doc.table_a.clone(), table_b: doc.table_b.clone(),
             name: doc.name.clone()
             osc_a: doc.osc_a, osc_b: doc.osc_b, sub: doc.sub, noise: doc.noise,
             filter: doc.filter, env1: doc.env1, env2: doc.env2, env3: doc.env3,
@@ -127,7 +136,7 @@ pub fn wt_patch_from_doc(doc: WtPresetDoc) -> WtPatch {
             master_gain: doc.master_gain, macros: macs,
         }
         fx: FxRackConfig {
-            crunch: doc.crunch, hyper: doc.hyper, ott: doc.ott, phaser: doc.phaser,
+            order: fx_order(doc.order.view_of()), crunch: doc.crunch, hyper: doc.hyper, ott: doc.ott, phaser: doc.phaser,
             eq: eq_cfg, echo: doc.echo, reverb: doc.reverb, glue_mix: doc.glue_mix,
         }
     }
@@ -140,6 +149,9 @@ pub fn encode_wt_preset_json(p: WtPatch) -> str {
 
 pub fn decode_wt_preset_json(text: str) -> WtPatch fails { std.json.Bad } {
     let doc: WtPresetDoc = std.json.decode(text)?
+    if !valid_table_source(doc.table_a) || !valid_table_source(doc.table_b) {
+        fail preset_error("table", "complete 2048-sample wavetable frames")
+    }
     wt_patch_from_doc(doc)
 }
 
@@ -165,6 +177,7 @@ pub enum WtFactoryPatch {
     LatchGate
     ArcadeFifth
     TidalBowPad
+    HorizonSaw, UndercurrentBass, SteelCable, PrismPluck
 }
 
 pub fn factory_patch(kind: WtFactoryPatch) -> WtPatch {
@@ -177,6 +190,10 @@ pub fn factory_patch(kind: WtFactoryPatch) -> WtPatch {
         .LatchGate => latch_gate()
         .ArcadeFifth => arcade_fifth()
         .TidalBowPad => tidal_bow_pad()
+        .HorizonSaw => horizon_saw()
+        .UndercurrentBass => undercurrent_bass()
+        .SteelCable => steel_cable()
+        .PrismPluck => prism_pluck()
         .NeuroGrowlBass => {
             let m = ModMatrix.new()
             m.route(.Lfo1, .OscAPos, 0.68f32)
@@ -293,7 +310,7 @@ pub fn factory_patch(kind: WtFactoryPatch) -> WtPatch {
                     filter: WtFilterConfig { mode: .CombPlus, cutoff_hz: 520.0f32, resonance: 0.58f32, drive: 1.45f32, key_track: 0.85f32, mix: 0.62f32 }
                     env1: EnvConfig.pluck(240.0f32)
                     env2: EnvConfig.pluck(140.0f32)
-                    matrix: m, master_gain: 0.76f32,
+                    matrix: m, master_gain: 0.32f32,
                 }
                 fx: FxRackConfig {
                     crunch: CrunchConfig { mode: .Diode, drive: 2.1f32, mix: 0.28f32, tone_hz: 13000.0f32 }

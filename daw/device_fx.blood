@@ -3,6 +3,7 @@ namespace tympanic.daw
 
 @derive(Copy, Eq)
 priv enum RackField {
+    Move { from: u64, to: u64 }
     Mode, Drive, Tone, Crunch, Chorus, Rate, Depth, Dimension, Size,
     Phaser, Speed, Center, Sweep, Feedback, Ott, Amount, Time, Low, Mid, High, Lift,
     Echo, Left, Right, Repeat, Ping, LowCut, HighCut, Glue,
@@ -35,6 +36,7 @@ priv fn edit_device_fx(mut d: DawInstrument, id: RackField, x: f32, back: bool) 
 priv fn edit_rack(mut rack: tympanic.synth.StudioFxRack, id: RackField, x: f32, back: bool) {
     let r = rack.cfg.reverb
     match id {
+        .Move { from, to } => { let _ = rack.cfg.move_slot(from, to); return }
         .Mode => rack.cfg.crunch.mode = device_cycle(rack.cfg.crunch.mode, [.Off, .Tube, .SoftClip, .HardClip, .SineFold, .Diode, .Bitcrush], back)
         .Drive => rack.cfg.crunch.drive = x
         .Tone => rack.cfg.crunch.tone_hz = x
@@ -136,6 +138,37 @@ priv fn rack_color(mut v: ui.View<StudioMsg>, g: DeviceSize, f: tympanic.synth.F
     ], true)
 }
 
+priv fn rack_order(mut v: ui.View<StudioMsg>, g: DeviceSize, f: tympanic.synth.FxRackConfig) {
+    device_hint(mut v, "route", "Signal flow   /   Drag an effect to a new position")
+    let ink = studio_text(mut v, .Caption, INK_TEXT)
+    let chip = v.style(control_style(false, g.color, false))
+    v.row("order", ui.Box { w: .Fill, h: ui.Sizing.fixed(26.0), gap: 2.0 }) { mut v =>
+        for i in 0..8u64 {
+            let label = match f.order[i] {
+                .Eq => "EQ"
+                .Ott => "OTT"
+                .Reverb => "Verb"
+                .Phaser => "Phase"
+                _ => device_label(f.order[i])
+            }
+            v.row("slot$i", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: chip }) { mut v =>
+                v.text("label", label, ink)
+            }
+        }
+    }
+    v.on_drag { ev =>
+        let d = local_drag(ev)
+        if d.kind == .End && d.start_x >= 0.0 && d.start_x < d.rect.w
+            && d.x >= 0.0 && d.x < d.rect.w && d.y >= 0.0 && d.y < d.rect.h {
+            let from = (8.0f32 * d.start_x / d.rect.w).to_u64()
+            let to = (8.0f32 * d.x / d.rect.w).to_u64()
+            if from == to { .None } else {
+                .Some(StudioMsg.Device { action: .Press { field: .Fx { id: .Move { from, to } } } })
+            }
+        } else { .None }
+    }
+}
+
 priv fn rack_dynamics(mut v: ui.View<StudioMsg>, g: DeviceSize, f: tympanic.synth.FxRackConfig, tel: tympanic.synth.FxTelemetry) {
     v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
         device_title(mut v, "OTT  ·  Multiband", g.color)
@@ -154,6 +187,7 @@ priv fn rack_dynamics(mut v: ui.View<StudioMsg>, g: DeviceSize, f: tympanic.synt
     device_title(mut v, "Bus glue", g.color)
     device_slider(mut v, "glue", dial("Parallel mix", .Fx { id: .Glue }, f.glue_mix), g.width, g)
     device_hint(mut v, "gr", "Compressor    /    3:1     •     Threshold   -16 dB     •     Gain   ${audio.fmt_fixed(tel.glue_gr_db, 1)} dB")
+    rack_order(mut v, g, f)
 }
 
 priv fn rack_space(mut v: ui.View<StudioMsg>, g: DeviceSize, f: tympanic.synth.FxRackConfig) {

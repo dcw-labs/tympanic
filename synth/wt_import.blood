@@ -1,0 +1,93 @@
+/// Off-thread table preparation. Only the compact source travels with a
+/// preset. Audio sees an ordinary immutable, mipmapped Wavetable.
+namespace tympanic.synth
+
+pub const TABLE_FILE_LIMIT: u64 = 8388608
+
+@derive(Copy, Eq, Show)
+pub enum TableError { Format, Geometry, Samples }
+
+priv fn checked_cycles(samples: [f32]) -> Vec<Vec<f32>> fails { TableError } {
+    if samples.is_empty() || samples.len() % WT_SIZE != 0 || samples.len() / WT_SIZE > WT_MAX_FRAMES {
+        fail .Geometry
+    }
+    for x in samples {
+        if !std.f32.is_finite(x) || x.abs() > 16.0f32 { fail .Samples }
+    }
+    let cycles: Vec<Vec<f32>> = []
+    for i in 0..(samples.len() / WT_SIZE) {
+        cycles.push(samples[i * WT_SIZE..(i + 1) * WT_SIZE].to_vec())
+    }
+    cycles
+}
+
+priv fn wt_cycles(bytes: [u8]) -> Vec<Vec<f32>> fails { TableError } {
+    if bytes.len() < 12 || bytes.len() > TABLE_FILE_LIMIT || std.bytes.load_u32_le(bytes, 0) != 0x74776176 {
+        fail .Format
+    }
+    let count = std.bytes.load_u16_le(bytes, 8).to_u64()
+    let flags = std.bytes.load_u16_le(bytes, 10)
+    if std.bytes.load_u32_le(bytes, 4) != 2048 || count == 0 || count > WT_MAX_FRAMES { fail .Geometry }
+    // Reject one-shot/looped samples and unknown encodings. The optional
+    // trailing wtmeta document has no bearing on the sample geometry.
+    let pcm = (flags & 4) != 0
+    if (flags & 0xffe3) != 0 || (!pcm && (flags & 8) != 0) { fail .Format }
+    let n = count * WT_SIZE
+    let end = 12 + n * if pcm { 2u64 } else { 4u64 }
+    if end > bytes.len() || ((flags & 16) == 0 && end != bytes.len()) { fail .Format }
+    let scale = if (flags & 8) == 0 { 1.0f32 / 16384.0f32 } else { 1.0f32 / 32768.0f32 }
+    let samples: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        if pcm {
+            let raw = std.bytes.load_u16_le(bytes, 12 + i * 2).to_i32()
+            let signed = if raw >= 32768 { raw - 65536 } else { raw }
+            samples.push(signed.to_f32() * scale)
+        } else {
+            samples.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, 12 + i * 4)))
+        }
+    }
+    checked_cycles(samples.view_of())?
+}
+
+pub fn Wavetable.from_wt_bytes(name: str, bytes: [u8]) -> Wavetable fails { TableError } {
+    let cycles = wt_cycles(bytes)?
+    Wavetable.from_frames(name, cycles.view_of())
+}
+
+/// Accept 1..256 complete Serum WAV or Surge WT frames. Canonicalize to
+/// mono float32 so RIFF tags and unrelated metadata never enter projects.
+pub fn table_source(bytes: [u8]) -> str fails { TableError } {
+    if bytes.len() < 12 || bytes.len() > TABLE_FILE_LIMIT { fail .Format }
+    let cycles = if std.bytes.load_u32_le(bytes, 0) == 0x46464952 {
+        let clip = audio.decode_wav_mono(bytes) catch { audio.Error { .. } => fail .Format }
+        checked_cycles(clip.samples.view_of())?
+    } else { wt_cycles(bytes)? }
+    let out = std.bytes.of_str("vawt")
+    out.push_u32_le(2048)
+    out.push_u16_le(cycles.len().to_u16())
+    out.push_u16_le(0)
+    for frame in cycles { for sample in frame { out.push_u32_le(sample.to_bits()) } }
+    std.enc.base64_str(out.view_of(), .Standard)
+}
+
+priv fn read_source(source: str) -> Vec<Vec<f32>> fails { TableError } {
+    let raw_max = 12 + WT_MAX_FRAMES * WT_SIZE * 4
+    if source.len() > ((raw_max + 2) / 3) * 4 { fail .Geometry }
+    let bytes = std.enc.base64_decode_vec(source, .Standard) catch { std.Malformed { .. } => fail .Format }
+    wt_cycles(bytes.view_of())?
+}
+
+pub fn valid_table_source(source: str) -> bool {
+    source.is_empty() || (try read_source(source)).is_ok()
+}
+
+pub fn oscillator_table(osc: WtOscConfig, source: str, frames: u64) -> Wavetable {
+    let table = if source.is_empty() {
+        build_wavetable(osc.wt, frames)
+    } else {
+        let raw = read_source(source) catch { TableError.Format | TableError.Geometry | TableError.Samples => return build_wavetable(osc.wt, frames) }
+        Wavetable.from_frames("Imported", raw.view_of())
+    }
+    if osc.spectral == .Off || osc.spectral_amount == 0.0f32 { return table }
+    table.spectral_warp(osc.spectral, osc.spectral_amount)
+}
