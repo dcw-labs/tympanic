@@ -12,11 +12,25 @@ blood build --release -o out/tympanic-studio
 out/tympanic-studio studio
 ```
 
-Press **Space** to hear the example. **Ctrl+N** starts with a blank eight-bar piano project. Open an existing project or [MIDI file](MIDI_IMPORT.md) with **Ctrl+O** or `studio --open sketch.mid`. Save the Studio JSON to keep your instrument settings, automation, chord chart and mix. Use **Ctrl+Shift+S** for Save As. [Recovery](RECOVERY.md) keeps unsaved work on this computer.
+Press **Space** to hear the example. **Ctrl+N** starts a blank eight-bar piano project.
+
+## Open and save projects
+
+Click **Open…** beside **Save**, press **Ctrl+O**, or drop one local file on Studio. Choose a Studio project (`.tympanic.json` or `.json`) or a [MIDI file](MIDI_IMPORT.md) (`.mid` or `.midi`). Opening MIDI starts an unsaved project. You can also launch `studio --open sketch.mid`.
+
+Playback continues while you choose a file. Press **Esc** to cancel. If the chooser stops responding, switch back to Studio and click **Cancel** beside **Save**. If you or a connected client edit the project while choosing, Studio keeps the edits and asks you to choose again.
+
+**Ctrl+S** asks for a filename on the first save. After that it saves to the same file. **Ctrl+Shift+S** opens **Save As…**. A name without a JSON extension gets `.tympanic.json`. Save the Studio project to keep instruments, automation, chords and mix settings. [Recovery](RECOVERY.md) keeps unsaved work on this computer.
+
+**Project → Recent projects** lists the last six Studio files you opened or saved. Click a filename to reopen it. **Clear list** leaves the files on disk. If Studio can’t read or update the list, it keeps a temporary list for this session. Before replacing unsaved work or a pending proposal, Studio asks for confirmation. **Cancel** leaves the current save destination unchanged.
+
+**Ctrl+Shift+O** goes to **Project**. If no desktop chooser is available, use **Path** to enter a project filename and click **Open path** or **Save to path**. For a MIDI path use **Import MIDI** on the right.
+
+## Quick Find
 
 **Ctrl+P** or **F1** opens **Quick Find**. Type a tab name such as `Instruments` or `MIDI FX`, a marker or track name, or try `bar 3`, `expression` or `Rose Marimba`. Choose with ↑ and ↓, then press Enter. Esc returns to your previous view. A sound opens in the browser for audition. **Load on track** changes the track.
 
-Type `actions` to see available commands and shortcuts. You can play or stop, mute or solo the selected track, toggle Loop, undo, redo or save. Check the track name or edit label in the result before pressing Enter. The first Save opens Project so you can choose a file.
+Type `actions` to see available commands and shortcuts. You can play or stop, mute or solo the selected track, toggle Loop, undo, redo or save. Check the track name or edit label in the result before pressing Enter. Search for `Open project`, `Recent projects` or `Save As` to work with files.
 
 If a result says **Refresh**, choosing it updates the list without running the command. For example, if the song ends while you’re searching for Stop, Quick Find shows **Already stopped**. Check the refreshed result before pressing Enter again.
 

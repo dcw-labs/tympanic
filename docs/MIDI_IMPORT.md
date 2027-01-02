@@ -1,6 +1,6 @@
 # Importing Standard MIDI into Studio
 
-Open **Project**, enter a MIDI path, then choose **Import MIDI**. You can also launch `tympanic studio --open sketch.mid` or call the MCP tool `import_midi` with `in_path`. Read the status line for any skipped events. A successful import opens an unsaved project with synthesized instruments. Choose a new Studio file on first save.
+Press **Ctrl+O** and choose a MIDI file, or drop it on Studio. To enter a path, open **Project** and choose **Import MIDI**. You can also launch `tympanic studio --open sketch.mid` or call the MCP tool `import_midi` with `in_path`. Read the status line for any skipped events. A successful import opens an unsaved project with synthesized instruments. Choose a new Studio file on first save.
 
 Studio reads a regular file up to 4 MiB and builds the replacement before changing the open project. Live MCP refuses to replace unsaved work or a pending review. The arrangement CLI keeps its separate, permissive MIDI reader.
 

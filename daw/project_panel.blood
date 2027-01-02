@@ -4,6 +4,7 @@ namespace tympanic.daw
 
 @derive(Copy, Eq)
 pub enum FileAction {
+    Browse, CancelPicker, Recent, ClearRecent, UseRecent { index: u64 }, Manual,
     New, Example, Open, Save, QuickSave, ImportMidi, ExportMidi, Render, Quit, Rename,
     Confirm, Cancel, SaveAs, Backups, RefreshRecovery, Recover, DeleteRecovery, PrevRecovery, NextRecovery,
     CycleMode, CycleTail, ToggleFormat, ToggleStems, ToggleRange
@@ -29,6 +30,10 @@ priv struct ProjectForm {
     confirm: Option<FileAction> = .None
     destination: Option<std.sys.Stat> = .None
     revision: u64 = 0
+    proposal: Option<u64> = .None
+    confirm_path: str = ""
+    recent: bool = false
+    manual: bool = false
     error: str = ""
 }
 
@@ -151,11 +156,11 @@ priv fn confirm_text(action: FileAction) -> str {
     }
 }
 
-priv fn needs_confirm(s: StudioState, action: FileAction) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn needs_confirm(s: StudioState, action: FileAction, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     match action {
         .DeleteRecovery => true
         .New | .Example | .Open | .ImportMidi | .Recover | .Quit => s.session.modified() || s.session.proposal.is_some()
-        .Save => save_conflict(s.session, s.files.path, s.files.destination)
+        .Save => save_conflict(s.session, path, s.files.destination)
         .ExportMidi => std.sys.Fs.exists(s.files.midi)?
         .Render => !s.files.stems && s.files.format == .Wav && std.sys.Fs.exists(s.files.wav)?
         _ => false
@@ -186,48 +191,77 @@ priv fn queue_export(mut s: StudioState) needs { std.sys.Fs } fails { StudioErro
     else { queue_offline(mut s, .Render { args }, false)? }
 }
 
-priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds<StudioMsg>)
+priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds<StudioMsg>, selection: str = "")
     needs { std.sys.Fs, LiveAudio } fails { StudioError, std.sys.IoError, std.json.Bad }
 {
     s.files.error = ""
+    if requested == .CancelPicker {
+        s.picker = .None
+        s.session.status_msg = "File selection cancelled"
+        return
+    }
     if requested == .Quit { s.finder.visible = false }
     let pending = std.mem.replace(mut s.files.confirm, .None)
     let action = requested
     if action == .Cancel { return }
-    if action == .SaveAs {
-        open_page(mut s, .Project)
-        s.recovery.visible = false
-        cmds.focus(ui.Id.root().child("root").child("project").child("body").child("session").child("path"))
-        s.session.status_msg = "Choose a new project path and click Save project"
+    if action == .Browse || action == .SaveAs || (action == .QuickSave && s.files.saved_path.is_empty()) {
+        request_picker(mut s, action != .Browse)?
         return
+    }
+    let path = selection.clone()
+    if action is .UseRecent { index } {
+        if index >= s.recent_projects.paths.len() { return }
+        path = s.recent_projects.paths[index].clone()
+        if project_stamp(path)?.is_none() { fail StudioError { detail: "Recent project not found. Use Open… to locate it." } }
+        action = .Open
     }
     if action == .QuickSave {
-        if s.files.saved_path.is_empty() {
-            open_page(mut s, .Project)
-            s.recovery.visible = false
-            s.session.status_msg = "Choose a project path and click Save"
-            return
-        }
-        s.files.path = s.files.saved_path.clone()
+        path = s.files.saved_path.clone()
         action = .Save
     }
-    if action == .Save { s.files.destination = project_stamp(s.files.path)? }
+    if path.is_empty() { path = if action == .ImportMidi { s.files.midi.clone() } else { s.files.path.clone() } }
+    if action == .Save { s.files.destination = project_stamp(path)? }
     if action == .Confirm {
         let .Some(original) = pending else { return }
-        if s.files.revision != s.session.revision() { fail StudioError { detail: "Project changed. Check the action again" } }
+        if s.files.revision != s.session.revision() || s.files.proposal != pending_proposal_id(s.session) {
+            fail StudioError { detail: "Project changed. Check the action again" }
+        }
+        path = s.files.confirm_path.clone()
         action = original
-    } else if needs_confirm(s, action)? {
+    } else if needs_confirm(s, action, path)? {
         open_page(mut s, .Project)
         s.files.confirm = .Some(action)
+        s.files.confirm_path = path.clone()
         s.files.revision = s.session.revision()
+        s.files.proposal = pending_proposal_id(s.session)
         return
+    }
+    if (action == .Open || action == .ImportMidi) && (s.session.in_gesture() || s.ride.active) {
+        fail StudioError { detail: "Finish the current edit before opening a file" }
     }
     if s.offline.busy && (action == .Quit || action == .New || action == .Example || action == .Open || action == .ImportMidi || action == .Recover) {
         fail StudioError { detail: "A background render is still running" }
     }
     match action {
         .Quit => { s.recovery.clean_exit = true; cmds.quit() }
+        .Manual => s.files.manual = !s.files.manual
+        .Recent => {
+            open_page(mut s, .Project)
+            s.recovery.visible = false
+            s.files.recent = !s.files.recent
+            if s.files.recent { refresh_recent(mut s.recent_projects) }
+        }
+        .ClearRecent => {
+            if !s.recent_projects.session_only {
+                let _ = read_recent(s.recent_projects.file)?
+                store_recent(RecentProjects { file: s.recent_projects.file.clone() })?
+            }
+            s.recent_projects.paths.clear()
+            s.session.status_msg = if s.recent_projects.session_only { "Cleared this session’s list only." }
+                else { "Recent list cleared. Project files are unchanged." }
+        }
         .Backups => {
+            s.files.recent = false
             s.recovery.visible = !s.recovery.visible
             if s.recovery.visible { scan_recovery(mut s.recovery)? }
         }
@@ -242,20 +276,25 @@ priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds
         .New => adopt_project(mut s, DawSession.new_project(), "")
         .Example => adopt_project(mut s, starter_session(), "")
         .Open => {
-            let path = s.files.path.clone()
             let session = load_project(path)?
             adopt_project(mut s, move session, path)
+            remember_project(mut s, path)
         }
         .ImportMidi => {
-            let session = read_studio_midi(s.files.midi)?
+            let session = read_studio_midi(path)?
             adopt_project(mut s, move session, "", true)
         }
         .Save => {
             if s.session.auditioning() || s.session.in_gesture() { fail StudioError { detail: "Finish editing or auditioning before saving" } }
-            output_parent(s.files.path)?
-            save_open_project(mut s.session, s.files.path, s.files.destination)?
-            s.files.saved_path = s.files.path.clone()
-            s.session.status_msg = "Saved ${s.files.path}"
+            if !s.recent_projects.file.is_empty() && std.sys.Fs.resolve(path)? == s.recent_projects.file {
+                fail StudioError { detail: "Choose a project file outside Studio’s recent list" }
+            }
+            output_parent(path)?
+            save_open_project(mut s.session, path, s.files.destination)?
+            s.files.path = path.clone()
+            s.files.saved_path = path.clone()
+            s.session.status_msg = "Saved $path"
+            remember_project(mut s, path)
         }
         .ExportMidi => {
             output_parent(s.files.midi)?
@@ -282,6 +321,17 @@ priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds
     }
 }
 
+priv fn dispatch_file(mut s: StudioState, action: FileAction, mut cmds: ui.Cmds<StudioMsg>, path: str = "")
+    needs { std.sys.Fs, LiveAudio }
+{
+    file_action(mut s, action, mut cmds, path) catch {
+        StudioError { detail } => project_error(mut s, move detail)
+        std.json.Bad { .. } => project_error(mut s, "Invalid Studio JSON")
+        std.sys.IoError { kind: .NotFound, .. } => project_error(mut s, "File not found. Use Open to locate it.")
+        err => project_error(mut s, "File operation failed: $err")
+    }
+}
+
 priv fn project_error(mut s: StudioState, move text: str) {
     s.session.status_msg = text.clone()
     s.files.error = move text
@@ -301,8 +351,11 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     v.col("project", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), gap: 12.0 }) { mut v =>
         if s.files.confirm is .Some(action) {
             v.row("confirm", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: confirm }) { mut v =>
-                let changed = action == .Save && s.files.saved_path == s.files.path
-                v.text("message", if changed { "Project changed on disk. Replace it with this version?" } else { confirm_text(action) }, warn)
+                let changed = action == .Save && s.files.saved_path == s.files.confirm_path
+                let prompt = if changed { "Project changed on disk. Replace it with this version?" } else { confirm_text(action) }
+                let show_path = action == .Save || action == .Open || action == .ImportMidi
+                let tail = path_tail(s.files.confirm_path, if w < 1200.0 { 36u64 } else { 55u64 })
+                v.text("message", if show_path { "$prompt  $tail" } else { prompt }, warn)
                 v.row("answers", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
                     pill_btn(mut v, "cancel", "Cancel", false, BORDER_DIM, .File { action: .Cancel })
                     pill_btn(mut v, "confirm", "Confirm", true, ACCENT_MUTE, .File { action: .Confirm })
@@ -322,16 +375,32 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                     }
                 }
                 if s.recovery.visible { draw_recovery(mut v, s, w); return }
+                v.row("file_actions", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    pill_btn(mut v, "open", "Open…", true, ACCENT_CYAN, .File { action: .Browse }, true)
+                    pill_btn(mut v, "recent", if s.files.recent { "Back to project" } else { "Recent projects" }, s.files.recent, ACCENT_CYAN, .File { action: .Recent })
+                    pill_btn(mut v, "save", "Save", true, ACCENT_GOLD, .File { action: .QuickSave })
+                    pill_btn(mut v, "save_as", "Save As…", false, BORDER_HI, .File { action: .SaveAs })
+                    if !s.files.recent { pill_btn(mut v, "manual", "Path", s.files.manual, BORDER_HI, .File { action: .Manual }) }
+                }
+                if s.files.recent { draw_recent(mut v, s, w); return }
                 v.text("title_hdr", "Project title", caption)
                 v.row("title", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                     project_field(mut v, s, "name", "Project title", s.files.title, .Title)
                     pill_btn(mut v, "rename", "Rename", false, BORDER_HI, .File { action: .Rename })
                 }
-                v.text("file_hdr", "Studio project  ·  .tympanic.json", caption)
-                project_field(mut v, s, "path", "Project path", s.files.path, .Path)
-                v.row("file_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    pill_btn(mut v, "open", "Open", false, BORDER_HI, .File { action: .Open })
-                    pill_btn(mut v, "save", "Save project", true, ACCENT_GOLD, .File { action: .Save }, true)
+                if s.files.manual {
+                    project_field(mut v, s, "path", "Project path", s.files.path, .Path)
+                    v.row("manual_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        pill_btn(mut v, "open", "Open path", false, BORDER_HI, .File { action: .Open })
+                        pill_btn(mut v, "save", "Save to path", false, ACCENT_GOLD, .File { action: .Save })
+                        v.text("file_hdr", "Studio project  ·  .tympanic.json", caption)
+                    }
+                } else {
+                    let hint = if s.files.saved_path.is_empty() { "Drop a Studio project or MIDI file anywhere to open it." }
+                        else { path_tail(s.files.saved_path, if w < 1200.0 { 52u64 } else { 72u64 }) }
+                    v.text("file_hdr", hint, note)
+                }
+                v.row("file_status", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     v.text("saved", if s.session.modified() { "Unsaved" } else if s.files.saved_path.is_empty() { "New project" } else { "Saved" }, caption)
                     v.text("safety", if s.recovery.error.is_empty() { s.recovery.status } else { "Recovery failed" }, if s.recovery.error.is_empty() { caption } else { warn })
                 }
@@ -426,7 +495,8 @@ test "Studio file actions protect unsaved work, failed loads and existing output
         update_studio(mut s, .File { action: .New }, mut cmds)
         assert s.session.tracks.len() == 1 && s.session.tracks[0].inst.kind == .Modal
         update_studio(mut s, .File { action: .QuickSave }, mut cmds)
-        assert s.page == .Project && !std.sys.Fs.exists("out/song.tympanic.json")?
+        assert s.picker is .Some(dialog) && dialog.save && !std.sys.Fs.exists("out/song.tympanic.json")?
+        s.picker = .None
         update_studio(mut s, .Input { field: .Title, value: "Orbit" }, mut cmds)
         update_studio(mut s, .File { action: .Rename }, mut cmds)
         assert s.session.modified() && s.session.title == "Orbit"

@@ -78,6 +78,7 @@ pub enum StudioMsg {
     OpenLane { index: u64, target: LaneId }
     Track { action: TrackAction }
     File { action: FileAction }
+    SelectedFile { path: str, save: bool }
     Input { field: StudioField, value: str }
     AudioTick
     TogglePlay
@@ -145,6 +146,8 @@ pub struct StudioState {
     priv nav_sound: StudioPage = .Library
     priv nav_mix: StudioPage = .Mixer
     priv files: ProjectForm = ProjectForm {}
+    priv recent_projects: RecentProjects = RecentProjects {}
+    priv picker: Option<FilePicker> = .None
     priv finder: StudioFinder = StudioFinder {}
     priv browser: InstrumentBrowser = instrument_browser()
     priv device: DeviceEditor = DeviceEditor {}
@@ -1092,7 +1095,8 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
         }
         v.key(.Char { ch: 'c' }, shifted, .Perform { action: .Capture })
         v.key(.Char { ch: 's' }, shifted, .File { action: .SaveAs })
-        v.key(.Char { ch: 'o' }, mods, .Page { page: .Project })
+        v.key(.Char { ch: 'o' }, mods, .File { action: .Browse })
+        v.key(.Char { ch: 'o' }, shifted, .Page { page: .Project })
         v.key(.Char { ch: 'n' }, mods, .File { action: .New })
         v.key(.Char { ch: 'q' }, mods, .File { action: .Quit })
         v.key(.Char { ch: 'k' }, mods, .Assist { action: .Tab { tab: .Ask } })
@@ -1145,6 +1149,10 @@ priv fn studio_keys(mut v: ui.View<StudioMsg>, s: StudioState) {
     // Focused fields claim plain characters and spaces before window shortcuts.
     v.key(.Space, plain, .TogglePlay)
     v.key(.Char { ch: 'r' }, plain, .Perform { action: .Record })
+    if s.picker.is_some() && can_choose_file(s) {
+        v.key(.Escape, plain, .File { action: .CancelPicker })
+        return
+    }
     if s.page == .Project || s.page == .Library || (s.page == .Assistant && s.co.tab == .Ask) {
         v.key(.Escape, plain, .Page { page: .Roll })
         return
@@ -1930,12 +1938,11 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             s.files.error = ""
             track_action(mut s, action) catch { StudioError { detail } => project_error(mut s, move detail) }
         }
-        .File { action } => {
-            file_action(mut s, action, mut cmds) catch {
-                StudioError { detail } => project_error(mut s, move detail)
-                std.json.Bad { .. } => project_error(mut s, "Invalid Studio JSON")
-                err => project_error(mut s, "File operation failed: $err")
-            }
+        .File { action } => dispatch_file(mut s, action, mut cmds)
+        .SelectedFile { path, save } => {
+            if !can_choose_file(s) || s.picker.is_some() || !local_path(path) { return }
+            let action = if save { FileAction.Save } else if is_midi_path(path) { FileAction.ImportMidi } else { FileAction.Open }
+            dispatch_file(mut s, action, mut cmds, path)
         }
         .ToggleMute { idx } => {
             if idx < s.session.tracks.len() { s.session.tracks[idx].muted = !s.session.tracks[idx].muted }
@@ -2127,7 +2134,7 @@ priv fn studio_event(mut window: ui.Window, mut stage: ui.Session<StudioMsg>, mu
 
 /// Launch the interactive Vulkan/Metal/D3D12 `Tympanic Studio` desktop window with live PipeWire audio.
 pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "", recovery_dir: str = "") -> u8
-    needs { ui.WindowHost, LiveAudio, MidiPort, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads, std.sys.Process }
+    needs { ui.WindowHost, LiveAudio, MidiPort, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads, std.sys.Process, std.sys.Env, FileDrop }
     fails { std.sys.IoError }
 {
     let socket_path = opts.socket
@@ -2142,6 +2149,8 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
     if !dir.is_empty() {
         state.theme_path = "$dir/theme.json"
         state.theme = load_theme(state.theme_path)
+        state.recent_projects.file = "$dir/recent-projects.json"
+        refresh_recent(mut state.recent_projects)
     }
     launch_project(mut state, opts.open)?
     state.session.sounds_path = sounds_path.clone()
@@ -2150,6 +2159,8 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
     state.keys.want_port = opts.midi
     defer MidiPort.close()
     state.model = ModelPanel { name: opts.model.clone(), port: opts.port, port_text: "${opts.port}" }
+    let picker: Option<PickerProcess> = .None
+    defer close_picker(move picker)
     let call: Option<ModelCall> = .None
     defer close_model(move call)
     let worker: Option<std.sys.Thread<OfflineResult>> = .None
@@ -2158,6 +2169,11 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
     state.review_only = opts.review_only
     state.socket_path = socket_path.clone()
     let title = state.session.title.clone()
+    if FileDrop.start() == 0 {
+        fail std.sys.IoError { kind: .Invalid, path: "Cannot resolve Linux window event handlers" }
+    }
+    defer FileDrop.stop()
+    let drops = [0u8; 16384]
     let window = ui.Window.open(1320.0, 820.0, "Tympanic Studio — $title", .Dark, .Standard {})
     if !window.is_open() { return 2 }
     defer window.close()
@@ -2182,9 +2198,17 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
         let count = window.poll_window(wait, mut events, mut stage.scene, ui.OutlineText {})
         for i in 0..count {
             studio_event(mut window, mut stage, mut state, events[i])
+            // Reap a cancelled chooser before another event can request a
+            // new one in this same batch and inherit the previous result.
+            if state.picker.is_none() && picker.is_some() { close_picker(std.mem.replace(mut picker, .None)) }
             if stage.quit() { break }
         }
         if stage.quit() { break }
+        studio_drop(mut stage, mut state, mut drops)
+        if state.picker.is_some() || picker.is_some() {
+            if pump_picker(mut state, mut picker) is .Some(choice) { studio_send(mut stage, mut state, move choice) }
+            if state.picker.is_none() { stage.invalidate() }
+        }
         if state.link_request.is_some() { update_link(mut link, mut state) }
         if state.mcp_live {
             let recording = state.session.take.active

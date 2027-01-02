@@ -1,0 +1,131 @@
+namespace tympanic.daw
+
+test "UX9D a drop accepts one local Studio or MIDI URI and preserves literal plus and escaped UTF-8" {
+    assert dropped_path("# comment\r\nfile:///tmp/%C3%89tude%20+%20%231.tympanic.json\r\n") == .Some("/tmp/Étude + #1.tympanic.json")
+    assert dropped_path("file://localhost/home/me/song.MIDI\n") == .Some("/home/me/song.MIDI")
+    for bad in ["", "file:///tmp/f.mid\nfile:///tmp/g.mid", "file://host/share/a.mid", "file:////host/a.mid",
+            "https://site/a.mid", "file:///a.mid?x.mid", "file:///a%00.mid", "file:///bad%0A.json",
+            "file:///a%FF.mid", "file:///bad%2.mid", "file:///tmp/file.wav"] {
+        assert dropped_path(bad).is_none()
+    }
+}
+
+test "UX9D picker shortcuts and project controls at both sizes keep cancel local and reject stale responses" {
+    provide { LiveAudio, std.sys.MemFs } {
+        for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
+            let p = StudioProbe { state: StudioState.new(false) }
+            let scene = ui.Scene.open<StudioMsg>(2048, size.w, size.h)
+            let primary = ui.Mods { cmd: true }
+            let cmds = ui.Cmds.new<StudioMsg>()
+            studio_key(mut scene, mut p, .Char { ch: 'o' }, primary)
+            let .Some(open) = std.mem.replace(mut p.state.picker, .None) else { assert false; return }
+            assert !open.save && p.state.page == .Roll
+            assert picker_result(mut p.state, open, .Code { code: 1 }, "").is_none()
+            assert p.state.files.saved_path.is_empty() && !p.state.session.modified()
+            studio_key(mut scene, mut p, .Char { ch: 'o' }, primary)
+            studio_key(mut scene, mut p, .Escape, ui.Mods {})
+            assert p.state.picker.is_none() && p.state.session.status_msg.contains("cancelled")
+            studio_key(mut scene, mut p, .Char { ch: 's' }, ui.Mods { ctrl: true, shift: true })
+            let .Some(save) = std.mem.replace(mut p.state.picker, .None) else { assert false; return }
+            assert save.save
+            assert picker_result(mut p.state, save, .Code { code: 0 }, "/tmp/First mix\n") == .Some(.SelectedFile { path: "/tmp/First mix.tympanic.json", save: true })
+            assert picker_result(mut p.state, save, .Code { code: 0 }, "/tmp/Source.mid\n").is_none()
+            update_studio(mut p.state, .ToggleMute { idx: 1 }, mut cmds)
+            assert picker_result(mut p.state, save, .Code { code: 0 }, "/tmp/New.json").is_none()
+            assert p.state.session.modified() && p.state.session.can_undo()
+            studio_key(mut scene, mut p, .Char { ch: 'o' }, ui.Mods { ctrl: true, shift: true })
+            assert p.state.page == .Project && p.state.picker.is_none()
+            let group = ui.Id.root().child("root").child("project").child("body").child("session")
+            let row = group.child("file_actions")
+            click_studio_control(mut scene, mut p, row.child("open"), size)
+            assert p.state.picker is .Some(d) && !d.save
+            picker_fallback(mut p.state, false)
+            assert p.state.files.manual && p.state.files.error.contains("Open path")
+            scene.invalidate()
+            click_studio_control(mut scene, mut p, group.child("path"), size)
+            assert scene.focused() == group.child("path")
+            click_studio_control(mut scene, mut p, row.child("save_as"), size)
+            assert p.state.picker is .Some(d) && d.save
+            picker_fallback(mut p.state, true)
+            assert p.state.files.manual && p.state.files.error.contains("Save to path")
+        }
+    }
+}
+
+test "UX9D Open and Save As bind confirmation to the chosen path without redirecting Quick Save" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let first = "/work/one.tympanic.json"
+        let second = "/work/two.tympanic.json"
+        update_studio(mut s, .SelectedFile { path: first.clone(), save: true }, mut cmds)
+        assert s.files.saved_path == first
+        let stamp = project_stamp(first)?
+        assert !save_conflict(s.session, first, stamp) && save_conflict(s.session, "/work/ONE.tympanic.json", stamp)
+        let original = std.sys.Fs.read(first)?
+        update_studio(mut s, .ToggleMute { idx: 1 }, mut cmds)
+        update_studio(mut s, .SelectedFile { path: second.clone(), save: true }, mut cmds)
+        assert s.files.saved_path == second && std.sys.Fs.read(first)? == original
+        update_studio(mut s, .ToggleMute { idx: 2 }, mut cmds)
+        let revision = s.session.revision()
+        update_studio(mut s, .SelectedFile { path: first.clone(), save: false }, mut cmds)
+        assert s.files.confirm == .Some(.Open) && s.files.confirm_path == first && s.files.path == second
+        update_studio(mut s, .File { action: .Cancel }, mut cmds)
+        assert s.session.revision() == revision && s.session.can_undo()
+        update_studio(mut s, .File { action: .QuickSave }, mut cmds)
+        assert load_project(second)?.tracks[2].muted && std.sys.Fs.read(first)? == original
+        update_studio(mut s, .SelectedFile { path: first.clone(), save: true }, mut cmds)
+        assert s.files.confirm == .Some(.Save) && s.files.path == second && s.files.confirm_path == first
+        std.sys.write_text(first, "external change")?
+        update_studio(mut s, .File { action: .Confirm }, mut cmds)
+        assert !s.files.error.is_empty() && s.files.saved_path == second && std.sys.Fs.read_text(first)? == "external change"
+        update_studio(mut s, .SelectedFile { path: first.clone(), save: false }, mut cmds)
+        assert !s.files.error.is_empty() && s.files.saved_path == second && s.session.tracks[2].muted
+        update_studio(mut s, .SelectedFile { path: "/missing.json", save: false }, mut cmds)
+        assert s.files.error.contains("not found") && s.files.saved_path == second && s.session.can_undo()
+    }
+}
+
+test "UX9D recent projects persist in order, deduplicate, cap, reopen and clear without deleting documents" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        s.recent_projects.file = "/data/recent-projects.json"
+        for i in 0..8u64 {
+            update_studio(mut s, .SelectedFile { path: "/work/item$i.json", save: true }, mut cmds)
+        }
+        let paths = read_recent(s.recent_projects.file)?
+        assert paths.len() == 6 && paths[0] == "/work/item7.json" && paths[5] == "/work/item2.json"
+        let stamp = project_stamp(s.recent_projects.file)?
+        update_studio(mut s, .File { action: .QuickSave }, mut cmds)
+        assert project_stamp(s.recent_projects.file)? == stamp
+        update_studio(mut s, .ToggleLoop, mut cmds)
+        update_studio(mut s, .File { action: .UseRecent { index: 3 } }, mut cmds)
+        assert s.files.confirm == .Some(.Open) && s.files.confirm_path == "/work/item4.json"
+        update_studio(mut s, .File { action: .Confirm }, mut cmds)
+        assert s.files.saved_path == "/work/item4.json" && s.recent_projects.paths.len() == 6
+        assert read_recent(s.recent_projects.file)?[0] == "/work/item4.json"
+        update_studio(mut s, .File { action: .ClearRecent }, mut cmds)
+        assert read_recent(s.recent_projects.file)?.is_empty() && std.sys.Fs.exists("/work/item4.json")?
+    }
+}
+
+test "UX9D a damaged recent list stays intact and a missing entry never displaces unsaved edits" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = StudioState.new(false)
+        let cmds = ui.Cmds.new<StudioMsg>()
+        s.recent_projects.file = "/data/recent-projects.json"
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text(s.recent_projects.file, "{invalid")?
+        update_studio(mut s, .SelectedFile { path: "/work/song.json", save: true }, mut cmds)
+        assert s.recent_projects.session_only && s.files.saved_path == "/work/song.json"
+        update_studio(mut s, .ToggleLoop, mut cmds)
+        update_studio(mut s, .File { action: .Recent }, mut cmds)
+        assert s.recent_projects.paths == ["/work/song.json"]
+        s.recent_projects.paths.push("/missing.json")
+        update_studio(mut s, .File { action: .UseRecent { index: 1 } }, mut cmds)
+        assert s.files.confirm.is_none() && s.files.error.contains("not found") && s.session.modified()
+        update_studio(mut s, .File { action: .ClearRecent }, mut cmds)
+        assert s.recent_projects.paths.is_empty() && std.sys.Fs.read_text(s.recent_projects.file)? == "{invalid"
+    }
+}

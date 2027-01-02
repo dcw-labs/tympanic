@@ -8,6 +8,8 @@ Studio requests a 24 ms buffer for everyday playback. For live recording, `./Tym
 
 ## First session
 
+To open another project or import MIDI, press **Ctrl+O** or drop one file on Studio. The file chooser uses KDialog or Zenity. If neither is installed, enter a filename in **Project → Path**. Find your last six projects in **Project → Recent projects**.
+
 1. Press **Space** to play the example. Press **Ctrl+N** for an empty song. Use **Ctrl+Shift+S** to save a copy somewhere writable.
 2. In **Compose → Arrange**, drag across bars and choose **MIDI** to edit the notes below. Drag the divider to resize the editor. Turn on **Track mix** and right-click Pan on an instrument for automation. **Esc** closes the dock.
 3. In **Piano Roll**, click **Edit Synth** (**Synth** in narrow windows). Choose **Focus**, drag a dial and click the keys with playback stopped. **Fine** slows adjustments. Ctrl-click a dial to type a value. Try **Modulation** or **Effects** to expand another module. Right-click a mapped parameter to edit automation.

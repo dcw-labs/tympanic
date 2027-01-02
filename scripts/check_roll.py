@@ -120,7 +120,7 @@ def exercise(binary, work):
             click(655, 425)  # Clear all notes, including any outside the song
             until(lambda: not notes(), 3)
             assert changed()
-            click(898, 64)   # History
+            click(836, 64)   # History
             click(761, 126)  # Undo one
             until(lambda: not changed(), 3)
             assert notes() == before

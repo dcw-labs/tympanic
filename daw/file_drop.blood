@@ -1,0 +1,39 @@
+/// Linux desktop transport only. File parsing and confirmation stay in Studio.
+namespace tympanic.daw
+
+pub extern service FileDrop {
+    pub fn start() -> i32 = "tymp_drop_start"
+    pub fn poll(mut data: [u8]) -> i32 = "tymp_drop_poll"
+    pub fn stop() = "tymp_drop_stop"
+}
+
+priv fn dropped_path(uris: str) -> Option<str> {
+    let path = ""
+    for line in uris.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        if !path.is_empty() || line.contains("?") || line.contains("#") { return .None }
+        let offset = if line.starts_with("file:///") { 7u64 } else if line.starts_with("file://localhost/") { 16u64 }
+            else { return .None }
+        std.enc.push_percent_decode(mut path, line[offset..]) catch { std.Malformed { .. } => return .None }
+        if !local_path(path) || path.starts_with("//") { return .None }
+    }
+    if !is_midi_path(path) && !std.text.ascii_lower_str(path).ends_with(".json") { return .None }
+    .Some(path)
+}
+
+priv fn studio_drop(mut stage: ui.Session<StudioMsg>, mut s: StudioState, mut data: [u8])
+    needs { FileDrop, LiveAudio, MidiPort, std.sys.Fs, std.sys.Clock }
+{
+    let size = FileDrop.poll(mut data)
+    if size == 0 { return }
+    stage.invalidate()
+    if s.picker.is_some() || !can_choose_file(s) {
+        s.session.status_msg = "Finish the current action before dropping a file"
+        return
+    }
+    if size < 0 { project_error(mut s, "Could not read the drop. Use Open… to choose one local file."); return }
+    let raw = data[0..size.to_u64()]
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => { project_error(mut s, "Choose a UTF-8 filename"); return } }
+    let .Some(path) = dropped_path(text) else { project_error(mut s, "Drop one local Studio project or MIDI file"); return }
+    studio_send(mut stage, mut s, .SelectedFile { path, save: false })
+}

@@ -62,7 +62,7 @@ def exercise(binary, work):
             assert client.call("session_info")["tracks"][5]["muted"]
             assert not key("ctrl+z")["modified"]
             assert key("ctrl+y")["tracks"][5]["muted"]
-            key("ctrl+o")
+            key("ctrl+shift+o")
             assert not key("ctrl+z")["modified"]
             assert key("ctrl+shift+z")["tracks"][5]["muted"]
 

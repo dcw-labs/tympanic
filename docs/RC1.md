@@ -2,6 +2,8 @@
 
 The candidate targets Linux x86-64. Extract the folder, keep its contents together and run **Tympanic-Studio**. The first launch opens an editable example. **Ctrl+N** starts an empty eight-bar project. Save copies of existing projects during RC testing.
 
+Use **Open…** or **Ctrl+O** to choose a project or MIDI file. **Ctrl+Shift+S** saves a copy. Studio uses KDialog or Zenity and falls back to **Project → Path** if neither is installed. You can also drop a file on Studio. **Project → Recent projects** remembers the last six Studio files under the same user data directory as the sound bank.
+
 ## Try these workflows
 
 - In **Compose → Arrange**, select bars on a track and click **MIDI**. Drag a new note in the lower editor, edit its velocity and press **Ctrl+Z**. Change the selected bars above it. Drag the divider or press **X** to resize. Turn on **Track mix**, right-click Pan and edit an automation point below the notes. Press **Enter** to open the full roll or **Esc** to restore the arrangement controls. The top row's time commands still edit the whole song.
@@ -19,7 +21,7 @@ Before publishing, check a fresh installation on another supported machine, incl
 
 ## Build and verify
 
-Use Blood 0.0.28, wgpu-native v29.0.1.1, Python 3, GNU coreutils, ldd and patchelf. The executable uses a relative library search path so a separately launched MCP client finds the bundled GPU runtime. A build on a newer distribution may require a newer glibc. The RC1 build from Ubuntu 26.04 references glibc 2.38. Desktop and audio dependencies are listed in the included START-HERE guide.
+Use Blood 0.0.28, wgpu-native v29.0.1.1, Python 3, GNU coreutils, ldd and patchelf. The package check uses `nm` from binutils to verify both Linux drop handlers in the extracted executable. The executable uses a relative library search path so a separately launched MCP client finds the bundled GPU runtime. A build on a newer distribution may require a newer glibc. The RC1 build from Ubuntu 26.04 references glibc 2.38. Desktop and audio dependencies are listed in the included START-HERE guide.
 
 Run the [verification suite](VERIFY.md) first. From the repository root, package the same verified executable and check a clean extraction.
 
@@ -31,7 +33,7 @@ bundle=Tympanic-Studio-0.1.0-rc1-linux-x86_64
 work=$(mktemp -d)
 tar -xzf "out/rc1/$bundle.tar.gz" -C "$work"
 bin="$work/$bundle/bin/tympanic"
-for check in package live_studio local_model recovery recording subscriptions finder roll device console studio_audio delivery
+for check in package live_studio local_model recovery recording subscriptions finder music_menu project_files roll device console studio_audio delivery
 do
     python3 -B "scripts/check_$check.py" "$bin"
 done

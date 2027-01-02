@@ -11,7 +11,7 @@ export BLOOD_TEST_TIMEOUT_MS=120000
 blood check && blood lint && blood test
 blood test --release --guard
 python3 -B -m unittest discover -s scripts
-cc -std=c11 -Wall -Wextra -Werror -fsyntax-only native/live_audio.c native/midi_input.c scripts/_mix.c scripts/check_audio_ring.c
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only native/live_audio.c native/midi_input.c native/file_drop.c scripts/_mix.c scripts/check_audio_ring.c
 cc -std=c11 -O2 -pthread scripts/check_audio_ring.c -ldl -o out/check_audio_ring
 out/check_audio_ring
 blood build --release -o out/tympanic-studio
@@ -39,11 +39,20 @@ Install Xvfb, xauth, xdotool and a Vulkan driver such as Mesa lavapipe. The loca
 To check [shared playback](STUDIO.md#sharing-audio-with-other-apps), run `pw-top` with another stream playing. The GUI checks below should never add a Studio playback stream. Separately, launch Studio normally and then with `--low-latency`, closing it between runs. Compare the output's QUANT and changes in the other stream's ERR counter during each run. The 24 ms and 8 ms settings are buffer requests. The actual processing interval depends on the server and other clients.
 
 ```sh
-for check in live_studio subscriptions roll device console finder music_menu recording local_model recovery
+for check in live_studio subscriptions roll device console finder music_menu project_files recording local_model recovery
 do
     python3 -B "scripts/check_$check.py" out/tympanic-studio || exit 1
 done
 python3 -B scripts/check_midi_port.py
+```
+
+The project file check needs Python GTK 3 bindings (PyGObject) and KDialog or Zenity (with xclip). It uses a temporary home, an isolated X display and a private data directory. It saves a copy, cancels from both windows, checks that playback advances with the chooser open and rejects a selection after a linked edit. It also opens a recent project after relaunch, rejects an oversized drop and drags both a project and a MIDI file from another window. Set `TYMPANIC_TEST_CHOOSER=zenity` to test Zenity when both helpers are installed.
+
+Test native Wayland drops under a nested KWin display with a private session bus. These checks need `kwin_wayland`, `dbus-run-session` and the Python bindings for the drag source. Run them against the extracted package too. Studio and the drag source run without an X display.
+
+```sh
+python3 -B scripts/check_wayland_drop.py out/tympanic-studio       # GTK 3
+python3 -B scripts/check_wayland_drop.py out/tympanic-studio --qt  # PyQt6
 ```
 
 The live check connects two clients, exports files and verifies [review-only permissions](MCP.md), including approval and undo of a 16-track game arrangement from the desktop. The subscription check verifies that the reply and proposal show the submitting client and that **Connections → Off** disconnects it. It uses both protocol formats, splits a request across notifications, fills the listener slots and checks a native brief, Review approval, undo and disconnect. At both window sizes, the recording check clicks Rec, Keep take, Discard and Stop and verifies the resulting notes and undo state. It checks a quick R punch, held R and Space, Project playback and typing in Ask. During a remote recording, Space keeps the take even if Ask had focus. It uses Quick Find immediately after a remote discard and clicks Discard immediately after a remote start. It also exercises two-pass MIDI, raw take retrieval, reviewed comping, unarmed capture, Ctrl+Shift+C, a combined MIDI device and drum pad proposal, preview, rejection and undo. With the private ALSA pair it also captures a held note through source disconnect. The roll check clicks the top-left note before and after zoom, draws an envelope and checks the resulting MIDI and automation at both window sizes. With no selection, Ctrl+U and a click on Quantize must preserve MIDI and revision. The check also verifies that **Clear all…** blocks Delete, that Esc cancels, and that **History** restores the exact MIDI after confirmation. The console check compares Delete with **Clear selection** and verifies that **Delete time…** waits for confirmation, shortens all tracks and undoes in one step. It then drags the MIDI divider, draws in the resized grid and verifies Arrange volume and pan automation through MCP. The Device check types a fractional percentage, reads it back over MCP and verifies that picking a slider, canceling and undoing leave the original patch intact. It also cancels and confirms a User Bank replacement, then checks that project Undo leaves the saved file intact. The other checks exercise navigation, recording, mixer Touch, chat cancellation, crash recovery and file conflicts.

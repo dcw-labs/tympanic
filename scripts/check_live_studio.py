@@ -493,7 +493,8 @@ def run_isolated(script, description, check):
         software = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
         if software.exists():
             env["VK_DRIVER_FILES"] = str(software)
-        subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1600x1000x24", sys.executable,
+        # Keep the virtual display available between successive Studio launches.
+        subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1600x1000x24 -noreset", sys.executable,
                         "-B", script, args.binary.resolve(), "--isolated"], env=env, check=True, timeout=100)
     else:
         with tempfile.TemporaryDirectory(prefix="tympanic-link-") as work:

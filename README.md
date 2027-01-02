@@ -43,6 +43,7 @@ Tympanic Studio is a native MIDI workstation written in [Blood](https://github.c
 
 - **Blood toolchain `0.0.28+`** (`blood` + Clang 16+ / LLD)
 - **Tympanic Studio on Linux** uses `wgpu-native` installed in `/usr/local/{include/webgpu,lib}` (`libwgpu_native.so`). Live audio tries PipeWire and the default PCM through ALSA (`libasound.so.2`), then PulseAudio (`libpulse-simple.so.0`). Studio can also run silently.
+- **Open and Save As** use KDialog or Zenity on Linux. **Project → Path** works without either helper. Native file drops use the Wayland and XCB client libraries and their development headers at build time.
 - **Optional Studio inputs** use the Linux ALSA sequencer for hardware MIDI and `/usr/bin/curl` for a configured loopback chat service.
 - **For opening `.RPP` sessions (optional):** REAPER 7 + open-source CLAP plugins:
   - [Surge XT](https://surge-synthesizer.github.io/) (`org.surge-synth-team.surge-xt`)

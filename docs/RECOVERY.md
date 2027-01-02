@@ -1,6 +1,6 @@
 # Keeping work safe
 
-**Ctrl+S** saves the current project. **Ctrl+Shift+S** opens the project path for Save As. Choose a different path to keep the original. Studio asks before replacing an existing destination. MIDI imports and recovered sessions begin with no project path.
+**Ctrl+S** saves the current project. **Ctrl+Shift+S** opens the desktop **Save As** dialog. Choose a different path to keep the original. Studio asks before replacing an existing destination. MIDI imports and recovered sessions begin with no project path.
 
 Studio checks the last file it opened or saved before replacing it. If another window changed or removed that version, choose a new name or confirm the replacement. Another change while the prompt is open cancels that save. MCP clients must set `overwrite: true` to confirm a conflict or replace an unrelated existing file. New project files are owner-only.
 

@@ -202,7 +202,7 @@ def exercise(binary, work):
             until(lambda: not status()["active"], 3)
             assert [n["pitch"] for n in selected()] == [60]
             undo()
-            send("key", "ctrl+o")
+            send("key", "ctrl+shift+o")
             time.sleep(0.2)
             send("keydown", "space")
             try:

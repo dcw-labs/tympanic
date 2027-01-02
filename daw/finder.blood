@@ -25,7 +25,7 @@ priv enum Destination {
 }
 
 @derive(Copy, Eq)
-priv enum FindCommand { Undo, Redo, Play { playing: bool }, Mute, Solo, Loop, Save }
+priv enum FindCommand { Undo, Redo, Play { playing: bool }, Mute, Solo, Loop, Save, OpenFile, SaveAs, Recent }
 
 priv struct FindRow {
     dest: Destination
@@ -85,7 +85,7 @@ priv fn find_pages(mut hits: Vec<FindRow>, q: str, s: StudioState) {
     find_add(mut hits, q, "Co-producer", .Assist { tab: .Groove }, "Groove", "Groove transfer • Extract timing and accents from a MIDI guide", "Ctrl Shift H")
     find_add(mut hits, q, "Co-producer", .Assist { tab: .MidiFx }, "MIDI FX", "MIDI effects • Review transformations on a track, loop or selection")
     find_add(mut hits, q, "Co-producer", .Assist { tab: .Ask }, "Ask", "Draft a request for a local model or MCP client", "Ctrl K")
-    find_add(mut hits, q, "Workspace", .Page { page: .Project }, "Project", "Open, save and export • Recovery, MIDI import, WAV, FLAC and stems", "Ctrl O")
+    find_add(mut hits, q, "Workspace", .Page { page: .Project }, "Project", "Open, save and export • Recovery, MIDI import, WAV, FLAC and stems", "Ctrl Shift O")
     find_add(mut hits, q, "Workspace", .Page { page: workspace_page(s, .Compose) }, "Compose", "Return to the last Compose tab")
     find_add(mut hits, q, "Workspace", .Page { page: workspace_page(s, .Sound) }, "Sound", "Return to the last Sound tab")
     find_add(mut hits, q, "Workspace", .Page { page: workspace_page(s, .Mix) }, "Mix", "Return to the last Mix tab")
@@ -125,7 +125,10 @@ priv fn find_actions(mut hits: Vec<FindRow>, q: str, s: StudioState) {
     find_add(mut hits, q, "Actions", .Command { action: .Mute }, if tr.muted { "Unmute track" } else { "Mute track" }, target)
     find_add(mut hits, q, "Actions", .Command { action: .Solo }, if tr.soloed { "Unsolo track" } else { "Solo track" }, target)
     find_add(mut hits, q, "Actions", .Command { action: .Loop }, "Toggle loop", if s.session.loop_enabled { "Turn Loop off" } else { "Turn Loop on" })
+    find_add(mut hits, q, "Actions", .Command { action: .OpenFile }, "Open project", "Choose a Studio project or MIDI file", "Ctrl O")
+    find_add(mut hits, q, "Actions", .Command { action: .Recent }, "Recent projects", "Choose a previously opened project")
     if !s.session.auditioning() {
+        find_add(mut hits, q, "Actions", .Command { action: .SaveAs }, "Save As", "Save a new project file", "Ctrl Shift S")
         find_add(mut hits, q, "Actions", .Command { action: .Save }, "Save", if s.files.saved_path.is_empty() { "Choose a project path" } else { "Save the current project" }, "Ctrl S")
     }
 }
@@ -139,6 +142,9 @@ priv fn find_command(action: FindCommand, idx: u64) -> StudioMsg {
         .Solo => .ToggleSolo { idx }
         .Loop => .ToggleLoop
         .Save => .File { action: .QuickSave }
+        .OpenFile => .File { action: .Browse }
+        .SaveAs => .File { action: .SaveAs }
+        .Recent => .File { action: .Recent }
     }
 }
 

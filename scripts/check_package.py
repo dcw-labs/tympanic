@@ -13,6 +13,12 @@ def exercise(binary, work):
     launcher = root / "Tympanic-Studio"
     os.environ.pop("LD_LIBRARY_PATH", None)
     subprocess.run(["sha256sum", "--quiet", "-c", "SHA256SUMS"], cwd=root, check=True)
+    # Check the stripped, packaged executable. Undefined imports alone would
+    # silently bypass Studio's Linux drag handlers.
+    symbols = subprocess.check_output(["nm", "-D", "--defined-only", binary], text=True)
+    defined = {line.split()[-1] for line in symbols.splitlines() if line.strip()}
+    missing = {"wl_proxy_add_listener", "xcb_poll_for_event"} - defined
+    assert not missing, f"Missing Linux drop handlers in {binary}: {missing}"
     os.chdir(work)
     project = work / "My first song.tympanic.json"
     midi = work / "My first song.mid"
