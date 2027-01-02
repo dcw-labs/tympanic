@@ -1,0 +1,36 @@
+namespace tympanic.daw
+
+test "Structural snapshots treat signed zero as equal and reject non-finite values" {
+    let base = StudioSessionDoc.from_session(light_test_session())
+    let before = base.clone()
+    let after = base.clone()
+    before.tracks[0].volume = 0.0
+    after.tracks[0].volume = -0.0
+    assert !content_changed(before, after.clone())
+    // Identical non-finite snapshots must not compare dirty forever; new ones
+    // are rejected by document validation.
+    before.tracks[0].volume = std.f32.NAN
+    after.tracks[0].volume = std.f32.NAN
+    assert !content_changed(before, after.clone())
+    after.tracks[0].volume = 0.5
+    assert content_changed(before, after.clone())
+
+    let doc = StudioSessionDoc.from_session(light_test_session())
+    doc.tracks[0].volume = std.f32.NAN
+    assert (try doc.validate()).is_err()
+    doc.tracks[0].volume = 0.5
+    doc.tracks[0].pan = std.f32.INFINITY
+    assert (try doc.validate()).is_err()
+    doc.tracks[0].pan = 0.0
+    doc.tracks[0].patch.master_gain = std.f32.NAN
+    assert (try doc.validate()).is_err()
+    doc.tracks[0].patch.master_gain = 0.5
+    doc.master.trim_db = std.f32.INFINITY
+    assert (try doc.validate()).is_err()
+    doc.master.trim_db = 0.0
+    doc.bpm = std.f32.NAN
+    assert (try doc.validate()).is_err()
+    doc.bpm = 120.0
+    doc.returns.feedback = std.f32.NAN
+    assert (try doc.validate()).is_err()
+}

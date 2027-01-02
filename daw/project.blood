@@ -135,9 +135,13 @@ pub fn StudioSessionDoc.from_session(s: DawSession) -> StudioSessionDoc {
 @derive(Show)
 pub struct StudioError { pub detail: str }
 
+priv fn check_finite(x: f32) fails { StudioError } {
+    if !std.f32.is_finite(x) { fail StudioError { detail: "Studio values must be finite numbers" } }
+}
+
 priv fn check_mix(volume: f32, pan: f32) fails { StudioError } {
-    if volume < 0.0 || volume > 1.25 { fail StudioError { detail: "volume must be between 0 and 1.25" } }
-    if pan < -1.0 || pan > 1.0 { fail StudioError { detail: "pan must be between -1 and 1" } }
+    if !std.f32.is_finite(volume) || volume < 0.0 || volume > 1.25 { fail StudioError { detail: "volume must be between 0 and 1.25" } }
+    if !std.f32.is_finite(pan) || pan < -1.0 || pan > 1.0 { fail StudioError { detail: "pan must be between -1 and 1" } }
 }
 
 priv fn studio_mode(mode: tympanic.theory.Mode) -> str {
@@ -150,9 +154,65 @@ priv fn studio_mode(mode: tympanic.theory.Mode) -> str {
 }
 
 priv fn check_transport(bpm: f32, bars: u32) fails { StudioError } {
-    if bpm < 50.0 || bpm > 220.0 { fail StudioError { detail: "bpm must be 50 to 220" } }
+    if !std.f32.is_finite(bpm) || bpm < 50.0 || bpm > 220.0 { fail StudioError { detail: "bpm must be 50 to 220" } }
     if bars == 0 || bars > STUDIO_MAX_BARS {
         fail StudioError { detail: "bars must be 1 to $STUDIO_MAX_BARS" }
+    }
+}
+
+priv fn check_env_finite(e: tympanic.synth.EnvConfig) fails { StudioError } {
+    for x in [e.delay_ms, e.attack_ms, e.hold_ms, e.decay_ms, e.sustain, e.release_ms,
+        e.attack_curve, e.decay_curve, e.release_curve] {
+        check_finite(x)?
+    }
+}
+
+priv fn check_mseg_finite(m: tympanic.synth.MsegDoc) fails { StudioError } {
+    check_finite(m.rate_hz)?
+    check_finite(m.sync_beats)?
+    check_finite(m.smooth_ms)?
+    for point in m.points {
+        check_finite(point.x)?
+        check_finite(point.y)?
+        check_finite(point.curve)?
+    }
+}
+
+priv fn check_osc_finite(o: tympanic.synth.WtOscConfig) fails { StudioError } {
+    for x in [o.level, o.pan, o.fine_cents, o.wt_pos, o.warp_amt, o.unison_detune_cents,
+        o.unison_blend, o.unison_width, o.rand_phase] {
+        check_finite(x)?
+    }
+}
+
+priv fn check_patch_finite(p: tympanic.synth.WtPresetDoc) fails { StudioError } {
+    for x in [p.glide_ms, p.vel_amp, p.pitch_bend_range, p.master_gain, p.glue_mix,
+        p.sub.level, p.sub.pan, p.noise.level, p.noise.pitch_hz, p.filter.cutoff_hz,
+        p.filter.resonance, p.filter.drive, p.filter.key_track, p.filter.mix,
+        p.crunch.drive, p.crunch.mix, p.crunch.tone_hz,
+        p.hyper.chorus_mix, p.hyper.chorus_rate_hz, p.hyper.chorus_depth, p.hyper.dim_mix, p.hyper.dim_size,
+        p.ott.depth, p.ott.time, p.ott.low_db, p.ott.mid_db, p.ott.high_db, p.ott.up_max_db,
+        p.phaser.mix, p.phaser.rate_hz, p.phaser.center_hz, p.phaser.depth, p.phaser.feedback,
+        p.echo.mix, p.echo.left_beats, p.echo.right_beats, p.echo.feedback, p.echo.ping_pong,
+        p.echo.low_cut_hz, p.echo.high_cut_hz,
+        p.reverb.mix, p.reverb.decay_s, p.reverb.predelay_ms, p.reverb.damp, p.reverb.size, p.reverb.low_cut_hz] {
+        check_finite(x)?
+    }
+    check_osc_finite(p.osc_a)?
+    check_osc_finite(p.osc_b)?
+    check_env_finite(p.env1)?
+    check_env_finite(p.env2)?
+    check_env_finite(p.env3)?
+    check_mseg_finite(p.lfo1)?
+    check_mseg_finite(p.lfo2)?
+    check_mseg_finite(p.lfo3)?
+    check_mseg_finite(p.lfo4)?
+    for slot in p.mod_slots { check_finite(slot.amount)? }
+    for value in p.macros { check_finite(value)? }
+    for band in p.eq_bands {
+        check_finite(band.freq_hz)?
+        check_finite(band.gain_db)?
+        check_finite(band.q)?
     }
 }
 
@@ -162,6 +222,7 @@ priv fn check_patch(p: tympanic.synth.WtPresetDoc) fails { StudioError } {
        p.eq_bands.len() > tympanic.synth.VISUAL_EQ_BANDS {
         fail StudioError { detail: "TympWT supports up to 32 mod slots, 8 macros and 8 EQ bands" }
     }
+    check_patch_finite(p)?
     for count in [p.lfo1.points.len(), p.lfo2.points.len(), p.lfo3.points.len(), p.lfo4.points.len()] {
         if count == 1 || count > tympanic.synth.MSEG_MAX_POINTS {
             fail StudioError { detail: "Use 2 to 8 points per MSEG or [] for the default shape" }
@@ -268,7 +329,7 @@ priv fn checked_settings(doc: StudioSessionDoc) -> (tympanic.theory.Mode, Conduc
         fail StudioError { detail: "Unknown scale mode" }
     }
     if doc.tracks.len() > STUDIO_MAX_TRACKS || doc.selected_track >= doc.tracks.len() ||
-       doc.root_pc > 11 || doc.drum_vol < 0.0 || doc.drum_vol > 1.25 ||
+       doc.root_pc > 11 || !std.f32.is_finite(doc.drum_vol) || doc.drum_vol < 0.0 || doc.drum_vol > 1.25 ||
        doc.grid_ticks < 30 || doc.grid_ticks > 4 * DAW_PPQN ||
        doc.default_dur_ticks == 0 || doc.default_dur_ticks > CONDUCTOR_END ||
        doc.next_note_id == 0 || doc.next_note_id == std.u64.MAX {
@@ -474,56 +535,4 @@ pub fn load_project(path: str) -> DawSession needs { std.sys.Fs } fails { Studio
     let loaded = doc.to_session()?
     loaded.origin = .Some(ProjectOrigin { path: path.clone(), stamp })
     loaded
-}
-
-
-test "Studio projects retain nonzero loop, hidden automation and native patch through atomic save" {
-    provide { std.sys.MemFs } {
-        let s = light_test_session()
-        s.set_song_bars(64)
-        s.set_loop(7, 26)
-        s.tracks[1].replace_lane(AutomationLane {
-            target: LaneId { control: .Pan }
-            enabled: false
-            points: [
-                ControlPoint { tick: 7200, value: 0.73, curve: .EaseIn }
-                ControlPoint { tick: 63 * BAR_TICKS, value: 0.28 }
-            ]
-        })?
-        s.tracks[1].inst.set_synth_knob(2, 0.39)
-        save_project(s, "project.json")?
-        let r = load_project("project.json")?
-        assert r.song_bars == 64 && r.loop_start_bar == 7 && r.loop_end_bar == 26
-        assert r.playhead_tick == (7u32 * BAR_TICKS).to_f32()
-        assert r.tracks[1].automation == s.tracks[1].automation
-        assert r.tracks[1].inst.to_compact_preset_json() == s.tracks[1].inst.to_compact_preset_json()
-        let doc = StudioSessionDoc.from_session(r)
-        doc.loop_start_bar = 26
-        assert (try doc.to_session()).is_err()
-        doc.loop_start_bar = 0
-        doc.loop_end_bar = .None
-        let legacy = std.json.encode(doc).replace("\"loop_start_bar\":0,", "")
-        let old = StudioSessionDoc.decode_json(legacy)?.to_session()?
-        assert old.loop_start_bar == 0 && old.loop_end_bar == 64
-        doc.tracks[1].automation[0].points[1].tick = 7200
-        assert (try doc.to_session()).is_err()
-        doc.tracks[1].automation[0].points[1].tick = 8800
-        let duplicate = doc.tracks[1].automation[0].clone()
-        doc.tracks[1].automation.push(move duplicate)
-        assert (try doc.to_session()).is_err()
-    }
-}
-
-test "Studio library round-trips all 128 factory identities and exact parameters" {
-    let s = DawSession.new_project()
-    let library = factory_library()
-    assert library.len() == 128
-    for entry in library {
-        s.tracks[0].swap_daw_preset(entry.preset, s.bpm)
-        let patch = s.tracks[0].inst.to_compact_preset_json()
-        let doc = StudioSessionDoc.from_session(s)
-        let restored = StudioSessionDoc.decode_json(std.json.encode(doc))?.to_session()?
-        assert restored.tracks[0].preset == entry.preset && restored.tracks[0].inst.preset == entry.preset
-        assert restored.tracks[0].inst.to_compact_preset_json() == patch
-    }
 }

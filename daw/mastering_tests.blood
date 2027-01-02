@@ -1,0 +1,56 @@
+namespace tympanic.daw
+
+test "Studio master analysis, monitoring and printing stay independent and reversible" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: light_test_session() }
+        let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":2,"loop_start_bar":1,"bpm":160}"#)?
+        let original = StudioSessionDoc.from_session(studio.session)
+        let analysis: MasterAnalysis = std.json.decode(call_studio(mut studio, "analyze_master",
+            r#"{"bars":1,"style":"Warm","target_lufs":-16,"ceiling_dbtp":-1.6,"strength":0.7}"#)?)?
+        assert analysis.revision == 1 && analysis.report.config.enabled && analysis.report.reasons.len() >= 3
+        assert analysis.report.after.true_peak_dbtp <= -1.6
+        assert !studio.session.master.enabled && studio.session.current_analysis()
+        let _ = call_studio(mut studio, "monitor_master", r#"{"suggestion":true,"gain_match":true,"dry":true}"#)?
+        assert studio.session.monitor_config().gain_match && studio.session.monitor_config().bypass
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == std.json.encode(original)
+        let cfg = analysis.report.config
+        let result: MasterStatus = std.json.decode(call_studio(mut studio, "set_master", std.json.encode(MasterArgs { config: cfg.clone() }))?)?
+        assert result.latency_frames == 192 && !result.analysis_current && result.config == cfg
+        let _ = call_studio(mut studio, "monitor_master", r#"{"dry":true,"gain_match":true,"mono":true}"#)?
+        let _ = call_studio(mut studio, "save_session_json", r#"{"out_path":"master.json"}"#)?
+        let loaded = load_project("master.json")?
+        assert loaded.master == cfg && loaded.monitor == MasterMonitor {} && loaded.analysis.is_none()
+        studio.session.toggle_play()
+        for _ in 0..30 { let _ = playback_budget(mut studio.session) }
+        let cursor = studio.session.playhead_frames
+        let preview: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav",
+            r#"{"mode":"project","bars":1,"out_path":"master.wav"}"#)?)?
+        assert preview.frames == 72000 && preview.lufs_i == analysis.report.after.lufs_i
+        assert preview.true_peak_dbtp == analysis.report.after.true_peak_dbtp
+        assert studio.session.playhead_frames == cursor && studio.session.playing
+        assert studio.session.history_step(false) && !studio.session.master.enabled
+        assert handle_mcp_tool(mut studio, "monitor_master", r#"{"suggestion":true}"#) is .Err(_)
+        assert handle_mcp_tool(mut studio, "set_master", r#"{"config":{"trim_db":90}}"#) is .Err(_)
+        assert handle_mcp_tool(mut studio, "set_master", r#"{"config":{"gain_match":true}}"#) is .Err(_)
+        assert handle_mcp_tool(mut studio, "analyze_master", r#"{"start_bar":2}"#) is .Err(_)
+    }
+}
+
+test "Studio render starts at the arrangement origin, chases earlier bars, preserves tails and ignores live DSP" {
+    let s = DawSession.new_project()
+    s.set_song_bars(2)
+    s.set_loop(1, 2)
+    let _ = s.add_note(0, 0, 600, 61, 100)
+    let _ = s.add_note(0, BAR_TICKS - 120, 240, 66, 101)
+    let _ = s.add_note(0, BAR_TICKS * 2 - 120, 120, 58, 110)
+    let whole = raw_mix(StudioSessionDoc.from_session(s), 0, 2, 0.0)?
+    assert whole.frames() == 192000
+    s.toggle_play()
+    for _ in 0..150 { let _ = playback_budget(mut s) }
+    let tail = raw_mix(StudioSessionDoc.from_session(s), 1, 1, 0.125)?
+    assert tail.frames() == 102000
+    for i in 0..192000u64 { assert whole.samples[i + 192000] == tail.samples[i] }
+    let energy = 0.0f32
+    for i in 192000..tail.samples.len() { energy += tail.samples[i].abs() }
+    assert energy > 0.1
+}

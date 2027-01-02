@@ -355,10 +355,14 @@ test "MCP quantize keeps hidden bars and clips a rounded onset at the loop bound
 
 test "MCP accepts object patches and default preview length honors solo, mute and drums" {
     provide { std.sys.MemFs } {
-        let single = DawSession.from_tracks([
-            DawTrack.new("Neuro Growl Bass", 0xE85D75u32, .NeuroGrowlBass, 0.39f32, 126.0f32, 4u64)
-        ])
-        for b in 0..4u64 { let _ = single.add_note(0u64, (b * 1920u64).to_u32(), 660u32, 42u8, 118u8) }
+        let wt = DawTrack.new("Neuro Growl Bass", 0xE85D75u32, .NeuroGrowlBass, 0.39f32, 126.0f32, 4u64)
+        let keys = DawTrack.new_with_preset("Felt Piano", 0x4CC9F0u32, .Modal { kind: .FeltPiano }, 0.55f32, 126.0f32, 8u64)
+        let single = DawSession.from_tracks([wt, keys])
+        for b in 0..4u64 {
+            let bt = (b * 1920u64).to_u32()
+            let _ = single.add_note(0u64, bt, 660u32, 42u8, 118u8)
+            let _ = single.add_note(1u64, bt, 960u32, 60u8, 112u8)
+        }
         let studio = McpStudio { session: single }
         let _ = call_studio(mut studio, "set_session", r#"{"loop_bars":1,"bpm":200,"drums_on":true}"#)?
         let patch = track_patch(studio.session.tracks[0])
@@ -377,6 +381,15 @@ test "MCP accepts object patches and default preview length honors solo, mute an
         let solo: PreviewInfo = std.json.decode(call_studio(mut studio, "render_preview_wav", args_wav)?)?
         assert solo.lufs_i > -20.0 && solo.true_peak_dbtp <= -1.19
         assert call_studio(mut studio, "render_preview_wav", args_wav)? == std.json.encode(solo)
+        // Compare the soloed WT track against a session without the audible
+        // Modal track: any bleed through solo would change the rendered bytes.
+        let solo_doc = StudioSessionDoc.from_session(studio.session)
+        let reference = solo_doc.clone()
+        reference.tracks.truncate(1)
+        let render = RenderArgs { out_path: "solo.wav", bars: .None, start_bar: 0, tail_seconds: 0.0, mode: .Preview }
+        let (_, solo_wav) = render_wav(solo_doc, render)?
+        let (_, reference_wav) = render_wav(reference, RenderArgs { out_path: "solo.wav", bars: .None, start_bar: 0, tail_seconds: 0.0, mode: .Preview })?
+        assert solo_wav == reference_wav
     }
 }
 

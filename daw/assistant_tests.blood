@@ -1,0 +1,168 @@
+namespace tympanic.daw
+
+priv const STAGED_IDEA: str = r#"{
+    "title":"Articulation study","reason":"Separate the two notes and open the room.",
+    "expected_revision":0,"edits":[
+        {"tool":"set_session","arguments":{"bpm":113}},
+        {"tool":"add_notes","arguments":{"track_idx":0,"notes":[{"start_tick":240,"dur_tick":240,"pitch":65,"velocity":76}]}},
+        {"tool":"set_automation","arguments":{"track_idx":0,"target":{"control":"send"},"points":[{"tick":0,"value":0},{"tick":960,"value":0.25}]}},
+        {"tool":"edit_track","arguments":{"action":"duplicate","track_idx":0}}
+    ]}"#
+
+test "MCP proposals allow repeated A/B, accept, undo, redo and lossless reject" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: DawSession.new_project() }
+        let original = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        let info: ProposalInfo = std.json.decode(call_studio(mut studio, "propose_edits", STAGED_IDEA)?)?
+        assert info.id == 1 && info.steps.len() == 4 && info.base_revision == 0
+        assert !studio.session.modified() && !studio.session.can_undo()
+        assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == original
+        for _ in 0..2 {
+            let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"preview"}"#)?
+            assert studio.session.auditioning() && studio.session.tracks.len() == 2 && studio.session.bpm == 113.0
+            assert studio.session.tracks[1].automation.len() == 1 && studio.session.tracks[1].notes.len() == 1
+            assert !studio.session.modified() && studio.session.revision() == 0
+            assert handle_mcp_tool(mut studio, "save_session_json", r#"{"out_path":"accidental.json"}"#) is .Err(_)
+            assert handle_mcp_tool(mut studio, "set_session", r#"{"bpm":167}"#) is .Err(_)
+            assert handle_mcp_tool(mut studio, "history", r#"{"action":"undo"}"#) is .Err(_)
+            let _ = call_studio(mut studio, "review_edits", r#"{"id":1,"action":"original"}"#)?
+            assert !studio.session.auditioning() && std.json.encode(StudioSessionDoc.from_session(studio.session)) == original
+        }
+        studio.session.review(1, .Preview)?
+        studio.session.review(1, .Reject)?
+        assert !studio.session.can_undo() && std.json.encode(StudioSessionDoc.from_session(studio.session)) == original
+        let _ = call_studio(mut studio, "propose_edits", STAGED_IDEA)?
+        assert handle_mcp_tool(mut studio, "review_edits", r#"{"id":1,"action":"apply"}"#) is .Err(_)
+        let _ = call_studio(mut studio, "review_edits", r#"{"id":2,"action":"apply"}"#)?
+        assert studio.session.modified() && studio.session.revision() == 1 && studio.session.proposal.is_none()
+        assert studio.session.history_step(false) && !studio.session.can_undo() && !studio.session.modified()
+        assert studio.session.tracks.len() == 1 && studio.session.bpm == 120.0
+        assert studio.session.history_step(true) && studio.session.tracks.len() == 2 && studio.session.bpm == 113.0
+        assert handle_mcp_tool(mut studio, "propose_edits", STAGED_IDEA) is .Err(_)
+    }
+}
+
+test "MCP proposal rejects partial edits, nested and filesystem actions, and stale revisions" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: light_test_session() }
+        let orig = std.json.encode(StudioSessionDoc.from_session(studio.session))
+        for bad in ["save_session_json", "render_preview_wav", "load_session_json", "review_edits", "propose_edits",
+            "transport", "history", "add_notes"] {
+            let json = r#"{"title":"Change","reason":"Test","expected_revision":0,"edits":[
+                {"tool":"set_session","arguments":{"bpm":163}},{"tool":""#
+            json.push(bad)
+            json.push(r#"","arguments":{"out_path":"forbidden"}}]}"#)
+            assert handle_mcp_tool(mut studio, "propose_edits", json) is .Err(_)
+            assert studio.session.proposal.is_none() && !studio.session.modified()
+            assert std.json.encode(StudioSessionDoc.from_session(studio.session)) == orig
+        }
+        let _ = call_studio(mut studio, "propose_edits", STAGED_IDEA)?
+        assert handle_mcp_tool(mut studio, "propose_edits", STAGED_IDEA) is .Err(_)
+        let _ = call_studio(mut studio, "set_session", r#"{"bpm":155}"#)?
+        assert studio.session.proposal.is_none() && studio.session.bpm == 155.0
+        assert handle_mcp_tool(mut studio, "review_edits", r#"{"id":1,"action":"apply"}"#) is .Err(_)
+    }
+}
+
+test "MCP ordered proposal batches advance state between dependent edits" {
+    provide { std.sys.MemFs } {
+        // Add track -> mix the new track.
+        let added = McpStudio { session: light_test_session() }
+        let add_batch = r#"{"title":"Add and mix","reason":"New air track","expected_revision":0,"edits":[
+            {"tool":"edit_track","arguments":{"action":"add","name":"Air","preset_index":0}},
+            {"tool":"set_track_mix","arguments":{"track_idx":4,"volume":0.42}}]}"#
+        let add_info: ProposalInfo = std.json.decode(call_studio(mut added, "propose_edits", add_batch)?)?
+        added.session.review(add_info.id, .Preview)?
+        assert added.session.tracks.len() == 5 && added.session.tracks[4].name == "Air" && added.session.tracks[4].volume == 0.42
+        added.session.review(add_info.id, .Reject)?
+        assert added.session.tracks.len() == 4
+
+        // Create group -> mix the new bus.
+        let grouped = McpStudio { session: light_test_session() }
+        let group_batch = r#"{"title":"Keys bus","reason":"Group and mix","expected_revision":0,"edits":[
+            {"tool":"create_group_track","arguments":{"name":"Keys","members":[1]}},
+            {"tool":"set_track_mix","arguments":{"track_idx":4,"volume":0.63}}]}"#
+        let group_info: ProposalInfo = std.json.decode(call_studio(mut grouped, "propose_edits", group_batch)?)?
+        grouped.session.review(group_info.id, .Preview)?
+        assert grouped.session.tracks.len() == 5 && grouped.session.tracks[4].bus && grouped.session.tracks[4].volume == 0.63
+        grouped.session.review(group_info.id, .Reject)?
+        assert grouped.session.tracks.len() == 4
+
+        // Enable arpeggiator -> print it.
+        let arped = McpStudio { session: light_test_session() }
+        let arp_batch = r#"{"title":"Arp print","reason":"Open the chords","expected_revision":0,"edits":[
+            {"tool":"set_arpeggiator","arguments":{"track_idx":0,"config":{"enabled":true,"step_ticks":120}}},
+            {"tool":"print_arpeggiator","arguments":{"track_idx":0}}]}"#
+        let arp_info: ProposalInfo = std.json.decode(call_studio(mut arped, "propose_edits", arp_batch)?)?
+        arped.session.review(arp_info.id, .Preview)?
+        assert !arped.session.tracks[0].arp.enabled && arped.session.tracks[0].notes.len() != 8
+        arped.session.review(arp_info.id, .Reject)?
+        assert !arped.session.tracks[0].arp.enabled && arped.session.tracks[0].notes.len() == 8
+
+        // Install compressor -> draw its automation.
+        let racked = McpStudio { session: light_test_session() }
+        let rack_batch = r#"{"title":"Comp swell","reason":"Draw the compressor","expected_revision":0,"edits":[
+            {"tool":"set_insert","arguments":{"track_idx":3,"slot":2,"kind":"Compressor"}},
+            {"tool":"draw_automation","arguments":{"track_idx":3,"target":{"control":"insert","slot":8},"start_tick":0,"end_tick":960,"form":"line","from_value":0.2,"to_value":0.8}}]}"#
+        let rack_info: ProposalInfo = std.json.decode(call_studio(mut racked, "propose_edits", rack_batch)?)?
+        racked.session.review(rack_info.id, .Preview)?
+        assert racked.session.tracks[3].inserts[2].kind == .Compressor && racked.session.tracks[3].automation.len() == 1
+        racked.session.review(rack_info.id, .Reject)?
+        assert racked.session.tracks[3].inserts[2].kind == .Off && racked.session.tracks[3].automation.is_empty()
+
+        // Extend the song -> edit beats in the extension.
+        let extended = McpStudio { session: light_test_session() }
+        let extend_batch = r#"{"title":"Longer song","reason":"Add a later kick","expected_revision":0,"edits":[
+            {"tool":"set_session","arguments":{"loop_bars":8}},
+            {"tool":"edit_beats","arguments":{"track_idx":2,"bar":5,"pitch":36,"hits":[{"step":0,"velocity":100}]}}]}"#
+        let extend_info: ProposalInfo = std.json.decode(call_studio(mut extended, "propose_edits", extend_batch)?)?
+        extended.session.review(extend_info.id, .Preview)?
+        assert extended.session.song_bars == 8 && extended.session.tracks[2].notes.len() == 9
+        let late = extended.session.tracks[2].notes[8]
+        assert late.pitch == 36 && late.start_tick == 5u32 * BAR_TICKS
+        extended.session.review(extend_info.id, .Reject)?
+        assert extended.session.song_bars == 4 && extended.session.tracks[2].notes.len() == 8
+    }
+}
+
+test "MCP groove range overflow returns a clean error instead of trapping" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: light_test_session() }
+        let batch = r#"{"title":"Bad groove","reason":"Range overflow","expected_revision":0,"edits":[
+            {"tool":"apply_groove","arguments":{"track_idx":0,"guide":{"track_idx":1},"start_bar":1,"bars":4294967295}}]}"#
+        let .Err(detail) = handle_mcp_tool(mut studio, "propose_edits", batch) else { assert false; return }
+        assert detail.contains("Range must fit inside the song")
+        assert studio.session.proposal.is_none() && !studio.session.modified()
+    }
+}
+
+test "MCP proposal diagnostics keep authoritative target and arpeggiator guidance" {
+    provide { std.sys.MemFs } {
+        let studio = McpStudio { session: light_test_session() }
+        let bad_target = r#"{"title":"Bad target","reason":"Test","expected_revision":0,"edits":[
+            {"tool":"draw_automation","arguments":{"track_idx":0,"target":{"control":"insert","slot":16},"start_tick":0,"end_tick":120,"form":"line","from_value":0.1,"to_value":0.2}}]}"#
+        let .Err(target_detail) = handle_mcp_tool(mut studio, "propose_edits", bad_target) else { assert false; return }
+        assert target_detail.contains("Invalid automation target")
+        let bad_arp = r#"{"title":"Bad arp","reason":"Test","expected_revision":0,"edits":[
+            {"tool":"set_arpeggiator","arguments":{"track_idx":0,"config":{"enabled":true,"step_ticks":0}}}]}"#
+        let .Err(arp_detail) = handle_mcp_tool(mut studio, "propose_edits", bad_arp) else { assert false; return }
+        assert arp_detail.contains("Use arp ticks 60/80/120/160/240/320/480/720/960")
+        assert studio.session.proposal.is_none()
+    }
+}
+
+test "MCP macro proposals accept both DX7 cartridges" {
+    provide { std.sys.MemFs } {
+        for cart in [Dx7CartKind.SnesJrpg, .Ps1Jrpg] {
+            let studio = McpStudio { session: light_test_session() }
+            studio.session.tracks[0].swap_daw_preset(.Dx7 { cart, voice_idx: 1 }, studio.session.bpm)
+            let batch = r#"{"title":"DX7 macro","reason":"Shape the air","expected_revision":0,"edits":[
+                {"tool":"set_knob","arguments":{"track_idx":0,"target":{"control":"macro","slot":0},"value":0.4}}]}"#
+            let info: ProposalInfo = std.json.decode(call_studio(mut studio, "propose_edits", batch)?)?
+            studio.session.review(info.id, .Preview)?
+            assert studio.session.tracks[0].preset == .Dx7 { cart, voice_idx: 1 }
+            assert studio.session.tracks[0].inst.macros()[0] == 0.4
+            studio.session.review(info.id, .Reject)?
+        }
+    }
+}

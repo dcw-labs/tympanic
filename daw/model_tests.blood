@@ -151,8 +151,16 @@ test "Local model rejects unscoped rows, invalid slot reuse and out-of-range cur
     s.tracks[3].inserts[1] = tympanic.synth.InsertKind.RingMod.defaults()
     let before = std.json.encode(StudioSessionDoc.from_session(s))
     post_brief(mut s, "Vary the hook", MusicRange { bars: .Some(1) })?
+    let outside = mock_model(r#"{"reply":"Outside","tempos":[{"tick":0,"bpm":128}],"beats":[{"track_idx":2,"bar":1,"pitch":42,"hits":[]}]}"#)
+    let outside_failed = false
+    let _ = accept_model_reply(mut s, 1, 0, outside.view_of()) catch {
+        StudioError { detail } => {
+            assert detail.contains("Model beat outside the chosen bars")
+            outside_failed = true
+        }
+    }
+    assert outside_failed && s.proposal.is_none() && !s.modified() && std.json.encode(StudioSessionDoc.from_session(s)) == before
     let invalid: Vec<str> = [
-        r#"{"reply":"Outside","tempos":[{"tick":0,"bpm":128}],"beats":[{"track_idx":5,"bar":1,"pitch":42,"hits":[]}]}"#,
         r#"{"reply":"Piano","beats":[{"track_idx":3,"bar":0,"pitch":42,"hits":[]}]}"#,
         r#"{"reply":"Steal slot","inserts":[{"track_idx":3,"slot":1,"kind":"Tape"}]}"#,
         r#"{"reply":"Swap","inserts":[{"track_idx":3,"slot":1,"swap_with":2}]}"#,
@@ -304,4 +312,32 @@ test "In-app model picker filters remote names, respects the port and clears cha
     assert s.model.name.is_empty() && s.model.models.is_empty()
     edit_field(mut s,.ModelPort,"80/path")
     assert (try scan_models(mut s)).is_err() && s.model.name.is_empty()
+}
+
+test "Local model group-and-mix batch mixes the newly created bus" {
+    let s = light_test_session()
+    let before = std.json.encode(StudioSessionDoc.from_session(s))
+    post_brief(mut s, "Group the keys and bring the bus down", MusicRange { bars: .Some(1) })?
+    let reply = mock_model(r#"{"reply":"Group and mix the keys bus","arrangement":[{"tool":"create_group_track","arguments":{"name":"Keys","members":[1]}}],"mix":[{"track_idx":4,"volume":0.52}]}"#)
+    accept_model_reply(mut s, 1, 0, reply.view_of())?
+    let .Some(p) = s.proposal_info() else { assert false; return }
+    s.review(p.id, .Preview)?
+    assert s.tracks.len() == 5 && s.tracks[4].bus && s.tracks[4].volume == 0.52
+    s.review(p.id, .Reject)?
+    assert s.tracks.len() == 4 && std.json.encode(StudioSessionDoc.from_session(s)) == before
+}
+
+test "Local model macro proposals accept both DX7 cartridges" {
+    for cart in [Dx7CartKind.SnesJrpg, .Ps1Jrpg] {
+        let s = light_test_session()
+        s.tracks[0].swap_daw_preset(.Dx7 { cart, voice_idx: 2 }, s.bpm)
+        post_brief(mut s, "Open the DX7 macro", MusicRange { bars: .Some(1) })?
+        let reply = mock_model(r#"{"reply":"Shape the macro","knobs":[{"track_idx":0,"target":{"control":"macro","slot":0},"value":0.45}]}"#)
+        accept_model_reply(mut s, 1, 0, reply.view_of())?
+        let .Some(p) = s.proposal_info() else { assert false; return }
+        s.review(p.id, .Preview)?
+        assert s.tracks[0].preset == .Dx7 { cart, voice_idx: 2 }
+        assert s.tracks[0].inst.macros()[0] == 0.45
+        s.review(p.id, .Reject)?
+    }
 }

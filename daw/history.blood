@@ -43,14 +43,16 @@ priv fn content_changed(before: StudioSessionDoc, move after: StudioSessionDoc) 
     if before.tracks.len() != after.tracks.len() { return true }
     after.selected_track = before.selected_track
     for i in 0..before.tracks.len() {
-        if before.tracks[i].notes.len() != after.tracks[i].notes.len() ||
-            before.tracks[i].automation != after.tracks[i].automation { return true }
+        if before.tracks[i].notes.len() != after.tracks[i].notes.len() { return true }
         for j in 0..after.tracks[i].notes.len() {
             after.tracks[i].notes[j].selected = before.tracks[i].notes[j].selected
             if after.tracks[i].notes[j] != before.tracks[i].notes[j] { return true }
         }
     }
-    before != after
+    if before == after { return false }
+    // JSON serializes non-finite floats as null; identical invalid values must
+    // not make an unchanged snapshot look dirty. Validation rejects new ones.
+    std.json.encode(before) != std.json.encode(after)
 }
 
 priv fn push_frame(mut stack: Vec<EditFrame>, move item: EditFrame) {

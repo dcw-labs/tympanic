@@ -252,18 +252,3 @@ priv fn pump_offline(mut state: StudioState, mut thread: Option<std.sys.Thread<O
 priv fn finish_offline(move thread: Option<std.sys.Thread<OfflineResult>>) {
     if move thread is .Some(task) { let _ = task.join() }
 }
-
-test "Offline worker does not replace the analysis after the musician edits the arrangement" {
-    let state = light_test_state()
-    queue_offline(mut state, .Analyze { args: AnalyzeArgs { bars: .Some(1) } }, true)?
-    assert (try queue_offline(mut state, .Analyze { args: AnalyzeArgs {} }, true)).is_err()
-    state.session.begin_edit("tempo")
-    state.session.set_bpm(167.0)
-    assert state.session.finish_edit()
-    let pending = std.mem.replace(mut state.offline.pending, .None)
-    let .Some(job) = move pending else { assert false; return }
-    provide { std.sys.MemFs } { offline_done(mut state, run_offline(move job)) }
-    assert !state.offline.busy && state.session.analysis.is_none()
-    assert state.offline.reply is .Some(reply) && reply.ok
-    assert state.session.bpm == 167.0 && state.session.revision() == 1
-}
