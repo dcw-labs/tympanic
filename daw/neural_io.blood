@@ -51,6 +51,15 @@ priv fn neural_url(endpoint: str) -> str fails { StudioError } {
     "http://$ip:$port/v1/tasks/run"
 }
 
+// Every successful input contributes at least one part unless the musician
+// selected specific tracks. The importer checks the actual count after decoding.
+priv fn check_neural_capacity(used: u64, args: NeuralArgs, sources: u64 = 1) fails { StudioError } {
+    let needed = if args.tracks.is_empty() { sources } else { args.tracks.len() }
+    if !args.new_project && used + needed > STUDIO_MAX_TRACKS {
+        fail StudioError { detail: "Not enough room for ${import_count(needed, "track")}. Select fewer tracks or review as a new song." }
+    }
+}
+
 priv fn check_neural(s: DawSession, args: NeuralArgs, endpoint: str) fails { StudioError } {
     check_proposal(s, args.expected_revision)?
     let _ = neural_url(endpoint)?
@@ -63,6 +72,7 @@ priv fn check_neural(s: DawSession, args: NeuralArgs, endpoint: str) fails { Stu
             fail StudioError { detail: "Choose distinct track numbers starting at 1" }
         }
     }
+    check_neural_capacity(s.tracks.len(), args)?
 }
 
 @derive(std.Json)
@@ -160,11 +170,13 @@ priv fn neural_midi(url: str, model: NeuralModel, wav: str) -> tympanic.midi.Mid
     }
 }
 
-priv fn neural_files(path: str, split: NeuralSplit) -> (Vec<str>, bool)
+priv fn neural_files(input: str, split: NeuralSplit) -> (Vec<str>, bool)
     needs { std.sys.Fs } fails { StudioError, std.sys.IoError }
 {
+    // A trailing slash makes lstat follow a directory symlink on Linux.
+    let path = std.path.trim_dir_in(.Posix, input)
     let kind = std.sys.Fs.lstat(path)?.kind
-    if kind == .File && std.text.ascii_lower_str(path).ends_with(".wav") { return ([path.clone()], false) }
+    if kind == .File && std.text.ascii_lower_str(input).ends_with(".wav") { return ([path], false) }
     if kind != .Dir { fail StudioError { detail: "Choose a regular WAV file or a stem folder" } }
     if split != .Off { fail StudioError { detail: "Turn off separation for pre-split stems" } }
     let files: Vec<str> = []
@@ -184,7 +196,7 @@ priv fn neural_wav_header(data: [u8]) -> bool {
 }
 
 priv fn neural_wav(path: str) -> str needs { std.sys.Fs } fails { StudioError } {
-    let bytes = std.sys.Fs.read_regular_bounded(path, NEURAL_WAV_BYTES) catch {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, NEURAL_WAV_BYTES) catch {
         std.sys.IoError { .. } => fail StudioError { detail: "Choose a readable WAV up to 64 MiB per stem" }
     }
     if !neural_wav_header(bytes.view_of()) {

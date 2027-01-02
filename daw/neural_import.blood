@@ -62,16 +62,23 @@ priv struct NeuralBatch {
 }
 
 priv fn stem_role(name: str) -> str {
-    let lower = std.text.ascii_lower_str(name).replace("-", " ").replace("_", " ").replace(".", " ")
-    for part in lower.split(" ") {
-        match part {
-            "vocals" | "vocal" | "voice" | "singing" => return "Vocals"
-            "drum" | "drums" | "percussion" => return "Drums"
-            "bass" | "guitar" | "piano" | "chords" | "other" => return part.clone()
-            _ => ()
+    let lower = std.text.ascii_lower_str(name)
+    let role = ""
+    let end = 0u64
+    while lower.find_byte_from(end, std.text.is_ascii_alnum) is .Some(start) {
+        end = lower.skip_bytes(start, std.text.is_ascii_alnum)
+        let part = lower[start..end]
+        let hint = match part {
+            "no" | "non" | "without" | "minus" => return ""
+            "vocals" | "vocal" | "voice" | "singing" => "Vocals"
+            "drum" | "drums" | "percussion" => "Drums"
+            "bass" | "guitar" | "piano" | "chords" | "other" => part.clone()
+            _ => continue
         }
+        if !role.is_empty() && role != hint { return "" }
+        role = hint
     }
-    ""
+    role
 }
 
 priv fn stem_program(role: str) -> Option<u8> {
@@ -84,16 +91,25 @@ priv fn stem_program(role: str) -> Option<u8> {
     }
 }
 
-// A drum-only model may emit channel 1. Route controls with the notes so
-// Studio creates its native kit and validates GM drum pitches on import.
+// A drum-only model may emit channel 1. A single SMF track can still contain
+// several instruments, so check all channels before moving any events.
 priv fn drum_channels(mut file: tympanic.midi.MidiFile) {
+    if file.tracks.len() != 1 { return }
+    let track = file.tracks[0]
+    let ch = track.channel
+    if ch == 9 || track.notes.is_empty() || track.notes.any(|n| n.channel != ch) ||
+        track.ccs.any(|c| c.channel != ch) || track.pitch_bends.any(|b| b.channel != ch) ||
+        track.aftertouches.any(|p| p.channel != ch) || track.program_changes.any(|p| p.channel != ch) ||
+        file.conductor_programs.any(|p| p.channel != ch) { return }
     for tr in mut file.tracks {
         tr.channel = 9
         for n in mut tr.notes { n.channel = 9 }
         for cc in mut tr.ccs { cc.channel = 9 }
         for bend in mut tr.pitch_bends { bend.channel = 9 }
         for p in mut tr.aftertouches { p.channel = 9 }
+        for p in mut tr.program_changes { p.channel = 9 }
     }
+    for p in mut file.conductor_programs { p.channel = 9 }
 }
 
 priv fn NeuralBatch.add_track(mut batch: NeuralBatch, move tr: DawTrack, source: Conductor) fails { StudioError } {
@@ -170,10 +186,12 @@ priv fn prepare_neural(move original: StudioSessionDoc, args: NeuralArgs, endpoi
         std.sys.IoError { .. } => fail StudioError { detail: "Cannot open the WAV file or folder. Check the path and permissions." }
         _ => ?
     }
+    check_neural_capacity(original.tracks.len(), args, files.len())?
     let trial = if args.new_project { DawSession.from_tracks([]) } else { original.to_session()? }
     if args.new_project {
         trial.drums_on = false
-        trial.title = midi_name(std.path.file_name(args.in_path) ?? "Transcription", "")
+        trial.title = midi_name(std.path.file_name(args.in_path) ?? "", "")
+        if trial.title.is_empty() { trial.title = "Transcription" }
         trial.next_note_id = original.next_note_id
         trial.set_song_bars(1)
     }
@@ -201,6 +219,7 @@ priv fn prepare_neural(move original: StudioSessionDoc, args: NeuralArgs, endpoi
         if split.named_audio_outputs.is_empty() || split.named_audio_outputs.len() > 6 {
             fail StudioError { detail: "Expected 1–6 audio stems from ${neural_split_id(args.split)}" }
         }
+        check_neural_capacity(first, args, split.named_audio_outputs.len())?
         for stem in move split.named_audio_outputs {
             check_name(stem.id)?
             if stem.audio.is_empty() || stem.audio.len() > std.enc.base64_encoded_len(NEURAL_WAV_BYTES, .Standard) {

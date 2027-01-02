@@ -75,11 +75,25 @@ priv fn mock_neural(mut state: StudioState, args: NeuralArgs, replies: Vec<MockT
     offline_done(mut state, task.join())
 }
 
+test "Neural stem hints ignore negation, compound names and multi-channel mixes" {
+    for name in ["no_vocals.wav", "NO-DRUMS", "non.vocal", "without drums", "bass_minus_fx", "drum_and_bass.wav", "drums (bass)"] {
+        assert stem_role(name).is_empty()
+    }
+    assert stem_role("Lead_Vocal_Vocals") == "Vocals" && stem_role("02.DRUMS") == "Drums"
+    let kick = tympanic.midi.MidiNote { note: 36, start_tick: 0, dur_tick: 120 }
+    let file = tympanic.midi.MidiFile { tracks: [tympanic.midi.MidiTrack { name: "Mix",
+        notes: [kick, tympanic.midi.MidiNote { channel: 1, note: 88, ..kick }] }] }
+    let mix = file.clone()
+    drum_channels(mut file)
+    assert file == mix
+}
+
 test "Neural HTTP Dettato keeps polyphony and GM programs, filters tracks, guards revision and supports single undo" {
     provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, LiveAudio } {
         let tmp = std.r#test.TempDir.with_prefix("tympanic-midi-")?
         defer tmp.close_quiet()
-        let path = tmp.join("keyboard.wav")?
+        // Even an explicit drum hint must preserve a multi-track response.
+        let path = tmp.join("drums.wav")?
         std.sys.Fs.write(path, tiny_neural_wav()?)?
         let state = StudioState.new(false)
         state.session = DawSession.new_project()
@@ -118,20 +132,23 @@ test "Neural HTTP folder maps bass, drums, chords and ROSVOT vocals to one new-s
     provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, LiveAudio } {
         let tmp = std.r#test.TempDir.with_prefix("tympanic-stems-")?
         defer tmp.close_quiet()
-        for stem in ["vocals.wav", "drums.wav", "bass.WAV", "other.wav"] { std.sys.Fs.write(tmp.join(stem)?, tiny_neural_wav()?)? }
-        std.sys.write_text(tmp.join("ignore.json")?, "{}")?
+        let dir = tmp.join("   ")?
+        std.sys.Fs.create_dir(dir)?
+        for stem in ["vocals.wav", "drums.wav", "bass.WAV", "other.wav"] { std.sys.Fs.write("$dir/$stem", tiny_neural_wav()?)? }
+        std.sys.write_text("$dir/ignore.json", "{}")?
         let state = StudioState.new(false)
         state.files.saved_path = "/original.tympanic.json"
         state.session.begin_edit("unsaved title")
         state.session.title = "Before"
         assert state.session.finish_edit()
-        let args = NeuralArgs { in_path: tmp.path(), expected_revision: state.session.revision(), new_project: true }
+        let args = NeuralArgs { in_path: dir, expected_revision: state.session.revision(), new_project: true }
         let normal = MockTask { model: "dettato", body: neural_fixture() }
         mock_neural(mut state, args, [normal.clone(), MockTask { model: "dettato", body: neural_fixture(false, true) },
             normal, MockTask { model: "rosvot", body: neural_fixture() }])?
         assert state.session.title == "Before" && state.session.proposal is .Some(p) && p.info.replaces_song
         do_assist(mut state, .Review { id: 1, action: .Apply })?
         assert state.files.saved_path.is_empty() && state.session.tracks.len() == 4
+        assert state.session.title == "Transcription"
         assert state.session.tracks[0].preset == gm_preset(33) && state.session.tracks[0].name == "bass"
         assert state.session.tracks[1].inst.kind == .Drums && state.session.tracks[1].notes[0].pitch == 36
         assert state.session.tracks[2].preset == gm_preset(0)
@@ -139,6 +156,47 @@ test "Neural HTTP folder maps bass, drums, chords and ROSVOT vocals to one new-s
         let endpoint = state.neural.endpoint.clone()
         assert state.session.history_step(false) && state.session.title == "Before" && state.session.modified()
         assert state.neural.endpoint == endpoint && !std.json.encode(StudioSessionDoc.from_session(state.session)).contains(endpoint)
+    }
+}
+
+test "Neural input rejects slash-terminated folder links and WAVs replaced after discovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tympanic-links-")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/stems")?
+        std.sys.Fs.write("$root/stems/take.wav", tiny_neural_wav()?)?
+        std.sys.Fs.symlink("$root/stems", "$root/link")?
+        let linked: Option<(Vec<str>, bool)> = try neural_files("$root/link///", .Off)
+        assert linked.is_none()
+        let (files, _) = neural_files("$root/stems/", .Off)?
+        std.sys.Fs.rename(files[0], "$root/other.wav")?
+        std.sys.Fs.symlink("$root/other.wav", files[0])?
+        assert (try neural_wav(files[0])).is_err()
+    }
+}
+
+test "Neural capacity checks precede upload and allow a selection or replacement" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let s = DawSession.new_project()
+        while s.tracks.len() < STUDIO_MAX_TRACKS - 1 { let _ = s.add_track(gm_preset(0), "")? }
+        let server = "localhost:8080"
+        let args = NeuralArgs { in_path: "stems", expected_revision: s.revision() }
+        std.sys.Fs.create_dir("stems")?
+        for name in ["a", "b"] { std.sys.Fs.write("stems/$name.wav", [])? }
+        check_neural(s, args, server)?
+        let .Err(err) = try prepare_neural(StudioSessionDoc.from_session(s), args, server) else { assert false; return }
+        assert err.detail.contains("2 tracks")
+        args.tracks = [1, 2]
+        assert (try check_neural(s, args, server)).is_err()
+        args.tracks = [2]
+        check_neural(s, args, server)?
+        check_neural_capacity(s.tracks.len(), args, 2)?
+        let _ = s.add_track(gm_preset(0), "")?
+        args.tracks = []
+        assert (try check_neural(s, args, server)).is_err()
+        args.new_project = true
+        check_neural(s, args, server)?
     }
 }
 
@@ -184,7 +242,7 @@ test "Neural malformed and unreachable servers never publish partial work" {
         let failure = neural_mcp(mut state.session, std.json.encode(args), state.neural.endpoint, "producer")
         assert failure is .Err(message) && message.contains("audio server")
         assert state.session.proposal.is_none() && state.session.revision() == 0
-        std.sys.Fs.write(tmp.join("bass.wav")?, tiny_neural_wav()?)?
+        std.sys.Fs.write(tmp.join("no_vocals.wav")?, tiny_neural_wav()?)?
         args.in_path = tmp.path()
         mock_neural(mut state, args, [
             MockTask { model: "dettato", body: neural_fixture() }, MockTask { model: "rosvot", body: "{}" }
