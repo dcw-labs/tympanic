@@ -22,6 +22,7 @@ static void ring_wrap_and_backpressure(void) {
     start_at((uint64_t)UINT32_MAX - 3u);
     for (unsigned i = 0u; i < 40u; ++i) tymp_in_push((float)(i + 1u));
     assert(tymp_audio_in_read(out, 12u) == 12u);
+    assert(tymp_audio_in_queued_frames() == 28u);
     for (unsigned i = 0u; i < 12u; ++i) assert(out[i] == (float)(i + 1u));
     assert(tymp_audio_in_read(out, 64u) == 28u);
     for (unsigned i = 0u; i < 28u; ++i) assert(out[i] == (float)(i + 13u));
@@ -55,6 +56,7 @@ static void decimation_and_sanitize(void) {
     assert(tymp_audio_in_read(out, 16) == 4 && fabs(out[3] - 0.5) < 1e-5);
     tymp_in_decimate(block, 7);
     tymp_audio_in_clear();
+    assert(tymp_audio_in_queued_frames() == 0);
     assert(tymp_audio_in_read(out, 16) == 0);
     tymp_in_filter_init(8000);
     start_at(0u);
@@ -67,7 +69,7 @@ static void decimation_and_sanitize(void) {
 
 /* Include filter startup in the gate bound. Every sliding 80-sample
  * RMS window must stay below HumSettings' default onset threshold. */
-static void tone_response(unsigned hz) {
+static void tone_response(unsigned hz, bool emit) {
     float block[257], out[8000];
     start_at(0);
     tymp_in_filter_init(48000);
@@ -88,6 +90,14 @@ static void tone_response(unsigned hz) {
         if (window > peak) peak = window;
     }
     double db = 10 * log10(energy / (7200 * 0.25 * 0.25 / 2));
+    if (emit) {
+        /* Supply the real startup transient and steady output to the Blood
+         * tracker regression. Only this standalone test executable emits it. */
+        putchar('[');
+        for (unsigned i = 0; i < 1600; ++i) printf("%s%.9g", i ? "," : "", out[i]);
+        puts("]");
+        return;
+    }
     printf("%u Hz response %.2f dB, max gate RMS %.6f\n", hz, db, sqrt(peak / 80));
     if (hz == 7560) {
         assert(db <= -55);
@@ -371,7 +381,11 @@ static void stalled_shutdown(int backend) {
     assert(!g_phase && !g_filter[0].z1 && !g_filter[0].z2);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--alias-samples") == 0) {
+        tone_response(7560, true);
+        return 0;
+    }
     install_mocks();
     assert(!tymp_audio_in_is_open() && tymp_audio_in_backend_kind() == TYMP_BACKEND_NONE);
     assert(tymp_audio_in_read(NULL, 0u) == 0u);
@@ -381,8 +395,8 @@ int main(void) {
     puts("Verified closed microphone default and safe headless shutdown.");
     ring_wrap_and_backpressure();
     decimation_and_sanitize();
-    tone_response(220);
-    tone_response(7560);
+    tone_response(220, false);
+    tone_response(7560, false);
     concurrent_stress(31u);
     concurrent_stress(TYMP_IN_MAX_CHUNK);
     puts("Verified 8 kHz decimation, wrap, backpressure and concurrent mono frames.");

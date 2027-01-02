@@ -96,6 +96,7 @@ pub fn DawSession.add_track(mut s: DawSession, preset: DawPresetId, name: str) -
     let voices = if preset is .Drums { .. } || preset is .Modal { .. } { 16u64 } else { 8u64 }
     let tr = DawTrack.new_with_preset(name, track_color(ti), preset, 0.68, s.bpm, voices)
     if name.is_empty() { tr.name = tr.inst.patch_name() }
+    invalidate_hum(mut s)
     s.tracks.push(move tr)
     s.selected_track = ti
     ti
@@ -106,6 +107,7 @@ pub fn DawSession.add_track(mut s: DawSession, preset: DawPresetId, name: str) -
 pub fn DawSession.move_track(mut s: DawSession, from: u64, dest: u64) fails { StudioError } {
     let _ = checked_track(s, from)?
     let _ = checked_track(s, dest)?
+    invalidate_hum(mut s)
     let at = from
     while at != dest {
         let other = if at > dest { at - 1 } else { at + 1 }
@@ -125,6 +127,7 @@ pub fn DawSession.move_track(mut s: DawSession, from: u64, dest: u64) fails { St
 pub fn DawSession.remove_track(mut s: DawSession, index: u64) fails { StudioError } {
     let _ = checked_track(s, index)?
     if !(for i in 0..s.tracks.len() { if i != index && !s.tracks[i].bus { break true } } else { false }) { fail StudioError { detail: "Keep at least one instrument track" } }
+    invalidate_hum(mut s)
     let _ = s.tracks.remove(index) catch { NotFound { .. } => fail StudioError { detail: "Missing track" } }
     for tr in mut s.tracks {
         if tr.group is .Some(g) {
@@ -156,6 +159,7 @@ pub fn DawSession.duplicate_track(mut s: DawSession, index: u64) fails { StudioE
         s.next_note_id += 1
     }
     let last = s.tracks.len()
+    invalidate_hum(mut s)
     s.tracks.push(move copy)
     s.move_track(last, index + 1)?
 }

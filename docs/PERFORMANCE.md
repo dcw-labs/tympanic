@@ -12,11 +12,11 @@ Studio remembers up to 256 note attacks from the last 30 seconds in memory. Play
 
 ## Hum a melody
 
-With **Perform** open, click **Enable hum** in the **Hum to MIDI** section. The microphone stays closed until this explicit click; the toggle closes ALSA/PipeWire capture again on disable, disconnect or app exit. Humming drives the selected track through the same live-key path as MIDI controllers, so it auditions the instrument, feeds **Capture**, and records into **Take Lanes**. **Disable hum** and **All notes off** release any held hum note immediately.
+With **Perform** open, click **Enable hum** in the **Hum to MIDI** section. The microphone opens only when you enable it and closes on disable, disconnect or app exit. Humming drives the selected track through the same live-key path as MIDI controllers, so it auditions the instrument, feeds **Capture**, and records into **Take Lanes**. **Disable hum** and **All notes off** release any held hum note immediately.
 
-- The **Level** meter shows the live input and its gold tick marks the noise gate. **Noise gate** raises the RMS threshold to reject room noise; **Sensitivity** trades onset confirmation for easier tracking. Brief clicks and breath noise do not open a note.
-- **Scale snap** folds detected pitches to the project's active key and mode. **Expression** switches between **Notes only** and **Notes + Bend + CC11**, which follows vibrato and glides on the pitch wheel and vocal volume on CC11. Both lanes reset to center and full expression when the note ends.
-- The live note readout shows the detected pitch and cents; with scale snap on, the arrow shows the sounding scale note. Live microphone state, buffers and preferences stay out of the project document, undo history and recovery files.
+- The **Level** meter shows the live input and its gold tick marks the noise gate. **Noise gate** raises the RMS threshold to reject room noise. Higher **Sensitivity** needs fewer confirmations before a note starts. Brief clicks and breath noise do not open a note.
+- **Scale snap** folds detected pitches to the project's active key and mode. **Expression** switches between **Notes only** and **Notes + Bend + CC11**, which follows vibrato and glides on the pitch wheel and vocal volume on CC11. At release, bend returns to center and CC11 to full expression. Existing automation then takes over. Held values carry across the count-in and each take boundary.
+- The live note readout shows the detected pitch and cents. With scale snap on, the arrow shows the sounding scale note. Live microphone state, buffers and preferences stay out of the project document, undo history and recovery files.
 
 ## Build a live chain
 

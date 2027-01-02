@@ -393,6 +393,7 @@ int32_t tymp_audio_in_open(uint32_t sample_rate) {
     if (atomic_exchange_explicit(&g_thread_started, 0u, memory_order_acq_rel)) {
         pthread_join(g_thread, NULL);
     }
+    tymp_in_cleanup_backends();
     const char *no_audio = getenv("TYMPANIC_NO_AUDIO");
     if (no_audio && no_audio[0] != '\0' && no_audio[0] != '0') {
         atomic_store_explicit(&g_last_error, -ENODEV, memory_order_release);
@@ -403,7 +404,6 @@ int32_t tymp_audio_in_open(uint32_t sample_rate) {
         atomic_store_explicit(&g_last_error, -EINVAL, memory_order_release);
         return 0;
     }
-    tymp_in_cleanup_backends();
     tymp_in_filter_init(rate);
     atomic_store_explicit(&g_last_error, 0, memory_order_release);
     atomic_store_explicit(&g_dropped, 0u, memory_order_relaxed);
@@ -459,6 +459,14 @@ int32_t tymp_audio_in_error(void) {
 
 uint64_t tymp_audio_in_dropped_frames(void) {
     return atomic_load_explicit(&g_dropped, memory_order_acquire);
+}
+
+/* A long UI tick can leave more than one batch in the queue. The consumer
+ * dates each hop relative to the newest capture, including unread frames. */
+uint32_t tymp_audio_in_queued_frames(void) {
+    uint64_t r = atomic_load_explicit(&g_rpos, memory_order_relaxed);
+    uint64_t w = atomic_load_explicit(&g_wpos, memory_order_acquire);
+    return (uint32_t)(w - r);
 }
 
 /* Consumer-only seek to the current producer position. */

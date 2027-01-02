@@ -152,10 +152,7 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
         .Panic => {
             s.keys.learn = .None
             release_controller(mut s.session, latency)
-            HumEngine.reset(mut s.keys.hum.engine)
-            s.keys.hum.controls_sent = false
-            s.keys.hum.bend_sent = 0.5f32
-            s.keys.hum.expression_sent = 1.0f32
+            hum_sync_held(mut s.keys.hum, mut s.session)
             s.keys.pointer = .None
             s.keys.pointing = false
             for tr in mut s.session.tracks {
@@ -255,7 +252,7 @@ priv fn perform_action(mut s: StudioState, action: PerformAction) needs { LiveAu
             let expressive = s.keys.hum.settings.expression == .Expressive
             s.keys.hum.settings.expression = if expressive { .Notes } else { .Expressive }
             if expressive {
-                hum_reset_controls(mut s.session, mut s.keys.hum, latency)
+                hum_reset_controls(mut s.session, latency)
                 s.session.status_msg = "Hum expression  •  Notes only"
             } else {
                 s.session.status_msg = "Hum expression  •  Notes + bend + CC11"
@@ -361,12 +358,17 @@ priv fn pump_hum(mut s: StudioState) needs { LiveMic, LiveAudio } {
         s.session.status_msg = "Microphone disconnected ($err)  •  Held notes released"
         return
     }
+    hum_sync_held(mut s.keys.hum, mut s.session)
+    if s.keys.hum.flush_input {
+        LiveMic.clear()
+        s.keys.hum.flush_input = false
+    }
     let buf: [f32; 512] = [0.0; 512]
     let count = LiveMic.read(mut buf)
     if count > 0 {
         s.keys.hum.dropped = LiveMic.dropped_frames()
         let latency = hum_latency(s)
-        hum_process_block(mut s.keys.hum, mut s.session, buf[0..count.to_u64()], latency)
+        hum_process_block(mut s.keys.hum, mut s.session, buf[0..count.to_u64()], latency, LiveMic.queued_frames().to_u64())
     }
 }
 
@@ -408,7 +410,7 @@ priv fn live_update(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<S
         release_typing(mut s)
     }
     update_studio(mut s, move msg, mut cmds)
-    hum_sync_held(mut s.keys.hum, s.session)
+    hum_sync_held(mut s.keys.hum, mut s.session)
     if s.session.take.done {
         end_take(mut s, false) catch { StudioError { detail } => s.session.status_msg = detail }
     } else if running && !s.session.playing {

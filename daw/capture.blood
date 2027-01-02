@@ -33,21 +33,22 @@ priv struct CaptureArgs {
     detect_tempo: bool = true
 }
 
-priv fn remember_key(mut s: DawSession, ti: u64, pitch: u8, velocity: u8, latency: u64) {
-    if s.take.active || s.auditioning() { return }
-    let now = s.recent.now
+priv fn remember_key(mut s: DawSession, ti: u64, pitch: u8, velocity: u8, latency: u64, age_ns: u64) {
+    // Preview notes never enter Capture. An outstanding original-side note
+    // may still need its final timestamp when the document changes.
+    if s.take.active || (velocity > 0 && s.auditioning()) { return }
+    let now = s.recent.now - std.num.min(s.recent.now, age_ns)
     let frame = s.playhead_frames - std.num.min(latency,s.playhead_frames)
     let tick = if s.playing { s.conductor.next_tick(frame+1)-1 } else { s.playhead_tick.to_u32() }
-    if ti != s.recent.track || s.recent.rolling != s.playing {
+    if ti != s.recent.track || (velocity > 0 && s.recent.rolling != s.playing) {
         if velocity == 0 { return }
-        s.recent.now = now
         s.recent.track = ti
         s.recent.rolling = s.playing
         s.recent.first = 0
         s.recent.keys.clear()
     }
     for k in mut s.recent.keys {
-        if k.off.is_none() && k.pitch == pitch { k.off = .Some(now); k.end_tick = .Some(tick) }
+        if k.off.is_none() && k.pitch == pitch { k.off = .Some(std.num.max(now, k.at)); k.end_tick = .Some(tick) }
     }
     if velocity == 0 { return }
     let key = PlayedKey { at: now, tick, pitch, velocity }
@@ -100,6 +101,9 @@ priv fn capture_recent(mut s: DawSession, args: CaptureArgs) -> str fails { Stud
         }
     }
     if keys.is_empty() { fail StudioError { detail: "Play some notes on this track first" } }
+    // A microphone poll can report earlier onsets than an interleaved MIDI
+    // event. Order by capture time before choosing the anchor or pulse.
+    keys.sort_by_key { key => key.at }
     check_capacity(s,i,keys.len())?
     let empty = !s.drums_on && s.conductor.tempo_points().is_empty() &&
         for tr in s.tracks { if !tr.notes.is_empty() { break false } } else { true }

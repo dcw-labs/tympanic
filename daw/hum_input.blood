@@ -4,14 +4,16 @@ namespace tympanic.daw
 
 pub const HUM_CHANNEL: u8 = 18u8
 pub const HUM_CAPTURE_RATE: u32 = 48000u32
-priv const HUM_WINDOW: u64 = 256u64
+priv const HUM_HOP: u64 = 24u64 // 3 ms at 8 kHz
 
 pub extern service LiveMic {
     pub fn open(sample_rate: u32) -> i32 = "tymp_audio_in_open"
+    pub fn clear() = "tymp_audio_in_clear"
     pub fn close() = "tymp_audio_in_close"
     pub fn is_open() -> i32 = "tymp_audio_in_is_open"
     pub fn backend_kind() -> i32 = "tymp_audio_in_backend_kind"
     pub fn last_error() -> i32 = "tymp_audio_in_error"
+    pub fn queued_frames() -> u32 = "tymp_audio_in_queued_frames"
     pub fn dropped_frames() -> u64 = "tymp_audio_in_dropped_frames"
     pub fn read(mut samples: [f32]) -> u32 = "tymp_audio_in_read"
 }
@@ -87,6 +89,7 @@ priv fn hum_mono_config() -> MonoConfig {
     c.gate_on = 0.0005f32
     c.gate_off = 0.0002f32
     c.clarity = 0.45f32
+    c.newest_first = true
     c.min_hz = 70.0f32
     c.max_hz = 1200.0f32
     c.attack_ratio = 2.5f32
@@ -330,36 +333,59 @@ priv struct HumPanel {
     backend: i32 = 0
     error: i32 = 0
     dropped: u64 = 0
-    controls_sent: bool = false
-    bend_sent: f32 = 0.5
-    expression_sent: f32 = 1.0
+    flush_input: bool = false
 }
 
-priv fn hum_reset_controls(mut s: DawSession, mut panel: HumPanel, latency: u64) {
-    if !panel.controls_sent { return }
-    if panel.bend_sent != 0.5f32 { live_control(mut s, .PitchBend, 0.5f32, latency) }
-    if panel.expression_sent != 1.0f32 { live_control(mut s, .Expression, 1.0f32, latency) }
-    panel.controls_sent = false
-    panel.bend_sent = 0.5f32
-    panel.expression_sent = 1.0f32
+// Ownership belongs to the live session, not the selection or the tracker.
+// Session-only operations (including MCP and history) can therefore release
+// the old instrument before moving or replacing it. Never serialized.
+@derive(Copy)
+priv struct HumInput {
+    held_track: Option<u64> = .None
+    pitch: u8 = 0
+    bend: bool = false
+    expression: bool = false
+    reset_pending: bool = false
+}
+
+priv fn hum_reset_controls(mut s: DawSession, latency: u64) {
+    let .Some(ti) = s.hum.held_track else { return }
+    if ti >= s.tracks.len() { return }
+    if s.hum.bend {
+        live_target_at(mut s, ti, LaneId { control: .PitchBend }, 0.5, latency)
+        s.tracks[ti].live.bend = .None
+        s.hum.bend = false
+    }
+    if s.hum.expression {
+        live_target_at(mut s, ti, LaneId { control: .Expression }, 1.0, latency)
+        s.tracks[ti].live.expression = .None
+        s.hum.expression = false
+    }
+}
+
+priv fn release_hum(mut s: DawSession, latency: u64, age_ns: u64 = 0, immediate: bool = true) {
+    let .Some(ti) = s.hum.held_track else { return }
+    let pitch = s.hum.pitch
+    if !live_key_at(mut s, ti, HUM_CHANNEL, pitch, 0, latency, age_ns, immediate) { return }
+    hum_reset_controls(mut s, latency)
+    s.hum.held_track = .None
+}
+
+priv fn invalidate_hum(mut s: DawSession) {
+    release_hum(mut s, 0)
+    s.hum.reset_pending = true
 }
 
 priv fn hum_forget_panel(mut panel: HumPanel) {
     panel.engine.reset()
-    for i in 0..HUM_WINDOW { panel.buffer[i] = 0.0f32 }
+    panel.buffer = [0.0; 256]
     panel.buffered = 0
     panel.reading = HumReading {}
-    panel.dropped = 0
-    panel.controls_sent = false
-    panel.bend_sent = 0.5f32
-    panel.expression_sent = 1.0f32
+    panel.flush_input = panel.opened
 }
 
 priv fn hum_stop(mut s: DawSession, mut panel: HumPanel, latency: u64) {
-    if panel.engine.sounding is .Some(note) {
-        live_key(mut s, HUM_CHANNEL, note, 0, latency)
-    }
-    hum_reset_controls(mut s, mut panel, latency)
+    release_hum(mut s, latency)
     hum_forget_panel(mut panel)
 }
 
@@ -369,51 +395,55 @@ priv fn hum_enable(mut panel: HumPanel) {
     panel.opened = false
     panel.backend = 0
     panel.error = 0
+    panel.dropped = 0
 }
 
-priv fn hum_sync_held(mut panel: HumPanel, s: DawSession) {
-    if panel.engine.sounding is .None { return }
-    let note = panel.engine.sounding ?? 0u8
-    let ti = if s.take.active { s.take.track } else { s.selected_track }
-    let held = ti < s.tracks.len() &&
-        (s.tracks[ti].live.held[note.to_u64()] & (1u32 << HUM_CHANNEL.to_u32())) != 0
-    if !held {
-        panel.engine.reset()
-        panel.controls_sent = false
-        panel.bend_sent = 0.5f32
-        panel.expression_sent = 1.0f32
+priv fn hum_sync_held(mut panel: HumPanel, mut s: DawSession) {
+    if s.hum.held_track is .Some(ti) {
+        let target = if s.take.active { s.take.track } else { s.selected_track }
+        let pitch = s.hum.pitch.to_u64()
+        if ti != target || ti >= s.tracks.len() || s.tracks[ti].muted || s.tracks[ti].bus ||
+            (s.tracks[ti].live.held[pitch] & (1u32 << HUM_CHANNEL.to_u32())) == 0 {
+            invalidate_hum(mut s)
+        }
+    }
+    if s.hum.reset_pending {
+        hum_forget_panel(mut panel)
+        s.hum.reset_pending = false
     }
 }
 
 priv fn hum_route_step(mut s: DawSession, mut panel: HumPanel, step: HumStep,
-    settings: HumSettings, latency: u64)
+    settings: HumSettings, latency: u64, age_ns: u64)
 {
-    if step.release is .Some(note) { live_key(mut s, HUM_CHANNEL, note, 0, latency) }
-    if step.start is .Some(note) { live_key(mut s, HUM_CHANNEL, note, step.velocity, latency) }
-    if settings.expression == .Expressive {
-        if step.reading.sounding {
-            let first = !panel.controls_sent || step.start.is_some()
-            if first || step.send_bend {
-                live_control(mut s, .PitchBend, step.bend, latency)
-                panel.bend_sent = step.bend
-                panel.controls_sent = true
-            }
-            if first || step.send_expression {
-                live_control(mut s, .Expression, step.expression, latency)
-                panel.expression_sent = step.expression
-                panel.controls_sent = true
-            }
-        } else if panel.controls_sent {
-            hum_reset_controls(mut s, mut panel, latency)
+    if step.release.is_some() { release_hum(mut s, latency, age_ns, false) }
+    if step.start is .Some(note) {
+        let ti = if s.take.active { s.take.track } else { s.selected_track }
+        if s.hum.held_track.is_some() || !live_key_at(mut s, ti, HUM_CHANNEL, note, step.velocity, latency, age_ns) {
+            panel.engine.reset()
+            panel.reading.sounding = false
+            return
         }
-    } else if panel.controls_sent {
-        hum_reset_controls(mut s, mut panel, latency)
+        s.hum.held_track = .Some(ti)
+        s.hum.pitch = note
+    }
+    let .Some(ti) = s.hum.held_track else { return }
+    if settings.expression == .Notes { hum_reset_controls(mut s, latency); return }
+    if step.send_bend || !s.hum.bend {
+        live_target_at(mut s, ti, LaneId { control: .PitchBend }, step.bend, latency)
+        s.hum.bend = true
+    }
+    if step.send_expression || !s.hum.expression {
+        live_target_at(mut s, ti, LaneId { control: .Expression }, step.expression, latency)
+        s.hum.expression = true
     }
 }
 
-priv fn hum_process_block(mut panel: HumPanel, mut s: DawSession, samples: [f32], latency: u64) {
-    hum_sync_held(mut panel, s)
+priv fn hum_process_block(mut panel: HumPanel, mut s: DawSession, samples: [f32], latency: u64, queued: u64 = 0) {
+    hum_sync_held(mut panel, mut s)
     let span = panel.engine.span()
+    // Supply silent history at cold start, just as after a long rest.
+    if panel.buffered == 0 { panel.buffered = span - HUM_HOP }
     let offset = 0u64
     while offset < samples.len() {
         let room = span - panel.buffered
@@ -427,20 +457,25 @@ priv fn hum_process_block(mut panel: HumPanel, mut s: DawSession, samples: [f32]
             let settings = panel.settings
             let step = panel.engine.step(panel.buffer[0..span], settings, s.root_pc, s.mode)
             panel.reading = step.reading
-            hum_route_step(mut s, mut panel, step, settings, latency)
-            for i in 0..(span - MONO_HOP) {
-                panel.buffer[i] = panel.buffer[i + MONO_HOP]
+            // The poll timestamp belongs to the newest queued sample. Preserve
+            // inter-hop spacing on both the conductor and the stopped clock.
+            let age = samples.len() - offset + queued
+            let frames = age * audio.SR.to_u64() / MONO_RATE.to_u64()
+            let age_ns = age * 1_000_000_000u64 / MONO_RATE.to_u64()
+            hum_route_step(mut s, mut panel, step, settings, latency + frames, age_ns)
+            for i in 0..(span - HUM_HOP) {
+                panel.buffer[i] = panel.buffer[i + HUM_HOP]
             }
-            panel.buffered = span - MONO_HOP
+            panel.buffered = span - HUM_HOP
         }
     }
 }
 
 priv fn hum_analysis_frames(panel: HumPanel, settings: HumSettings) -> u64 {
     let span = panel.engine.span()
-    let lead = panel.engine.lead()
+    let lead = panel.engine.lead() + MONO_HOP / 2
     let confirm = hum_confirm_hops(settings.sanitized())
-    let extra = if confirm > 1 { (confirm - 1) * MONO_HOP } else { 0u64 }
+    let extra = if confirm > 1 { (confirm - 1) * HUM_HOP } else { 0u64 }
     (span - lead + extra) * (audio.SR.to_u64() / MONO_RATE.to_u64())
 }
 
@@ -546,7 +581,7 @@ priv fn remote_hum(mut state: StudioState, tool: str, json: str) -> str
         apply_hum_update(mut next, update)?
         state.keys.hum.settings = next
         if next.expression == .Notes && before.expression != .Notes {
-            hum_reset_controls(mut state.session, mut state.keys.hum, 0)
+            hum_reset_controls(mut state.session, 0)
         }
         state.session.status_msg = "Hum-to-MIDI settings updated"
         return live_hum_status(state)

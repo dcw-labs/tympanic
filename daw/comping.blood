@@ -10,24 +10,45 @@ priv struct TakeLane {
     controllers: Vec<AutomationLane>
 }
 
-// The audio thread only swaps vector headers and copies held-key state.
+// The audio thread swaps vector headers and seeds held keys and controllers.
 // Materialize the releases after playback, even on a partial final pass.
 priv struct PassBuffer {
     notes: Vec<DawNote> = []
     lanes: Vec<AutomationLane> = []
+    spare_points: Vec<Vec<ControlPoint>> = []
     opened: [u32; 128] = [0; 128]
     velocity: [u8; 128] = [0; 128]
 }
 
-priv fn next_pass(mut t: MidiTake) -> bool {
+// Seven standard MIDI destinations plus any learned controllers. Mappings
+// cannot change during recording. Keep unused point vectors out of the take.
+priv fn prepared_pass(lanes: u64) -> PassBuffer {
+    let b = PassBuffer {
+        notes: Vec.with_capacity(STUDIO_MAX_NOTES),
+        lanes: Vec.with_capacity(lanes),
+        spare_points: Vec.with_capacity(lanes),
+    }
+    for _ in 0..lanes { b.spare_points.push(Vec.with_capacity(MAX_LANE_POINTS)) }
+    b
+}
+
+priv fn seed_expression(mut t: MidiTake, live: LiveNotes) {
+    let at = t.first
+    if live.bend is .Some(x) { capture_cc(mut t, LaneId { control: .PitchBend }, (x + 1.0) * 0.5, at) }
+    if live.expression is .Some(x) { capture_cc(mut t, LaneId { control: .Expression }, x, at) }
+}
+
+priv fn next_pass(mut t: MidiTake, live: LiveNotes) -> bool {
     let p = t.pass
     if p >= t.buffers.len() { return false }
     std.mem.swap(mut t.notes,mut t.buffers[p].notes)
     std.mem.swap(mut t.lanes,mut t.buffers[p].lanes)
+    std.mem.swap(mut t.spare_points,mut t.buffers[p].spare_points)
     t.buffers[p].opened = t.opened
     t.buffers[p].velocity = t.velocity
     for i in 0..128 { t.opened[i] = t.first }
     t.pass += 1
+    seed_expression(mut t, live)
     true
 }
 

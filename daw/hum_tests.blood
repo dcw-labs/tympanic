@@ -240,8 +240,8 @@ test "Hum stays opt-in, releases held notes on toggle off and closes cleanly" {
         assert !s.keys.hum.enabled
         assert !hum_test_held(s.session, 57)
         assert s.keys.hum.engine.sounding.is_none()
-        assert s.session.tracks[0].live.bend == .Some(0.0f32)
-        assert s.session.tracks[0].live.expression == .Some(1.0f32)
+        assert s.session.tracks[0].live.bend.is_none()
+        assert s.session.tracks[0].live.expression.is_none()
         s.keys.hum.opened = true
         s.keys.hum.backend = 1
         pump_hum(mut s)
@@ -360,5 +360,254 @@ test "Hum capture service and headless backend stay closed and error safely" {
         let out: [f32; 8] = [0.0; 8]
         assert LiveMic.read(mut out) == 0u32
         assert LiveMic.dropped_frames() == 0u64
+    }
+}
+
+test "Hum 220 Hz attacks confirm in 15 to 25 ms at ten onset phases" {
+    let s = hum_test_state(HumSettings {})
+    for phase in 0..10u64 {
+        hum_stop(mut s.session, mut s.keys.hum, 0)
+        let offset = phase * HUM_HOP / 10
+        let x: Vec<f32> = Vec.filled(offset, 0.0f32)
+        for i in 0..320u64 {
+            let cycles = 220.0f64 * i.to_f64() / 8000.0 + phase.to_f64() / 10.0
+            x.push((0.25f64 * std.f64.sin(2.0 * std.f64.PI * cycles)).to_f32())
+        }
+        let onset = for i in 0..x.len() {
+            hum_process_block(mut s.keys.hum, mut s.session, x[i..i+1], 0)
+            if hum_test_held(s.session, 57) { break i+1 }
+        } else { x.len() }
+        let elapsed = onset - offset
+        assert elapsed >= 120 && elapsed <= 200
+    }
+}
+
+test "Hum a 40 ms note inside one 512 sample read retains its duration in Capture and recording" {
+    let x: Vec<f32> = []
+    hum_test_tone(mut x, 220.0, 40, 0.25)
+    hum_test_silence(mut x, 24)
+    assert x.len() == 512
+    let s = hum_test_state(HumSettings {})
+    s.session.recent.now = 1_000_000_000
+    hum_budget_route(mut s.keys.hum, mut s.session, x)
+    assert s.session.recent.keys.len() == 1
+    let key = s.session.recent.keys[0]
+    let dur = (key.off ?? s.session.recent.now) - key.at
+    assert key.off.is_some() && dur >= 30_000_000 && dur <= 50_000_000
+    assert s.session.recent.now == 1_000_000_000
+    let split = hum_test_state(HumSettings {})
+    split.session.recent.now = s.session.recent.now
+    hum_process_block(mut split.keys.hum, mut split.session, x[0..267], 0, 245)
+    hum_process_block(mut split.keys.hum, mut split.session, x[267..], 0)
+    assert split.session.recent.keys[0].at == key.at && split.session.recent.keys[0].off == key.off
+    let _ = capture_recent(mut s.session, CaptureArgs { track_idx: 0 })?
+    assert s.session.tracks[0].notes[0].dur_tick >= 28
+    begin_recording(mut s.session, TakeSettings { count_in: false })?
+    tick_for_test(mut s.session, 240)
+    hum_budget_route(mut s.keys.hum, mut s.session, x)
+    assert s.session.take.notes.len() == 1
+    let n = s.session.take.notes[0]
+    assert n.start_tick < 210 && n.dur_tick >= 28 && n.dur_tick <= 48
+}
+
+priv fn hum_test_hold(mut s: StudioState) {
+    let x: Vec<f32> = []
+    hum_test_tone(mut x, 220.0, 140, 0.1, 0.23)
+    hum_test_feed(mut s, x)
+}
+
+priv fn hum_released(s: StudioState, index: u64) -> bool {
+    let live = s.session.tracks[index].live
+    s.session.hum.held_track.is_none() && s.keys.hum.engine.sounding.is_none() &&
+        !s.keys.hum.reading.sounding && live.held[57] == 0 && live.velocity[57] == 0 &&
+        live.gates[57] == 0 && live.expression.is_none() && live.bend.is_none()
+}
+
+test "Hum Add Track and selection changes finish the originating Capture key" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = hum_test_state(HumSettings { expression: .Expressive })
+        let cmds = ui.Cmds.new<StudioMsg>()
+        s.session.tracks[0].live.length = 480
+        hum_test_hold(mut s)
+        assert s.session.hum.held_track == .Some(0u64) && hum_test_held(s.session, 57)
+        assert (s.session.tracks[0].live.expression ?? 1.0f32) < 0.5
+        assert s.session.recent.keys.len() == 1 && s.session.recent.keys[0].off.is_none()
+        update_studio(mut s, .Track { action: .Add }, mut cmds)
+        assert s.session.selected_track == 1 && hum_released(s, 0)
+        assert s.session.recent.keys[0].off == .Some(s.session.recent.now)
+        hum_test_hold(mut s)
+        assert s.session.hum.held_track == .Some(1u64)
+        update_studio(mut s, .SelectTrack { idx: 0 }, mut cmds)
+        assert hum_released(s, 1) && s.session.recent.keys[0].off.is_some()
+        hum_test_hold(mut s)
+        update_studio(mut s, .Track { action: .Delete }, mut cmds)
+        assert s.session.tracks.len() == 1 && hum_released(s, 0)
+    }
+}
+
+test "Hum Undo and Redo release before restoring a different selection on the same engine" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = hum_test_state(HumSettings { expression: .Expressive })
+        let cmds = ui.Cmds.new<StudioMsg>()
+        update_studio(mut s, .Track { action: .Add }, mut cmds)
+        update_studio(mut s, .SelectTrack { idx: 0 }, mut cmds)
+        s.session.begin_edit("Pan")
+        s.session.tracks[0].pan = 0.4
+        assert s.session.finish_edit()
+        update_studio(mut s, .SelectTrack { idx: 1 }, mut cmds)
+        hum_test_hold(mut s)
+        assert hum_test_held(s.session, 57)
+        update_studio(mut s, .Undo, mut cmds)
+        assert s.session.selected_track == 0 && s.session.tracks[0].pan == 0.0
+        assert hum_released(s, 1) && s.session.recent.keys[0].off.is_some()
+        hum_test_hold(mut s)
+        update_studio(mut s, .Redo, mut cmds)
+        assert s.session.selected_track == 1 && hum_released(s, 0)
+        assert s.session.recent.keys[0].off.is_some()
+    }
+}
+
+test "Hum rejected by a group bus or muted track sends no controllers" {
+    let s = hum_test_state(HumSettings { expression: .Expressive })
+    let bus = create_group(mut s.session, GroupArgs { name: "Group", members: [0] })?
+    assert s.session.selected_track == bus
+    hum_test_hold(mut s)
+    assert hum_released(s, bus) && !s.session.tracks[bus].live.dirty
+    select_track(mut s, 0)
+    s.session.tracks[0].muted = true
+    hum_test_hold(mut s)
+    assert hum_released(s, 0) && !s.session.tracks[0].live.dirty && s.session.recent.keys.is_empty()
+}
+
+test "Hum guarded active recording captures both controllers and releases on successive Take Lanes" {
+    let s = hum_test_state(HumSettings { expression: .Expressive })
+    let tone: Vec<f32> = []
+    hum_test_tone(mut tone, 220.0, 240, 0.1, 0.25, 0.2)
+    hum_test_silence(mut tone, 100)
+    s.session.set_loop(0, 1)
+    begin_recording(mut s.session, TakeSettings { count_in: false, passes: 2 })?
+    for pass in 0..2u64 {
+        assert s.session.take.active && s.session.take.pass == pass
+        tick_for_test(mut s.session, 480)
+        hum_budget_route(mut s.keys.hum, mut s.session, tone)
+        assert s.session.take.notes.len() == 1 && s.session.take.lanes.len() == 2
+        assert s.session.take.lanes[0].points.len() > 2 && s.session.take.lanes[1].points.len() > 2
+        assert hum_released(s, 0)
+        s.session.playhead_frames = s.session.frame_at(s.session.take.end.to_f64()) - 32
+        let _ = playback_budget(mut s.session)
+    }
+    finish_recording(mut s.session, false)?
+    assert s.session.tracks[0].takes.len() == 2
+    for lane in s.session.tracks[0].takes {
+        assert lane.notes.len() == 1 && lane.notes[0].pitch == 57 && lane.controllers.len() == 2
+    }
+}
+
+test "Hum held over count-in and pass wrap seeds bend and CC11 at each downbeat" {
+    let s = hum_test_state(HumSettings { expression: .Expressive })
+    let x: Vec<f32> = []
+    hum_test_tone(mut x, 220.0, 150, 0.12, 0.25)
+    s.session.set_loop(1, 2)
+    begin_recording(mut s.session, TakeSettings { count_in: true, passes: 2 })?
+    hum_budget_route(mut s.keys.hum, mut s.session, x)
+    assert hum_test_held(s.session, 57) && s.session.take.lanes.is_empty()
+    let bend = ((s.session.tracks[0].live.bend ?? 0.0f32) + 1.0f32) * 0.5f32
+    let expression = s.session.tracks[0].live.expression ?? 1.0f32
+    assert bend != 0.5 && expression < 0.5
+    s.session.take.count_left = 32
+    for pass in 0..2u64 {
+        if pass == 1 { s.session.playhead_frames = s.session.frame_at(s.session.take.end.to_f64()) - 32 }
+        let _ = playback_budget(mut s.session)
+        assert s.session.take.count_left == 0 && s.session.take.pass == pass
+        assert s.session.take.velocity[57] > 0 && s.session.take.lanes.len() == 2
+        for lane in s.session.take.lanes {
+            assert lane.points.len() == 1 && lane.points[0].tick == s.session.take.first
+            assert lane.points[0].value == (if lane.target.control == .PitchBend { bend } else { expression })
+        }
+    }
+    finish_recording(mut s.session, false)?
+    assert s.session.tracks[0].takes.len() == 2
+    for t in s.session.tracks[0].takes { assert t.controllers.len() == 2 && t.notes.len() == 1 }
+}
+
+test "Hum Panic records neutral CC11 and bend before clearing live overrides" {
+    provide { LiveAudio } {
+        let s = hum_test_state(HumSettings { expression: .Expressive })
+        begin_recording(mut s.session, TakeSettings { count_in: false })?
+        hum_test_hold(mut s)
+        assert hum_test_held(s.session, 57)
+        tick_for_test(mut s.session, 240)
+        perform_action(mut s, .Panic)?
+        assert hum_released(s, 0) && s.session.take.notes.len() == 1
+        assert s.session.take.lanes.len() == 2
+        for lane in s.session.take.lanes {
+            let point = lane.points[lane.points.len()-1]
+            assert point.tick == 240
+            assert point.value == (if lane.target.control == .PitchBend { 0.5f32 } else { 1.0f32 })
+        }
+    }
+}
+
+test "Hum A/B preview closes Capture on A and never carries a B note back" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = hum_test_state(HumSettings { expression: .Expressive })
+        s.keys.hum.opened = true
+        assert handle_session_tool(mut s.session, "propose_edits", PAN_REVIEW) is .Ok(_)
+        hum_test_hold(mut s)
+        assert s.session.recent.keys.len() == 1 && s.session.recent.keys[0].off.is_none()
+        do_assist(mut s, .Review { id: 1, action: .Preview })?
+        assert s.session.auditioning() && hum_released(s, 0)
+        assert s.keys.hum.flush_input && s.keys.hum.buffered == 0
+        let closed = s.session.recent.keys[0].off
+        assert closed.is_some()
+        s.keys.hum.flush_input = false
+        hum_test_hold(mut s)
+        assert hum_test_held(s.session, 57)
+        do_assist(mut s, .Review { id: 1, action: .Original })?
+        assert !s.session.auditioning() && hum_released(s, 0) && s.keys.hum.flush_input
+        assert s.session.recent.keys.len() == 1 && s.session.recent.keys[0].off == closed
+    }
+}
+
+test "Hum New Project discards pending onset, queued microphone input and old history" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let s = hum_test_state(HumSettings {})
+        s.keys.hum.opened = true
+        let cmds = ui.Cmds.new<StudioMsg>()
+        let x: Vec<f32> = []
+        hum_test_tone(mut x, 220.0, 80)
+        for i in 0..x.len() {
+            hum_process_block(mut s.keys.hum, mut s.session, x[i..i+1], 0)
+            if s.keys.hum.engine.pending_hops == 1 { break }
+        }
+        assert s.keys.hum.engine.pending_hops == 1 && !hum_test_held(s.session, 57)
+        update_studio(mut s, .File { action: .New }, mut cmds)
+        assert s.keys.hum.enabled && s.keys.hum.opened && s.keys.hum.flush_input
+        assert s.keys.hum.engine.pending_hops == 0 && s.keys.hum.buffered == 0
+        hum_process_block(mut s.keys.hum, mut s.session, x[0..HUM_HOP], 0)
+        assert s.session.recent.keys.is_empty() && hum_released(s, 0)
+    }
+}
+
+test "Hum a quarter-scale 7560 Hz tone through the native decimator produces no phantom A4" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tympanic-hum-")?
+        defer tmp.close_quiet()
+        let exe = "${tmp.path()}/capture"
+        let cc = std.sys.command("cc")
+        cc.args = ["-std=c11", "scripts/check_audio_in_ring.c", "-pthread", "-ldl", "-lm", "-o", exe.clone()]
+        let _ = std.sys.Process.run(cc)?
+        let run = std.sys.command(exe)
+        run.args = ["--alias-samples"]
+        let result = std.sys.Process.run(run)?
+        let samples: Vec<f32> = std.json.decode(result.stdout)?
+        assert samples.len() == 1600
+        let s = hum_test_state(HumSettings {})
+        hum_test_feed(mut s, samples)
+        assert s.session.recent.keys.is_empty() && !s.keys.hum.reading.sounding
+        let control: Vec<f32> = []
+        hum_test_tone(mut control, 440.0, 200, 0.25)
+        hum_test_feed(mut s, control)
+        assert hum_test_held(s.session, 69)
     }
 }
