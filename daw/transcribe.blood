@@ -28,17 +28,55 @@ priv struct StemNotes {
     end: u32 = 0
 }
 
-priv fn read_stem(path: str) -> audio.WavClip needs { std.sys.Fs } fails { StudioError } {
+priv fn check_stem_size(c: Conductor, channels: u16, rate: u32, frames: u64) fails { StudioError } {
+    if channels == 0 || channels > 2 || rate < 8000 || rate > 192000 {
+        fail StudioError { detail: "Choose a mono or stereo WAV at 8–192 kHz" }
+    }
+    let limit = c.frame_at(c.bar_start(STUDIO_MAX_BARS).to_f64())
+    if frames * audio.SR.to_u64() > limit * rate.to_u64() { fail StudioError { detail: "WAV exceeds 64 project bars" } }
+}
+
+// Blood 0.0.28 keeps audio.wav_parse_info private. Walk RIFF sizes only,
+// before decode_wav_mono allocates a float for every declared frame.
+// Match the decoder's last fmt/data chunks, odd padding and streamed sizes.
+priv fn preflight_stem(c: Conductor, data: [u8]) fails { StudioError } {
+    let bad = StudioError { detail: "Invalid WAV header or chunk size" }
+    if data.len() < 44 { fail bad }
+    let size = std.bytes.load_u32_le(data, 4).to_u64()
+    let streamed = size == std.u32.MAX_U64
+    let end = if streamed { data.len() } else { size + 8 }
+    if end > data.len() { fail bad }
+    let channels = 0u16
+    let rate = 0u32
+    let align = 0u16
+    let bytes = 0u64
+    let pos = 12u64
+    while pos + 8 <= end {
+        let tag = std.bytes.load_u32_le(data, pos)
+        let n = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        pos += 8
+        if streamed && n == std.u32.MAX_U64 && tag == 0x61746164 { n = end - pos }
+        if n > end - pos { fail bad }
+        if tag == 0x20746D66 { // 'fmt '
+            if n < 16 { fail bad }
+            channels = std.bytes.load_u16_le(data, pos + 2)
+            rate = std.bytes.load_u32_le(data, pos + 4)
+            align = std.bytes.load_u16_le(data, pos + 12)
+        } else if tag == 0x61746164 { bytes = n } // 'data'
+        pos += n + (n & 1u64)
+    }
+    if align == 0 { fail bad }
+    check_stem_size(c, channels, rate, bytes / align.to_u64())?
+}
+
+priv fn read_stem(path: str, c: Conductor) -> audio.WavClip needs { std.sys.Fs } fails { StudioError } {
     check_path(path)?
     if !std.text.ascii_lower_str(path).ends_with(".wav") { fail StudioError { detail: "Choose a .wav stem" } }
     let data = std.sys.Fs.read_regular_bounded(path, 64 * 1024 * 1024) catch {
         std.sys.IoError { .. } => fail StudioError { detail: "Cannot read WAV. Choose a local file up to 64 MiB." }
     }
-    let clip = audio.decode_wav_mono(data.view_of()) catch { audio.Error { detail } => fail StudioError { detail } }
-    if clip.source_channels > 2 || clip.sample_rate < 8000 || clip.sample_rate > 192000 {
-        fail StudioError { detail: "Choose a mono or stereo WAV at 8–192 kHz" }
-    }
-    clip
+    preflight_stem(c, data.view_of())?
+    audio.decode_wav_mono(data.view_of()) catch { audio.Error { detail } => fail StudioError { detail } }
 }
 
 priv fn stem_tick(c: Conductor, sample: u64) -> u32 {
@@ -53,19 +91,48 @@ priv fn stem_snap(s: DawSession, tick: u32, strength: u32) -> u32 {
 }
 
 // Append sorted breakpoints. Short flat sections need just their endpoints.
-priv fn stem_point(mut lane: AutomationLane, tick: u32, value: f32) fails { StudioError } {
+priv fn stem_point(mut lane: AutomationLane, tick: u32, value: f32) {
     let n = lane.points.len()
-    if n > 0 && lane.points[n - 1].tick == tick {
+    if (n > 0 && lane.points[n - 1].tick == tick) ||
+        (n >= 2 && lane.points[n - 2].value == value && lane.points[n - 1].value == value) {
         lane.points[n - 1] = ControlPoint { tick, value }
-    } else if n >= 2 && lane.points[n - 2].value == value && lane.points[n - 1].value == value {
-        lane.points[n - 1].tick = tick
-    } else { lane_anchor(mut lane, tick, value, .Linear)? }
+    } else { lane.points.push(ControlPoint { tick, value }) }
 }
 
-priv fn stem_reset(mut lane: AutomationLane, tick: u32, base: f32) fails { StudioError } {
+priv fn stem_reset(mut lane: AutomationLane, tick: u32, base: f32) {
     lane.points[lane.points.len() - 1].curve = .Hold
-    stem_point(mut lane, tick, base)?
+    stem_point(mut lane, tick, base)
     lane.points[lane.points.len() - 1].curve = .Hold
+}
+
+// The offline draft has at most one point per hop plus note releases.
+// Always retain both endpoints. Spend the remaining budget on attacks
+// and resets before interior samples, distributing cuts across the take.
+priv fn limit_stem_lane(mut lane: AutomationLane, limit: u64) {
+    let n = lane.points.len()
+    if n <= limit { return }
+    let edges = 0u64
+    for i in 1..(n - 1) { if lane.points[i - 1].curve == .Hold { edges += 1 } }
+    let slots = limit - 2
+    let keep_edges = edges <= slots
+    let available = if keep_edges { n - 2 - edges } else { edges }
+    let quota = if keep_edges { slots - edges } else { slots }
+    let result: Vec<ControlPoint> = Vec.with_capacity(limit)
+    result.push(lane.points[0])
+    let balance = 0u64
+    for i in 1..(n - 1) {
+        let edge = lane.points[i - 1].curve == .Hold
+        if edge { result[result.len() - 1].curve = .Hold }
+        if edge != keep_edges {
+            balance += quota
+            if balance < available { continue }
+            balance -= available
+        } else if !edge { continue }
+        result.push(lane.points[i])
+    }
+    result[result.len() - 1].curve = .Hold
+    result.push(lane.points[n - 1])
+    lane.points = move result
 }
 
 @derive(Copy)
@@ -78,43 +145,75 @@ priv struct StemRegion {
     stop: u32
 }
 
+// Raw gates are disjoint. Partial snapping can move both edges past the
+// raw gate, so trimming just one edge can leave an empty or inverted note.
+priv fn place_stem_region(mut regions: Vec<StemRegion>, s: DawSession, strength: u32,
+    first: u64, end: u64, a: u32, b: u32) {
+    if a >= b { return }
+    let start = stem_snap(s, a, strength)
+    let stop = stem_snap(s, b, strength)
+    if start >= stop { start = a; stop = b }
+    let i = regions.len()
+    regions.push(StemRegion { first, end, a, b, start, stop })
+    while i > 0 && regions[i - 1].stop > regions[i].start {
+        regions[i].start = std.num.max(regions[i].start, regions[i].a)
+        if regions[i].start >= regions[i].stop {
+            regions[i].start = regions[i].a
+            regions[i].stop = regions[i].b
+        }
+        i -= 1
+        regions[i].stop = std.num.min(regions[i].stop, regions[i].b)
+        if regions[i].stop > regions[i].start { break }
+        // Restoring the earlier attack can now overlap its own predecessor.
+        regions[i].start = regions[i].a
+        regions[i].stop = regions[i].b
+    }
+}
+
 priv fn stem_region(mut regions: Vec<StemRegion>, s: DawSession, strength: u32, first: u64, end: u64, samples: u64) {
     if end < first + 4 { return }
     let a = stem_tick(s.conductor, first * MONO_HOP)
     let b = stem_tick(s.conductor, std.num.min(samples, end * MONO_HOP))
-    let start = stem_snap(s, a, strength)
-    let stop = stem_snap(s, b, strength)
-    // If the grid would swallow a short note, preserve both raw edges.
-    // Trim adjacent gates against those edges before mapping their curves.
-    if start == stop { start = a; stop = b }
-    if !regions.is_empty() {
-        let i = regions.len() - 1
-        if regions[i].stop > start {
-            regions[i].stop = std.num.min(regions[i].stop, regions[i].b)
-            start = std.num.max(start, a)
+    place_stem_region(mut regions, s, strength, first, end, a, b)
+}
+
+// Ignore the uncertain transition, then cover a 5 Hz vibrato cycle without
+// centering a long glide on its destination. With no wheel use the full gate.
+priv fn stem_pitch(frames: [MonoFrame], lead: u64, bend: bool) -> f32 {
+    let pitches: Vec<f32> = []
+    if bend {
+        for i in lead..std.num.min(lead + 20, frames.len()) {
+            if frames[i].pitch > 0.0 { pitches.push(frames[i].pitch) }
         }
     }
-    regions.push(StemRegion { first, end, a, b, start, stop })
+    if pitches.len() < 3 {
+        pitches.clear()
+        for f in frames { if f.pitch > 0.0 { pitches.push(f.pitch) } }
+    }
+    if pitches.len() < 3 { return 0.0 }
+    pitches.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let m = pitches.len() / 2
+    std.f32.round((pitches[m] + pitches[(pitches.len() - 1) / 2]) * 0.5f32)
 }
 
 priv fn finish_stem_note(mut out: StemNotes, c: Conductor, args: TranscribeArgs, frames: [MonoFrame],
-    span: StemRegion, stride: u64) fails { StudioError }
+    span: StemRegion) fails { StudioError }
 {
     let StemRegion { first, end, a, b, start, stop } = span
-    // A boundary is backdated. Its first estimates can still contain the
-    // previous tone. Choose the clearest reading just inside the new gate.
     let lead = first + std.num.min(3u64, (end - first) / 2)
-    for j in lead..std.num.min(first + 7, end) {
-        if frames[j].pitch > 0.0 && (frames[lead].pitch == 0.0 || frames[j].clarity > frames[lead].clarity) { lead = j }
-    }
-    let pitch = std.f32.round(frames[lead].pitch)
+    let pitch = stem_pitch(frames[first..end], lead - first, args.pitch_bend)
+    if pitch < 24.0 || pitch > 108.0 { return }
     let peak = 0.0f32
-    let voiced = 0u64
+    // Only voiced bass hops have period-matched RMS. Bridge unvoiced
+    // boundaries with the nearest measured level instead of a 10 ms peak.
+    let bass = pitch < 40.0
+    let level = 0.0f32
     for i in first..end {
+        if bass && frames[i].pitch == 0.0 { continue }
+        if level == 0.0 { level = frames[i].rms }
         peak = std.num.max(peak, frames[i].rms)
-        if frames[i].pitch > 0.0 { voiced += 1 }
     }
-    if voiced < 3 || pitch < 24.0 || pitch > 108.0 { return }
+    if peak == 0.0 { return }
     if out.notes.len() >= STUDIO_MAX_NOTES { fail StudioError { detail: "Too many notes. Choose a shorter stem." } }
     let velocity = std.num.clamp(std.f32.round(127.0f32 * std.f32.sqrt(peak * 1.414214f32)), 16.0f32, 127.0f32)
     out.notes.push(DawNote { id: out.notes.len() + 1, start_tick: start, dur_tick: stop - start,
@@ -125,9 +224,8 @@ priv fn finish_stem_note(mut out: StemNotes, c: Conductor, args: TranscribeArgs,
     // Remap in ticks, not wall time. An interior tempo change still lands
     // at the right musical instant. Bend is relative to the *unsnapped*
     // pitch, so the wheel cannot undo a subsequent scale correction.
-    let current = frames[lead].pitch
-    let i = first
-    loop {
+    let current = if frames[lead].pitch > 0.0 { frames[lead].pitch } else { pitch }
+    for i in first..end {
         let src = stem_tick(c, i * MONO_HOP)
         let pos = (src - a).to_u64() * (stop - start).to_u64() / (b - a).to_u64()
         let tick = std.num.min(stop - 1, start + pos.to_u32())
@@ -137,27 +235,28 @@ priv fn finish_stem_note(mut out: StemNotes, c: Conductor, args: TranscribeArgs,
         }
         if args.pitch_bend {
             let wheel = audio.clamp_f32(0.5f32 + (current - pitch) * 0.25f32, 0.0, 1.0)
-            stem_point(mut out.bend, tick, wheel)?
+            stem_point(mut out.bend, tick, wheel)
         }
-        if args.expression { stem_point(mut out.expression, tick, frames[i].rms / peak)? }
-        if i == end - 1 { break }
-        i = std.num.min(end - 1, i + stride)
+        if args.expression {
+            if !bass || frames[i].pitch > 0.0 { level = frames[i].rms }
+            stem_point(mut out.expression, tick, level / peak)
+        }
     }
-    if args.pitch_bend { stem_reset(mut out.bend, stop, 0.5)? }
-    if args.expression { stem_reset(mut out.expression, stop, 1.0)? }
+    if args.pitch_bend { stem_reset(mut out.bend, stop, 0.5) }
+    if args.expression { stem_reset(mut out.expression, stop, 1.0) }
 }
 
 priv fn analyze_stem(mut s: DawSession, args: TranscribeArgs, clip: audio.WavClip) -> StemNotes fails { StudioError } {
     if args.strength > 100 { fail StudioError { detail: "Grid strength must be 0–100 percent" } }
+    check_stem_size(s.conductor, clip.source_channels, clip.sample_rate, clip.samples.len())?
     let samples = audio.resampled_frames(clip.samples.len(), clip.sample_rate, MONO_RATE)
-    let limit = s.conductor.frame_at(s.conductor.bar_start(STUDIO_MAX_BARS).to_f64())
-    if samples * (audio.SR / MONO_RATE).to_u64() > limit { fail StudioError { detail: "WAV exceeds 64 project bars" } }
     if samples < 4 * MONO_HOP { fail StudioError { detail: "Choose a longer WAV stem" } }
     let tracker = MonoTracker.new(args.pitch_bend)
-    let padded = Vec.filled(MONO_LEAD + samples + tracker.span(), 0.0f32)
+    let lead = tracker.lead()
+    let padded = Vec.filled(lead + samples + tracker.span(), 0.0f32)
     let resampler = audio.MonoResampler.new(clip.sample_rate, MONO_RATE)
-    let n = resampler.process(clip.samples, mut padded.items.slice_mut(MONO_LEAD, MONO_LEAD + samples + 1))
-    let tail = resampler.flush(mut padded.items.slice_mut(MONO_LEAD + n.written, MONO_LEAD + samples + 1))
+    let n = resampler.process(clip.samples, mut padded.items.slice_mut(lead, lead + samples + 1))
+    let tail = resampler.flush(mut padded.items.slice_mut(lead + n.written, lead + samples + 1))
     if n.consumed != clip.samples.len() || n.written + tail < samples {
         fail StudioError { detail: "Could not resample the complete stem" }
     }
@@ -180,11 +279,10 @@ priv fn analyze_stem(mut s: DawSession, args: TranscribeArgs, clip: audio.WavCli
         frames.push(f)
     }
     if first is .Some(start) { stem_region(mut regions, s, args.strength, start, count, samples) }
-    // Reserve room for per-note endpoints, resets and splice anchors.
-    let reserved = std.num.min(MAX_LANE_POINTS - 1, 3 * regions.len() + 2)
-    let stride = 1 + count / (MAX_LANE_POINTS - reserved)
-    for span in regions { finish_stem_note(mut out, s.conductor, args, frames, span, stride)? }
+    for span in regions { finish_stem_note(mut out, s.conductor, args, frames, span)? }
     if out.notes.is_empty() { fail StudioError { detail: "No clear monophonic notes found in this stem" } }
+    limit_stem_lane(mut out.bend, MAX_LANE_POINTS)
+    limit_stem_lane(mut out.expression, MAX_LANE_POINTS)
     if args.snap_scale { quantize_pitches(mut out.notes, fx_scale(s.root_pc, s.mode), false)? }
     out
 }
@@ -203,12 +301,22 @@ priv fn fit_stem_bend(mut lane: AutomationLane, inst: DawInstrument) fails { Stu
     for p in mut lane.points { p.value = audio.clamp_f32(0.5f32 + (p.value - 0.5f32) * 2.0f32 / width, 0.0, 1.0) }
 }
 
-priv fn apply_stem_lane(mut tr: DawTrack, source: AutomationLane) fails { StudioError } {
-    if source.points.is_empty() { return }
+priv fn apply_stem_lane(mut tr: DawTrack, move source: AutomationLane) -> bool fails { StudioError } {
+    if source.points.is_empty() { return false }
     let end = source.points[source.points.len() - 1].tick
     let old = track_envelope(tr, source.target)
-    let result = splice_envelope(old, source, end, tr.lane_base(source.target))?
+    let base = tr.lane_base(source.target)
+    // Count the exact outside points, including nonlinear cut edges. If
+    // even one attack cannot fit, keep the old lane and tell the reviewer.
+    let probe = AutomationLane { target: source.target, points: [source.points[0]] }
+    let .Ok(shell) = try splice_envelope(old, probe, end, base) else { return false }
+    let room = std.num.min(MAX_LANE_POINTS, MAX_TRACK_POINTS - tr.point_count() + old.points.len())
+    if shell.points.len() > room { return false }
+    // The probe includes the attack, and splice replaces our final reset.
+    limit_stem_lane(mut source, room - shell.points.len() + 2)
+    let result = splice_envelope(old, source, end, base)?
     tr.replace_lane(move result)?
+    true
 }
 
 priv fn prepare_transcription(move original: StudioSessionDoc, args: TranscribeArgs) -> EditDraft
@@ -219,7 +327,7 @@ priv fn prepare_transcription(move original: StudioSessionDoc, args: TranscribeA
     let i = if args.new_track { trial.add_track(.Modal { kind: .FeltPiano }, "Transcription")? }
         else { checked_track(trial, args.track_idx ?? trial.selected_track)? }
     if trial.tracks[i].bus || trial.tracks[i].inst.kind == .Drums { fail StudioError { detail: "Choose a pitched instrument track" } }
-    let take = analyze_stem(mut trial, args, read_stem(args.in_path)?)?
+    let take = analyze_stem(mut trial, args, read_stem(args.in_path, trial.conductor)?)?
     let count = take.notes.len()
     if count + trial.tracks[i].notes.len() > STUDIO_MAX_NOTES || count >= std.u64.MAX - trial.next_note_id {
         fail StudioError { detail: "Not enough free notes. Choose a shorter stem or a new track." }
@@ -231,13 +339,17 @@ priv fn prepare_transcription(move original: StudioSessionDoc, args: TranscribeA
         trial.tracks[i].notes.push(added)
     }
     if args.pitch_bend { fit_stem_bend(mut take.bend, trial.tracks[i].inst)? }
-    apply_stem_lane(mut trial.tracks[i], take.bend)?
-    apply_stem_lane(mut trial.tracks[i], take.expression)?
     let steps: Vec<str> = ["Add ${note_amount(count)} to track ${i + 1} · ${trial.tracks[i].name}"]
     if args.snap_scale { steps.push("Snap to ${tympanic.theory.pitch_name(trial.root_pc)} ${trial.mode.label()}") }
     if args.strength > 0 { steps.push("Quantize ${args.strength}% to ${grid_label(trial.grid_ticks)}") }
-    if args.pitch_bend { steps.push("Write pitch bend over the take") }
-    if args.expression { steps.push("Write expression over the take") }
+    if args.pitch_bend {
+        let wrote = apply_stem_lane(mut trial.tracks[i], move take.bend)?
+        steps.push(if wrote { "Write pitch bend over the take" } else { "Keep pitch bend unchanged (point limit)" })
+    }
+    if args.expression {
+        let wrote = apply_stem_lane(mut trial.tracks[i], move take.expression)?
+        steps.push(if wrote { "Write expression over the take" } else { "Keep expression unchanged (point limit)" })
+    }
     assemble_draft(args.expected_revision, "Transcribe WAV", "Compare the detected melody with the original project.",
         move steps, move original, StudioSessionDoc.from_session(trial))?
 }
@@ -253,7 +365,7 @@ pub fn transcribe_midi(args: TranscribeArgs, bpm: f32, grid: u32, key: (u8, tymp
     s.grid_ticks = grid
     s.root_pc = key.0
     s.mode = key.1
-    let take = analyze_stem(mut s, args, read_stem(args.in_path)?)?
+    let take = analyze_stem(mut s, args, read_stem(args.in_path, s.conductor)?)?
     let tr = tympanic.midi.MidiTrack { name: "Transcription", notes: wire_notes(take.notes, 0, take.end) }
     take.bend.emit_controls(mut tr, take.end)
     take.expression.emit_controls(mut tr, take.end)

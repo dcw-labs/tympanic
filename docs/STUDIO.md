@@ -35,7 +35,9 @@ In **Project → Transcribe WAV**, click **Browse…** or enter the path of one 
 3. **Snap to scale** uses the project key and mode. Click **Quantize** to cycle from 0% to 100% in 25% steps. The grid restarts at each bar. Short notes keep their timing if both ends would land on the same grid line.
 4. Click **Create proposal**. Compare **A Original** and **B Preview**, then **Apply** or **Dismiss**. One Undo restores the previous project. A conflicting edit during analysis discards the result. After applying, use Piano Roll to correct uncertain notes.
 
-The tracker measures a new frame every 10 ms and filters out gates shorter than four frames. It targets fundamentals from 32 to 1400 Hz. A longer glide can start another note once it approaches the two-semitone wheel limit. Each track holds up to 4,096 notes and each lane up to 4,096 points.
+The tracker measures a new frame every 10 ms and filters out gates shorter than four frames. It targets fundamentals from 32 to 1400 Hz. A longer glide can start another note once it approaches the two-semitone wheel limit.
+
+Each track holds up to 4,096 notes and each lane up to 4,096 points. Studio simplifies dense curves to fit around existing automation, giving priority to attacks and releases. If a lane has no room, the proposal tells you which control will stay unchanged. Choose **New track** to give both curves the full point budget.
 
 ### Transcribe from the command line
 

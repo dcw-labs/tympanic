@@ -288,6 +288,16 @@ test "Transcribe distinguishes low harmonics from a fresh same-pitch attack" {
     let s = DawSession.new_project()
     let low = analyze_stem(mut s, stem_args(), bass)?
     assert low.notes.len() == 1 && low.notes[0].pitch == 28
+    let args = stem_args()
+    args.expression = true
+    for hz in [32.7032f64, 41.2034, 49.0] {
+        let tone = stem_fixture()
+        stem_tone(mut tone, hz, 500)
+        let take = analyze_stem(mut s, args, tone)?
+        for p in take.expression.points {
+            if p.tick > 40 && p.tick < 440 { assert p.value > 0.96 }
+        }
+    }
     let repeated = stem_fixture()
     stem_tone(mut repeated, 440.0, 400, 0.08)
     stem_tone(mut repeated, 440.0, 400, 0.65)
@@ -309,6 +319,10 @@ test "Transcribe rejects silent, malformed and overlong WAV input without a prop
         let long = stem_fixture()
         long.samples = Vec.filled(128 * 8000 + 1, 0.0f32)
         assert (try analyze_stem(mut s, stem_args(), long)).is_err()
+        for bytes in [audio.encode_wav_mono_i16(long.samples, MONO_RATE)?,
+            audio.encode_wav_mono_i16(silence, 4000)?, audio.encode_wav_pcm16([1, 2, 3], MONO_RATE, 3)?] {
+            assert (try preflight_stem(s.conductor, bytes)).is_err()
+        }
     }
 }
 
@@ -336,4 +350,105 @@ test "Transcribe keeps the expression envelope on the sample clock through a mid
     // 0.5 and 1.0 seconds fall at ticks 480 and 720 on this map.
     assert (take.expression.curve_at(480.0) - 0.4).abs() < 0.03
     assert (take.expression.curve_at(720.0) - 0.7).abs() < 0.03
+}
+
+test "Transcribe partial snapping repairs both inverted and zero-width gates including the predecessor" {
+    let s = DawSession.new_project()
+    s.grid_ticks = 120
+    // At 99%, [62,110] -> [119,120] meets a collapsed [110,148].
+    // Its mirror trims the next start instead. 119 and 121 give equality.
+    for ticks in [[0u32, 62, 110, 148], [92, 130, 178, 240], [0, 62, 119, 157], [83, 121, 178, 240]] {
+        for strength in 0..101u64 {
+            let regions: Vec<StemRegion> = []
+            for i in 0..3u64 { place_stem_region(mut regions, s, strength.to_u32(), i, i + 1, ticks[i], ticks[i + 1]) }
+            assert regions.len() == 3
+            for i in 0..3u64 {
+                assert regions[i].start < regions[i].stop
+                if i > 0 { assert regions[i - 1].stop <= regions[i].start }
+                if strength == 99 { assert regions[i].start == ticks[i] && regions[i].stop == ticks[i + 1] }
+            }
+        }
+    }
+}
+
+test "Transcribe median survives four missing onset estimates and a vibrato crest" {
+    let frames = Vec.filled(40, MonoFrame { pitch: 69.0, rms: 0.4 })
+    for i in 3..7u64 { frames[i].pitch = 0.0 }
+    assert stem_pitch(frames, 3, true) == 69.0
+    for i in 0..40u64 { frames[i].pitch = 69.0f32 + 0.65f32 * std.f32.sin(std.f32.PI * i.to_f32() / 10.0f32) }
+    for bend in [true, false] { assert stem_pitch(frames, 3, bend) == 69.0 }
+}
+
+test "Transcribe one hot dropout then an octave glitch leaves the sustained note intact" {
+    let t = MonoTracker.new()
+    let clip = stem_fixture()
+    stem_tone(mut clip, 440.0, 100)
+    stem_tone(mut clip, 880.0, 100)
+    for _ in 0..6 { let _ = t.frame(clip.samples) }
+    let dc = Vec.filled(t.span(), 0.35f32)
+    let gap = t.frame(dc)
+    assert gap.pitch == 0.0 && !gap.offset
+    for at in [800u64, 0] {
+        let f = t.frame(clip.samples[at..])
+        assert !f.onset && !f.offset && (f.pitch - 69.0).abs() < 0.05
+    }
+}
+
+test "Transcribe hum window, gate confirmation, reset and bad sample recovery" {
+    let cfg = MonoConfig.hum()
+    let t = MonoTracker.configured(cfg)
+    assert t.span() - t.lead() <= MONO_RATE.to_u64() / 40
+    let clip = stem_fixture()
+    clip.samples = Vec.filled(t.lead(), 0.0f32)
+    stem_tone(mut clip, 75.0, 100)
+    assert mono_budget(mut t, clip.samples).onset
+    for x in [std.f32.NAN, std.f32.INFINITY, -std.f32.MAX] {
+        clip.samples[100] = x
+        assert mono_budget(mut t, clip.samples).offset
+        assert mono_budget(mut t, clip.samples[128..]).onset
+    }
+    cfg.onset_frames = 2
+    cfg.gate_on = 0.1
+    let confirmed = MonoTracker.configured(cfg)
+    let quiet = stem_fixture()
+    stem_tone(mut quiet, 100.0, 100, 0.05)
+    assert confirmed.frame(quiet.samples).pitch == 0.0
+    for _ in 0..2 {
+        confirmed.reset()
+        assert !confirmed.frame(clip.samples[128..]).onset
+        let f = confirmed.frame(clip.samples[208..])
+        assert f.onset && f.back == 1
+    }
+}
+
+test "Transcribe dense curves reserve the old lane and splice anchors, even at capacity" {
+    let s = DawSession.new_project()
+    let lane = AutomationLane { target: LaneId { control: .PitchBend } }
+    let old = AutomationLane { target: lane.target }
+    for i in 0..1500u64 {
+        let tick = 50 + 40 * i.to_u32()
+        stem_point(mut lane, tick, 0.4)
+        stem_point(mut lane, tick + 10, 0.6)
+        stem_reset(mut lane, tick + 30, 0.5)
+    }
+    limit_stem_lane(mut lane, MAX_LANE_POINTS)
+    assert lane.valid() && lane.points.len() == MAX_LANE_POINTS
+    for i in 0..MAX_LANE_POINTS { old.points.push(ControlPoint { tick: 61000 + i.to_u32(), value: 0.3 }) }
+    s.tracks[0].replace_lane(old.clone())?
+    assert !apply_stem_lane(mut s.tracks[0], lane.clone())? && s.tracks[0].automation[0] == old
+    old.points.truncate(800)
+    s.tracks[0].replace_lane(move old)?
+    assert apply_stem_lane(mut s.tracks[0], move lane)?
+    let result = s.tracks[0].automation[0]
+    assert result.valid() && result.points.len() == MAX_LANE_POINTS
+    assert result.curve_at(49.0) == 0.3 && result.curve_at(50.0) == 0.4 && result.curve_at(61799.0) == 0.3
+}
+
+test "Transcribe a flat reset followed by a ramp leaves a linear outgoing segment" {
+    let lane = AutomationLane { target: LaneId { control: .PitchBend } }
+    stem_point(mut lane, 0, 0.5)
+    stem_reset(mut lane, 20, 0.5)
+    stem_point(mut lane, 40, 0.5)
+    stem_point(mut lane, 60, 1.0)
+    assert lane.curve_at(50.0) == 0.75
 }
