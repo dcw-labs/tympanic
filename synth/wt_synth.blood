@@ -66,10 +66,16 @@ pub enum WtFilterMode {
     Flange
     Formant
     DiodeAcid
+    VintageLadder
+    ObXd12
+    ObXd24
+    K35
 }
 
 @derive(Copy, Eq, std.Json)
 pub struct WtOscConfig {
+    pub spectral: SpectralWarp = .Off
+    pub spectral_amount: f32 = 0.0
     pub enabled: bool = true
     pub wt: WtPreset = .AnalogSaw
     pub level: f32 = 0.72f32
@@ -119,6 +125,8 @@ pub struct WtFilterConfig {
 
 /// Complete `TympWT` voice & modulation patch (FX rack attaches cleanly downstream).
 pub struct WtCorePatch {
+    pub table_a: str = ""
+    pub table_b: str = ""
     pub name: str = "Init Wavetable"
     pub osc_a: WtOscConfig = WtOscConfig {}
     pub osc_b: WtOscConfig = WtOscConfig { enabled: false, wt: .BasicShapes, level: 0.5f32 }
@@ -215,7 +223,8 @@ priv fn warp_x4(ps: simd<f32, 4>, mode: WarpMode, amt: f32, mod_sig: f32) -> (si
     let a = audio.clamp_f32(amt, 0.0f32, 1.0f32)
     match mode {
         .FmFromB | .FmFromSub => {
-            let off = std.simd.f32x4.splat(a * 0.85f32 * mod_sig)
+            let shift = a * 0.85f32 * mod_sig
+            let off = std.simd.f32x4.splat(if shift.abs() > 1.0f32 { audio.wrap01(shift) } else { shift })
             (audio.wrap01_x4(ps + off), one)
         }
         .AmFromB => {
@@ -236,7 +245,10 @@ priv fn warp_x4(ps: simd<f32, 4>, mode: WarpMode, amt: f32, mod_sig: f32) -> (si
             let mul = std.simd.f32x4.splat(1.0f32 + 7.0f32 * a)
             let win = std.simd.f32x4.splat(0.5f32) - std.simd.f32x4.splat(0.5f32) * audio.fast_sin01_x4(audio.wrap01_x4(w + std.simd.f32x4.splat(0.25f32)))
             let env = std.simd.f32x4.fma(win, std.simd.f32x4.splat(a * 0.55f32), std.simd.f32x4.splat(1.0f32 - a * 0.55f32))
-            (audio.wrap01_x4(w * mul), env)
+            // Sync reaches eight cycles. wrap01_x4 accepts only a
+            // small neighborhood of one cycle, so strip whole cycles here.
+            let cycles = w * mul
+            (cycles - std.simd.i32x4.to_f32(std.simd.f32x4.to_i32(cycles)), env)
         }
         _ => {
             let arr = std.simd.f32x4.to_array(ps)
@@ -290,6 +302,7 @@ priv fn CombChannel.step(mut c: CombChannel, x: f32, delay_samples: f32, fb: f32
 // =============================================================================
 
 priv struct WtStereoFilter {
+    analog: AnalogStereo = AnalogStereo {}
     ladder_l: audio.Ladder2x
     ladder_r: audio.Ladder2x
     svf_l: audio.CytomicSvf
@@ -317,6 +330,7 @@ priv fn WtStereoFilter.new(sr_hz: f32) -> WtStereoFilter {
 }
 
 priv fn WtStereoFilter.reset(mut f: WtStereoFilter, sr_hz: f32) {
+    f.analog = AnalogStereo {}
     f.ladder_l = audio.Ladder2x.new_at_sr(3000.0f32, 0.2f32, 1.0f32, sr_hz)
     f.ladder_r = audio.Ladder2x.new_at_sr(3000.0f32, 0.2f32, 1.0f32, sr_hz)
     f.svf_l = audio.CytomicSvf.new_at_sr(3000.0f32, 0.707f32, sr_hz)
@@ -334,8 +348,18 @@ priv fn WtStereoFilter.update(mut f: WtStereoFilter, mode: WtFilterMode, cutoff_
     f.drive = d
     match mode {
         .Off => ()
-        .LadderLP24 | .LadderLP12 | .DiodeAcid => {
-            let dr = if mode == .DiodeAcid { d * 1.65f32 } else { d }
+        .VintageLadder | .ObXd12 | .ObXd24 | .K35 | .DiodeAcid => {
+            let circuit: AnalogMode = match mode {
+                .VintageLadder => .VintageLadder
+                .ObXd12 => .ObXd12
+                .ObXd24 => .ObXd24
+                .K35 => .K35
+                _ => .DiodeAcid
+            }
+            f.analog.params = AnalogParams.new(circuit, hz, r, d, sr_hz)
+        }
+        .LadderLP24 | .LadderLP12 => {
+            let dr = d
             let rs = if mode == .LadderLP12 { r * 0.72f32 } else { r * 0.92f32 }
             f.ladder_l.set_params_at_sr(hz, rs, dr, sr_hz)
             f.ladder_r.set_params_at_sr(hz, rs, dr, sr_hz)
@@ -380,12 +404,7 @@ priv fn WtStereoFilter.step(mut f: WtStereoFilter, mode: WtFilterMode, l_in: f32
         .Off => (l_in, r_in)
         .LadderLP24 => (f.ladder_l.step(l_in), f.ladder_r.step(r_in))
         .LadderLP12 => (0.65f32 * f.ladder_l.step(l_in) + 0.35f32 * dl, 0.65f32 * f.ladder_r.step(r_in) + 0.35f32 * dr)
-        .DiodeAcid => {
-            // Asymmetric diode clipping before resonant 2x ladder gives classic acid growl.
-            let al = if l_in > 0.0f32 { audio.tanh7(l_in * f.drive * 1.35f32) } else { audio.tanh7(l_in * f.drive * 0.85f32) }
-            let ar = if r_in > 0.0f32 { audio.tanh7(r_in * f.drive * 1.35f32) } else { audio.tanh7(r_in * f.drive * 0.85f32) }
-            (f.ladder_l.step(al), f.ladder_r.step(ar))
-        }
+        .VintageLadder | .ObXd12 | .ObXd24 | .K35 | .DiodeAcid => f.analog.step(l_in, r_in)
         .SvfLP12 => (f.svf_l.step(.LowPass, dl), f.svf_r.step(.LowPass, dr))
         .SvfHP12 => (f.svf_l.step(.HighPass, dl), f.svf_r.step(.HighPass, dr))
         .SvfBP12 => (f.svf_l.step(.BandPass, dl) * 1.35f32, f.svf_r.step(.BandPass, dr) * 1.35f32)
@@ -537,6 +556,12 @@ priv struct WtVoice {
 
     osc_a: WtOscState
     osc_b: WtOscState
+    down_l: audio.HalfbandPoly = audio.HalfbandPoly.new()
+    down_r: audio.HalfbandPoly = audio.HalfbandPoly.new()
+    down_sub: audio.HalfbandPoly = audio.HalfbandPoly.new()
+    sync_l: Halfband4 = Halfband4 {}
+    sync_r: Halfband4 = Halfband4 {}
+    sync_sub: Halfband4 = Halfband4 {}
     sub_phase: f32 = 0.0f32
     noise_rng: u64 = 0x5EED_1234u64
     pink_b0: f32 = 0.0f32
@@ -663,8 +688,8 @@ pub fn TympWtSynth.with_tables(
 
 /// Build a `TympWtSynth` from a `WtCorePatch`, generating its Osc A & Osc B wavetables at `num_frames`.
 pub fn TympWtSynth.from_patch(move patch: WtCorePatch, max_voices: u64, num_frames: u64, sr_hz: f32) -> TympWtSynth {
-    let wt_a = build_wavetable(patch.osc_a.wt, num_frames)
-    let wt_b = build_wavetable(patch.osc_b.wt, num_frames)
+    let wt_a = oscillator_table(patch.osc_a, patch.table_a, num_frames)
+    let wt_b = oscillator_table(patch.osc_b, patch.table_b, num_frames)
     TympWtSynth.with_tables(move patch, move wt_a, move wt_b, max_voices, sr_hz)
 }
 
@@ -742,6 +767,12 @@ pub fn TympWtSynth.note_on(mut s: TympWtSynth, midi_note: u8, velocity: f32) {
         s.voices[idx].note_rand = audio.rng_u01(mut s.rng)
         s.voices[idx].osc_a.configure_trigger(s.patch.osc_a, mut s.rng)
         s.voices[idx].osc_b.configure_trigger(s.patch.osc_b, mut s.rng)
+        s.voices[idx].down_l = audio.HalfbandPoly.new()
+        s.voices[idx].down_r = audio.HalfbandPoly.new()
+        s.voices[idx].down_sub = audio.HalfbandPoly.new()
+        s.voices[idx].sync_l = Halfband4 {}
+        s.voices[idx].sync_r = Halfband4 {}
+        s.voices[idx].sync_sub = Halfband4 {}
         s.voices[idx].sub_phase = 0.0f32
         s.voices[idx].attack_frames = 720u64
         s.voices[idx].env1.trigger(s.patch.env1)
@@ -856,6 +887,20 @@ priv fn update_voice_quantum(
     v.q_amp_step = (next_amp - prev_amp) / SYNTH_QUANTUM.to_f32()
 }
 
+// Retain the original mip for mild bends. Limit source partials for
+// steeper local phase slopes before the 2x output decimator.
+priv fn warp_bandwidth(mode: WarpMode, amt: f32) -> f32 {
+    let speed = match mode {
+        .Sync => 1.0f32 + 7.0f32 * amt
+        .BendPlus | .BendMinus | .BendBoth => (1.0f32 + 0.81f32 * amt) / (1.0f32 - 0.81f32 * amt)
+        .PhaseDistort | .Pwm => 1.0f32 / (1.0f32 - 0.92f32 * amt)
+        .FmFromB | .FmFromSub => 1.0f32 + 6.0f32 * amt
+        .Mirror => 1.0f32 + 2.0f32 * amt
+        _ => 1.0f32
+    }
+    std.num.max(1.0f32, 0.5f32 * speed)
+}
+
 /// Render `frames` stereo samples into `out_l[0..frames]` and `out_r[0..frames]` (additive),
 /// performing **zero heap allocations**.
 pub fn TympWtSynth.render_block_add(mut s: TympWtSynth, mut out_l: [f32], mut out_r: [f32], frames: u64) {
@@ -891,79 +936,119 @@ pub fn TympWtSynth.render_block_add(mut s: TympWtSynth, mut out_l: [f32], mut ou
         let warp_a = s.patch.osc_a.warp_mode
         let warp_b = s.patch.osc_b.warp_mode
         let filt_mode = s.patch.filter.mode
+        // Run B and sub on the carrier clock too. Holding the modulator
+        // between substeps injects images directly into the phase input.
+        // Preserve the intentional sample-and-hold grit of Quantize.
+        let warped = (osc_a_on && warp_a != .None && warp_a != .Quantize)
+            || ((osc_b_on || need_osc_b_mod) && warp_b != .None && warp_b != .Quantize)
+        let steep = (osc_a_on && (warp_a == .Sync || warp_a == .Mirror))
+            || ((osc_b_on || need_osc_b_mod) && (warp_b == .Sync || warp_b == .Mirror))
+        let steps = if steep { 4u64 } else if warped { 2u64 } else { 1u64 }
+        let rate = 1.0f32 / steps.to_f32()
+        let filter_pair = steps == 2 && match filt_mode {
+            .VintageLadder | .ObXd12 | .ObXd24 | .K35 | .DiodeAcid => true
+            _ => false
+        }
 
-        for vi in 0..s.voices.len() {
-            if !s.voices[vi].active { continue }
-            let a_dt = s.voices[vi].q_osc_a_dt
-            let a_warp = s.voices[vi].q_osc_a_warp
-            let a_lvl = s.voices[vi].q_osc_a_lvl
-            let a_det = s.voices[vi].q_osc_a_det
-            let lk_a = s.wt_a.prepare_lookup(s.voices[vi].q_osc_a_pos, a_dt)
+        for v in mut s.voices {
+            if !v.active { continue }
+            let a_dt = v.q_osc_a_dt
+            let a_warp = v.q_osc_a_warp
+            let a_lvl = v.q_osc_a_lvl
+            let a_det = v.q_osc_a_det
+            let lk_a = s.wt_a.prepare_lookup(v.q_osc_a_pos, warp_bandwidth(warp_a, a_warp) * a_dt)
 
-            let b_dt = s.voices[vi].q_osc_b_dt
-            let b_warp = s.voices[vi].q_osc_b_warp
-            let b_lvl = s.voices[vi].q_osc_b_lvl
-            let b_det = s.voices[vi].q_osc_b_det
-            let lk_b = s.wt_b.prepare_lookup(s.voices[vi].q_osc_b_pos, b_dt)
+            let b_dt = v.q_osc_b_dt
+            let b_warp = v.q_osc_b_warp
+            let b_lvl = v.q_osc_b_lvl
+            let b_det = v.q_osc_b_det
+            let lk_b = s.wt_b.prepare_lookup(v.q_osc_b_pos, warp_bandwidth(warp_b, b_warp) * b_dt)
 
-            let sub_dt = s.voices[vi].q_sub_dt
-            let sub_lvl = s.voices[vi].q_sub_lvl
-            let noise_lvl = s.voices[vi].q_noise_lvl
-            let filt_mix = s.voices[vi].q_filt_mix
-            let amp_g = s.voices[vi].q_amp_gain
-            let amp_step = s.voices[vi].q_amp_step
+            let sub_dt = v.q_sub_dt
+            let sub_lvl = v.q_sub_lvl
+            let noise_lvl = v.q_noise_lvl
+            let filt_mix = v.q_filt_mix
+            let amp_g = v.q_amp_gain
+            let amp_step = v.q_amp_step
 
             for k in 0..chunk {
-                let sub_s = 0.0f32
-                if sub_on || osc_a_uses_sub || osc_b_uses_sub {
-                    let (ss, next_ph) = step_sub(s.voices[vi].sub_phase, sub_dt, sub_shape)
-                    s.voices[vi].sub_phase = next_ph
-                    sub_s = ss
-                }
-
-                let bl = 0.0f32
-                let br = 0.0f32
-                let b_mono = 0.0f32
-                if osc_b_on || need_osc_b_mod {
-                    let b_mod = if osc_b_uses_sub { sub_s } else { 0.0f32 }
-                    let (sl, sr) = s.voices[vi].osc_b.step(s.wt_b, warp_b, lk_b, b_dt, b_warp, b_det, b_mod)
-                    b_mono = 0.5f32 * (sl + sr)
-                    if osc_b_on {
-                        bl = sl * b_lvl
-                        br = sr * b_lvl
+                let left = [0.0f32; 4]
+                let right = [0.0f32; 4]
+                let sub = [0.0f32; 4]
+                for j in 0..steps {
+                    let sub_s = 0.0f32
+                    if sub_on || osc_a_uses_sub || osc_b_uses_sub {
+                        let (ss, next_ph) = step_sub(v.sub_phase, sub_dt * rate, sub_shape)
+                        v.sub_phase = next_ph
+                        sub_s = ss
                     }
-                }
 
-                let al = 0.0f32
-                let ar = 0.0f32
-                if osc_a_on {
-                    let a_mod = if need_osc_b_mod { b_mono } else if osc_a_uses_sub { sub_s } else { 0.0f32 }
-                    let (sl, sr) = s.voices[vi].osc_a.step(s.wt_a, warp_a, lk_a, a_dt, a_warp, a_det, a_mod)
-                    al = sl * a_lvl
-                    ar = sr * a_lvl
-                }
+                    let bl = 0.0f32
+                    let br = 0.0f32
+                    let b_mono = 0.0f32
+                    if osc_b_on || need_osc_b_mod {
+                        let b_mod = if osc_b_uses_sub { sub_s } else { 0.0f32 }
+                        let (sl, sr) = v.osc_b.step(s.wt_b, warp_b, lk_b, b_dt * rate, b_warp, b_det, b_mod)
+                        b_mono = 0.5f32 * (sl + sr)
+                        if osc_b_on {
+                            bl = sl * b_lvl
+                            br = sr * b_lvl
+                        }
+                    }
 
-                let ns = if noise_on { step_noise(mut s.voices[vi], noise_kind) * noise_lvl } else { 0.0f32 }
-
-                let fl_in = al + bl
-                let fr_in = ar + br
-                let dir_l = 0.0f32
-                let dir_r = 0.0f32
-                if sub_on {
-                    let sl = sub_s * sub_lvl * sub_pl
-                    let sr = sub_s * sub_lvl * sub_pr
-                    if sub_direct { dir_l += sl; dir_r += sr } else { fl_in += sl; fr_in += sr }
+                    let al = 0.0f32
+                    let ar = 0.0f32
+                    if osc_a_on {
+                        let a_mod = if need_osc_b_mod { b_mono } else if osc_a_uses_sub { sub_s } else { 0.0f32 }
+                        let (sl, sr) = v.osc_a.step(s.wt_a, warp_a, lk_a, a_dt * rate, a_warp, a_det, a_mod)
+                        al = sl * a_lvl
+                        ar = sr * a_lvl
+                    }
+                    left[j] = al + bl
+                    right[j] = ar + br
+                    sub[j] = sub_s
                 }
-                if noise_on {
-                    if noise_direct { dir_l += ns; dir_r += ns } else { fl_in += ns; fr_in += ns }
+                let ns = if noise_on { step_noise(mut v, noise_kind) * noise_lvl } else { 0.0f32 }
+                let sub_s = if filter_pair && !sub_direct { 0.0f32 }
+                    else if steep && sub_on { v.sync_sub.down(sub) }
+                    else if warped && sub_on { v.down_sub.downsample(sub[0], sub[1]) } else { sub[0] }
+                let dir_l = if noise_direct { ns } else { 0.0f32 }
+                let dir_r = dir_l
+                if sub_on && sub_direct {
+                    dir_l += sub_s * sub_lvl * sub_pl
+                    dir_r += sub_s * sub_lvl * sub_pr
                 }
-
-                let (fl_out, fr_out) = s.voices[vi].filt.step(filt_mode, fl_in, fr_in, filt_mix)
+                let (fl_out, fr_out) = if filter_pair {
+                    for j in 0..2u64 {
+                        if !noise_direct { left[j] += ns; right[j] += ns }
+                        if sub_on && !sub_direct {
+                            left[j] += sub[j] * sub_lvl * sub_pl
+                            right[j] += sub[j] * sub_lvl * sub_pr
+                        }
+                    }
+                    let (wl, wr) = v.filt.analog.step_pair(left[0], right[0], left[1], right[1])
+                    if filt_mix >= 1.0f32 { (wl, wr) } else {
+                        let dl = v.down_l.downsample(left[0], left[1])
+                        let dr = v.down_r.downsample(right[0], right[1])
+                        (dl + (wl - dl) * filt_mix, dr + (wr - dr) * filt_mix)
+                    }
+                } else {
+                    let fl_in = if steep { v.sync_l.down(left) }
+                        else if warped { v.down_l.downsample(left[0], left[1]) } else { left[0] }
+                    let fr_in = if steep { v.sync_r.down(right) }
+                        else if warped { v.down_r.downsample(right[0], right[1]) } else { right[0] }
+                    if sub_on && !sub_direct {
+                        fl_in += sub_s * sub_lvl * sub_pl
+                        fr_in += sub_s * sub_lvl * sub_pr
+                    }
+                    if !noise_direct { fl_in += ns; fr_in += ns }
+                    v.filt.step(filt_mode, fl_in, fr_in, filt_mix)
+                }
                 amp_g += amp_step
                 out_l[pos + k] += (fl_out + dir_l) * amp_g
                 out_r[pos + k] += (fr_out + dir_r) * amp_g
             }
-            s.voices[vi].q_amp_gain = amp_g
+            v.q_amp_gain = amp_g
         }
         pos += chunk
         s.q_rem -= chunk

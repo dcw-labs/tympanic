@@ -27,6 +27,10 @@ Open [Rack](RACKS.md) to layer instruments, split notes by key or velocity, run 
 
 Each oscillator has an independent table, position, warp mode and amount, level, pan, unison, detune and tuning. The display shows the interpolated table frame before warp and effects. Use **Blend / width / phase** on either oscillator to edit its unison balance, stereo spread and phase randomization. Select a stack to add octaves or chord intervals. Play a fresh note to hear changes that initialize a stack at note-on.
 
+To load your own table, stop the transport and select a TympWT track. Drop one local **.wav** or **.wt** on Studio. Oscillator A changes to **Imported**. Undo restores the previous table. Choosing a built-in table replaces the imported data. The project embeds the cycles, so you can move the original file.
+
+Use 1–256 complete frames of 2048 samples each, up to 8 MiB per input file. Studio converts WAV to mono and accepts float and integer Surge WT tables. A full 256-frame table adds about 2.67 MiB to a project. Projects have a 16 MiB limit. The User Bank's 256 KiB patch limit fits only small tables.
+
 The filter panel contains the filter model, cutoff, resonance, drive, key tracking and dry/wet mix. Sub and noise each have a **Direct** switch to bypass the voice filter. Envelope 1 shapes amplitude. Envelopes 2 and 3 are available as modulation sources. The contour uses a square-root time scale to keep short attacks visible. The sustain width is illustrative.
 
 ### TympFM and native DX7 voices
@@ -40,6 +44,8 @@ DX7 patches with four-level envelopes expose T1 through T4 as times in milliseco
 ### TympVA
 
 Choose a waveform for each oscillator and tune in semitones and cents. Pulse width affects pulse waves. Oscillator 1's lower panel controls sub and noise. Oscillator 2's lower panel sets unison detune, width and pan spread. **Voice LFO 1** and **Voice LFO 2** reveal the analog engine's pitch, pulse-width and filter modulation. These work alongside the four LFOs on **Modulation**.
+
+Use the arrows next to **Low pass** to switch from Classic to Vintage Ladder, OB-Xd 12 or 24, K35 or Diode Acid. TympWT offers the same five models in its filter menu. In VA, the new models process the stereo sum and follow the most recent key. Classic keeps independent low-pass filters per voice.
 
 The amp ADSR shapes loudness. The mod ADSR can move the ladder low pass, high pass and pitch. Set the high-pass cutoff to its minimum to bypass it. VA uses the preset's mono or poly voice allocation.
 
@@ -60,7 +66,7 @@ FM envelopes 1–3 follow operators 1–3. VA envelopes 1 and 2 follow the amp a
 
 ## Effects and automation
 
-The native patch rack runs before the track inserts described in [Native track inserts](INSERTS.md). Audio passes through Crunch, Hyper chorus and dimension, OTT, phaser, EQ, echo, reverb and glue, in that order.
+The native patch rack runs before the track inserts described in [Native track inserts](INSERTS.md). The default order is Crunch, Hyper chorus and dimension, OTT, phaser, EQ, echo, reverb and glue. In **Effects → Dynamics**, drag a name in **Signal flow** onto the position where you want it. The other effects shift to make room. Undo restores the previous order. Saving the patch or project keeps the new order.
 
 - Select a Crunch mode and raise its mix. Turn on OTT and increase Depth for three-band compression. The gain readouts follow the live processors.
 - Click empty space on the EQ graph to add a bell, or drag a point to change frequency and gain. Select a band to change its type and Q or remove it. There are eight slots. WT numbers its active bands consecutively.

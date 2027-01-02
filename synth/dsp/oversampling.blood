@@ -1,0 +1,58 @@
+/// Streaming halfband stages. A single stage is audio.HalfbandPoly (2x).
+/// Keep independent histories for each direction and rate, including when
+/// the input to the decimator comes directly from an oscillator.
+namespace tympanic.synth
+
+// The 96 -> 48 kHz boundary needs a narrower transition than the
+// general-purpose two-section filter. Coefficients from a least-squares
+// fit to a half-sample phase difference at 450 equally spaced frequencies
+// in [0, 0.958 pi]. Alternating sections go to the two polyphase branches.
+priv struct SteepHalfband {
+    even: [audio.AllpassStage; 4] = [
+        audio.AllpassStage { a: 0.05018099 }, audio.AllpassStage { a: 0.35798931 },
+        audio.AllpassStage { a: 0.68429224 }, audio.AllpassStage { a: 0.89295133 },
+    ]
+    odd: [audio.AllpassStage; 4] = [
+        audio.AllpassStage { a: 0.18318062 }, audio.AllpassStage { a: 0.53349566 },
+        audio.AllpassStage { a: 0.80265876 }, audio.AllpassStage { a: 0.96581127 },
+    ]
+    delay: f32 = 0.0
+}
+
+@inline(always)
+priv fn allpass4(mut stages: [audio.AllpassStage; 4], x: f32) -> f32 {
+    let a = stages[0].step(x)
+    let b = stages[1].step(a)
+    let c = stages[2].step(b)
+    stages[3].step(c)
+}
+
+priv fn SteepHalfband.upsample(mut h: SteepHalfband, x: f32) -> (f32, f32) {
+    (allpass4(mut h.even, x), allpass4(mut h.odd, x))
+}
+
+priv fn SteepHalfband.downsample(mut h: SteepHalfband, a: f32, b: f32) -> f32 {
+    let y = 0.5f32 * (allpass4(mut h.even, a) + allpass4(mut h.odd, h.delay))
+    h.delay = b
+    y
+}
+
+pub struct Halfband4 {
+    outer: SteepHalfband = SteepHalfband {}
+    inner: audio.HalfbandPoly = audio.HalfbandPoly.new()
+}
+
+@inline(always)
+pub fn Halfband4.up(mut h: Halfband4, x: f32) -> [f32; 4] {
+    let (a, b) = h.outer.upsample(x)
+    let (a0, a1) = h.inner.upsample(a)
+    let (b0, b1) = h.inner.upsample(b)
+    [a0, a1, b0, b1]
+}
+
+@inline(always)
+pub fn Halfband4.down(mut h: Halfband4, x: [f32; 4]) -> f32 {
+    let a = h.inner.downsample(x[0], x[1])
+    let b = h.inner.downsample(x[2], x[3])
+    h.outer.downsample(a, b)
+}

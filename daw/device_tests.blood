@@ -462,3 +462,27 @@ test "Device pads audition only the selected track and oscillator subpanels stay
         }
     }
 }
+
+test "EDM Studio drags a device effect from first to last and undoes in one step" {
+    provide { LiveAudio, std.sys.MemFs } {
+        let p = StudioProbe { state: device_test_state(.Wt { kind: .NeuroGrowlBass }) }
+        p.state.device.tab = .Effects
+        let scene = ui.Scene.open<StudioMsg>(1024, 1024.0, 720.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step(p.state, mut shell, ui.OutlineText {})
+        let card = ui.Id.root().child("root").child("device").child("row0").child("card1")
+        let .Some(r) = scene.rect_of(card.child("order")) else { assert false; return }
+        let .Some(box) = scene.rect_of(card) else { assert false; return }
+        assert r.y >= box.y && r.y + r.h <= box.y + box.h + 1.0
+        let y = r.y + 0.5 * r.h
+        let x = r.x + r.w * 0.94
+        studio_input(mut scene, mut p, .Down { x: r.x + r.w * 0.06, y })
+        studio_input(mut scene, mut p, .Move { x, y })
+        studio_input(mut scene, mut p, .Up { x, y })
+        assert device_rack(p.state.session.tracks[0].inst).order[7] == .Crunch
+        let saved = device_reload(p.state.session)?
+        assert device_rack(saved.tracks[0].inst).order[7] == .Crunch
+        assert p.state.session.history_step(false) && !p.state.session.can_undo()
+        assert device_rack(p.state.session.tracks[0].inst).order == tympanic.synth.DEFAULT_FX_ORDER
+    }
+}

@@ -1,0 +1,158 @@
+/// Nonlinear TPT models, evaluated twice per input sample. The solvers use
+/// current-sample state estimates and commit the integrators only once.
+namespace tympanic.synth
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AnalogMode { Classic, VintageLadder, ObXd12, ObXd24, K35, DiodeAcid }
+
+@derive(Copy)
+pub struct AnalogParams {
+    mode: AnalogMode = .Classic
+    g: f32 = 0.0
+    pole: f32 = 0.0
+    r: f32 = 0.0
+    norm1: f32 = 1.0
+    norm2: f32 = 1.0
+    drive: f32 = 1.0
+}
+
+pub fn AnalogParams.new(mode: AnalogMode, hz: f32, res: f32, drive: f32, sr: f32) -> AnalogParams {
+    let g = std.f32.tan(1.57079633f32 * audio.clamp_f32(hz / sr, 0.0001f32, 0.44f32))
+    let r = audio.clamp_f32(res, 0.0f32, 0.97f32)
+    let d1 = if mode == .ObXd12 { 1.5f32 - 1.45f32 * r } else { 1.85f32 - 1.1f32 * r }
+    let d2 = 0.77f32 - 0.65f32 * r
+    AnalogParams {
+        mode, g, pole: g / (1.0f32 + g), r
+        // The linear predictors depend only on cutoff and damping.
+        norm1: 1.0f32 / (1.0f32 + g * (g + d1))
+        norm2: 1.0f32 / (1.0f32 + g * (g + d2))
+        drive: audio.clamp_f32(drive, 0.5f32, 8.0f32)
+    }
+}
+
+priv struct Circuit {
+    z: [f32; 4] = [0.0f32; 4]
+    up: audio.HalfbandPoly = audio.HalfbandPoly.new()
+    down: audio.HalfbandPoly = audio.HalfbandPoly.new()
+}
+
+// Bounded odd transfer with unit small-signal gain and its analytic slope.
+// Unequal rail voltages generate even harmonics in the diode model.
+@inline(always)
+priv fn rail(x: f32, diode: bool) -> (f32, f32) {
+    let v = if diode { audio.clamp_f32(x, -1.5f32 / 0.82f32, 1.5f32 / 1.65f32) }
+        else { audio.clamp_f32(x, -1.5f32, 1.5f32) }
+    let k = if diode { if x > 0.0f32 { 1.65f32 } else { 0.82f32 } } else { 1.0f32 }
+    let t = v * v * (k * k * (4.0f32 / 9.0f32))
+    (v * (1.0f32 - t * (1.0f32 / 3.0f32)), 1.0f32 - t)
+}
+
+@inline(always)
+priv fn commit(mut c: Circuit, i: u64, y: f32) {
+    c.z[i] = audio.denorm_guard(audio.clamp_f32(2.0f32 * y - c.z[i], -4.0f32, 4.0f32))
+}
+
+// One Newton step about the stored feedback voltage. Evaluate the
+// cascade and its derivative together, then distribute the correction
+// to every pole before updating the trapezoidal integrator histories.
+priv fn ladder(mut c: Circuit, x: f32, p: AnalogParams) -> f32 {
+    let diode = p.mode == .DiodeAcid
+    let k = 3.98f32 * p.r
+    let input = x * (1.0f32 + 0.35f32 * k)
+    let u = input - k * c.z[3]
+    let v = u
+    let slope = 1.0f32
+    let y = [0.0f32; 4]
+    let d = [0.0f32; 4]
+    for i in 0..4u64 {
+        let (sat, ds) = rail(v, diode)
+        v = c.z[i] + p.pole * (sat - c.z[i])
+        slope *= p.pole * ds
+        y[i] = v
+        d[i] = slope
+    }
+    let du = k * (c.z[3] - v) / (1.0f32 + k * slope)
+    for i in 0..4u64 { commit(mut c, i, y[i] + d[i] * du) }
+    (v + slope * du) * (1.0f32 + 0.22f32 * k)
+}
+
+// Two integrators per section. Solve the implicit band voltage with both
+// the low and damped band returns inside the nonlinear feedback loop.
+@inline(always)
+priv fn ob_section(mut c: Circuit, x: f32, p: AnalogParams, i: u64, damping: f32) -> f32 {
+    let norm = if i == 0 { p.norm1 } else { p.norm2 }
+    let b = (c.z[i] + p.g * (x - c.z[i+1])) * norm
+    let (bp, db) = rail(b, false)
+    let low = c.z[i+1] + p.g * bp
+    let (hp, dh) = rail(x - low - damping * b, false)
+    b -= (b - c.z[i] - p.g * hp) / (1.0f32 + p.g * dh * (damping + p.g * db))
+    let (out_bp, _) = rail(b, false)
+    let out_low = c.z[i+1] + p.g * out_bp
+    commit(mut c, i, b)
+    commit(mut c, i+1, out_low)
+    out_low
+}
+
+// Sallen-Key positive feedback from the difference of the two RC
+// outputs. Saturating the return limits the resonant peak.
+priv fn sallen_key(mut c: Circuit, x: f32, p: AnalogParams) -> f32 {
+    let k = 1.98f32 * p.r
+    let a = p.pole
+    let u = x
+    let y1 = 0.0f32
+    let y2 = 0.0f32
+    for _ in 0..2u64 {
+        let (v, dv) = rail(u, false)
+        y1 = c.z[0] + a * (v - c.z[0])
+        let (w, dw) = rail(y1, false)
+        y2 = c.z[1] + a * (w - c.z[1])
+        let (ret, dr) = rail(k * (y1 - y2), false)
+        u -= (u - x - ret) / std.num.max(0.2f32, 1.0f32 - k * dr * a * dv * (1.0f32 - a * dw))
+    }
+    commit(mut c, 0, y1)
+    commit(mut c, 1, y2)
+    y2
+}
+
+@inline(always)
+priv fn process_circuit(mut c: Circuit, x: f32, p: AnalogParams) -> f32 {
+    match p.mode {
+        .Classic => x
+        .VintageLadder | .DiodeAcid => ladder(mut c, x, p)
+        .K35 => sallen_key(mut c, x, p)
+        .ObXd12 => ob_section(mut c, x, p, 0, 1.5f32 - 1.45f32 * p.r)
+        .ObXd24 => {
+            let lp = ob_section(mut c, x, p, 0, 1.85f32 - 1.1f32 * p.r)
+            ob_section(mut c, lp, p, 2, 0.77f32 - 0.65f32 * p.r)
+        }
+    }
+}
+
+@inline(always)
+priv fn process_analog(mut c: Circuit, x: f32, p: AnalogParams) -> f32 {
+    let (a, b) = c.up.upsample(x * p.drive)
+    let first = process_circuit(mut c, a, p)
+    let second = process_circuit(mut c, b, p)
+    c.down.downsample(first, second)
+}
+
+pub struct AnalogStereo {
+    pub params: AnalogParams = AnalogParams {}
+    left: Circuit = Circuit {}
+    right: Circuit = Circuit {}
+}
+
+pub fn AnalogStereo.step(mut f: AnalogStereo, l: f32, r: f32) -> (f32, f32) {
+    (process_analog(mut f.left, l, f.params), process_analog(mut f.right, r, f.params))
+}
+
+/// A warped oscillator already supplies consecutive 96 kHz samples. Feed
+/// the circuit directly to avoid decimating then interpolating again.
+pub fn AnalogStereo.step_pair(mut f: AnalogStereo, l0: f32, r0: f32, l1: f32, r1: f32) -> (f32, f32) {
+    let p = f.params
+    let a = process_circuit(mut f.left, l0 * p.drive, p)
+    let b = process_circuit(mut f.right, r0 * p.drive, p)
+    let c = process_circuit(mut f.left, l1 * p.drive, p)
+    let d = process_circuit(mut f.right, r1 * p.drive, p)
+    (f.left.down.downsample(a, c), f.right.down.downsample(b, d))
+}

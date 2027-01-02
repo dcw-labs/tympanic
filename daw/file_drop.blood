@@ -7,6 +7,46 @@ pub extern service FileDrop {
     pub fn stop() = "tymp_drop_stop"
 }
 
+priv fn table_path(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    name.ends_with(".wt") || name.ends_with(".wav")
+}
+
+priv fn load_table(mut s: StudioState, path: str, ti: u64) needs { std.sys.Fs } {
+    if s.session.tracks[ti].bus || s.session.tracks[ti].inst.wt.is_empty() {
+        s.session.status_msg = "Select a TympWT track to load a wavetable"
+        return
+    }
+    if s.session.auditioning() {
+        s.session.status_msg = "Apply or dismiss the preview before editing"
+        return
+    }
+    if s.session.playing {
+        s.session.status_msg = "Stop playback before importing a wavetable"
+        return
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, tympanic.synth.TABLE_FILE_LIMIT) catch {
+        std.sys.IoError { .. } => { s.session.status_msg = "Choose a readable wavetable up to 8 MiB"; return }
+    }
+    let source = tympanic.synth.table_source(bytes.view_of()) catch {
+        tympanic.synth.TableError.Format | tympanic.synth.TableError.Geometry | tympanic.synth.TableError.Samples => { s.session.status_msg = "Expected a WAV or WT with 1–256 complete 2048-sample frames"; return }
+    }
+    // Reject a drop that would make the current project impossible to save.
+    let doc = StudioSessionDoc.from_session(s.session)
+    doc.tracks[ti].patch.table_a = source.clone()
+    if std.json.encode(doc).len() > STUDIO_JSON_BYTES {
+        s.session.status_msg = "This wavetable would exceed the 16 MiB project limit"
+        return
+    }
+    let table = tympanic.synth.oscillator_table(s.session.tracks[ti].inst.wt[0].synth.patch.osc_a, source, DAW_WT_FRAMES)
+    let count = table.frames
+    s.session.begin_edit("Import wavetable")
+    s.session.tracks[ti].inst.wt[0].synth.patch.table_a = source
+    s.session.tracks[ti].inst.wt[0].synth.wt_a = table
+    let _ = s.session.finish_edit()
+    s.session.status_msg = "TympWT oscillator A loaded $count frames"
+}
+
 priv fn dropped_path(uris: str) -> Option<str> {
     let path = ""
     for line in uris.lines() {
@@ -17,7 +57,7 @@ priv fn dropped_path(uris: str) -> Option<str> {
         std.enc.push_percent_decode(mut path, line[offset..]) catch { std.Malformed { .. } => return .None }
         if !local_path(path) || path.starts_with("//") { return .None }
     }
-    if !is_midi_path(path) && !std.text.ascii_lower_str(path).ends_with(".json") { return .None }
+    if !table_path(path) && !is_midi_path(path) && !std.text.ascii_lower_str(path).ends_with(".json") { return .None }
     .Some(path)
 }
 
@@ -34,6 +74,6 @@ priv fn studio_drop(mut stage: ui.Session<StudioMsg>, mut s: StudioState, mut da
     if size < 0 { project_error(mut s, "Could not read the drop. Use Open… to choose one local file."); return }
     let raw = data[0..size.to_u64()]
     let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => { project_error(mut s, "Choose a UTF-8 filename"); return } }
-    let .Some(path) = dropped_path(text) else { project_error(mut s, "Drop one local Studio project or MIDI file"); return }
+    let .Some(path) = dropped_path(text) else { project_error(mut s, "Drop one local Studio project, MIDI file or wavetable"); return }
     studio_send(mut stage, mut s, .SelectedFile { path, save: false })
 }

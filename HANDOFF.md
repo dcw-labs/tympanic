@@ -22,7 +22,7 @@ Preserve editable MIDI and human review. Keep model calls, project copies, file 
 | Module | Responsibility |
 |---|---|
 | `synth/` | Voice engines, modulation, device effects, [23 inserts](docs/INSERTS.md), [master DSP](docs/MASTER_DSP.md) and meters. Preserve zero-heap budgets across every render path. |
-| `daw/instrument.blood`, `device.blood`, `library.blood`, `user_sounds.blood` | Engine dispatch, patch editing, 128 stable factory indices, favorites and private user bank. Keep the preset identity and raw knob snapshot separate. |
+| `daw/instrument.blood`, `device.blood`, `library.blood`, `user_sounds.blood` | Engine dispatch, patch editing, 135 stable factory indices, favorites and private user bank. Keep the preset identity and raw knob snapshot separate. |
 | `daw/session.blood`, `conductor.blood`, `playback.blood`, `mixer.blood` | 16 strips, 64 bars, 480 PPQN and 48 kHz. Split 256-frame blocks at tempo, loop and clip boundaries. Preserve master history on loop wraps. Explicit seek resets limiter and monitor together. |
 | `daw/project.blood`, `history.blood`, `recovery.blood` | Validated `tympanic.studio.v1` snapshots, grouped undo/redo, file conflict checks and private crash recovery. Revision and next note ID stay monotonic across undo. |
 | `daw/ui.blood`, `studio_style.blood`, `workspace.blood`, `finder.blood` | Native views, [shared controls](docs/VERIFY.md#studio-control-styles), shortcuts and search. Use `ui.Window` and `ui.Session` to retain the OS key-repeat flag through focus routing. Normalize window-relative drag coordinates once. Pointer input is already local. Test presented hit boxes at 1024×720 and 1320×820. |
