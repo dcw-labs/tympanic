@@ -130,7 +130,11 @@ priv fn draw_navigation(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 subnav_tab(mut v, s, "master", "Master", .Master)
                 subnav_tab(mut v, s, "scope", "Scope", .Scope)
             }
-            if s.session.proposal.is_none() { editor_feedback(mut v, s, w) } else { review_strip(mut v, s, w) }
+            if s.session.proposal.is_some() || s.session.status_msg.starts_with("Proposal withdrawn") {
+                review_strip(mut v, s, w)
+            } else if s.page == .Mixer {
+                editor_feedback(mut v, s, w)
+            }
         }
     } else if ws == .Project && s.session.proposal.is_some() && s.files.confirm.is_none() {
         // Keep file confirmation in its usual position. Cancelling it
@@ -143,6 +147,13 @@ priv fn draw_navigation(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
 }
 
 priv fn open_page(mut state: StudioState, page: StudioPage) {
+    if state.popup.kind == .TrackMenu || state.popup.kind == .RenameTrack {
+        if state.popup.kind == .RenameTrack && state.popup.track < state.session.tracks.len() {
+            state.files.track = state.session.tracks[state.popup.track].name.clone()
+        }
+        state.popup = EditPopup {}
+    }
+    if state.page != page { state.clip_hold = false; state.pointer_drag = false }
     match page {
         .Roll | .Beats | .Arrange | .Clips | .Tempo => state.nav_compose = page
         .Library | .Device | .Perform => state.nav_sound = page
@@ -244,6 +255,10 @@ priv fn mixer_first_display(s: StudioState, page: u64) -> u64 {
     std.num.min(last, index / std.num.max(page, 1u64) * page)
 }
 
+priv fn wheel_axis(view: TrackScrollView, dx: f32, dy: f32) -> f32 {
+    if view == .Mixer && dx.abs() >= dy.abs() { dx } else { dy }
+}
+
 priv fn scroll_tracks(mut s: StudioState, view: TrackScrollView, dx: f32, dy: f32, precise: bool, shown: u64) {
     let count = s.session.tracks.len()
     if count == 0u64 || shown == 0u64 { return }
@@ -257,22 +272,40 @@ priv fn scroll_tracks(mut s: StudioState, view: TrackScrollView, dx: f32, dy: f3
     }
     let max_first = if view == .Mixer { count - std.num.min(count, shown) }
         else if order_len > shown { order_len - shown } else { 0u64 }
-    let raw = if view == .Mixer && dx != 0.0f32 { dx } else { dy }
+    let raw = wheel_axis(view, dx, dy)
     if raw == 0.0f32 { return }
     let step = if precise { 24.0f32 } else { 120.0f32 }
-    let acc = match view {
-        .Roll => s.roll_wheel_acc
-        .Arrange => s.arrange_wheel_acc
-        .Mixer => s.mixer_wheel_acc
-        .Clips => s.clips_wheel_acc
-    } + raw
+    let acc = (if precise {
+        match view {
+            .Roll => s.roll_wheel_acc
+            .Arrange => s.arrange_wheel_acc
+            .Mixer => s.mixer_wheel_acc
+            .Clips => s.clips_wheel_acc
+        }
+    } else {
+        match view {
+            .Roll => s.roll_notch_acc
+            .Arrange => s.arrange_notch_acc
+            .Mixer => s.mixer_notch_acc
+            .Clips => s.clips_notch_acc
+        }
+    }) + raw
     let whole = std.f32.trunc(acc / step)
     let rem = acc - whole * step
-    match view {
-        .Roll => s.roll_wheel_acc = rem
-        .Arrange => s.arrange_wheel_acc = rem
-        .Mixer => s.mixer_wheel_acc = rem
-        .Clips => s.clips_wheel_acc = rem
+    if precise {
+        match view {
+            .Roll => { s.roll_wheel_acc = rem; s.roll_notch_acc = 0.0f32 }
+            .Arrange => { s.arrange_wheel_acc = rem; s.arrange_notch_acc = 0.0f32 }
+            .Mixer => { s.mixer_wheel_acc = rem; s.mixer_notch_acc = 0.0f32 }
+            .Clips => { s.clips_wheel_acc = rem; s.clips_notch_acc = 0.0f32 }
+        }
+    } else {
+        match view {
+            .Roll => { s.roll_notch_acc = rem; s.roll_wheel_acc = 0.0f32 }
+            .Arrange => { s.arrange_notch_acc = rem; s.arrange_wheel_acc = 0.0f32 }
+            .Mixer => { s.mixer_notch_acc = rem; s.mixer_wheel_acc = 0.0f32 }
+            .Clips => { s.clips_notch_acc = rem; s.clips_wheel_acc = 0.0f32 }
+        }
     }
     if whole == 0.0f32 { return }
     let delta = whole.to_i64()
@@ -317,8 +350,8 @@ priv fn page_tracks(mut s: StudioState, view: TrackScrollView, back: bool, shown
 priv fn track_scroll_input(ev: ui.InputEvent, view: TrackScrollView, shown: u64) -> ui.Reply<StudioMsg> {
     match ev.kind {
         .Wheel { dx, dy, precise } => {
-            let d = if view == .Mixer && dx != 0.0f32 { dx } else { dy }
-            if d == 0.0f32 { .Pass } else { .Send(.TrackScroll { view, dx: if view == .Mixer { dx } else { 0.0f32 }, dy: if view == .Mixer { dy } else { d }, precise, shown }) }
+            if wheel_axis(view, dx, dy) == 0.0f32 { .Pass }
+            else { .Send(.TrackScroll { view, dx, dy, precise, shown }) }
         }
         _ => .Pass
     }
@@ -345,6 +378,11 @@ priv fn track_menu_action(mut s: StudioState, action: TrackMenuAction, mut cmds:
         }
         .Pick { index } => {
             if s.popup.kind != .TrackMenu { return .None }
+            if s.page != s.popup.origin_page {
+                s.popup = EditPopup {}
+                s.session.status_msg = "Page changed. Reopen the track menu to continue."
+                return .None
+            }
             if !popup_current(s) {
                 s.popup = EditPopup {}
                 s.session.status_msg = "Project changed. Check the current track and try again."
@@ -418,8 +456,8 @@ priv fn track_header(mut v: ui.View<StudioMsg>, s: StudioState, start: u64, show
     let n = if order.is_empty() { s.session.tracks.len() } else { order.len() }
     let end = std.num.min(n, start + shown)
     v.row("tracks", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.text("count", if n <= shown { "Tracks  ·  $n" } else { "${start + 1}–$end  /  $n" }, label)
-        v.row("controls", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.text("count", if n <= shown { "Tracks  ·  $n" } else { "${start + 1}–$end/$n" }, label)
+        v.row("controls", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
             if n > shown {
                 let prev = if start == 0 { n - 1 } else { start - 1 }
                 let next = end % n
@@ -428,7 +466,7 @@ priv fn track_header(mut v: ui.View<StudioMsg>, s: StudioState, start: u64, show
             }
             edit_button(mut v, "plus", "+", s.session.tracks.len() < STUDIO_MAX_TRACKS, .Track { action: .Add })
             edit_button(mut v, "minus", "−", track_can_remove(s.session), .Panel { action: .Remove })
-            pill_btn(mut v, "copy", "Copy", false, ACCENT_CYAN, .Track { action: .Duplicate })
+            pill_btn(mut v, "copy", "Copy", false, ACCENT_CYAN, .Track { action: .Duplicate }, false, 4.0)
         }
     }
 }

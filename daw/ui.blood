@@ -178,6 +178,12 @@ pub struct StudioState {
     priv arrange_wheel_acc: f32 = 0.0f32
     priv mixer_wheel_acc: f32 = 0.0f32
     priv clips_wheel_acc: f32 = 0.0f32
+    priv roll_notch_acc: f32 = 0.0f32
+    priv arrange_notch_acc: f32 = 0.0f32
+    priv mixer_notch_acc: f32 = 0.0f32
+    priv clips_notch_acc: f32 = 0.0f32
+    priv clip_hold: bool = false
+    priv pointer_drag: bool = false
     priv ride: MixerRide = MixerRide {}
     priv desk: MasterForm = MasterForm {}
     priv co: AssistPanel = AssistPanel {}
@@ -1383,15 +1389,14 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
             // Two navigation rows, five edit rows, and the gap after each strip.
             let fixed_h = 7.0f32 * CONTROL_H + 6.0f32 * CONTROL_GAP
             let shown = std.num.clamp((std.num.max(inner_h - fixed_h, 0.0f32) / 48.0f32).to_u64(), 1u64, STUDIO_MAX_TRACKS)
-            v.col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: CONTROL_GAP, style: st_panel }) { mut v =>
-                note_tool_tabs(mut v, s)
-                if s.roll.inspector is .Some(config) {
-                    note_inspector(mut v, s, config)
-                    return
-                }
+            let inspector_cfg = s.roll.inspector
+            let side_g = v.open_col("sidebar", ui.Box { w: ui.Sizing.fixed(SIDEBAR_W), h: .Fill, gap: CONTROL_GAP, style: st_panel })
+            note_tool_tabs(mut v, s)
+            if inspector_cfg is .Some(config) {
+                note_inspector(mut v, s, config)
+            } else {
                 let first = track_window_first(s.roll_track_first, s.roll_follow, sel_ti, shown, s.session.tracks.len())
                 track_header(mut v, s, first, shown, st_sec)
-                v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| track_scroll_input(ev, .Roll, shown))
                 for ti in first..std.num.min(first + shown, s.session.tracks.len()) {
                     let tr = s.session.tracks[ti]
                     let is_sel = ti == sel_ti
@@ -1428,10 +1433,13 @@ priv fn studio_workspace(s: StudioState, mut v: ui.View<StudioMsg>) {
                     v.end(move card_g)
                     v.on_click(.SelectTrack { idx: ti })
                     v.on_right_click(.TrackMenu { action: .Open { track: ti } })
-                    v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| track_scroll_input(ev, .Roll, shown))
                 }
 
                 roll_actions(mut v, s, scope)
+            }
+            v.end(move side_g)
+            if inspector_cfg is .None {
+                v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| track_scroll_input(ev, .Roll, shown))
             }
 
             let roll_w = std.num.max(400.0f32, vw - SIDEBAR_W - 40.0f32)
@@ -1644,6 +1652,11 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     needs { LiveAudio, std.sys.Fs }
 {
     let scrolling = msg is .TrackScroll { .. }
+    let (_, drag_phase) = ui_edit(msg)
+    if drag_phase is .Some(kind) {
+        if kind == .Start { s.pointer_drag = true }
+        else if kind == .End || kind == .Cancel { s.pointer_drag = false }
+    }
     if msg is .TrackMenu { action } {
         let .Some(command) = track_menu_action(mut s, action, mut cmds) else { return }
         msg = move command
@@ -1695,6 +1708,14 @@ pub fn update_studio(mut s: StudioState, move msg: StudioMsg, mut cmds: ui.Cmds<
     if !(msg is .Value { .. } || msg == .AudioTick) {
         s.device.entry = .None
         s.device.pick = false
+    }
+    // Scroll before route_ride can finish an active Touch/Latch pass, and
+    // defer while a drag or Gate-clip hold owns the pointer.
+    if msg is .TrackScroll { view, dx, dy, precise, shown } {
+        if s.clip_hold || s.pointer_drag || (s.session.in_gesture() && !s.ride.active) ||
+            (s.ride.active && s.ride.mode == .Touch) { return }
+        scroll_tracks(mut s, view, dx, dy, precise, shown)
+        return
     }
     if route_ride(mut s, msg) { return }
     if (msg == .Undo || msg == .Redo) && !history_enabled(s, msg == .Redo) { return }
@@ -1763,7 +1784,8 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
 {
     let ti = std.num.min(s.session.selected_track, s.session.tracks.len() - 1u64)
     match move msg {
-        .Panel { .. } | .SetPlaying { .. } | .StepTrack { .. } | .CycleGrid | .TempoDraft { .. } | .TrackMenu { .. } => ()
+        .Panel { .. } | .SetPlaying { .. } | .StepTrack { .. } | .CycleGrid | .TempoDraft { .. } |
+        .TrackMenu { .. } | .TrackScroll { .. } => ()
         .AudioTick => {
             if s.audio_live && LiveAudio.is_open() != 0i32 {
                 let target = if s.session.take.active || s.keys.want_port || s.page == .Perform || s.page == .Clips || (s.page == .Mixer && s.ride.mode != .Read) { 512u32 }
@@ -1986,7 +2008,6 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
             s.files.error = ""
             track_action(mut s, action) catch { StudioError { detail } => project_error(mut s, move detail) }
         }
-        .TrackScroll { view, dx, dy, precise, shown } => scroll_tracks(mut s, view, dx, dy, precise, shown)
         .TrackPage { view, back, shown } => page_tracks(mut s, view, back, shown)
         .File { action } => dispatch_file(mut s, action, mut cmds)
         .SelectedFile { path, save } => {
@@ -2199,6 +2220,9 @@ priv fn studio_event(mut window: ui.Window, mut stage: ui.Session<StudioMsg>, mu
     let _ = window.route_event(ev, mut stage.scene, mut s)
     loop {
         let .Some(msg) = s.routed.pop_front() else { break }
+        // A captured drag or Gate clip hold must keep its presented control
+        // mounted until Up/Cancel; a wheel tick must not scroll it away.
+        if msg is .TrackScroll { .. } && stage.scene.is_dragging() { continue }
         if repeat && ((ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ENTER) ||
                 msg == .TogglePlay || msg is .Perform { action: .Record } | .Perform { action: .Keep }) { continue }
         studio_send(mut stage, mut s, move msg)
