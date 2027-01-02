@@ -41,30 +41,58 @@ static void ring_wrap_and_backpressure(void) {
 
 static void decimation_and_sanitize(void) {
     float out[16];
-    g_ratio = 6u;
-    g_acc = 0.0f;
-    g_acc_count = 0u;
+    tymp_in_filter_init(48000);
     atomic_store(&g_dropped, 0u);
     start_at(0u);
-    float block[13] = { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f,
-                        -0.25f, -0.25f, -0.25f, -0.25f, -0.25f, -0.25f, 0.125f };
-    tymp_in_decimate(block, 13u);
-    assert(tymp_audio_in_read(out, 16u) == 2u);
-    assert(out[0] == 0.5f && out[1] == -0.25f);
-    float tail[5] = { 0.125f, 0.125f, 0.125f, 0.125f, 0.125f };
-    tymp_in_decimate(tail, 5u);
-    assert(tymp_audio_in_read(out, 16u) == 1u);
-    assert(out[0] == 0.125f);
-
-    g_ratio = 1u;
-    g_acc = 0.0f;
-    g_acc_count = 0u;
+    float block[257];
+    for (unsigned i = 0; i < 257; i++) block[i] = 0.5f;
+    tymp_in_decimate(block, 13);
+    assert(tymp_audio_in_read(out, 16) == 2 && g_phase == 1);
+    tymp_in_decimate(block, 5);
+    assert(tymp_audio_in_read(out, 16) == 1 && g_phase == 0);
+    tymp_in_decimate(block, 240);
+    for (unsigned i = 0; i < 3; i++) assert(tymp_audio_in_read(out, 12) == 12);
+    assert(tymp_audio_in_read(out, 16) == 4 && fabs(out[3] - 0.5) < 1e-5);
+    tymp_in_decimate(block, 7);
+    tymp_audio_in_clear();
+    assert(tymp_audio_in_read(out, 16) == 0);
+    tymp_in_filter_init(8000);
     start_at(0u);
     float bad[4] = { NAN, 2.0f, -2.0f, 0.5f };
     tymp_in_decimate(bad, 4u);
     assert(tymp_audio_in_read(out, 16u) == 4u);
     assert(out[0] == 0.0f && out[1] == 1.0f && out[2] == -1.0f && out[3] == 0.5f);
     assert(!isnan(out[0]));
+}
+
+/* Include filter startup in the gate bound. Every sliding 80-sample
+ * RMS window must stay below HumSettings' default onset threshold. */
+static void tone_response(unsigned hz) {
+    float block[257], out[8000];
+    start_at(0);
+    tymp_in_filter_init(48000);
+    for (unsigned i = 0; i < 48000;) {
+        unsigned n = 48000 - i < 257 ? 48000 - i : 257;
+        for (unsigned j = 0; j < n; ++j)
+            block[j] = (float)(0.25 * sin(2 * 3.141592653589793 * hz * (i + j) / 48000));
+        tymp_in_decimate(block, n);
+        i += n;
+    }
+    assert(tymp_audio_in_read(out, 8000) == 8000 && g_phase == 0);
+    double energy = 0, window = 0, peak = 0;
+    for (unsigned i = 0; i < 8000; ++i) {
+        double square = (double)out[i] * out[i];
+        if (i >= 800) energy += square;
+        window += square;
+        if (i >= 80) window -= (double)out[i - 80] * out[i - 80];
+        if (window > peak) peak = window;
+    }
+    double db = 10 * log10(energy / (7200 * 0.25 * 0.25 / 2));
+    printf("%u Hz response %.2f dB, max gate RMS %.6f\n", hz, db, sqrt(peak / 80));
+    if (hz == 7560) {
+        assert(db <= -55);
+        assert(sqrt(peak / 80) < 0.0005 + 0.25 * 0.020);
+    } else assert(fabs(db) < 0.1);
 }
 
 static void *capture_reader(void *arg) {
@@ -107,13 +135,15 @@ static void concurrent_stress(uint32_t chunk) {
 }
 
 /* Mocks exercise parameter selection without touching libraries or devices. */
-static unsigned int expected_us, pcm_opens, pcm_params, pcm_closes, pulse_opens, pulse_frees, pulse_reads;
-static unsigned int pcm_params_ok, pulse_read_error;
+static unsigned int expected_us, pcm_opens, pcm_params, pcm_closes, pulse_opens, pulse_frees;
+static unsigned int pcm_params_ok, pulse_read_error, pulse_open_ok, stall;
+static _Atomic int waiting, woken;
+static int loop, context, stream;
 static _Atomic int32_t after_error = 0;
 
 static int mock_pcm_open(void **pcm, const char *name, int stream, int mode) {
     assert(name && (strcmp(name, "pipewire") == 0 || strcmp(name, "default") == 0));
-    assert(stream == TYMP_SND_PCM_STREAM_CAPTURE && mode == 0);
+    assert(stream == TYMP_SND_PCM_STREAM_CAPTURE && mode == TYMP_SND_PCM_NONBLOCK);
     *pcm = &pcm_opens;
     ++pcm_opens;
     return atomic_load(&after_error);
@@ -132,15 +162,15 @@ static long mock_pcm_readi(void *pcm, void *buffer, unsigned long size) {
     (void)pcm;
     (void)buffer;
     assert(size == TYMP_ALSA_CHUNK);
-    ++pulse_reads;
-    return -EIO;
+    return stall ? -EAGAIN : -EIO;
 }
 
-static int mock_pcm_recover(void *pcm, int err, int silent) {
-    (void)pcm;
-    (void)silent;
-    assert(err == -EIO);
-    return -EIO;
+static int mock_wait(void *pcm, int timeout) {
+    assert(pcm == &pcm_opens && timeout > 0 && timeout <= 20);
+    atomic_store(&waiting, 1);
+    struct timespec delay = { 0, timeout * 1000000L };
+    nanosleep(&delay, NULL);
+    return 0;
 }
 
 static int mock_pcm_drop(void *pcm) {
@@ -154,64 +184,97 @@ static int mock_pcm_close(void *pcm) {
     return 0;
 }
 
-static void *mock_pulse_open(const char *server, const char *name, int dir, const char *dev,
-                             const char *stream, const tymp_pa_sample_spec *spec, const void *map,
-                             const tymp_pa_buffer_attr *attr, int *error) {
-    assert(!server && name && dir == 2 && !dev && stream && !map && error);
+static void *new_loop(void) { return &loop; }
+static void *loop_api(void *p) { assert(p == &loop); return p; }
+static void free_loop(void *p) { assert(p == &loop); }
+static void wake_loop(void *p) { assert(p == &loop); atomic_store(&woken, 1); }
+static int prepare_loop(void *p, int ms) { assert(p == &loop && ms > 0 && ms <= 20); return 0; }
+static int poll_loop(void *p) {
+    assert(p == &loop);
+    atomic_store(&waiting, 1);
+    struct timespec delay = { 0, 1000000L };
+    for (int i = 0; i < 100 && !atomic_load(&woken); ++i) nanosleep(&delay, NULL);
+    return 0;
+}
+static int dispatch_loop(void *p) { assert(p == &loop); return 0; }
+static void *new_context(void *api, const char *name) {
+    assert(api == &loop && name);
+    return &context;
+}
+static int connect_context(void *p, const char *server, int flags, const void *spawn) {
+    assert(p == &context && !server && !flags && !spawn);
+    return 0;
+}
+static int context_state(const void *p) { assert(p == &context); return TYMP_CONTEXT_READY; }
+static int context_error(const void *p) { assert(p == &context); return (int)pulse_read_error; }
+static void free_context(void *p) { assert(p == &context); }
+static void *new_stream(void *p, const char *name, const tymp_pa_sample_spec *spec, const void *map) {
+    assert(p == &context && name && !map);
     assert(spec->format == 5 && spec->rate == 48000u && spec->channels == 1u);
-    assert(attr->maxlength == (uint32_t)-1 && attr->tlength == (uint32_t)-1);
-    assert(attr->prebuf == (uint32_t)-1 && attr->minreq == (uint32_t)-1);
-    assert(attr->fragsize == TYMP_PA_CHUNK * sizeof(float));
     ++pulse_opens;
-    return NULL;
+    return pulse_open_ok ? &stream : NULL;
 }
-
-static void *mock_pulse_open_ok(const char *server, const char *name, int dir, const char *dev,
-                                const char *stream, const tymp_pa_sample_spec *spec, const void *map,
-                                const tymp_pa_buffer_attr *attr, int *error) {
-    assert(server == NULL && name && dir == 2 && dev == NULL && stream && map == NULL && error);
-    assert(spec->format == 5 && spec->rate == 48000u && spec->channels == 1u);
+static int connect_stream(void *p, const char *dev, const tymp_pa_buffer_attr *attr, int flags) {
+    assert(p == &stream && !dev && !flags);
+    assert(attr->maxlength == UINT32_MAX && attr->tlength == UINT32_MAX);
+    assert(attr->prebuf == UINT32_MAX && attr->minreq == UINT32_MAX);
     assert(attr->fragsize == TYMP_PA_CHUNK * sizeof(float));
-    ++pulse_opens;
-    return &pulse_opens;
+    return 0;
 }
-
-static int mock_pulse_read(void *s, void *data, size_t bytes, int *error) {
-    assert(s == &pulse_opens && data && bytes == TYMP_PA_CHUNK * sizeof(float) && error);
-    ++pulse_reads;
-    *error = (int)pulse_read_error;
-    return -1;
+static int stream_state(const void *p) { assert(p == &stream); return TYMP_STREAM_READY; }
+static int fragments;
+static int peek_stream(void *p, const void **data, size_t *bytes) {
+    static const float audio[300] = { 0.25f };
+    assert(p == &stream && data && bytes);
+    if (!stall) return -1;
+    *bytes = fragments < 2 ? sizeof(audio) : 0;
+    *data = fragments == 0 ? audio : NULL;
+    return 0;
 }
-
-static void mock_pulse_free(void *s) {
-    assert(s == &pulse_opens);
-    ++pulse_frees;
-}
+static int drop_stream(void *p) { assert(p == &stream && fragments < 2); ++fragments; return 0; }
+static int disconnect_stream(void *p) { assert(p == &stream); return 0; }
+static void free_stream(void *p) { assert(p == &stream); ++pulse_frees; }
 
 static void install_mocks(void) {
     pcm_opens = pcm_params = pcm_closes = 0u;
-    pulse_opens = pulse_frees = pulse_reads = 0u;
+    pulse_opens = pulse_frees = pulse_open_ok = pcm_params_ok = stall = 0u;
+    fragments = 0;
+    atomic_store(&waiting, 0);
+    atomic_store(&woken, 0);
     g_alsa_dl = &pcm_opens;
     g_alsa_open = mock_pcm_open;
     g_alsa_set_params = mock_pcm_params;
     g_alsa_readi = mock_pcm_readi;
-    g_alsa_recover = mock_pcm_recover;
+    g_alsa_wait = mock_wait;
     g_alsa_drop = mock_pcm_drop;
     g_alsa_close = mock_pcm_close;
     g_dl = &pulse_opens;
-    g_pa_new = mock_pulse_open;
-    g_pa_read = mock_pulse_read;
-    g_pa_free = mock_pulse_free;
-    g_alsa = NULL;
-    g_pa = NULL;
+    pa.mainloop_new = new_loop;
+    pa.mainloop_get_api = loop_api;
+    pa.mainloop_free = free_loop;
+    pa.mainloop_wakeup = wake_loop;
+    pa.mainloop_prepare = prepare_loop;
+    pa.mainloop_poll = poll_loop;
+    pa.mainloop_dispatch = dispatch_loop;
+    pa.context_new = new_context;
+    pa.context_connect = connect_context;
+    pa.context_get_state = context_state;
+    pa.context_errno = context_error;
+    pa.context_disconnect = free_context;
+    pa.context_unref = free_context;
+    pa.stream_new = new_stream;
+    pa.stream_connect_record = connect_stream;
+    pa.stream_get_state = stream_state;
+    pa.stream_peek = peek_stream;
+    pa.stream_drop = drop_stream;
+    pa.stream_disconnect = disconnect_stream;
+    pa.stream_unref = free_stream;
     atomic_store(&g_running, 0u);
     atomic_store(&g_thread_started, 0u);
     atomic_store(&g_backend_kind, TYMP_BACKEND_NONE);
     atomic_store(&g_last_error, 0);
     atomic_store(&after_error, 0);
-    g_ratio = 6u;
-    g_acc = 0.0f;
-    g_acc_count = 0u;
+    tymp_in_filter_init(48000);
 }
 
 static void backend_modes(void) {
@@ -272,7 +335,7 @@ static void lifecycle_errors(void) {
     /* Clean repeated close and falling back to PulseAudio record. */
     install_mocks();
     setenv("TYMPANIC_AUDIO_BACKEND", "pulse", 1);
-    g_pa_new = mock_pulse_open_ok;
+    pulse_open_ok = 1;
     pulse_read_error = EPIPE;
     assert(tymp_audio_in_open(48000u));
     wait_for_close();
@@ -285,6 +348,29 @@ static void lifecycle_errors(void) {
     unsetenv("TYMPANIC_AUDIO_BACKEND");
 }
 
+static void stalled_shutdown(int backend) {
+    install_mocks();
+    pcm_params_ok = backend == TYMP_BACKEND_ALSA;
+    pulse_open_ok = stall = 1;
+    assert(tymp_audio_in_open(48000));
+    for (int i = 0; i < 1000000 && !atomic_load(&waiting); ++i) sched_yield();
+    assert(atomic_load(&waiting) && tymp_audio_in_backend_kind() == backend);
+    assert(tymp_audio_in_error() == 0);
+    if (backend == TYMP_BACKEND_PULSE) {
+        assert(pcm_closes == 2 && pulse_opens == 1);
+        assert(atomic_load(&g_wpos) == 100); /* data plus a hole */
+    }
+    struct timespec before, after;
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    tymp_audio_in_close();
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    double ms = (after.tv_sec - before.tv_sec) * 1000 + (after.tv_nsec - before.tv_nsec) / 1e6;
+    printf("Stalled %s shutdown %.3f ms\n", backend == TYMP_BACKEND_ALSA ? "ALSA" : "Pulse", ms);
+    assert(ms < 50 && !atomic_load(&g_thread_started));
+    assert(backend == TYMP_BACKEND_ALSA ? pcm_closes == 1 : pulse_frees == 1 && atomic_load(&woken));
+    assert(!g_phase && !g_filter[0].z1 && !g_filter[0].z2);
+}
+
 int main(void) {
     install_mocks();
     assert(!tymp_audio_in_is_open() && tymp_audio_in_backend_kind() == TYMP_BACKEND_NONE);
@@ -295,11 +381,15 @@ int main(void) {
     puts("Verified closed microphone default and safe headless shutdown.");
     ring_wrap_and_backpressure();
     decimation_and_sanitize();
+    tone_response(220);
+    tone_response(7560);
     concurrent_stress(31u);
     concurrent_stress(TYMP_IN_MAX_CHUNK);
     puts("Verified 8 kHz decimation, wrap, backpressure and concurrent mono frames.");
     backend_modes();
     lifecycle_errors();
+    stalled_shutdown(TYMP_BACKEND_ALSA);
+    stalled_shutdown(TYMP_BACKEND_PULSE);
     puts("Verified PipeWire/ALSA then PulseAudio fallback, latency override, error and join.");
     return 0;
 }

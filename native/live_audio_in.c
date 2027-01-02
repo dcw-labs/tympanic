@@ -1,7 +1,7 @@
 /* Tympanic opt-in lock-free mono microphone capture bridge (Linux PipeWire/ALSA + PulseAudio fallback).
  *
  * Dynamically loads `libasound.so.2` (PipeWire's ALSA PCM first) and falls back to
- * `libpulse-simple.so.0` at runtime via `dlopen`, so builds require zero external
+ * `libpulse.so.0` at runtime via `dlopen`, so builds require zero external
  * audio `-dev` header packages and degrade gracefully on headless machines.
  * The microphone stays closed until `tymp_audio_in_open` is explicitly called.
  * Capture is decimated to 8 kHz mono inside the producer thread and published
@@ -10,6 +10,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <dlfcn.h>
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -20,6 +21,7 @@
 #define TYMP_IN_RATE      8000u
 #define TYMP_RING_FRAMES  8192u
 #define TYMP_RING_MASK    (TYMP_RING_FRAMES - 1u)
+#define TYMP_WAIT_MS      10
 #define TYMP_ALSA_CHUNK   256u
 #define TYMP_PA_CHUNK     256u
 #define TYMP_IN_MAX_CHUNK 512u
@@ -31,6 +33,7 @@ enum {
 };
 
 /* Frozen ABI constants & signatures from ALSA <alsa/pcm.h>. */
+#define TYMP_SND_PCM_NONBLOCK            1
 #define TYMP_SND_PCM_STREAM_CAPTURE       1
 #define TYMP_SND_PCM_ACCESS_RW_INTERLEAVED 3
 #define TYMP_SND_PCM_FORMAT_FLOAT_LE      14
@@ -39,7 +42,8 @@ typedef int  (*fn_snd_pcm_open)(void **pcm, const char *name, int stream, int mo
 typedef int  (*fn_snd_pcm_set_params)(void *pcm, int format, int access,
     unsigned int channels, unsigned int rate, int soft_resample, unsigned int latency_us);
 typedef long (*fn_snd_pcm_readi)(void *pcm, void *buffer, unsigned long size);
-typedef int  (*fn_snd_pcm_recover)(void *pcm, int err, int silent);
+typedef int  (*fn_snd_pcm_wait)(void *pcm, int timeout);
+typedef int  (*fn_snd_pcm_prepare)(void *pcm);
 typedef int  (*fn_snd_pcm_drop)(void *pcm);
 typedef int  (*fn_snd_pcm_close)(void *pcm);
 
@@ -58,12 +62,30 @@ typedef struct {
     uint32_t fragsize;
 } tymp_pa_buffer_attr;
 
-typedef void *(*fn_pa_simple_new)(
-    const char *server, const char *name, int dir, const char *dev,
-    const char *stream_name, const tymp_pa_sample_spec *ss,
-    const void *map, const tymp_pa_buffer_attr *attr, int *error);
-typedef int  (*fn_pa_simple_read)(void *s, void *data, size_t bytes, int *error);
-typedef void (*fn_pa_simple_free)(void *s);
+enum { TYMP_CONTEXT_READY = 4, TYMP_STREAM_READY = 2 };
+static struct {
+    void *(*mainloop_new)(void);
+    void *(*mainloop_get_api)(void *);
+    int (*mainloop_prepare)(void *, int);
+    int (*mainloop_poll)(void *);
+    int (*mainloop_dispatch)(void *);
+    void (*mainloop_wakeup)(void *);
+    void (*mainloop_free)(void *);
+    void *(*context_new)(void *, const char *);
+    int (*context_connect)(void *, const char *, int, const void *);
+    int (*context_get_state)(const void *);
+    int (*context_errno)(const void *);
+    void (*context_disconnect)(void *);
+    void (*context_unref)(void *);
+    void *(*stream_new)(void *, const char *, const tymp_pa_sample_spec *, const void *);
+    int (*stream_connect_record)(void *, const char *, const tymp_pa_buffer_attr *, int);
+    int (*stream_get_state)(const void *);
+    int (*stream_peek)(void *, const void **, size_t *);
+    int (*stream_drop)(void *);
+    int (*stream_disconnect)(void *);
+    void (*stream_unref)(void *);
+} pa;
+static void *g_dl, *g_loop, *g_context, *g_stream;
 
 static float            g_ring[TYMP_RING_FRAMES];
 static _Atomic uint64_t g_rpos = 0u;
@@ -74,8 +96,9 @@ static _Atomic uint32_t g_thread_started = 0u;
 static _Atomic int32_t  g_backend_kind = TYMP_BACKEND_NONE;
 static _Atomic int32_t  g_last_error = 0;
 static uint32_t         g_ratio = 6u;
-static float            g_acc = 0.0f;
-static uint32_t         g_acc_count = 0u;
+static uint32_t         g_phase;
+#define TYMP_SECTIONS 5
+static struct biquad { double b, a1, a2, z1, z2; } g_filter[TYMP_SECTIONS];
 static pthread_t        g_thread;
 
 /* ALSA / PipeWire runtime handle */
@@ -84,16 +107,10 @@ static void                  *g_alsa = NULL;
 static fn_snd_pcm_open        g_alsa_open = NULL;
 static fn_snd_pcm_set_params  g_alsa_set_params = NULL;
 static fn_snd_pcm_readi       g_alsa_readi = NULL;
-static fn_snd_pcm_recover     g_alsa_recover = NULL;
+static fn_snd_pcm_wait        g_alsa_wait = NULL;
+static fn_snd_pcm_prepare     g_alsa_prepare = NULL;
 static fn_snd_pcm_drop        g_alsa_drop = NULL;
 static fn_snd_pcm_close       g_alsa_close = NULL;
-
-/* PulseAudio fallback runtime handle */
-static void               *g_dl = NULL;
-static void               *g_pa = NULL;
-static fn_pa_simple_new    g_pa_new = NULL;
-static fn_pa_simple_read   g_pa_read = NULL;
-static fn_pa_simple_free   g_pa_free = NULL;
 
 static inline float tymp_sanitize(float x) {
     if (!(x == x)) return 0.0f;
@@ -113,57 +130,102 @@ static void tymp_in_push(float sample) {
     atomic_store_explicit(&g_wpos, w + 1u, memory_order_release);
 }
 
-/* Average `g_ratio` input samples into one 8 kHz frame. */
+/* Tenth-order Butterworth at 3.1 kHz, bilinear transform with prewarping.
+ * Cascade from low to high Q. Compute coefficients only at device open. */
+static void tymp_in_filter_init(uint32_t rate) {
+    g_phase = 0;
+    g_ratio = rate / TYMP_IN_RATE;
+    const double pi = 3.141592653589793;
+    double k = tan(pi * 3100.0 / rate);
+    for (unsigned i = 0; i < TYMP_SECTIONS; ++i) {
+        double damping = 2 * cos(pi * (2 * i + 1) / (4 * TYMP_SECTIONS));
+        double norm = 1 / (1 + damping * k + k * k);
+        g_filter[i] = (struct biquad){
+            .b = k * k * norm, .a1 = 2 * (k * k - 1) * norm,
+            .a2 = (1 - damping * k + k * k) * norm
+        };
+    }
+}
+
 static void tymp_in_decimate(const float *block, uint32_t frames) {
-    uint32_t ratio = g_ratio ? g_ratio : 1u;
-    for (uint32_t i = 0u; i < frames; ++i) {
-        g_acc += tymp_sanitize(block[i]);
-        ++g_acc_count;
-        if (g_acc_count == ratio) {
-            float out = g_acc / (float)ratio;
-            g_acc = 0.0f;
-            g_acc_count = 0u;
-            tymp_in_push(out);
+    for (uint32_t i = 0; i < frames; ++i) {
+        double x = block ? tymp_sanitize(block[i]) : 0; /* Pulse hole */
+        if (g_ratio > 1) {
+            for (unsigned j = 0; j < TYMP_SECTIONS; ++j) {
+                struct biquad *f = &g_filter[j];
+                double y = f->b * x + f->z1;
+                f->z1 = 2 * f->b * x - f->a1 * y + f->z2;
+                f->z2 = f->b * x - f->a2 * y;
+                x = y;
+            }
+        }
+        if (++g_phase == g_ratio) {
+            g_phase = 0;
+            tymp_in_push(tymp_sanitize((float)x));
         }
     }
 }
 
+static int tymp_pulse_error(void) {
+    int err = g_context ? pa.context_errno(g_context) : 0;
+    return err > 0 ? -err : -EIO;
+}
+
+static int tymp_pulse_poll(void) {
+    if (pa.mainloop_prepare(g_loop, TYMP_WAIT_MS) < 0 ||
+        pa.mainloop_poll(g_loop) < 0 || pa.mainloop_dispatch(g_loop) < 0)
+        return tymp_pulse_error();
+    return 0;
+}
+
+static int tymp_pulse_capture(void) {
+    while (atomic_load(&g_running)) {
+        if (pa.context_get_state(g_context) != TYMP_CONTEXT_READY ||
+            pa.stream_get_state(g_stream) != TYMP_STREAM_READY) return tymp_pulse_error();
+        const void *data = NULL;
+        size_t bytes = 0;
+        if (pa.stream_peek(g_stream, &data, &bytes) < 0) return tymp_pulse_error();
+        if (!bytes) {
+            int rc = tymp_pulse_poll();
+            if (rc < 0) return rc;
+            continue;
+        }
+        const float *samples = data;
+        for (size_t n = bytes / sizeof(float); n && atomic_load(&g_running); ) {
+            uint32_t chunk = n > TYMP_PA_CHUNK ? TYMP_PA_CHUNK : (uint32_t)n;
+            tymp_in_decimate(samples, chunk);
+            if (samples) samples += chunk;
+            n -= chunk;
+        }
+        if (pa.stream_drop(g_stream) < 0) return tymp_pulse_error();
+    }
+    return 0;
+}
+
+static int tymp_alsa_capture(void) {
+    float block[TYMP_ALSA_CHUNK];
+    while (atomic_load(&g_running)) {
+        long rc = g_alsa_readi(g_alsa, block, TYMP_ALSA_CHUNK);
+        if (rc > 0) {
+            tymp_in_decimate(block, (uint32_t)rc);
+            continue;
+        }
+        if (rc == 0 || rc == -EAGAIN) rc = g_alsa_wait(g_alsa, TYMP_WAIT_MS);
+        if (rc >= 0 || rc == -EINTR || rc == -EAGAIN) continue;
+        /* Recover an overrun, but never enter snd_pcm_recover's suspended
+         * device retry loop. A disconnected device terminates capture. */
+        if (rc == -EPIPE && atomic_load(&g_running)) rc = g_alsa_prepare(g_alsa);
+        if (rc < 0) return (int)rc;
+    }
+    return 0;
+}
+
 static void *tymp_in_thread(void *arg) {
     (void)arg;
-    float block[TYMP_IN_MAX_CHUNK];
-    int32_t kind = atomic_load_explicit(&g_backend_kind, memory_order_acquire);
-    if (kind == TYMP_BACKEND_ALSA) {
-        while (atomic_load_explicit(&g_running, memory_order_acquire)) {
-            long rc = g_alsa_readi(g_alsa, block, TYMP_ALSA_CHUNK);
-            if (rc > 0) {
-                uint32_t got = (uint32_t)rc;
-                if (got > TYMP_IN_MAX_CHUNK) got = TYMP_IN_MAX_CHUNK;
-                tymp_in_decimate(block, got);
-                continue;
-            }
-            if (rc == 0) {
-                struct timespec ts = { 0, 2000000L };
-                nanosleep(&ts, NULL);
-                continue;
-            }
-            if (g_alsa_recover && g_alsa_recover(g_alsa, (int)rc, 1) >= 0) continue;
-            atomic_store_explicit(&g_last_error, (int32_t)rc, memory_order_release);
-            atomic_store_explicit(&g_running, 0u, memory_order_release);
-            break;
-        }
-        return NULL;
-    }
-
-    while (atomic_load_explicit(&g_running, memory_order_acquire)) {
-        int err = 0;
-        if (g_pa_read(g_pa, block, TYMP_PA_CHUNK * sizeof(float), &err) < 0) {
-            int32_t code = err < 0 ? (int32_t)err : (err > 0 ? -(int32_t)err : -EIO);
-            atomic_store_explicit(&g_last_error, code, memory_order_release);
-            atomic_store_explicit(&g_running, 0u, memory_order_release);
-            break;
-        }
-        tymp_in_decimate(block, TYMP_PA_CHUNK);
-    }
+    int rc = atomic_load(&g_backend_kind) == TYMP_BACKEND_ALSA
+        ? tymp_alsa_capture() : tymp_pulse_capture();
+    if (rc < 0 && atomic_load(&g_running)) atomic_store(&g_last_error, rc);
+    atomic_store(&g_running, 0);
     return NULL;
 }
 
@@ -194,11 +256,12 @@ static int tymp_open_alsa_in(uint32_t sample_rate, unsigned int latency_us) {
         g_alsa_open       = (fn_snd_pcm_open)dlsym(g_alsa_dl, "snd_pcm_open");
         g_alsa_set_params = (fn_snd_pcm_set_params)dlsym(g_alsa_dl, "snd_pcm_set_params");
         g_alsa_readi      = (fn_snd_pcm_readi)dlsym(g_alsa_dl, "snd_pcm_readi");
-        g_alsa_recover    = (fn_snd_pcm_recover)dlsym(g_alsa_dl, "snd_pcm_recover");
+        g_alsa_wait       = (fn_snd_pcm_wait)dlsym(g_alsa_dl, "snd_pcm_wait");
+        g_alsa_prepare    = (fn_snd_pcm_prepare)dlsym(g_alsa_dl, "snd_pcm_prepare");
         g_alsa_drop       = (fn_snd_pcm_drop)dlsym(g_alsa_dl, "snd_pcm_drop");
         g_alsa_close      = (fn_snd_pcm_close)dlsym(g_alsa_dl, "snd_pcm_close");
         if (!g_alsa_open || !g_alsa_set_params || !g_alsa_readi ||
-            !g_alsa_recover || !g_alsa_close) {
+            !g_alsa_wait || !g_alsa_prepare || !g_alsa_drop || !g_alsa_close) {
             dlclose(g_alsa_dl);
             g_alsa_dl = NULL;
             atomic_store_explicit(&g_last_error, -ENOSYS, memory_order_release);
@@ -208,7 +271,7 @@ static int tymp_open_alsa_in(uint32_t sample_rate, unsigned int latency_us) {
     const char *devices[2] = { "pipewire", "default" };
     for (int i = 0; i < 2; ++i) {
         void *pcm = NULL;
-        int rc = g_alsa_open(&pcm, devices[i], TYMP_SND_PCM_STREAM_CAPTURE, 0);
+        int rc = g_alsa_open(&pcm, devices[i], TYMP_SND_PCM_STREAM_CAPTURE, TYMP_SND_PCM_NONBLOCK);
         if (rc != 0 || !pcm) {
             atomic_store_explicit(&g_last_error, rc != 0 ? rc : -ENODEV, memory_order_release);
             continue;
@@ -227,45 +290,79 @@ static int tymp_open_alsa_in(uint32_t sample_rate, unsigned int latency_us) {
     return 0;
 }
 
-static int tymp_open_pulse_in(uint32_t sample_rate) {
-    if (!g_dl) {
-        g_dl = dlopen("libpulse-simple.so.0", RTLD_LAZY | RTLD_LOCAL);
-        if (!g_dl) g_dl = dlopen("libpulse-simple.so", RTLD_LAZY | RTLD_LOCAL);
-        if (!g_dl) {
-            atomic_store_explicit(&g_last_error, -ENOSYS, memory_order_release);
-            return 0;
+static int tymp_load_pulse(void) {
+    if (g_dl) return 1;
+    g_dl = dlopen("libpulse.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_dl) return 0;
+#define LOAD(name) if (!(pa.name = dlsym(g_dl, "pa_" #name))) goto missing
+    LOAD(mainloop_new);
+    LOAD(mainloop_get_api);
+    LOAD(mainloop_prepare);
+    LOAD(mainloop_poll);
+    LOAD(mainloop_dispatch);
+    LOAD(mainloop_wakeup);
+    LOAD(mainloop_free);
+    LOAD(context_new);
+    LOAD(context_connect);
+    LOAD(context_get_state);
+    LOAD(context_errno);
+    LOAD(context_disconnect);
+    LOAD(context_unref);
+    LOAD(stream_new);
+    LOAD(stream_connect_record);
+    LOAD(stream_get_state);
+    LOAD(stream_peek);
+    LOAD(stream_drop);
+    LOAD(stream_disconnect);
+    LOAD(stream_unref);
+#undef LOAD
+    return 1;
+missing:
+    dlclose(g_dl);
+    g_dl = NULL;
+    return 0;
+}
+
+/* Bound connection setup too, including servers that never reply. */
+static int tymp_pulse_ready(void) {
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        int context = pa.context_get_state(g_context);
+        if (context > TYMP_CONTEXT_READY) return 0;
+        if (context == TYMP_CONTEXT_READY) {
+            if (!g_stream) return 1;
+            int state = pa.stream_get_state(g_stream);
+            if (state >= TYMP_STREAM_READY) return state == TYMP_STREAM_READY;
         }
-        g_pa_new  = (fn_pa_simple_new)dlsym(g_dl, "pa_simple_new");
-        g_pa_read = (fn_pa_simple_read)dlsym(g_dl, "pa_simple_read");
-        g_pa_free = (fn_pa_simple_free)dlsym(g_dl, "pa_simple_free");
-        if (!g_pa_new || !g_pa_read || !g_pa_free) {
-            dlclose(g_dl);
-            g_dl = NULL;
-            atomic_store_explicit(&g_last_error, -ENOSYS, memory_order_release);
+        if (tymp_pulse_poll() < 0) return 0;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 >= 500)
             return 0;
-        }
     }
-    tymp_pa_sample_spec ss;
-    ss.format   = 5; /* PA_SAMPLE_FLOAT32LE */
-    ss.rate     = sample_rate;
-    ss.channels = 1u;
+}
 
-    tymp_pa_buffer_attr attr;
-    attr.maxlength = (uint32_t)-1;
-    attr.tlength   = (uint32_t)-1;
-    attr.prebuf    = (uint32_t)-1;
-    attr.minreq    = (uint32_t)-1;
-    attr.fragsize  = TYMP_PA_CHUNK * sizeof(float);
-
-    int err = 0;
-    g_pa = g_pa_new(NULL, "Tympanic Studio", 2 /* PA_STREAM_RECORD */, NULL,
-                    "Hum Input", &ss, NULL, &attr, &err);
-    if (!g_pa) {
-        atomic_store_explicit(&g_last_error, err < 0 ? err : (err > 0 ? -err : -ENODEV), memory_order_release);
+static int tymp_open_pulse_in(uint32_t sample_rate) {
+    if (!tymp_load_pulse()) {
+        atomic_store(&g_last_error, -ENOSYS);
         return 0;
     }
-    atomic_store_explicit(&g_backend_kind, TYMP_BACKEND_PULSE, memory_order_release);
+    tymp_pa_sample_spec ss = { 5, sample_rate, 1 };
+    tymp_pa_buffer_attr attr = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+                                 TYMP_PA_CHUNK * sizeof(float) };
+    g_loop = pa.mainloop_new();
+    if (!g_loop) goto failed;
+    g_context = pa.context_new(pa.mainloop_get_api(g_loop), "Tympanic Studio");
+    if (!g_context || pa.context_connect(g_context, NULL, 0, NULL) < 0 ||
+        !tymp_pulse_ready()) goto failed;
+    g_stream = pa.stream_new(g_context, "Hum Input", &ss, NULL);
+    if (!g_stream || pa.stream_connect_record(g_stream, NULL, &attr, 0) < 0 ||
+        !tymp_pulse_ready()) goto failed;
+    atomic_store(&g_backend_kind, TYMP_BACKEND_PULSE);
     return 1;
+failed:
+    atomic_store(&g_last_error, tymp_pulse_error());
+    return 0;
 }
 
 static void tymp_in_cleanup_backends(void) {
@@ -274,9 +371,19 @@ static void tymp_in_cleanup_backends(void) {
         g_alsa_close(g_alsa);
         g_alsa = NULL;
     }
-    if (g_pa && g_pa_free) {
-        g_pa_free(g_pa);
-        g_pa = NULL;
+    if (g_stream) {
+        pa.stream_disconnect(g_stream);
+        pa.stream_unref(g_stream);
+        g_stream = NULL;
+    }
+    if (g_context) {
+        pa.context_disconnect(g_context);
+        pa.context_unref(g_context);
+        g_context = NULL;
+    }
+    if (g_loop) {
+        pa.mainloop_free(g_loop);
+        g_loop = NULL;
     }
     atomic_store_explicit(&g_backend_kind, TYMP_BACKEND_NONE, memory_order_release);
 }
@@ -297,9 +404,7 @@ int32_t tymp_audio_in_open(uint32_t sample_rate) {
         return 0;
     }
     tymp_in_cleanup_backends();
-    g_ratio = rate / TYMP_IN_RATE;
-    g_acc = 0.0f;
-    g_acc_count = 0u;
+    tymp_in_filter_init(rate);
     atomic_store_explicit(&g_last_error, 0, memory_order_release);
     atomic_store_explicit(&g_dropped, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_rpos, 0u, memory_order_relaxed);
@@ -314,6 +419,7 @@ int32_t tymp_audio_in_open(uint32_t sample_rate) {
         }
         return 0;
     }
+    atomic_store(&g_last_error, 0); /* A successful fallback supersedes ALSA errors. */
     atomic_store_explicit(&g_running, 1u, memory_order_release);
     if (pthread_create(&g_thread, NULL, tymp_in_thread, NULL) != 0) {
         atomic_store_explicit(&g_running, 0u, memory_order_release);
@@ -327,12 +433,15 @@ int32_t tymp_audio_in_open(uint32_t sample_rate) {
 
 void tymp_audio_in_close(void) {
     atomic_store_explicit(&g_running, 0u, memory_order_release);
+    /* Only wakeup is concurrent with the Pulse mainloop. ALSA waits are
+     * capped at 10 ms. Drop/close after join so handles cannot race I/O. */
+    if (g_loop) pa.mainloop_wakeup(g_loop);
     if (atomic_exchange_explicit(&g_thread_started, 0u, memory_order_acq_rel)) {
         pthread_join(g_thread, NULL);
     }
     tymp_in_cleanup_backends();
-    g_acc = 0.0f;
-    g_acc_count = 0u;
+    g_phase = 0;
+    memset(g_filter, 0, sizeof(g_filter));
 }
 
 int32_t tymp_audio_in_is_open(void) {
@@ -350,6 +459,11 @@ int32_t tymp_audio_in_error(void) {
 
 uint64_t tymp_audio_in_dropped_frames(void) {
     return atomic_load_explicit(&g_dropped, memory_order_acquire);
+}
+
+/* Consumer-only seek to the current producer position. */
+void tymp_audio_in_clear(void) {
+    atomic_store_explicit(&g_rpos, atomic_load_explicit(&g_wpos, memory_order_acquire), memory_order_release);
 }
 
 uint32_t tymp_audio_in_read(float *out, size_t max_frames) {
