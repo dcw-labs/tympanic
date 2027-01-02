@@ -1,0 +1,204 @@
+/// Streaming monophonic pitch and gate detector. Allocate once per stream.
+/// Pass span() samples, advancing MONO_HOP each time. The measured hop
+/// starts at lead() inside the window. Pad both ends with silence.
+/// No session, transport, sample storage or file dependency.
+namespace tympanic.daw
+
+pub const MONO_RATE: u32 = 8000
+pub const MONO_HOP: u64 = 80
+pub const MONO_LEAD: u64 = 160
+priv const FLUX_N: u64 = 256
+
+@derive(Copy)
+pub struct MonoConfig {
+    pub min_hz: f32 = 32.0
+    pub max_hz: f32 = 1400.0
+    pub window: u64 = 256
+    pub clarity: f32 = 0.82
+    pub gate_on: f32 = 0.004
+    pub gate_off: f32 = 0.002
+    pub attack_ratio: f32 = 2.5
+    pub attack_flux: f32 = 0.28
+    /// Consecutive voiced hops required to open a closed gate.
+    pub onset_frames: u64 = 1
+    pub glides: bool = true
+}
+
+/// The hop starts 200 samples (25 ms) before the arriving window ends.
+/// Each extra confirmation hop adds 10 ms. I/O latency is separate.
+pub fn MonoConfig.hum() -> MonoConfig { MonoConfig { min_hz: 70.0, window: 116 } }
+
+@derive(Copy)
+pub struct MonoFrame {
+    /// Fractional MIDI pitch, zero for an unvoiced frame.
+    pub pitch: f32 = 0.0
+    pub clarity: f32 = 0.0
+    pub rms: f32 = 0.0
+    pub onset: bool = false
+    pub offset: bool = false
+    /// Number of hops between the boundary and its confirmation.
+    pub back: u64 = 0
+}
+
+pub struct MonoTracker {
+    priv config: MonoConfig
+    priv yin: audio.YinDetector
+    priv window: Vec<f32> = audio.hann_window(FLUX_N)
+    priv re: Vec<f32> = Vec.filled(FLUX_N, 0.0f32)
+    priv im: Vec<f32> = Vec.filled(FLUX_N, 0.0f32)
+    priv spectrum: [f32; 128] = [0.0; 128]
+    priv level: f32 = 0.0
+    priv prev: f32 = 0.0
+    priv older: f32 = 0.0
+    priv center: f32 = 0.0
+    priv age: u64 = 0
+    priv missing: u64 = 0
+    priv attack: u64 = 0
+    priv pending: u64 = 0
+}
+
+pub fn MonoTracker.new(glides: bool = true) -> MonoTracker {
+    MonoTracker.configured(MonoConfig { glides })
+}
+
+pub fn MonoTracker.configured(config: MonoConfig) -> MonoTracker {
+    let c = config
+    c.min_hz = audio.clamp_f32(c.min_hz, 20.0, 1000.0)
+    c.max_hz = audio.clamp_f32(c.max_hz, c.min_hz, 2000.0)
+    c.window = std.num.clamp(c.window, MONO_HOP, 4096u64)
+    c.gate_on = audio.clamp_f32(c.gate_on, 0.00001, 1.0)
+    c.gate_off = audio.clamp_f32(c.gate_off, 0.00001, c.gate_on)
+    c.clarity = audio.clamp_f32(c.clarity, 0.0, 1.0)
+    c.attack_ratio = audio.clamp_f32(c.attack_ratio, 1.0, 100.0)
+    c.attack_flux = audio.clamp_f32(c.attack_flux, 0.0, 1.0)
+    c.onset_frames = std.num.clamp(c.onset_frames, 1u64, 100u64)
+    MonoTracker { config: c, yin: audio.YinDetector.new(MONO_RATE, c.min_hz, c.max_hz, c.window) }
+}
+
+pub fn MonoTracker.span(t: MonoTracker) -> u64 { std.num.max(FLUX_N, t.yin.span()) }
+pub fn MonoTracker.lead(t: MonoTracker) -> u64 { std.num.min(MONO_LEAD, t.span() - 200) }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn MonoTracker.reset(mut t: MonoTracker) {
+    // YIN and FFT scratch are overwritten before use.
+    t.spectrum = [0.0; 128]
+    t.level = 0.0
+    t.prev = 0.0
+    t.older = 0.0
+    t.center = 0.0
+    t.age = 0
+    t.missing = 0
+    t.attack = 0
+    t.pending = 0
+}
+
+// Positive spectral flux relative to current magnitude. The energy test
+// distinguishes a new articulation from motion of the harmonics in vibrato.
+priv fn MonoTracker.flux(mut t: MonoTracker, x: [f32]) -> f32 {
+    let start = std.num.max(FLUX_N / 2, t.lead() + MONO_HOP / 2) - FLUX_N / 2
+    for i in 0..FLUX_N {
+        t.re[i] = x[start + i] * t.window[i]
+        t.im[i] = 0.0
+    }
+    audio.fft_radix2_inplace(mut t.re, mut t.im, FLUX_N)
+    let rise = 0.0f32
+    let total = 0.0f32
+    for i in 1..(FLUX_N / 2) {
+        let amp = std.f32.sqrt(t.re[i] * t.re[i] + t.im[i] * t.im[i])
+        rise += std.num.max(0.0f32, amp - t.spectrum[i])
+        total += amp
+        t.spectrum[i] = amp
+    }
+    rise / std.num.max(total, 0.000001f32)
+}
+
+priv fn mono_rms(x: [f32], start: u64, n: u64) -> f32 {
+    let energy = 0.0f32
+    for i in start..(start + n) { energy += x[i] * x[i] }
+    std.f32.sqrt(energy / n.to_f32())
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn MonoTracker.frame(mut t: MonoTracker, x: [f32]) -> MonoFrame {
+    if x.len() < t.span() { return MonoFrame {} }
+    // Keep corrupt input out of the FFT history and the YIN differences.
+    for i in 0..t.span() {
+        if !std.f32.is_finite(x[i]) || x[i].abs() > 16.0 {
+            let offset = t.age > 0
+            t.reset()
+            return MonoFrame { offset }
+        }
+    }
+    let c = t.config
+    let rms = mono_rms(x, t.lead(), MONO_HOP)
+    let f = MonoFrame { rms }
+    let flux = t.flux(x)
+    let hot = rms >= (if t.age == 0 { c.gate_on } else { c.gate_off })
+    if hot && rms > c.attack_ratio * t.level && flux > c.attack_flux { t.attack = 3 }
+    else if t.attack > 0 { t.attack -= 1 }
+    // A ten-millisecond hop can land in a trough of a low bass cycle.
+    // Compare attacks to the recent envelope, not just the last trough.
+    t.level = if hot { std.num.max(rms, t.level * 0.86f32) } else { 0.0 }
+    let at = t.span() - t.yin.span()
+    if hot && t.yin.detect(x[at..t.span()]) is .Some(reading) {
+        f.clarity = reading.clarity
+        if reading.clarity >= c.clarity && reading.hz >= c.min_hz && reading.hz <= c.max_hz {
+            f.pitch = 69.0f32 + 12.0f32 * std.f32.log2(reading.hz / 440.0f32)
+            // Keep the gate fast, but measure bass expression over a full
+            // period so successive 10 ms troughs don't modulate CC11.
+            if reading.hz < 80.0 {
+                let n = std.f32.round(MONO_RATE.to_f32() / reading.hz).to_u64()
+                let center = t.lead() + MONO_HOP / 2
+                f.rms = mono_rms(x, std.num.max(center, n / 2) - n / 2, n)
+            }
+        }
+    }
+    if f.pitch == 0.0 {
+        t.pending = 0
+        // Bridge short YIN dropouts at legato transitions. Real silence
+        // releases immediately, including a rest between identical pitches.
+        if t.age > 0 && (!hot || t.missing == 5) {
+            f.offset = true
+            f.back = if hot { t.missing } else { 0 }
+            t.age = 0
+        }
+        t.missing = if hot { std.num.min(6u64, t.missing + 1) } else { 0 }
+        if !hot { t.attack = 0 }
+        return f
+    }
+
+    let raw = f.pitch
+    if (t.age == 0 && t.pending == 0) || t.missing > 1 {
+        t.prev = raw
+        t.older = raw
+    }
+    f.pitch = std.num.clamp(raw, std.num.min(t.prev, t.older), std.num.max(t.prev, t.older))
+    if t.age == 0 && t.pending + 1 < c.onset_frames {
+        t.pending += 1
+        t.older = t.prev
+        t.prev = raw
+        t.missing = 0
+        return f
+    }
+    let distance = (f.pitch - t.center).abs()
+    // Ignore small excursions about the sounding note. A slow slide can
+    // consume the standard +/-2 semitone bend range before re-articulation.
+    let step = !c.glides || t.missing > 1 || (f.pitch - t.older).abs() > 0.24 || distance >= 1.90
+    let retrigger = t.age >= 5 && t.attack > 0
+    if t.age == 0 || retrigger || (distance > 0.72 && step && t.age >= 3) {
+        f.onset = true
+        f.offset = t.age > 0
+        f.back = if t.attack > 0 { 3 - t.attack } else if t.age == 0 { 0 }
+            else if t.missing > 0 { (t.missing + 1) / 2 } else { 2 }
+        f.back = std.num.max(t.pending, f.back)
+        t.pending = 0
+        t.center = std.f32.round(f.pitch)
+        t.age = 0
+        t.attack = 0
+    }
+    t.older = t.prev
+    t.prev = raw
+    t.age += 1
+    t.missing = 0
+    f
+}

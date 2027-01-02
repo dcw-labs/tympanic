@@ -77,7 +77,7 @@ For layout checks, capture the same view at both window sizes. Try `roll`, `tran
 ```sh
 out/tympanic-studio studio-shot out/automation.png automation
 out/tympanic-studio studio-shot out/automation-compact.png automation compact
-for page in perform count-in recording brief offline request connections review history clear-notes delete-time user-sounds device-save device-replace focus console arrange-mix dock-lane group-mixer groups clips takes transform generate dock device-focus device-fm-focus device-va-focus device-lfo-focus device-routing-focus device-eq-focus device-compare-focus project ink ember
+for page in perform count-in recording brief offline request connections review history clear-notes delete-time user-sounds device-save device-replace focus console arrange-mix dock-lane group-mixer groups clips takes transform generate dock device-focus device-fm-focus device-va-focus device-lfo-focus device-routing-focus device-eq-focus device-compare-focus project transcribe ink ember
 do
     out/tympanic-studio studio-shot "out/$page.png" "$page"
     out/tympanic-studio studio-shot "out/$page-compact.png" "$page" compact

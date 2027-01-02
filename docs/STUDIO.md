@@ -26,6 +26,28 @@ Playback continues while you choose a file. Press **Esc** to cancel. If the choo
 
 **Ctrl+Shift+O** goes to **Project**. If no desktop chooser is available, use **Path** to enter a project filename and click **Open path** or **Save to path**. For a MIDI path use **Import MIDI** on the right.
 
+## Transcribe a WAV stem
+
+In **Project → Transcribe WAV**, click **Browse…** or enter the path of one solo voice, bass or lead. Studio reads mono or stereo PCM16, PCM24 and float32 WAV at 8–192 kHz, up to 64 MiB. Stereo channels are averaged. Use a clean recording of one pitch at a time. Chords, drums, strong room reflections and phase cancellation can confuse the detector.
+
+1. Choose **New track** for a separate Felt Piano part, or select the named instrument to add notes alongside its existing MIDI. The file starts at bar 1, including any leading silence. Studio follows the tempo map and extends the song if needed, up to 64 bars.
+2. **Pitch bend** keeps vibrato and short slides. **Expression CC11** traces changes in level within each note. On an existing track these controls affect all notes and replace the corresponding automation from the first detected attack to the last release. Turn either off to keep that lane untouched.
+3. **Snap to scale** uses the project key and mode. Click **Quantize** to cycle from 0% to 100% in 25% steps. The grid restarts at each bar. Short notes keep their timing if both ends would land on the same grid line.
+4. Click **Create proposal**. Compare **A Original** and **B Preview**, then **Apply** or **Dismiss**. One Undo restores the previous project. A conflicting edit during analysis discards the result. After applying, use Piano Roll to correct uncertain notes.
+
+The tracker measures a new frame every 10 ms and filters out gates shorter than four frames. It targets fundamentals from 32 to 1400 Hz. A longer glide can start another note once it approaches the two-semitone wheel limit.
+
+Each track holds up to 4,096 notes and each lane up to 4,096 points. Studio simplifies dense curves to fit around existing automation, giving priority to attacks and releases. If a lane has no room, the proposal tells you which control will stay unchanged. Choose **New track** to give both curves the full point budget.
+
+### Transcribe from the command line
+
+```sh
+out/tympanic-studio transcribe-stem lead.wav out/lead.mid --bpm 112 --pitch-bend --expression
+out/tympanic-studio arrange-midi out/lead.mid out/lead.tympanic.json --style field
+```
+
+Choose a new output path. The default is notes only at 120 BPM, 4/4 and 480 ticks per quarter. Use `--key "D Dorian"` to snap pitches and `--strength 75 --grid 120` to move note edges 75% toward sixteenths. The default grid is 120 ticks with 0% strength. The arranger accepts sketches up to eight bars including trailing silence.
+
 ## Quick Find
 
 **Ctrl+P** or **F1** opens **Quick Find**. Type a tab name such as `Instruments` or `MIDI FX`, a marker or track name, or try `bar 3`, `expression` or `Rose Marimba`. Choose with ↑ and ↓, then press Enter. Esc returns to your previous view. A sound opens in the browser for audition. **Load on track** changes the track.

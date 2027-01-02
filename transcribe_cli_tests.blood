@@ -1,0 +1,27 @@
+namespace tympanic
+
+test "Transcribe CLI writes editable SMF, refuses overwrite and feeds arrange-midi directly" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        let tone: Vec<f32> = []
+        for i in 0..8000 {
+            let x = i.to_f64() / 8000.0
+            tone.push(((0.15 + 0.6 * x) * std.f64.sin(2.0 * std.f64.PI * 440.0 * x + 0.5 * std.f64.sin(31.4 * x))).to_f32())
+        }
+        std.sys.Fs.write("voice.wav", audio.encode_wav_mono_f32(tone, 8000)?)?
+        let command = ["transcribe-stem", "voice.wav", "out/voice.mid", "--pitch-bend", "--expression", "--bpm",
+            "90", "--grid", "120", "--strength", "100", "--key", "D Dorian"]
+        transcribe_stem(command)?
+        let file = tympanic.midi.read_midi("out/voice.mid")?
+        assert file.ppqn == 480 && file.end_tick == 720 && (file.bpm - 90.0).abs() < 0.001
+        assert file.tracks.len() == 1 && file.tracks[0].notes.len() == 1 && file.tracks[0].notes[0].note == 69
+        assert file.tracks[0].pitch_bends.len() > 5 && file.tracks[0].ccs.len() > 5 && file.tracks[0].ccs[0].cc == 11
+        let overwrite: Option<()> = try transcribe_stem(command)
+        assert overwrite.is_none()
+        let invalid: Option<()> = try transcribe_stem(["transcribe-stem", "voice.wav", "bad.mid", "--bpm", "oops"])
+        assert invalid.is_none()
+        assert !std.sys.Fs.exists("bad.mid")?
+        arrange_midi(["arrange-midi", "out/voice.mid", "out/song.tympanic.json", "--style", "field"])?
+        let project = tympanic.daw.load_project("out/song.tympanic.json")?
+        assert project.tracks.len() == 16 && project.tracks[0].notes[0].pitch == 69
+    }
+}

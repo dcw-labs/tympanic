@@ -7,11 +7,12 @@ pub enum FileAction {
     Browse, CancelPicker, Recent, ClearRecent, UseRecent { index: u64 }, Manual,
     New, Example, Open, Save, QuickSave, ImportMidi, ExportMidi, Render, Quit, Rename,
     Confirm, Cancel, SaveAs, Backups, RefreshRecovery, Recover, DeleteRecovery, PrevRecovery, NextRecovery,
-    CycleMode, CycleTail, ToggleFormat, ToggleStems, ToggleRange
+    CycleMode, CycleTail, ToggleFormat, ToggleStems, ToggleRange,
+    StemPanel, ChooseStem, StemNew, StemSelected, StemBend, StemExpression, StemScale, StemStrength, Transcribe
 }
 
 @derive(Copy, Eq)
-pub enum StudioField { Title, Track, Path, MidiPath, WavPath, FlacPath, StemFolder, Search, SoundName, PatchName, Request, ModelPort, VariationName }
+pub enum StudioField { Title, Track, Path, MidiPath, WavPath, FlacPath, StemFolder, StemInput, Search, SoundName, PatchName, Request, ModelPort, VariationName }
 
 priv struct ProjectForm {
     saved_path: str = ""
@@ -21,6 +22,8 @@ priv struct ProjectForm {
     flac: str = "out/song.flac"
     folder: str = "out/stems"
     stems: bool = false
+    transcribe: bool = false
+    stem: TranscribeArgs = TranscribeArgs { in_path: "", expected_revision: 0, new_track: true, pitch_bend: true, expression: true }
     format: StemFormat = .Wav
     loop_only: bool = false
     title: str = ""
@@ -65,6 +68,7 @@ priv fn edit_field(mut s: StudioState, field: StudioField, move value: str) {
         .WavPath => s.files.wav = move value
         .FlacPath => s.files.flac = move value
         .StemFolder => s.files.folder = move value
+        .StemInput => s.files.stem.in_path = move value
     }
 }
 
@@ -301,6 +305,18 @@ priv fn file_action(mut s: StudioState, requested: FileAction, mut cmds: ui.Cmds
             write_studio_midi(s.session, s.files.midi)?
             s.session.status_msg = "Exported ${s.files.midi}"
         }
+        .StemPanel => s.files.transcribe = !s.files.transcribe
+        .ChooseStem => request_picker(mut s, false, true)?
+        .StemNew | .StemSelected => s.files.stem.new_track = action == .StemNew
+        .StemBend => s.files.stem.pitch_bend = !s.files.stem.pitch_bend
+        .StemExpression => s.files.stem.expression = !s.files.stem.expression
+        .StemScale => s.files.stem.snap_scale = !s.files.stem.snap_scale
+        .StemStrength => s.files.stem.strength = (s.files.stem.strength + 25) % 125
+        .Transcribe => {
+            let args = s.files.stem.clone()
+            args.expected_revision = s.session.revision()
+            queue_offline(mut s, .Transcribe { args }, false)?
+        }
         .Render => queue_export(mut s)?
         .ToggleStems => s.files.stems = !s.files.stems
         .ToggleFormat => s.files.format = if s.files.format == .Wav { .Flac } else { .Wav }
@@ -335,6 +351,45 @@ priv fn dispatch_file(mut s: StudioState, action: FileAction, mut cmds: ui.Cmds<
 priv fn project_error(mut s: StudioState, move text: str) {
     s.session.status_msg = text.clone()
     s.files.error = move text
+}
+
+priv fn transcribe_panel(mut v: ui.View<StudioMsg>, s: StudioState) {
+    let note = studio_text(mut v, .Body, INK_SECONDARY)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let title = studio_text(mut v, .Title, INK_TEXT)
+    let a = s.files.stem
+    v.row("heading", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+        v.text("title", "Transcribe WAV", title)
+        pill_btn(mut v, "back", "Back to MIDI and audio", false, BORDER_HI, .File { action: .StemPanel })
+    }
+    v.text("hint", "Choose a solo voice, bass or lead. The file starts at bar 1.", note)
+    v.row("source", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        project_field(mut v, s, "input", "WAV file path", a.in_path, .StemInput)
+        pill_btn(mut v, "browse", "Browse…", false, ACCENT_CYAN, .File { action: .ChooseStem })
+    }
+    v.text("destination", "Add notes to", caption)
+    v.row("target", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        let track = s.session.selected_track
+        let name = short_text(s.session.tracks[track].name, 24)
+        pill_btn(mut v, "new", "New track", a.new_track, ACCENT_CYAN, .File { action: .StemNew })
+        pill_btn(mut v, "selected", "${track + 1}  $name", !a.new_track, ACCENT_CYAN, .File { action: .StemSelected })
+    }
+    v.text("curves", "Automation over the take", caption)
+    v.row("lanes", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        pill_btn(mut v, "bend", "Pitch bend", a.pitch_bend, ACCENT_VIOLET, .File { action: .StemBend })
+        pill_btn(mut v, "expression", "Expression  CC11", a.expression, ACCENT_VIOLET, .File { action: .StemExpression })
+    }
+    let key = "${tympanic.theory.pitch_name(s.session.root_pc)} ${studio_mode(s.session.mode)}"
+    v.text("timing", "Project key and grid  ·  $key  ·  ${grid_label(s.session.grid_ticks)}", caption)
+    v.row("snap", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        pill_btn(mut v, "key", "Snap to scale", a.snap_scale, ACCENT_GOLD, .File { action: .StemScale })
+        pill_btn(mut v, "grid", "Quantize  ${a.strength}%", a.strength > 0, ACCENT_GOLD, .File { action: .StemStrength })
+    }
+    v.row("stage", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+        pill_btn(mut v, "start", if s.offline.busy { "Working…" } else { "Create proposal" }, true,
+            ACCENT_PLAY, .File { action: .Transcribe }, true)
+        v.text("hint", "Compare A and B before applying.", note)
+    }
 }
 
 priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
@@ -426,17 +481,18 @@ priv fn draw_project(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
                 }
             }
             v.col("export", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: panel }) { mut v =>
+                if s.files.transcribe { transcribe_panel(mut v, s); return }
                 v.row("appearance",ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
                     v.text("title", "MIDI and audio", title)
                     theme_buttons(mut v,s)
                 }
-                v.text("midi_hdr", "Standard MIDI  ·  480 PPQN", caption)
+                let count = s.session.tracks.len() + (if s.session.drums_on { 1u64 } else { 0u64 })
+                v.text("midi_hdr", "Standard MIDI  ·  480 PPQN    •    $count tracks    •    ${s.session.song_bars} bars", caption)
                 project_field(mut v, s, "midi_path", "MIDI file path", s.files.midi, .MidiPath)
                 v.row("midi_actions", ui.Box { w: .Fill, gap: 9.0, align: .Center }) { mut v =>
                     pill_btn(mut v, "import", "Import MIDI", false, BORDER_HI, .File { action: .ImportMidi })
                     pill_btn(mut v, "export", "Export MIDI", true, ACCENT_CYAN, .File { action: .ExportMidi })
-                    let count = s.session.tracks.len() + (if s.session.drums_on { 1u64 } else { 0u64 })
-                    v.text("length", "$count tracks   •   ${s.session.song_bars} bars", note)
+                    pill_btn(mut v, "transcribe", "Transcribe WAV", false, ACCENT_VIOLET, .File { action: .StemPanel })
                 }
                 let stems = s.files.stems
                 let lossless = s.files.format == .Flac
