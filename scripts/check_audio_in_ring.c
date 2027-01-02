@@ -198,7 +198,8 @@ static void *new_loop(void) { return &loop; }
 static void *loop_api(void *p) { assert(p == &loop); return p; }
 static void free_loop(void *p) { assert(p == &loop); }
 static void wake_loop(void *p) { assert(p == &loop); atomic_store(&woken, 1); }
-static int prepare_loop(void *p, int ms) { assert(p == &loop && ms > 0 && ms <= 20); return 0; }
+/* pa_mainloop_prepare takes microseconds (10 ms = 10000 us). */
+static int prepare_loop(void *p, int us) { assert(p == &loop && us >= 1000 && us <= 20000); return 0; }
 static int poll_loop(void *p) {
     assert(p == &loop);
     atomic_store(&waiting, 1);

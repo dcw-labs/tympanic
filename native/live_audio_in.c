@@ -22,6 +22,7 @@
 #define TYMP_RING_FRAMES  8192u
 #define TYMP_RING_MASK    (TYMP_RING_FRAMES - 1u)
 #define TYMP_WAIT_MS      10
+#define TYMP_WAIT_US      (TYMP_WAIT_MS * 1000)
 #define TYMP_ALSA_CHUNK   256u
 #define TYMP_PA_CHUNK     256u
 #define TYMP_IN_MAX_CHUNK 512u
@@ -172,7 +173,7 @@ static int tymp_pulse_error(void) {
 }
 
 static int tymp_pulse_poll(void) {
-    if (pa.mainloop_prepare(g_loop, TYMP_WAIT_MS) < 0 ||
+    if (pa.mainloop_prepare(g_loop, TYMP_WAIT_US) < 0 ||
         pa.mainloop_poll(g_loop) < 0 || pa.mainloop_dispatch(g_loop) < 0)
         return tymp_pulse_error();
     return 0;

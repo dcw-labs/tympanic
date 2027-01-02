@@ -345,30 +345,35 @@ priv struct HumInput {
     pitch: u8 = 0
     bend: bool = false
     expression: bool = false
+    bend_yielded: bool = false
+    expression_yielded: bool = false
     reset_pending: bool = false
 }
 
 priv fn hum_reset_controls(mut s: DawSession, latency: u64) {
     let .Some(ti) = s.hum.held_track else { return }
-    if ti >= s.tracks.len() { return }
-    if s.hum.bend {
-        live_target_at(mut s, ti, LaneId { control: .PitchBend }, 0.5, latency)
-        s.tracks[ti].live.bend = .None
-        s.hum.bend = false
+    if ti < s.tracks.len() {
+        if s.hum.bend {
+            live_target_at(mut s, ti, LaneId { control: .PitchBend }, 0.5, latency)
+            s.tracks[ti].live.bend = .None
+        }
+        if s.hum.expression {
+            live_target_at(mut s, ti, LaneId { control: .Expression }, 1.0, latency)
+            s.tracks[ti].live.expression = .None
+        }
     }
-    if s.hum.expression {
-        live_target_at(mut s, ti, LaneId { control: .Expression }, 1.0, latency)
-        s.tracks[ti].live.expression = .None
-        s.hum.expression = false
-    }
+    s.hum.bend = false
+    s.hum.expression = false
 }
 
 priv fn release_hum(mut s: DawSession, latency: u64, age_ns: u64 = 0, immediate: bool = true) {
     let .Some(ti) = s.hum.held_track else { return }
     let pitch = s.hum.pitch
-    if !live_key_at(mut s, ti, HUM_CHANNEL, pitch, 0, latency, age_ns, immediate) { return }
+    let _ = live_key_at(mut s, ti, HUM_CHANNEL, pitch, 0, latency, age_ns, immediate)
     hum_reset_controls(mut s, latency)
     s.hum.held_track = .None
+    s.hum.bend_yielded = false
+    s.hum.expression_yielded = false
 }
 
 priv fn invalidate_hum(mut s: DawSession) {
@@ -426,14 +431,16 @@ priv fn hum_route_step(mut s: DawSession, mut panel: HumPanel, step: HumStep,
         }
         s.hum.held_track = .Some(ti)
         s.hum.pitch = note
+        s.hum.bend_yielded = false
+        s.hum.expression_yielded = false
     }
     let .Some(ti) = s.hum.held_track else { return }
     if settings.expression == .Notes { hum_reset_controls(mut s, latency); return }
-    if step.send_bend || !s.hum.bend {
+    if !s.hum.bend_yielded && (step.send_bend || !s.hum.bend) {
         live_target_at(mut s, ti, LaneId { control: .PitchBend }, step.bend, latency)
         s.hum.bend = true
     }
-    if step.send_expression || !s.hum.expression {
+    if !s.hum.expression_yielded && (step.send_expression || !s.hum.expression) {
         live_target_at(mut s, ti, LaneId { control: .Expression }, step.expression, latency)
         s.hum.expression = true
     }
