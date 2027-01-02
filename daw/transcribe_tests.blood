@@ -154,7 +154,7 @@ priv fn write_stem_test(path: str) needs { std.sys.Fs } fails { audio.Error, std
 }
 
 test "Transcribe Project chooser and controls at both sizes stage A/B, apply and undo one new track" {
-    provide { std.sys.MemFs, LiveAudio } {
+    provide { std.sys.Process.Test, std.sys.MemFs, LiveAudio } {
         write_stem_test("/take.wav")?
         for size in [ui.Size.new(1024.0, 720.0), ui.Size.new(1320.0, 820.0)] {
             let p = StudioProbe { state: StudioState.new(false) }
@@ -170,7 +170,9 @@ test "Transcribe Project chooser and controls at both sizes stage A/B, apply and
             }
             assert ui.lint_layout(scene, ui.LayoutLintConfig {}).is_empty()
             let .Some(dialog) = std.mem.replace(mut p.state.picker, .None) else { assert false; return }
-            assert dialog.stem && !dialog.save && p.state.files.stem.strength == 25 && p.state.files.stem.snap_scale
+            assert dialog.audio == .Stem && !dialog.save && p.state.files.stem.strength == 25 && p.state.files.stem.snap_scale
+            update_studio(mut p.state, .SelectedFile { path: "/solo.WAV", save: false }, mut cmds)
+            assert p.state.files.stem.in_path == "/solo.WAV" && p.state.neural.path.is_empty() && !p.state.offline.busy
             let .Some(chosen) = picker_result(mut p.state, dialog, .Code { code: 0 }, "/take.wav\n") else { assert false; return }
             update_studio(mut p.state, move chosen, mut cmds)
             click_studio_control(mut scene, mut p, panel.child("stage").child("start"), size)
@@ -195,7 +197,7 @@ test "Transcribe Project chooser and controls at both sizes stage A/B, apply and
 }
 
 test "Transcribe wakes idle Studio for worker progress and completion, then lets it sleep" {
-    provide { LiveAudio, MidiPort, std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.Process.Test, LiveAudio, MidiPort, std.sys.MemFs, std.sys.Clock.Fixed } {
         write_stem_test("/take.wav")?
         let state = light_test_state()
         open_page(mut state, .Project)
@@ -254,7 +256,7 @@ test "Transcribe full MCP preserves selected-track notes and surrounding automat
 }
 
 test "Transcribe linked requests enforce Review and discard stale worker drafts" {
-    provide { std.sys.MemFs, LiveAudio } {
+    provide { std.sys.Process.Test, std.sys.MemFs, LiveAudio } {
         let state = StudioState.new(false)
         let raw = std.bytes.Bytes.new()
         raw.push_str(std.json.encode(LinkCall { tool: "transcribe_stem", arguments: std.json.encode(stem_args()), client: "Producer" }))

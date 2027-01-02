@@ -48,6 +48,12 @@ out/tympanic-studio arrange-midi out/lead.mid out/lead.tympanic.json --style fie
 
 Choose a new output path. The default is notes only at 120 BPM, 4/4 and 480 ticks per quarter. Use `--key "D Dorian"` to snap pitches and `--strength 75 --grid 120` to move note edges 75% toward sixteenths. The default grid is 120 ticks with 0% strength. The arranger accepts sketches up to eight bars including trailing silence.
 
+## Transcribe chords or multiple stems
+
+Choose **Project → Audio to MIDI…** or **Co-producer → Audio** for [optional audio.cpp transcription](AUDIO_TO_MIDI.md). A local server converts a WAV or folder of aligned stems into a proposal. You can review selected tracks or a whole song.
+
+Dropping a WAV into either transcription panel fills its input field. Elsewhere a WAV drop targets the selected [TympWT oscillator](DEVICES.md). WT files always target the oscillator.
+
 ## Quick Find
 
 **Ctrl+P** or **F1** opens **Quick Find**. Type a tab name such as `Instruments` or `MIDI FX`, a marker or track name, or try `bar 3`, `expression` or `Rose Marimba`. Choose with ↑ and ↓, then press Enter. Esc returns to your previous view. A sound opens in the browser for audition. **Load on track** changes the track.

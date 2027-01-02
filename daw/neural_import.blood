@@ -1,0 +1,250 @@
+/// Translate all artifacts into a single editable project on the worker.
+/// One clock for the entire batch keeps attacks aligned across stem files.
+namespace tympanic.daw
+
+priv struct NeuralGrid {
+    clock: Conductor
+    lead_frames: u64 = 0
+}
+
+// Fit tempo changes to successive beats, preserving pickups before the first
+// detected downbeat. Use a full 4/4 lead-in only when the pickup needs it.
+priv fn beat_grid(times: BeatTimes) -> NeuralGrid fails { StudioError } {
+    let beats = times.beats.view_of()
+    if beats.len() < 2 || beats.len() > 256 {
+        fail StudioError { detail: "Beat This needs 2–256 beats. Trim the recording or turn off beat alignment." }
+    }
+    for t in beats {
+        if !std.f64.is_finite(t) || t < 0.0 || t > 310.0 { fail StudioError { detail: "Invalid Beat This timestamp" } }
+    }
+    let tempos: Vec<TempoPoint> = []
+    let initial = 0.0f32
+    let previous = 0.0f32
+    let pickup = 0u32
+    let lead = 0u64
+    for i in 0..beats.len() - 1 {
+        let span = beats[i + 1] - beats[i]
+        if span <= 0.0 || !valid_conductor_bpm((60.0 / span).to_f32()) {
+            fail StudioError { detail: "Beat This grid outside 50–220 BPM. Turn off beat alignment." }
+        }
+        let bpm = (60.0 / span).to_f32()
+        if i == 0 {
+            initial = bpm
+            pickup = std.f64.ceil(beats[0] / span).to_u32()
+            if !times.downbeats.is_empty() {
+                let first = for j in 0..beats.len() {
+                    if std.f64.abs(beats[j] - times.downbeats[0]) < 0.001 { break j.to_u32() }
+                } else { fail StudioError { detail: "Invalid Beat This downbeat" } }
+                while (pickup + first) % 4 != 0 { pickup += 1 }
+            }
+            lead = std.f64.round(std.num.max(0.0f64, pickup.to_f64() * span - beats[0]) * audio.SR_F64).to_u64()
+        } else if bpm != previous {
+            tempos.push(TempoPoint { tick: (pickup + i.to_u32()) * DAW_PPQN, bpm })
+        }
+        previous = bpm
+    }
+    if pickup.to_u64() + beats.len() > 257 { fail StudioError { detail: "Beat grid and pickup exceed 64 bars" } }
+    NeuralGrid { clock: Conductor.new(initial, tempos.view_of(), [])?, lead_frames: lead }
+}
+
+priv fn neural_tick(grid: NeuralGrid, source: Conductor, tick: u32) -> u32 fails { StudioError } {
+    let frame = source.frame_at(tick.to_f64()) + grid.lead_frames
+    if frame > grid.clock.frame_at(CONDUCTOR_END.to_f64()) { fail StudioError { detail: "Audio exceeds Studio's timeline" } }
+    std.f64.round(grid.clock.tick_at(frame)).to_u32()
+}
+
+priv struct NeuralBatch {
+    session: DawSession
+    grid: NeuralGrid
+    seen: u64 = 0
+    added: u64 = 0
+    steps: Vec<str> = []
+}
+
+priv fn stem_role(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    let role = ""
+    let end = 0u64
+    while lower.find_byte_from(end, std.text.is_ascii_alnum) is .Some(start) {
+        end = lower.skip_bytes(start, std.text.is_ascii_alnum)
+        let part = lower[start..end]
+        let hint = match part {
+            "no" | "non" | "without" | "minus" => return ""
+            "vocals" | "vocal" | "voice" | "singing" => "Vocals"
+            "drum" | "drums" | "percussion" => "Drums"
+            "bass" | "guitar" | "piano" | "chords" | "other" => part.clone()
+            _ => continue
+        }
+        if !role.is_empty() && role != hint { return "" }
+        role = hint
+    }
+    role
+}
+
+priv fn stem_program(role: str) -> Option<u8> {
+    match role {
+        "Vocals" => .Some(52)
+        "bass" => .Some(33)
+        "guitar" => .Some(24)
+        "piano" | "chords" => .Some(0)
+        _ => .None
+    }
+}
+
+// A drum-only model may emit channel 1. A single SMF track can still contain
+// several instruments, so check all channels before moving any events.
+priv fn drum_channels(mut file: tympanic.midi.MidiFile) {
+    if file.tracks.len() != 1 { return }
+    let track = file.tracks[0]
+    let ch = track.channel
+    if ch == 9 || track.notes.is_empty() || track.notes.any(|n| n.channel != ch) ||
+        track.ccs.any(|c| c.channel != ch) || track.pitch_bends.any(|b| b.channel != ch) ||
+        track.aftertouches.any(|p| p.channel != ch) || track.program_changes.any(|p| p.channel != ch) ||
+        file.conductor_programs.any(|p| p.channel != ch) { return }
+    for tr in mut file.tracks {
+        tr.channel = 9
+        for n in mut tr.notes { n.channel = 9 }
+        for cc in mut tr.ccs { cc.channel = 9 }
+        for bend in mut tr.pitch_bends { bend.channel = 9 }
+        for p in mut tr.aftertouches { p.channel = 9 }
+        for p in mut tr.program_changes { p.channel = 9 }
+    }
+    for p in mut file.conductor_programs { p.channel = 9 }
+}
+
+priv fn NeuralBatch.add_track(mut batch: NeuralBatch, move tr: DawTrack, source: Conductor) fails { StudioError } {
+    let dest = batch.session.tracks.len()
+    if dest >= STUDIO_MAX_TRACKS { fail StudioError { detail: "Choose fewer tracks. Studio holds 16 tracks." } }
+    if tr.notes.len() >= std.u64.MAX - batch.session.next_note_id { fail StudioError { detail: "Insufficient free note IDs" } }
+    let end = 0u32
+    for n in mut tr.notes {
+        let release = neural_tick(batch.grid, source, n.start_tick + n.dur_tick)?
+        n.start_tick = neural_tick(batch.grid, source, n.start_tick)?
+        n.dur_tick = std.num.max(release, n.start_tick + 1) - n.start_tick
+        n.id = batch.session.next_note_id
+        batch.session.next_note_id += 1
+        end = std.num.max(end, n.start_tick + n.dur_tick)
+    }
+    for lane in mut tr.automation {
+        let points = std.mem.take(mut lane.points)
+        for point in points {
+            let tick = neural_tick(batch.grid, source, point.tick)?
+            let _ = lane.put(ControlPoint { tick, ..point })
+            end = std.num.max(end, tick)
+        }
+    }
+    let bars = batch.session.conductor.bars_for_source_tick(end.to_u64(), DAW_PPQN.to_u64())?
+    if bars > batch.session.song_bars { batch.session.set_song_bars(bars) }
+    tr.color_rgb = track_color(dest)
+    batch.steps.push("${batch.seen}  ${tr.name}  ·  ${import_count(tr.notes.len(), "note")}")
+    batch.session.tracks.push(move tr)
+    batch.added += 1
+}
+
+priv fn NeuralBatch.transcribe(mut batch: NeuralBatch, url: str, args: NeuralArgs, name: str, wav: str, stems: bool)
+    needs { std.sys.Process } fails { StudioError }
+{
+    let role = stem_role(name)
+    let model = if stems && role == "Vocals" { NeuralModel.Rosvot }
+        else if stems && args.model == .Rosvot { NeuralModel.Dettato } else { args.model }
+    let file = neural_midi(url, model, wav)?
+    if role == "Drums" { drum_channels(mut file) }
+    let imported = import_studio_midi(file)?
+    if imported.next_note_id == 1 { fail StudioError { detail: "No notes detected in $name" } }
+    if batch.seen == 0 && args.new_project {
+        let clock = if args.beat_this { batch.grid.clock.clone() } else { imported.conductor.clone() }
+        batch.session.conductor = clock.clone()
+        batch.session.bpm = clock.tempo_at(0)
+        batch.session.root_pc = imported.root_pc
+        batch.session.mode = imported.mode
+        if !args.beat_this {
+            batch.grid.clock = clock
+            batch.session.markers = move imported.markers
+            batch.session.set_song_bars(imported.song_bars)
+        }
+    }
+    let single = imported.tracks.len() == 1
+    for tr in move imported.tracks {
+        batch.seen += 1
+        if !args.tracks.is_empty() && !args.tracks.contains(batch.seen) { continue }
+        if single && tr.inst.kind != .Drums {
+            let hint = if model == .Rosvot { "Vocals" } else { role }
+            if stem_program(hint) is .Some(program) { tr.swap_daw_preset(gm_preset(program), imported.bpm) }
+        }
+        if single { tr.name = midi_name(name, "") }
+        else if stems { tr.name = midi_name("$name · ${tr.name}", "") }
+        if tr.name.is_empty() { tr.name = "Stem ${batch.seen}" }
+        batch.add_track(move tr, imported.conductor)?
+    }
+}
+
+priv fn prepare_neural(move original: StudioSessionDoc, args: NeuralArgs, endpoint: str) -> EditDraft
+    needs { std.sys.Fs, std.sys.Process } fails { StudioError }
+{
+    let url = neural_url(endpoint)?
+    let (files, folder) = neural_files(args.in_path, args.split) catch {
+        std.sys.IoError { .. } => fail StudioError { detail: "Cannot open the WAV file or folder. Check the path and permissions." }
+        _ => ?
+    }
+    check_neural_capacity(original.tracks.len(), args, files.len())?
+    let trial = if args.new_project { DawSession.from_tracks([]) } else { original.to_session()? }
+    if args.new_project {
+        trial.drums_on = false
+        trial.title = midi_name(std.path.file_name(args.in_path) ?? "", "")
+        if trial.title.is_empty() { trial.title = "Transcription" }
+        trial.next_note_id = original.next_note_id
+        trial.set_song_bars(1)
+    }
+    let first = trial.tracks.len()
+    let batch = NeuralBatch { grid: NeuralGrid { clock: trial.conductor.clone() }, session: move trial }
+    // Compute one grid from the mix, or prefer drums over an arbitrary first
+    // stem. Keep the resulting MIDI track order independent of that choice.
+    if args.beat_this {
+        let guide = for path in files {
+            if stem_role(std.path.file_name(path) ?? "") == "Drums" { break path.clone() }
+        } else { files[0].clone() }
+        let response = audio_task(url, .Beats, "beat_this", neural_wav(guide)?)?
+        let .Some(grid) = move response.custom_schema_output else { fail StudioError { detail: "Missing Beat This grid. Check beat_this or turn off alignment." } }
+        batch.grid = beat_grid(grid.data)?
+    }
+    for path in files {
+        let wav = neural_wav(path)?
+        let leaf = std.path.file_name(path) ?? "Stem.wav"
+        let name = leaf[0..leaf.len() - 4].clone()
+        if args.split == .Off { batch.transcribe(url, args, name, wav, folder)?; continue }
+        let split = audio_task(url, .Stems, neural_split_id(args.split), wav)?
+        if split.named_audio_outputs.is_empty() && args.split == .BsRoformer && move split.audio is .Some(vocals) {
+            split.named_audio_outputs.push(NeuralStem { id: "Vocals", audio: vocals })
+        }
+        if split.named_audio_outputs.is_empty() || split.named_audio_outputs.len() > 6 {
+            fail StudioError { detail: "Expected 1–6 audio stems from ${neural_split_id(args.split)}" }
+        }
+        check_neural_capacity(first, args, split.named_audio_outputs.len())?
+        for stem in move split.named_audio_outputs {
+            check_name(stem.id)?
+            if stem.audio.is_empty() || stem.audio.len() > std.enc.base64_encoded_len(NEURAL_WAV_BYTES, .Standard) {
+                fail StudioError { detail: "Invalid separated stem size. Try a shorter WAV." }
+            }
+            let raw = std.enc.base64_decode_vec(stem.audio, .Standard) catch {
+                std.Malformed { .. } => fail StudioError { detail: "Invalid base64 separated stem" }
+            }
+            if !neural_wav_header(raw.view_of()) {
+                fail StudioError { detail: "Expected a WAV from the separator" }
+            }
+            batch.transcribe(url, args, stem.id, stem.audio, true)?
+        }
+    }
+    if batch.added == 0 || (!args.tracks.is_empty() && batch.added != args.tracks.len()) {
+        fail StudioError { detail: "Select tracks 1–${batch.seen} or leave the selection empty for all" }
+    }
+    batch.session.selected_track = first
+    let proposed = StudioSessionDoc.from_session(batch.session)
+    if std.json.encode(proposed).len() > STUDIO_JSON_BYTES { fail StudioError { detail: "Transcription exceeds 16 MiB. Choose fewer tracks." } }
+    let what = import_count(batch.added, "track")
+    let reason = if args.new_project { "Replace the song with $what from local audio. Save As after applying." }
+        else { "Add $what from local audio at the start of the song." }
+    let draft = assemble_draft(args.expected_revision, "Audio to MIDI", reason, move batch.steps, move original, move proposed)?
+    draft.proposal.new_song = args.new_project
+    if args.new_project { draft.proposal.info.summary = draft.proposal.info.reason.clone() }
+    draft
+}

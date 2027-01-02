@@ -3,6 +3,7 @@
 namespace tympanic.daw
 
 pub struct StudioLaunch {
+    priv neural: NeuralPanel = NeuralPanel {}
     pub socket: str = ""
     pub review_only: bool = false
     pub open: str = ""
@@ -14,14 +15,22 @@ pub struct StudioLaunch {
 }
 
 priv fn studio_usage() -> std.sys.IoError {
-    std.sys.IoError { kind: .Invalid, path: "studio [--open FILE] [--midi] [--low-latency] [--no-recovery] [--mcp SOCKET | --mcp-review SOCKET] [--model LOCAL_NAME [--port PORT]]" }
+    std.sys.IoError { kind: .Invalid, path: "studio [--open FILE] [--midi] [--low-latency] [--no-recovery] [--mcp SOCKET | --mcp-review SOCKET] [--model LOCAL_NAME [--port PORT]] [--audio-server HOST:PORT] [--transcribe WAV_OR_FOLDER] [--audio-model dettato|muscriptor|rosvot] [--split htdemucs|htdemucs_6stems|bs_roformer] [--beat-this] [--audio-tracks 1,3] [--new-project]" }
 }
 
 pub fn studio_launch(args: [str]) -> StudioLaunch fails { std.sys.IoError } {
     let opts = StudioLaunch {}
+    let seen: Vec<str> = []
     let port_given = false
     let i = 0u64
     while i < args.len {
+        if seen.contains(args[i]) { fail studio_usage() }
+        seen.push(args[i].clone())
+        if args[i] == "--beat-this" || args[i] == "--new-project" {
+            if args[i] == "--beat-this" { opts.neural.beat_this = true } else { opts.neural.new_project = true }
+            i += 1
+            continue
+        }
         if args[i] == "--no-recovery" {
             if !opts.recovery { fail studio_usage() }
             opts.recovery = false
@@ -65,7 +74,7 @@ pub fn studio_launch(args: [str]) -> StudioLaunch fails { std.sys.IoError } {
                 opts.port = std.num.parse_u16(value) catch { _ => fail studio_usage() }
                 if opts.port == 0 { fail studio_usage() }
             }
-            _ => fail studio_usage()
+            _ => neural_option(mut opts.neural, args[i], value)?
         }
         i += 2
     }

@@ -123,7 +123,7 @@ test "Note tools Ask uses frozen selection and request bars and rejects invented
 }
 
 test "Note tools inspector at both sizes previews exact loop, switches A/B, cancels and applies one undo" {
-    provide { LiveAudio, std.sys.MemFs } {
+    provide { std.sys.Process.Test, LiveAudio, std.sys.MemFs } {
         for size in [ui.Size.new(1024.0,720.0),ui.Size.new(1320.0,820.0)] {
             let p = StudioProbe { state: light_test_state() }
             p.state.session = DawSession.new_project()
@@ -178,7 +178,7 @@ test "Note tools local worker carries exact loop edges through the brief and nev
     let bytes = mock_model(r#"{"reply":"Try this.","note_tool":{"kind":"euclidean","pulses":8,"gate":100}}"#)
     accept_studio_reply(mut s,1,0,bytes.view_of())?
     let .Some(job) = std.mem.replace(mut s.offline.pending,.None) else { assert false; return }
-    provide { std.sys.MemFs } { offline_done(mut s,run_offline(move job)) }
+    provide { std.sys.Process.Test, std.sys.MemFs } { offline_done(mut s,run_offline(move job)) }
     assert !s.session.auditioning() && s.session.tracks[0].notes.len() == 1
     s.session.review(1,.Preview)?
     let notes = s.session.tracks[0].notes
@@ -194,7 +194,7 @@ test "Note tools stale roll preparation cannot replace a newer edit or preview a
     s.session.begin_edit("pitch")
     let _ = s.session.add_note(0,0,60,60,90)
     assert s.session.finish_edit()
-    provide { std.sys.MemFs } { offline_done(mut s,run_offline(move job)) }
+    provide { std.sys.Process.Test, std.sys.MemFs } { offline_done(mut s,run_offline(move job)) }
     assert !s.offline.roll_preview && !s.session.auditioning() && s.session.proposal.is_none()
     assert s.session.tracks[0].notes.len() == 1 && s.session.revision() == 1
 }
