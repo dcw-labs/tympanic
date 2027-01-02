@@ -194,6 +194,31 @@ test "Transcribe Project chooser and controls at both sizes stage A/B, apply and
     }
 }
 
+test "Transcribe wakes idle Studio for worker progress and completion, then lets it sleep" {
+    provide { LiveAudio, MidiPort, std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_stem_test("/take.wav")?
+        let state = light_test_state()
+        open_page(mut state, .Project)
+        state.files.transcribe = true
+        let stage = ui.Session.open<StudioMsg>(1024, 1024.0, 720.0)
+        let _ = redraw_tick(mut stage, mut state)
+        assert !redraw_tick(mut stage, mut state)
+        for path in ["/missing.wav", "/take.wav"] {
+            studio_send(mut stage, mut state, .Input { field: .StemInput, value: path.clone() })
+            assert !redraw_tick(mut stage, mut state)
+            studio_send(mut stage, mut state, .File { action: .Transcribe })
+            assert stage.has_work() && state.offline.busy
+            assert redraw_tick(mut stage, mut state)
+            assert !redraw_tick(mut stage, mut state)
+            let .Some(job) = std.mem.replace(mut state.offline.pending, .None) else { assert false; return }
+            offline_done(mut state, run_offline(move job))
+            assert !state.offline.busy && state.session.proposal.is_some() == (path == "/take.wav")
+            assert redraw_tick(mut stage, mut state)
+            assert !redraw_tick(mut stage, mut state)
+        }
+    }
+}
+
 test "Transcribe full MCP preserves selected-track notes and surrounding automation, rejects bad requests and undoes" {
     provide { std.sys.MemFs } {
         write_stem_test("take.wav")?
