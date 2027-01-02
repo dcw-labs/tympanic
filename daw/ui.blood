@@ -2261,6 +2261,35 @@ impl ui.App<StudioMsg> for StudioState {
     }
 }
 
+priv fn user_sounds_fixture(mut state: StudioState) fails { StudioError } {
+    let bank = empty_sounds()
+    let names = ["Amber Current", "Blown Glass", "Vespers", "Rain on Slate", "Arc Light"]
+    let count = std.num.min(state.session.tracks.len(), names.len())
+    for i in 0..count {
+        let item = capture_sound(state.session.tracks[i], names[i])?
+        item.favorite = i == 2 || i == 3
+        bank.sounds.push(move item)
+    }
+    state.browser.bank = 8
+    state.browser.selected = state.browser.factory_count + 3
+    install_bank(mut state.browser, move bank)
+    preview_sound(mut state, 64)?
+}
+
+test "Studio user-sounds fixture bounds the starter tracks and selects a favorite" {
+    let state = StudioState.new(false)
+    open_page(mut state, .Library)
+    user_sounds_fixture(mut state)?
+    let first = state.browser.factory_count
+    assert state.session.tracks.len() > state.browser.matches.len() && state.browser.matches.len() == 5
+    assert browser_favorite(state.browser, first + 2) && browser_favorite(state.browser, first + 3)
+    assert state.browser.entries[state.browser.selected].name == "Rain on Slate"
+    assert state.session.preview is .Some(voice) && voice.index == .Some(state.browser.selected)
+    state.session.tracks.truncate(2)
+    user_sounds_fixture(mut state)?
+    assert state.browser.matches.len() == 2 && state.browser.selected == first
+}
+
 /// Render a UI fixture to a real offscreen GPU surface.
 pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool needs { ui.WindowHost } {
     let state = StudioState.new(true)
@@ -2450,17 +2479,7 @@ pub fn capture_studio_screenshot(out_png: str, page: str, compact: bool) -> bool
     if page == "library" || page == "kits" || page == "user-sounds" {
         open_page(mut state, .Library)
         if page == "user-sounds" {
-            let bank = empty_sounds()
-            let names = ["Amber Current", "Blown Glass", "Vespers", "Rain on Slate", "Arc Light"]
-            for i in 0..std.num.min(names.len(), state.session.tracks.len()) {
-                let item = capture_sound(state.session.tracks[i], names[i]) catch { StudioError { .. } => return false }
-                item.favorite = i == 2 || i == 3
-                bank.sounds.push(move item)
-            }
-            state.browser.bank = 8
-            state.browser.selected = state.browser.factory_count + 3
-            install_bank(mut state.browser, move bank)
-            preview_sound(mut state, 64) catch { StudioError { .. } => return false }
+            user_sounds_fixture(mut state) catch { StudioError { .. } => return false }
         }
         if page == "kits" {
             state.browser.bank = 5
