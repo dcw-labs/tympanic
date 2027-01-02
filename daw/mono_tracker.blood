@@ -1,5 +1,5 @@
 /// Streaming monophonic pitch and gate detector. Allocate once per stream.
-/// Pass span() samples, advancing MONO_HOP each time. The measured hop
+/// Advance by MONO_HOP offline or HUM_HOP for live input. The measured hop
 /// starts at lead() inside the window. Pad both ends with silence.
 /// No session, transport, sample storage or file dependency.
 namespace tympanic.daw
@@ -22,10 +22,12 @@ pub struct MonoConfig {
     /// Consecutive voiced hops required to open a closed gate.
     pub onset_frames: u64 = 1
     pub glides: bool = true
+    /// Anchor YIN at the newest sample for low-latency live input.
+    pub newest_first: bool = false
 }
 
 /// The hop starts 200 samples (25 ms) before the arriving window ends.
-/// Each extra confirmation hop adds 10 ms. I/O latency is separate.
+/// Live input enables newest_first and advances every 3 ms. I/O latency is separate.
 pub fn MonoConfig.hum() -> MonoConfig { MonoConfig { min_hz: 70.0, window: 116 } }
 
 @derive(Copy)
@@ -140,7 +142,16 @@ pub fn MonoTracker.frame(mut t: MonoTracker, x: [f32]) -> MonoFrame {
     // Compare attacks to the recent envelope, not just the last trough.
     t.level = if hot { std.num.max(rms, t.level * 0.86f32) } else { 0.0 }
     let at = t.span() - t.yin.span()
-    if hot && t.yin.detect(x[at..t.span()]) is .Some(reading) {
+    // Live input compares the most recent window to each earlier lag.
+    // A high pitch then only needs a window plus its own period. Reuse
+    // the real FFT scratch once flux is measured. Offline alignment stays fixed.
+    let pitch: Option<audio.PitchReading> = if !hot { .None }
+        else if c.newest_first && t.yin.span() <= FLUX_N {
+            let end = t.span()
+            for i in 0..t.yin.span() { t.re[i] = x[end - 1 - i] }
+            t.yin.detect(t.re.view_of())
+        } else { t.yin.detect(x[at..t.span()]) }
+    if pitch is .Some(reading) {
         f.clarity = reading.clarity
         if reading.clarity >= c.clarity && reading.hz >= c.min_hz && reading.hz <= c.max_hz {
             f.pitch = 69.0f32 + 12.0f32 * std.f32.log2(reading.hz / 440.0f32)

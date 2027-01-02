@@ -16,6 +16,26 @@ priv struct TickDisplay {
     correlation: f32
     reduction: [i32; 4]
     scope_history: u64
+    hum: u64
+}
+
+// A disabled microphone contributes zero, so idle Perform ticks stay asleep.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hum_stamp(s: StudioState) -> u64 {
+    let h = s.keys.hum
+    if !h.enabled || s.page != .Perform { return 0u64 }
+    let level = std.num.clamp((h.reading.level * 255.0f32).to_i64(), 0, 255).to_u64()
+    let detected = if h.reading.pitch is .Some(p) { p.to_u64() + 1u64 } else { 0u64 }
+    let cents = std.num.clamp((h.reading.cents + 50).to_i64(), 0, 100).to_u64()
+    let target = if h.reading.sounding && h.reading.target is .Some(p) { p.to_u64() + 1u64 } else { 0u64 }
+    let gate = std.num.clamp((h.settings.noise_gate * 20.0f32).to_i64(), 0, 20).to_u64()
+    let sens = std.num.clamp((h.settings.sensitivity * 20.0f32).to_i64(), 0, 20).to_u64()
+    let flags = (if h.settings.scale_snap { 1u64 } else { 0u64 }) |
+        (if h.settings.expression == .Expressive { 2u64 } else { 0u64 }) |
+        (if h.opened { 4u64 } else { 0u64 }) |
+        (if h.error != 0 { 8u64 } else { 0u64 }) |
+        (if h.reading.sounding { 16u64 } else { 0u64 })
+    level | (detected << 8) | (cents << 16) | (target << 23) | (gate << 31) | (sens << 36) | (flags << 41)
 }
 
 // Held maxima, a completed preview and sticky controller overrides are static.
@@ -108,7 +128,8 @@ priv fn tick_display(s: StudioState) -> TickDisplay {
         short_term: if s.page == .Master { s.session.loudness.short_term } else { -120.0f32 },
         correlation: if meter { s.session.loudness.correlation } else { 0.0f32 },
         reduction: visible_reduction(s),
-        scope_history: if !moving && scope_history_visible(scope) { scope.next + 1 } else { 0u64 }
+        scope_history: if !moving && scope_history_visible(scope) { scope.next + 1 } else { 0u64 },
+        hum: hum_stamp(s)
     }
 }
 

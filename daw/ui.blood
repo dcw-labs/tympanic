@@ -2157,6 +2157,7 @@ priv fn apply_studio_message(mut s: StudioState, move msg: StudioMsg, mut cmds: 
 
 priv fn step_history(mut s: StudioState, redo: bool, steps: u64 = 1) needs { LiveAudio } {
     if !history_jump(mut s.session, redo, steps) { return }
+    hum_sync_held(mut s.keys.hum, mut s.session)
     end_roll_gesture(mut s)
     if s.page == .Assistant { refresh_report(mut s) }
     s.eq_band = .None
@@ -2183,7 +2184,7 @@ priv fn present_studio(mut window: ui.Window, mut stage: ui.Session<StudioMsg>, 
 }
 
 priv fn studio_send(mut stage: ui.Session<StudioMsg>, mut s: StudioState, move msg: StudioMsg)
-    needs { LiveAudio, MidiPort, std.sys.Fs, std.sys.Clock }
+    needs { LiveAudio, LiveMic, MidiPort, std.sys.Fs, std.sys.Clock }
 {
     let floor = stage.cmd_floor()
     loop {
@@ -2208,7 +2209,7 @@ priv fn studio_send(mut stage: ui.Session<StudioMsg>, mut s: StudioState, move m
 // Route to the focused control first. A held Enter must not run a refreshed
 // Quick Find result or activate the page under a menu that just closed.
 priv fn studio_event(mut window: ui.Window, mut stage: ui.Session<StudioMsg>, mut s: StudioState, ev: ui.engine.HostEvent)
-    needs { ui.WindowHost, LiveAudio, MidiPort, std.sys.Fs, std.sys.Clock }
+    needs { ui.WindowHost, LiveAudio, LiveMic, MidiPort, std.sys.Fs, std.sys.Clock }
 {
     if ev.kind == ui.engine.EV_QUIT {
         studio_send(mut stage, mut s, .File { action: .Quit })
@@ -2236,7 +2237,7 @@ priv fn studio_event(mut window: ui.Window, mut stage: ui.Session<StudioMsg>, mu
 
 /// Launch the interactive Vulkan/Metal/D3D12 `Tympanic Studio` desktop window with live PipeWire audio.
 pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "", recovery_dir: str = "") -> u8
-    needs { ui.WindowHost, LiveAudio, MidiPort, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads, std.sys.Process, std.sys.Env, FileDrop }
+    needs { ui.WindowHost, LiveAudio, LiveMic, MidiPort, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Threads, std.sys.Process, std.sys.Env, FileDrop }
     fails { std.sys.IoError }
 {
     let socket_path = opts.socket
@@ -2245,6 +2246,7 @@ pub fn run_studio_app(opts: StudioLaunch = StudioLaunch {}, sounds_path: str = "
     let audio_live = if opts.low_latency { LiveAudio.open_low_latency(audio.SR) != 0i32 }
         else { LiveAudio.open(audio.SR) != 0i32 }
     defer { if audio_live { LiveAudio.close() } }
+    defer LiveMic.close()
 
     let state = StudioState.new(audio_live)
     let dir = std.path.parent(sounds_path) ?? ""

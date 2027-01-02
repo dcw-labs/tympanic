@@ -163,6 +163,77 @@ priv fn draw_take(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     }
 }
 
+priv fn hum_status_label(s: StudioState) -> str {
+    let h = s.keys.hum
+    if !h.enabled {
+        if h.error != 0 { "Unavailable" } else { "Off" }
+    } else if h.opened {
+        "Live"
+    } else {
+        "Opening"
+    }
+}
+
+priv fn draw_hum_section(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
+    let h = s.keys.hum
+    let label = studio_text(mut v, .Heading, INK_TEXT)
+    let caption = studio_text(mut v, .Caption, INK_MUTED)
+    let live = studio_text(mut v, .Body, if h.enabled && h.opened { ACCENT_PLAY } else { INK_MUTED }, true)
+    let gate_pct = std.f32.round(h.settings.noise_gate * 100.0f32).to_u32()
+    let sens_pct = std.f32.round(h.settings.sensitivity * 100.0f32).to_u32()
+    let note_text = if h.reading.pitch is .Some(p) {
+        let cents = h.reading.cents
+        let sign = if cents > 0 { "+" } else { "" }
+        let base = "${pitch_label(p)} ${sign}${cents}c"
+        if h.settings.scale_snap && h.reading.target is .Some(t) && t != p {
+            "$base  →  ${pitch_label(t)}"
+        } else { base }
+    } else { if h.enabled { "Listening" } else { "—" } }
+    v.col("hum", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.row("hum_head", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("hum_title", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("title", "Hum to MIDI", label)
+                v.text("state", hum_status_label(s), live)
+            }
+            pill_btn(mut v, "hum_toggle", if h.enabled { "Disable hum" } else { "Enable hum" },
+                h.enabled, ACCENT_PLAY, .Perform { action: .HumToggle }, true)
+        }
+        v.row("hum_meter_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.text("level", "Level", caption)
+            let meter_w = std.num.max(64.0f32, w - 184.0f32)
+            let level = audio.clamp_f32(h.reading.level, 0.0, 1.0)
+            let gate_level = hum_meter(hum_gate_on(h.settings.sanitized()))
+            let gated = h.reading.gated
+            v.canvas_static("hum_meter", ui.Size.new(meter_w, 12.0)) { mut c =>
+                canvas_rect(mut c, 0.0, 2.0, meter_w, 8.0, ui.Color.from_rgb(BG_ROOT, 1.0))
+                canvas_rect(mut c, 0.0, 2.0, meter_w * level, 8.0,
+                    ui.Color.from_rgb(if gated { ACCENT_PLAY } else { ACCENT_CYAN }, 0.85))
+                stroke_line(mut c, meter_w * gate_level, 0.0, meter_w * gate_level, 12.0, 1.5,
+                    ui.Color.from_rgb(ACCENT_GOLD, 0.9))
+            }
+            v.text("hum_note", note_text, caption)
+        }
+        v.row("hum_controls", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            v.text("gate_label", "Noise gate", caption)
+            perform_button(mut v, "hum_gate_dn", "−", false, BORDER_HI, .HumGate { up: false })
+            v.text("gate_value", "${gate_pct}%", label)
+            perform_button(mut v, "hum_gate_up", "+", false, BORDER_HI, .HumGate { up: true })
+            v.text("sens_label", "Sensitivity", caption)
+            perform_button(mut v, "hum_sens_dn", "−", false, BORDER_HI, .HumSensitivity { up: false })
+            v.text("sens_value", "${sens_pct}%", label)
+            perform_button(mut v, "hum_sens_up", "+", false, BORDER_HI, .HumSensitivity { up: true })
+        }
+        v.row("hum_modes", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            let snap = h.settings.scale_snap
+            let expressive = h.settings.expression == .Expressive
+            perform_button(mut v, "hum_snap", switch_text("Scale snap", snap), snap, ACCENT_CYAN, .HumScaleSnap)
+            v.text("expr_label", "Expression", caption)
+            perform_button(mut v, "hum_expr", if expressive { "Notes + Bend + CC11" } else { "Notes only" },
+                expressive, ACCENT_VIOLET, .HumExpressionMode)
+        }
+    }
+}
+
 priv fn draw_input_panel(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
     let on = s.keys.port_id >= 0
     let label = studio_text(mut v, .Heading, INK_TEXT)
@@ -190,6 +261,7 @@ priv fn draw_input_panel(mut v: ui.View<StudioMsg>, s: StudioState, w: f32) {
         }
         else { "Open a port to use external gear. You can play the keys below at any time." }
     studio_lines(mut v, "hint", help, caption, w)
+    draw_hum_section(mut v, s, w)
     let bars: [(str, f32, u32); 3] = [
         ("Pitch bend", (tr.live.bend ?? 0.0) * 0.5 + 0.5, ACCENT_CYAN),
         ("Mod wheel", tr.live.wheel ?? 0.0, ACCENT_VIOLET),

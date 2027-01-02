@@ -560,6 +560,11 @@ priv fn dispatch_studio_tool(mut s: DawSession, name: str, json: str, client: st
             let i = checked_track(s,std.json.decode<TrackArgs>(json)?.track_idx)?
             performance_info(s,name,i)
         }
+        "get_hum_input" => {
+            let _ = std.json.decode<NoArgs>(json)?
+            offline_hum_status()
+        }
+        "set_hum_input" => fail StudioError { detail: "Connect to a Studio window to change Hum-to-MIDI settings" }
         "set_midi_fx" | "print_midi_fx" | "set_drum_pad" | "capture_midi" => performance_edit(mut s,name,json)?
         "set_arpeggiator" => {
             let args = std.json.decode<ArpArgs>(json)?
@@ -863,6 +868,8 @@ priv fn studio_tools(review_only: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         studio_tool<PadArgs>("set_drum_pad", "Replace one kit pad 35..81 with a list_library voice, insert, sends and optional choke group 1..16. Set remove to restore the shared kit.")?
         studio_tool<TrackArgs>("get_capture_midi", "Count recent unrecorded live notes available on this track.")?
         studio_tool<CaptureArgs>("capture_midi", "Append the last 1..30 seconds of unrecorded live keys to this track. Optional start_tick relocates them. Estimate tempo only in an empty stopped project.")?
+        studio_tool<NoArgs>("get_hum_input", "Read desktop Hum-to-MIDI state, input level, detected note and settings without returning audio.")?
+        studio_tool<HumUpdate>("set_hum_input", "Change hum-to-MIDI noise gate, sensitivity, scale snap or expression mode. Full access only; the desktop toggle opens the microphone.")?
         studio_tool<ArpArgs>("set_arpeggiator", "Set the non-destructive track arpeggiator. Existing settings are in session_info. Use enabled true to process chords and live input.")?
         studio_tool<TrackArgs>("print_arpeggiator", "Print the full MIDI chain including the enabled arpeggiator, then clear the chain. Rejects hidden material and empty patterns. Undo restores the chords.")?
         studio_tool<NoteToolArgs>("apply_note_tool", "Transform selected IDs or attacks in [start_tick,end_tick), or add Euclidean rhythm, Seed or Stacks in that range. Generators take no IDs and skip occupied keys. One undo.")?

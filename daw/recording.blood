@@ -1,5 +1,5 @@
 /// MIDI takes live apart from the score until the punch is complete. All
-/// vector growth and journal operations run on the UI thread between blocks.
+/// capture storage is reserved before recording. Commit on the UI thread.
 namespace tympanic.daw
 
 @derive(Copy, Eq, std.Json, std.JsonSchema)
@@ -31,6 +31,7 @@ priv struct MidiTake {
     velocity: [u8; 128] = [0; 128]
     notes: Vec<DawNote> = []
     lanes: Vec<AutomationLane> = []
+    spare_points: Vec<Vec<ControlPoint>> = []
     lost: bool = false
 }
 
@@ -83,8 +84,12 @@ priv fn begin_recording(mut s: DawSession, settings: TakeSettings) fails { Studi
     if !punch { s.seek(first) }
     if punch && settings.mode == .Replace { reset_track_voices(mut s.tracks[ti]) }
     s.preview = .None
-    s.take = MidiTake { active: true, first, end, count_left: count, settings, track: ti }
-    for _ in 1..settings.passes { s.take.buffers.push(PassBuffer {}) }
+    let lanes = if settings.controllers { 7u64 + s.tracks[ti].mappings.len() } else { 0u64 }
+    let pass = prepared_pass(lanes)
+    s.take = MidiTake { active: true, first, end, count_left: count, settings, track: ti,
+        notes: move pass.notes, lanes: move pass.lanes, spare_points: move pass.spare_points,
+        buffers: Vec.with_capacity(settings.passes - 1) }
+    for _ in 1..settings.passes { s.take.buffers.push(prepared_pass(lanes)) }
     s.playing = true
     s.status_msg = "Stop, Space or R keeps the take. Esc discards it."
 }
@@ -118,7 +123,10 @@ priv fn capture_on(mut take: MidiTake, pitch: u8, velocity: u8, tick: u32) {
 priv fn capture_cc(mut take: MidiTake, target: LaneId, value: f32, tick: u32) {
     if !take.settings.controllers || tick >= take.end { return }
     let idx = for i in 0..take.lanes.len() { if take.lanes[i].target == target { break i } } else { take.lanes.len() }
-    if idx == take.lanes.len() { take.lanes.push(AutomationLane { target }) }
+    if idx == take.lanes.len() {
+        let points = take.spare_points.pop() catch { NotFound { .. } => { take.lost = true; return } }
+        take.lanes.push(AutomationLane { target, points: move points })
+    }
     let count = take.lanes[idx].points.len()
     let at = tick
     if count > 0 {

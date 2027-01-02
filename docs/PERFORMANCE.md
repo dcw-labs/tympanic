@@ -10,6 +10,14 @@ Studio remembers up to 256 note attacks from the last 30 seconds in memory. Play
 - While stopped, the first key starts at the playhead. Later attacks use elapsed time. In an empty project with constant tempo, play three or more steady pulses to estimate BPM. Studio ignores very close chord attacks, checks the consistency of the intervals and folds the median pulse into 80–180 BPM. An ambiguous rhythm can yield half or double the intended tempo. Existing music keeps its tempo.
 - Studio extends the song if needed, up to 64 bars. An out-of-range capture or full track fails as one edit.
 
+## Hum a melody
+
+With **Perform** open, click **Enable hum** in the **Hum to MIDI** section. The microphone opens only when you enable it and closes on disable, disconnect or app exit. Humming drives the selected track through the same live-key path as MIDI controllers, so it auditions the instrument, feeds **Capture**, and records into **Take Lanes**. **Disable hum** and **All notes off** release any held hum note immediately.
+
+- The **Level** meter shows the live input and its gold tick marks the noise gate. **Noise gate** raises the RMS threshold to reject room noise. Higher **Sensitivity** needs fewer confirmations before a note starts. Brief clicks and breath noise do not open a note.
+- **Scale snap** folds detected pitches to the project's active key and mode. **Expression** switches between **Notes only** and **Notes + Bend + CC11**, which follows vibrato and glides on the pitch wheel and vocal volume on CC11. At release, bend returns to center and CC11 to full expression. Existing automation then takes over. Held values carry across the count-in and each take boundary.
+- The live note readout shows the detected pitch and cents. With scale snap on, the arrow shows the sounding scale note. Live microphone state, buffers and preferences stay out of the project document, undo history and recovery files.
+
 ## Build a live chain
 
 Choose **Perform → MIDI FX**. Add **Chord**, then **Arp**. Hold one note. The arpeggiator now alternates the original note and its fifth. Select Chord and move it right with **>**. Each arpeggiator step now plays both notes together. Click the selected device's **On** button to bypass it.
@@ -45,7 +53,9 @@ Up to 16 of the 47 GM rows can have independent voices per kit. A custom pad def
 
 ## MCP and local proposals
 
-Read `get_midi_fx`, `get_drum_rack` or `get_capture_midi` with a zero-based `track_idx`. The capture read reports availability without returning the buffered performance. The four edits below support [Review](MCP.md) via `describe_edit` and `propose_edits`. The local model uses the same ordered entries in `performance` and can read `performance_help`.
+Read `get_midi_fx`, `get_drum_rack`, `get_capture_midi` or `get_hum_input` with a zero-based `track_idx` where required. The capture read reports availability without returning the buffered performance, and `get_hum_input` reports microphone state, level, detected note and settings without audio buffers. The four edits below support [Review](MCP.md) via `describe_edit` and `propose_edits`. The local model uses the same ordered entries in `performance` and can read `performance_help`.
+
+Full access can call `set_hum_input` to change `noise_gate`, `sensitivity`, `scale_snap` or `expression` (`notes` or `expressive`). It never opens the microphone and does not edit project history; the desktop **Enable hum** toggle remains the explicit microphone opt-in. Review clients can read `get_hum_input` but cannot change it.
 
 - `set_midi_fx` replaces `devices`. Each entry accepts `kind`, `amount`, `minor`, `seed` and `bypass`. Use `{"kind":"note_length","amount":240,"gate":50}` for a duration of 1–7680 ticks scaled by 1–200% (default 100%). Use `{"kind":"cc_control","controller":"expression","amount":95}` for a value of 0–127. Destinations are `mod_wheel`, `expression`, `sustain`, `pressure` and `pitch_bend`. Include an `arp` entry at the desired position to enable the clock. The optional top-level `arpeggiator` supplies its timing settings.
 - `print_midi_fx` takes just `track_idx`.
