@@ -37,6 +37,16 @@ priv fn arrange_hint(s: StudioState, hot: ui.Id, panel: ui.Id) -> str {
         if s.arrange.all { return "Replace ${arrange_span(s.arrange.dest, bars)} on all tracks, including markers and chords" }
         return "Replace ${arrange_span(s.arrange.dest, bars)} on track ${arrange_target(s) + 1}"
     }
+    let nav = panel.child("ruler").child("head").child("tracks").child("controls")
+    if hot == nav.child("plus") {
+        if s.session.tracks.len() >= STUDIO_MAX_TRACKS { return "Track limit reached (${s.session.tracks.len()}/$STUDIO_MAX_TRACKS)" }
+        return "Add track"
+    }
+    if hot == nav.child("minus") {
+        if !track_can_remove(s.session) { return "Keep at least one instrument track" }
+        return "Remove track…  ·  Confirmation and Undo protect the track"
+    }
+    if hot == nav.child("prev") || hot == nav.child("next") { return "Browse tracks  ·  Mouse wheel scrolls the visible track window" }
     ""
 }
 
@@ -87,6 +97,16 @@ priv fn roll_hint(s: StudioState, hot: ui.Id, root: ui.Id) -> str {
     if hot == grid.child("family") { return "T  ·  Cycle straight, triplet and dotted grids" }
     if hot == grid.child("fit") { return "0  ·  Fit the whole song horizontally" }
     if hot == root.child("topbar").child("scale_grp").child("grid") { return "G  ·  Cycle grid divisions" }
+    let nav = side.child("tracks").child("controls")
+    if hot == nav.child("plus") {
+        if s.session.tracks.len() >= STUDIO_MAX_TRACKS { return "Track limit reached (${s.session.tracks.len()}/$STUDIO_MAX_TRACKS)" }
+        return "Add track"
+    }
+    if hot == nav.child("minus") {
+        if !track_can_remove(s.session) { return "Keep at least one instrument track" }
+        return "Remove track…  ·  Confirmation and Undo protect the track"
+    }
+    if hot == side.child("tracks").child("count") { return "Mouse wheel scrolls the visible track window" }
     ""
 }
 
@@ -106,6 +126,20 @@ priv fn editor_hint(s: StudioState, hot: ui.Id) -> str {
         if s.arrange.naming { return "Enter  ·  Set marker     Esc  ·  Cancel" }
         if s.arrange.all { return "All tracks  ·  Clear, Copy and Move include markers and chords" }
         return "Clear keeps song length    ·    Delete time shortens all tracks"
+    }
+    if workspace_of(s.page) == .Mix {
+        if s.page == .Mixer && s.popup.kind == .Closed {
+            let nav = root.child("mixer").child("toolbar").child("track_nav")
+            if hot == nav.child("add") {
+                if s.session.tracks.len() >= STUDIO_MAX_TRACKS { return "Track limit reached (${s.session.tracks.len()}/$STUDIO_MAX_TRACKS)" }
+                return "Add track"
+            }
+            if hot == nav.child("remove") {
+                if !track_can_remove(s.session) { return "Keep at least one instrument track" }
+                return "Remove track…  ·  Confirmation and Undo protect the track"
+            }
+        }
+        return ""
     }
     if s.session.tracks[s.session.selected_track].bus { return "Choose an instrument track to edit notes" }
     if s.keys.learn.is_some() { return "Esc  ·  Cancel MIDI Learn" }

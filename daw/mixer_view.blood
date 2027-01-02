@@ -23,6 +23,7 @@ priv fn mixer_action(mut s: StudioState, action: MixerAction) {
         .Strip { index, first, fx } => {
             s.mixer_first = first
             select_track(mut s, index)
+            s.mixer_follow = true
             if fx { s.show_inserts = true }
         }
         .SelectSlot { slot: to } => s.insert_slot = std.num.min(3u64, to)
@@ -195,6 +196,7 @@ priv fn draw_strip(mut v: ui.View<StudioMsg>, s: StudioState, index: u64, first:
         }
     }
     v.on_click(.Mixer { action: .Strip { index, first } })
+    v.on_right_click(.TrackMenu { action: .Open { track: index } })
 }
 
 priv fn draw_returns(mut v: ui.View<StudioMsg>, s: StudioState, strip_h: f32) {
@@ -353,9 +355,7 @@ priv fn draw_mixer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
     // Backfill the last bank. Selecting its overlapping strips keeps the
     // faders under the same pointer even when the bank is only one track short.
     let last = count - std.num.min(count, page)
-    let anchor = std.num.min(last, s.mixer_first)
-    let first = if index >= anchor && index < anchor + page { anchor }
-        else { std.num.min(last, index / page * page) }
+    let first = mixer_first_display(s, page)
     let end = std.num.min(count, first + page)
     let shown = std.num.max(5u64, std.num.min(count, page))
     let width = std.num.min(175.0f32, (available + 6.0) / shown.to_f32() - 6.0)
@@ -384,20 +384,21 @@ priv fn draw_mixer(mut v: ui.View<StudioMsg>, s: StudioState, w: f32, h: f32) {
                 if count > page {
                     let prev = if first == 0 { count - 1 } else { first - 1 }
                     mix_button(mut v, "prev", "<", false, BORDER_HI, .Strip { index: prev, first: std.num.min(last, prev / page * page) })
-                    v.text("range", "${first + 1}–$end", caption)
+                    v.text("range", "${first + 1}–$end / $count", caption)
                     mix_button(mut v, "next", ">", false, BORDER_HI, .Strip { index: end % count, first: std.num.min(last, end % count) })
                 }
             }
         }
         v.row("console", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-            v.row("strips", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-                for i in first..end { draw_strip(mut v, s, i, first, width, strip_h) }
-                if count < page && available - (end - first).to_f32() * (width + 6.0) > 100.0 {
-                    v.col("add", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                        pill_btn(mut v, "new", "+ Track", false, BORDER_HI, .Track { action: .Add })
-                    }
+            let strips_g = v.open_row("strips", ui.Box { w: .Fill, h: .Fill, gap: 6.0 })
+            for i in first..end { draw_strip(mut v, s, i, first, width, strip_h) }
+            if count < page && available - (end - first).to_f32() * (width + 6.0) > 100.0 {
+                v.col("add", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    pill_btn(mut v, "new", "+ Track", false, BORDER_HI, .Track { action: .Add })
                 }
             }
+            v.end(move strips_g)
+            v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| track_scroll_input(ev, .Mixer, page))
             draw_returns(mut v, s, strip_h)
         }
         if !s.show_inserts { return }
